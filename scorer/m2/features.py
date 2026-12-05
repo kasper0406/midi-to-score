@@ -15,6 +15,7 @@ from .vocab import (
     EVENT_OTHER_BEAT,
     FRAME_HOP_SEC,
     FRAME_RATE_HZ,
+    IBI_BIN_CENTERS_SEC,
     M1_GLOBAL_DIM,
     M1_GLOBAL_STRIDE,
     M1_GLOBAL_TOKENS,
@@ -26,6 +27,7 @@ from .vocab import (
     M2_WINDOW_NOTES,
     NUM_IBI_BINS,
     NUM_PULSE_GROUPINGS,
+    PULSE_GROUPING_IS_COMPOUND,
     ibi_sec_to_bin,
     ibi_sec_to_soft_target,
     nearest_duration_class,
@@ -36,9 +38,99 @@ from .vocab import (
 
 M2_NOTE_FEATURE_DIM: int = 64
 
+_PC_KEY_INDICES: Tuple[np.ndarray, ...] = tuple(
+    np.array([k for k in range(88) if (k + 21) % 12 == pc], dtype=np.int32) for pc in range(12)
+)
+_PC_FOLD_MAT: np.ndarray = np.zeros((88, 12), dtype=np.float32)
+for _pc_i, _ks_i in enumerate(_PC_KEY_INDICES):
+    _PC_FOLD_MAT[_ks_i, _pc_i] = 1.0
+_IBI_LAGS_50HZ: Tuple[int, ...] = tuple(
+    max(1, int(round(float(v) * FRAME_RATE_HZ))) for v in IBI_BIN_CENTERS_SEC
+)
+
+
+def _compute_stream_ioi_and_bt(
+    on_s: np.ndarray,
+    vel_s: np.ndarray,
+    num_frames: int,
+    lo_w: np.ndarray,
+    hi_w: np.ndarray,
+    *,
+    cluster_gap_sec: float = 0.038,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute sliding-window local mean log-IOI and binary-vs-ternary salience for one note stream."""
+    loc_ioi = np.zeros(num_frames, dtype=np.float32)
+    loc_bt = np.zeros(num_frames, dtype=np.float32)
+    if on_s.size < 2:
+        return loc_ioi, loc_bt
+
+    grp_starts = np.concatenate(([0], np.nonzero(np.diff(on_s) > cluster_gap_sec)[0] + 1))
+    g_t = on_s[grp_starts]
+    n_g = len(g_t)
+    if n_g < 2:
+        return loc_ioi, loc_bt
+
+    g_f = np.clip(np.floor(g_t * FRAME_RATE_HZ).astype(np.int32), 0, num_frames - 1)
+    g_vel = np.maximum.reduceat(vel_s, grp_starts)
+    g_cnt = np.diff(np.append(grp_starts, len(on_s))).astype(np.float32)
+    g_ioi = np.diff(g_t)
+    next_ioi = np.concatenate((g_ioi, [g_ioi[-1]]))
+
+    on_imp = np.zeros(num_frames, dtype=np.float64)
+    np.add.at(on_imp, g_f, 1.0)
+    cs_on = np.empty(num_frames + 1, dtype=np.float64)
+    cs_on[0] = 0.0
+    np.cumsum(on_imp, out=cs_on[1:])
+    cnt_w = np.maximum(1.0, cs_on[hi_w] - cs_on[lo_w])
+
+    log_ioi_vals = np.clip(np.log2(np.maximum(0.03, next_ioi) / 0.35) / 3.0, -1.0, 1.0).astype(np.float64)
+    lioi_imp = np.zeros(num_frames, dtype=np.float64)
+    np.add.at(lioi_imp, g_f, log_ioi_vals)
+    cs_l = np.empty(num_frames + 1, dtype=np.float64)
+    cs_l[0] = 0.0
+    np.cumsum(lioi_imp, out=cs_l[1:])
+    loc_ioi = np.clip((cs_l[hi_w] - cs_l[lo_w]) / cnt_w, -1.0, 1.0).astype(np.float32)
+
+    # Combine consecutive IOI ratios (2:1 / 4:1 vs 3:1 / 3:2) with isochronous 2-step vs 3-step accent periodicity
+    bt_group = np.zeros(n_g, dtype=np.float64)
+    if n_g >= 3:
+        ratios = np.log2(np.maximum(0.03, g_ioi[1:]) / np.maximum(0.03, g_ioi[:-1]))
+        is_bin = ((np.abs(np.abs(ratios) - 1.0) < 0.22) | (np.abs(np.abs(ratios) - 2.0) < 0.22)).astype(np.float64)
+        is_ter = ((np.abs(np.abs(ratios) - 1.585) < 0.22) | (np.abs(np.abs(ratios) - 0.585) < 0.18)).astype(np.float64)
+        bt_group[1:-1] += 0.65 * (is_bin - is_ter)
+
+    if n_g >= 7:
+        acc = g_vel.astype(np.float64) + 0.25 * np.log1p(g_cnt) + 0.35 * np.clip(
+            np.log2(np.maximum(0.03, next_ioi) / 0.25), -1.0, 1.5
+        )
+        # Local 5-group centered accent
+        cs_a = np.empty(n_g + 1, dtype=np.float64)
+        cs_a[0] = 0.0
+        np.cumsum(acc, out=cs_a[1:])
+        gi = np.arange(n_g)
+        alo = np.maximum(0, gi - 2)
+        ahi = np.minimum(n_g, gi + 3)
+        acc_c = acc - (cs_a[ahi] - cs_a[alo]) / (ahi - alo)
+        rms = float(np.sqrt(np.mean(acc_c * acc_c)))
+        if rms > 1e-4:
+            an = acc_c / rms
+            sim2 = np.zeros(n_g, dtype=np.float64)
+            sim2[2:-2] = 0.5 * (an[2:-2] * an[:-4] + an[2:-2] * an[4:])
+            sim3 = np.zeros(n_g, dtype=np.float64)
+            sim3[3:-3] = 0.5 * (an[3:-3] * an[:-6] + an[3:-3] * an[6:])
+            bt_group += 0.35 * np.clip(sim2 - sim3, -1.0, 1.0)
+
+    bt_imp = np.zeros(num_frames, dtype=np.float64)
+    np.add.at(bt_imp, g_f, bt_group)
+    cs_bt = np.empty(num_frames + 1, dtype=np.float64)
+    cs_bt[0] = 0.0
+    np.cumsum(bt_imp, out=cs_bt[1:])
+    loc_bt = np.clip((cs_bt[hi_w] - cs_bt[lo_w]) / cnt_w, -1.0, 1.0).astype(np.float32)
+    return loc_ioi, loc_bt
+
 
 # ---------------------------------------------------------------------------
-# Model 1: 50 Hz Symbolic Frame Encoder (`notes, pedals -> X[T, 192]`)
+# Model 1: 50 Hz Symbolic Frame Encoder (`notes, pedals -> X[T, 272]`)
 # ---------------------------------------------------------------------------
 def encode_piece_frames(
     notes: Sequence[NoteEvent],
@@ -48,9 +140,9 @@ def encode_piece_frames(
     has_pedal_channel: bool = True,
     total_duration_sec: Optional[float] = None,
 ) -> np.ndarray:
-    """Encode a full piece of notes + pedals into a 50 Hz symbolic piano-roll tensor `[T, 192]`.
+    """Encode a full piece of notes + pedals into a 50 Hz symbolic piano-roll tensor `[T, 272]`.
 
-    Channels (192):
+    Channels (272):
       - 0..87   : per-key onset velocity in [0, 1]
       - 88..175 : per-key observed active occupancy in [0, 1]
       - 176     : frame validity flag (1.0 for real frames; 0.0 for padding)
@@ -62,14 +154,38 @@ def encode_piece_frames(
       - 186..188: lowest onset pitch norm, highest onset pitch norm, onset pitch span norm
       - 189..190: max onset velocity, mean onset velocity
       - 191     : mean sub-frame onset offset in [-0.5, +0.5]
+      - 192..207: pre-grid IOI, bass arrival, onset+active chroma novelty, register novelty, B/T salience, density
+      - 208..256: 49-bin multi-lag onset-strength comb-filter periodicity profile at `IBI_BIN_CENTERS_SEC`
+      - 257..262: 6 sub-harmonic/metrical ratio periodicity summaries (2x, 3x, 4x, 1/2x, 1/3x, 2/3x over 1x peak)
+      - 263..268: 6 register-separated (bass <55, mid 55..72, treble >=72) local IOI & binary-vs-ternary salience
+      - 269..271: 3 tempo-adaptive chroma self-similarity lags (1x, 2x, 4x local median distinct-onset IOI)
     """
-    valid_notes = [n for n in notes if math.isfinite(n.onset_sec)]
+    n_notes_raw = len(notes)
+    if n_notes_raw > 0:
+        raw_on = np.fromiter((n.onset_sec for n in notes), dtype=np.float64, count=n_notes_raw)
+        raw_off = np.fromiter((n.offset_sec for n in notes), dtype=np.float64, count=n_notes_raw)
+        raw_pit = np.fromiter((n.pitch for n in notes), dtype=np.int32, count=n_notes_raw)
+        raw_vel = np.fromiter((n.velocity for n in notes), dtype=np.float32, count=n_notes_raw)
+        fin_on = np.isfinite(raw_on)
+        if not np.all(fin_on):
+            raw_on = raw_on[fin_on]
+            raw_off = raw_off[fin_on]
+            raw_pit = raw_pit[fin_on]
+            raw_vel = raw_vel[fin_on]
+    else:
+        raw_on = np.empty((0,), dtype=np.float64)
+        raw_off = np.empty((0,), dtype=np.float64)
+        raw_pit = np.empty((0,), dtype=np.int32)
+        raw_vel = np.empty((0,), dtype=np.float32)
+
+    fin_off = np.isfinite(raw_off)
+    safe_off = np.where(fin_off, raw_off, raw_on + 0.1)
+
     max_t = 0.0
-    for n in valid_notes:
-        if n.onset_sec > max_t:
-            max_t = float(n.onset_sec)
-        if math.isfinite(n.offset_sec) and n.offset_sec > max_t:
-            max_t = float(n.offset_sec)
+    if raw_on.size > 0:
+        max_t = max(max_t, float(np.max(raw_on)))
+        if np.any(fin_off):
+            max_t = max(max_t, float(np.max(raw_off[fin_off])))
     if pedals:
         for p in pedals:
             if math.isfinite(p.offset_sec) and p.offset_sec > max_t:
@@ -85,66 +201,83 @@ def encode_piece_frames(
     x[:, 178] = 1.0 if has_pedal_channel else 0.0
     x[:, 179] = float(offset_semantics)
 
-    # Accumulators for per-frame onset stats
-    onset_count = np.zeros(num_frames, dtype=np.int32)
-    reg_counts = np.zeros((num_frames, 4), dtype=np.float32)
-    vel_sum = np.zeros(num_frames, dtype=np.float32)
-    sub_sum = np.zeros(num_frames, dtype=np.float32)
-    lo_pitch = np.full(num_frames, 128, dtype=np.int32)
-    hi_pitch = np.full(num_frames, -1, dtype=np.int32)
+    # Vectorized piano-roll onset + fractional active occupancy + per-frame scalar stats
+    if raw_on.size > 0:
+        keys_all = raw_pit - 21
+        in_keys = (keys_all >= 0) & (keys_all < 88)
+        if np.any(in_keys):
+            on_k = raw_on[in_keys]
+            off_k = safe_off[in_keys]
+            pit_k = raw_pit[in_keys]
+            keys = keys_all[in_keys]
+            vels = np.clip(raw_vel[in_keys], 1.0, 127.0) / 127.0
 
-    for n in valid_notes:
-        key = int(n.pitch) - 21
-        if not (0 <= key < 88):
-            continue
-        vel = max(1, min(127, int(n.velocity))) / 127.0
+            f_on_exact = on_k * FRAME_RATE_HZ
+            f_on = np.floor(f_on_exact).astype(np.int32)
+            in_f = (f_on >= 0) & (f_on < num_frames)
+            if np.any(in_f):
+                fo = f_on[in_f]
+                fk = keys[in_f]
+                fv = vels[in_f]
+                fp = pit_k[in_f]
+                fsub = (f_on_exact[in_f] - fo).astype(np.float32) - 0.5
 
-        f_on_exact = n.onset_sec * FRAME_RATE_HZ
-        f_on = int(math.floor(f_on_exact))
-        if 0 <= f_on < num_frames:
-            if vel > x[f_on, key]:
-                x[f_on, key] = vel
-            onset_count[f_on] += 1
-            vel_sum[f_on] += vel
-            if vel > x[f_on, 189]:
-                x[f_on, 189] = vel
-            sub_sum[f_on] += (f_on_exact - f_on) - 0.5
-            if n.pitch < lo_pitch[f_on]:
-                lo_pitch[f_on] = n.pitch
-            if n.pitch > hi_pitch[f_on]:
-                hi_pitch[f_on] = n.pitch
-            reg = 0 if n.pitch < 48 else (1 if n.pitch < 60 else (2 if n.pitch < 72 else 3))
-            reg_counts[f_on, reg] += 1.0
+                np.maximum.at(x[:, :88], (fo, fk), fv)
 
-        # Fractional active occupancy across [onset_sec, offset_sec]
-        f_start = max(0, f_on)
-        f_on_clamped = max(0.0, f_on_exact)
-        off_t = n.offset_sec if math.isfinite(n.offset_sec) else (n.onset_sec + 0.1)
-        f_end_exact = max(f_on_exact + 0.25, off_t * FRAME_RATE_HZ)
-        f_end = min(num_frames - 1, int(math.floor(f_end_exact)))
-        if f_start <= f_end and f_end_exact > 0.0:
-            if f_start == f_end:
-                occ = min(1.0, max(0.1, f_end_exact - f_on_clamped))
-                if occ > x[f_start, 88 + key]:
-                    x[f_start, 88 + key] = occ
-            else:
-                first_occ = min(1.0, max(0.0, (f_start + 1) - f_on_clamped))
-                if first_occ > x[f_start, 88 + key]:
-                    x[f_start, 88 + key] = first_occ
-                if f_end > f_start + 1:
-                    x[f_start + 1 : f_end, 88 + key] = 1.0
-                last_occ = min(1.0, max(0.0, f_end_exact - f_end))
-                if last_occ > x[f_end, 88 + key]:
-                    x[f_end, 88 + key] = last_occ
+                onset_count = np.bincount(fo, minlength=num_frames).astype(np.int32)
+                vel_sum = np.bincount(fo, weights=fv, minlength=num_frames).astype(np.float32)
+                sub_sum = np.bincount(fo, weights=fsub, minlength=num_frames).astype(np.float32)
+                np.maximum.at(x[:, 189], fo, fv)
 
-    has_on = onset_count > 0
-    x[:, 182:186] = np.log1p(reg_counts) / 3.0
-    if np.any(has_on):
-        x[has_on, 186] = (lo_pitch[has_on] - 21.0) / 87.0
-        x[has_on, 187] = (hi_pitch[has_on] - 21.0) / 87.0
-        x[has_on, 188] = (hi_pitch[has_on] - lo_pitch[has_on]) / 87.0
-        x[has_on, 190] = vel_sum[has_on] / onset_count[has_on]
-        x[has_on, 191] = sub_sum[has_on] / onset_count[has_on]
+                lo_pitch = np.full(num_frames, 128, dtype=np.int32)
+                hi_pitch = np.full(num_frames, -1, dtype=np.int32)
+                np.minimum.at(lo_pitch, fo, fp)
+                np.maximum.at(hi_pitch, fo, fp)
+
+                reg_idx = np.where(fp < 48, 0, np.where(fp < 60, 1, np.where(fp < 72, 2, 3)))
+                reg_counts = np.zeros((num_frames, 4), dtype=np.float32)
+                np.add.at(reg_counts, (fo, reg_idx), 1.0)
+                x[:, 182:186] = np.log1p(reg_counts) / 3.0
+
+                has_on = onset_count > 0
+                if np.any(has_on):
+                    x[has_on, 186] = (lo_pitch[has_on] - 21.0) / 87.0
+                    x[has_on, 187] = (hi_pitch[has_on] - 21.0) / 87.0
+                    x[has_on, 188] = (hi_pitch[has_on] - lo_pitch[has_on]) / 87.0
+                    x[has_on, 190] = vel_sum[has_on] / onset_count[has_on]
+                    x[has_on, 191] = sub_sum[has_on] / onset_count[has_on]
+
+            # Vectorized fractional active occupancy across [onset_sec, offset_sec] directly into x[:, 88:176]
+            f_start = np.maximum(0, f_on)
+            f_on_clamped = np.maximum(0.0, f_on_exact)
+            f_end_exact = np.maximum(f_on_exact + 0.25, off_k * FRAME_RATE_HZ)
+            f_end = np.minimum(num_frames - 1, np.floor(f_end_exact).astype(np.int32))
+            vis = (f_start <= f_end) & (f_end_exact > 0.0)
+            if np.any(vis):
+                fs = f_start[vis]
+                fe = f_end[vis]
+                fk = keys[vis]
+                fon_c = f_on_clamped[vis]
+                fend_e = f_end_exact[vis]
+
+                act_view = x[:, 88:176]
+                same = fs == fe
+                if np.any(same):
+                    occ_s = np.clip(fend_e[same] - fon_c[same], 0.1, 1.0).astype(np.float32)
+                    np.maximum.at(act_view, (fs[same], fk[same]), occ_s)
+                multi = ~same
+                if np.any(multi):
+                    fs_m = fs[multi]
+                    fe_m = fe[multi]
+                    fk_m = fk[multi]
+                    first_occ = np.clip((fs_m + 1) - fon_c[multi], 0.0, 1.0).astype(np.float32)
+                    last_occ = np.clip(fend_e[multi] - fe_m, 0.0, 1.0).astype(np.float32)
+                    np.maximum.at(act_view, (fs_m, fk_m), first_occ)
+                    np.maximum.at(act_view, (fe_m, fk_m), last_occ)
+                    has_mid = fe_m > (fs_m + 1)
+                    if np.any(has_mid):
+                        for s_i, e_i, k_i in zip(fs_m[has_mid].tolist(), fe_m[has_mid].tolist(), fk_m[has_mid].tolist()):
+                            act_view[s_i + 1 : e_i, k_i] = 1.0
 
     # Sustain pedal channels (only emit pedal-down / release impulses inside [0, num_frames))
     if has_pedal_channel and pedals:
@@ -163,20 +296,26 @@ def encode_piece_frames(
                 if 0 <= raw_e < num_frames:
                     x[raw_e, 181] = 1.0
 
-    # --- Pre-grid note/IOI/bass/chroma-flux/density features (channels 192..207) ---
-    if valid_notes and M1_INPUT_DIM >= 208:
+    # --- Pre-grid note/IOI/bass/chroma-flux/periodicity/register features (channels 192..271) ---
+    if raw_on.size > 0 and M1_INPUT_DIM >= 208:
+        idx_all = np.arange(num_frames)
+        win_half = 75
+        lo_w = np.maximum(0, idx_all - win_half)
+        hi_w = np.minimum(num_frames, idx_all + win_half + 1)
+
         max_in_sec = num_frames * FRAME_HOP_SEC
-        onset_notes = [n for n in valid_notes if 0.0 <= n.onset_sec < max_in_sec]
-        if onset_notes:
+        in_span = (raw_on >= 0.0) & (raw_on < max_in_sec)
+        loc_ioi_sec = np.full(num_frames, 0.40, dtype=np.float32)
+
+        if np.any(in_span):
             # 1. Distinct-onset group IOIs (cluster simultaneous chord notes within 35 ms)
-            on_arr = np.fromiter((n.onset_sec for n in onset_notes), dtype=np.float64, count=len(onset_notes))
-            off_arr = np.fromiter((n.offset_sec for n in onset_notes), dtype=np.float64, count=len(onset_notes))
-            pit_arr = np.fromiter((n.pitch for n in onset_notes), dtype=np.int32, count=len(onset_notes))
-            vel_arr = np.fromiter((n.velocity for n in onset_notes), dtype=np.float32, count=len(onset_notes)) / 127.0
+            on_arr = raw_on[in_span]
+            off_arr = safe_off[in_span]
+            pit_arr = raw_pit[in_span]
+            vel_arr = np.clip(raw_vel[in_span], 0.0, 127.0) / 127.0
             order = np.argsort(on_arr, kind="mergesort")
             on_s = on_arr[order]
-            raw_dur = np.nan_to_num(off_arr[order] - on_s, nan=0.1, posinf=4.0, neginf=0.03)
-            dur_s = np.maximum(0.03, raw_dur)
+            dur_s = np.maximum(0.03, off_arr[order] - on_s)
             pit_s = pit_arr[order]
             vel_s = np.nan_to_num(vel_arr[order], nan=0.5, posinf=1.0, neginf=0.0)
 
@@ -189,15 +328,13 @@ def encode_piece_frames(
             g_max_vel = np.maximum.reduceat(vel_s, grp_starts)
             x[g_f, 195] = np.clip(np.log2(np.maximum(0.03, g_max_dur) / 0.5) / 3.0, -1.0, 1.0)
 
-            win_half = 75
-            on_imp = np.zeros(num_frames, dtype=np.float32)
-            on_imp[g_f] = 1.0
-            cs_on = np.concatenate(([0.0], np.cumsum(on_imp)))
-            idx_all = np.arange(num_frames)
-            lo_w = np.maximum(0, idx_all - win_half)
-            hi_w = np.minimum(num_frames, idx_all + win_half + 1)
+            on_imp = np.zeros(num_frames, dtype=np.float64)
+            np.add.at(on_imp, g_f, 1.0)
+            cs_on = np.empty(num_frames + 1, dtype=np.float64)
+            cs_on[0] = 0.0
+            np.cumsum(on_imp, out=cs_on[1:])
             loc_rate = (cs_on[hi_w] - cs_on[lo_w]) / np.maximum(0.2, (hi_w - lo_w) * FRAME_HOP_SEC)
-            x[:, 203] = np.clip(np.log1p(loc_rate) / 3.0, 0.0, 1.0)
+            x[:, 203] = np.clip(np.log1p(loc_rate) / 3.0, 0.0, 1.0).astype(np.float32)
 
             if n_g >= 2:
                 g_ioi = np.diff(g_t)
@@ -208,7 +345,7 @@ def encode_piece_frames(
                 x[g_f, 193] = np.clip(np.log2(np.maximum(0.03, next_ioi) / 0.5) / 3.0, -1.0, 1.0)
                 x[g_f, 194] = np.clip(np.log2(np.maximum(0.03, next_ioi) / np.maximum(0.03, prev_ioi)) / 2.0, -1.0, 1.0)
 
-                # Local agogic/velocity peak in +/-10 frame (200 ms) neighborhood
+                # Local agogic/velocity peak in onset neighborhood
                 sal = g_max_vel + 0.5 * np.clip(np.log2(np.maximum(0.03, next_ioi) / 0.25), -1.0, 2.0)
                 is_pk = np.ones(n_g, dtype=bool)
                 if n_g >= 3:
@@ -221,22 +358,19 @@ def encode_piece_frames(
                 x[:, 206] = float(np.clip(math.log2(max(0.03, med_ioi) / 0.25) / 3.0, -1.0, 1.0))
                 x[:, 207] = float(np.clip(math.log1p(n_g / span_sec) / 3.0, 0.0, 1.0))
 
-                # Binary (2:1 / 4:1) vs ternary (3:1 / 3:2) local IOI cues + local mean log-IOI via prefix sums
-                log_ioi_f = np.zeros(num_frames, dtype=np.float32)
-                log_ioi_f[g_f] = np.clip(np.log2(np.maximum(0.03, next_ioi) / 0.25) / 3.0, -1.0, 1.0)
-                cs_lioi = np.concatenate(([0.0], np.cumsum(log_ioi_f)))
-                cnt_w = np.maximum(1.0, cs_on[hi_w] - cs_on[lo_w])
-                x[:, 202] = (cs_lioi[hi_w] - cs_lioi[lo_w]) / cnt_w
+                # Full-stream local mean log-IOI & fixed binary-vs-ternary salience (channels 202 & 204)
+                all_loc_ioi, all_loc_bt = _compute_stream_ioi_and_bt(
+                    on_s, vel_s, num_frames, lo_w, hi_w, cluster_gap_sec=0.035
+                )
+                x[:, 202] = all_loc_ioi
+                x[:, 204] = all_loc_bt
 
-                # Binary vs ternary ratio salience from consecutive onset-group IOIs
-                if n_g >= 4:
-                    ratios = np.log2(np.maximum(0.03, g_ioi[1:]) / np.maximum(0.03, g_ioi[:-1]))
-                    is_bin = ((np.abs(np.abs(ratios) - 1.0) < 0.22) | (np.abs(np.abs(ratios) - 2.0) < 0.22)).astype(np.float32)
-                    is_ter = ((np.abs(np.abs(ratios) - 1.585) < 0.22) | (np.abs(np.abs(ratios) - 0.585) < 0.18)).astype(np.float32)
-                    bt_imp = np.zeros(num_frames, dtype=np.float32)
-                    bt_imp[g_f[1:-1]] = is_bin - is_ter
-                    cs_bt = np.concatenate(([0.0], np.cumsum(bt_imp)))
-                    x[:, 204] = np.clip((cs_bt[hi_w] - cs_bt[lo_w]) / cnt_w, -1.0, 1.0)
+                # Smooth local median distinct-onset IOI for tempo-adaptive chroma self-similarity
+                from scipy.ndimage import median_filter
+
+                med_g_ioi = median_filter(next_ioi, size=min(9, max(1, n_g)), mode="nearest")
+                frame_times = idx_all.astype(np.float64) * FRAME_HOP_SEC
+                loc_ioi_sec = np.clip(np.interp(frame_times, g_t, med_g_ioi), 0.12, 1.5).astype(np.float32)
 
             # 2. Bass-voice (pitch < 55) IOIs and bass-pitch root-change arrivals
             bass_mask = pit_s < 55
@@ -258,25 +392,39 @@ def encode_piece_frames(
                 else:
                     x[bg_f, 198] = 1.0
 
-        # 3. Harmonic / 12-dim chroma cosine novelty at beat scale (0.4 s) and bar scale (1.2 s) + texture novelty
-        # Fold 88 active keys into 12 pitch classes (key 0 = A0 = pc 9)
-        pc_idx = (np.arange(88) + 9) % 12
-        chroma = np.zeros((num_frames, 12), dtype=np.float32)
-        for pc in range(12):
-            chroma[:, pc] = np.sum(x[:, 88 + np.nonzero(pc_idx == pc)[0]], axis=1)
-        cs_c = np.vstack([np.zeros((1, 12), dtype=np.float32), np.cumsum(chroma, axis=0)])
-        idx_all = np.arange(num_frames)
-        for ch_col, w_back, w_fwd in ((199, 30, 20), (200, 80, 60)):
+            # 3. Register-separated (bass <55, mid 55..72, treble >=72) IOI & B/T salience (channels 263..268)
+            if M1_INPUT_DIM >= 269:
+                mid_mask = (pit_s >= 55) & (pit_s < 72)
+                treb_mask = pit_s >= 72
+                for ch_base, rmask in ((263, bass_mask), (265, mid_mask), (267, treb_mask)):
+                    if np.count_nonzero(rmask) >= 2:
+                        r_ioi, r_bt = _compute_stream_ioi_and_bt(
+                            on_s[rmask], vel_s[rmask], num_frames, lo_w, hi_w, cluster_gap_sec=0.040
+                        )
+                        x[:, ch_base] = r_ioi
+                        x[:, ch_base + 1] = r_bt
+
+        # 4. Harmonic / 12-dim onset+active chroma cosine novelty (channels 199..200) + register novelty (201)
+        # Fold 88 keys (A0=pc9..C8=pc0) into 12 pitch classes without strided fancy-index copies
+        chroma_raw = np.zeros((num_frames, 12), dtype=np.float32)
+        for oct_start in range(0, 84, 12):
+            chroma_raw += x[:, 88 + oct_start : 88 + oct_start + 12]
+            chroma_raw += 2.0 * x[:, oct_start : oct_start + 12]
+        chroma_raw[:, :4] += x[:, 88 + 84 : 88 + 88] + 2.0 * x[:, 84:88]
+        chroma = np.roll(chroma_raw, 9, axis=1)
+        cs_c = np.zeros((num_frames + 1, 12), dtype=np.float32)
+        np.cumsum(chroma, axis=0, out=cs_c[1:])
+        for ch_col, w_back, w_fwd in ((199, 25, 25), (200, 75, 75)):
             prev_c = cs_c[idx_all] - cs_c[np.maximum(0, idx_all - w_back)]
             next_c = cs_c[np.minimum(num_frames, idx_all + w_fwd)] - cs_c[idx_all]
-            pn = np.linalg.norm(prev_c, axis=1)
-            nn = np.linalg.norm(next_c, axis=1)
+            pn = np.sqrt(np.sum(prev_c * prev_c, axis=1))
+            nn = np.sqrt(np.sum(next_c * next_c, axis=1))
             valid_c = (pn > 1e-4) & (nn > 1e-4)
             cos_sim = np.ones(num_frames, dtype=np.float32)
             cos_sim[valid_c] = np.sum(prev_c[valid_c] * next_c[valid_c], axis=1) / (pn[valid_c] * nn[valid_c])
             x[:, ch_col] = np.clip(1.0 - cos_sim, 0.0, 1.0)
 
-        # Register texture L1 novelty over 10 frames (0.2 s)
+        # Register texture L1 novelty over 10 frames (0.2 s) via cumsum
         reg_act = np.stack(
             [
                 np.mean(x[:, 88:115], axis=1),
@@ -286,10 +434,100 @@ def encode_piece_frames(
             ],
             axis=1,
         )
-        prev_r = np.vstack([reg_act[:1], reg_act[:-10] if num_frames > 10 else reg_act[:1]])
-        if len(prev_r) < num_frames:
-            prev_r = np.vstack([np.repeat(reg_act[:1], num_frames - len(prev_r), axis=0), prev_r])
-        x[:, 201] = np.clip(np.sum(np.abs(reg_act - prev_r), axis=1) * 4.0, 0.0, 1.0)
+        cs_r = np.zeros((num_frames + 1, 4), dtype=np.float32)
+        np.cumsum(reg_act, axis=0, out=cs_r[1:])
+        r_prev = (cs_r[idx_all] - cs_r[np.maximum(0, idx_all - 10)]) / np.maximum(
+            1, idx_all - np.maximum(0, idx_all - 10)
+        ).astype(np.float32)[:, None]
+        r_next = (cs_r[np.minimum(num_frames, idx_all + 10)] - cs_r[idx_all]) / np.maximum(
+            1, np.minimum(num_frames, idx_all + 10) - idx_all
+        ).astype(np.float32)[:, None]
+        x[:, 201] = np.clip(np.sum(np.abs(r_next - r_prev), axis=1) * 4.0, 0.0, 1.0)
+
+        # 5. Multi-lag onset-strength comb-filter periodicity profile (channels 208..256)
+        if M1_INPUT_DIM >= 263:
+            on_88 = x[:, :88]
+            raw_env = np.log1p(
+                np.sum(on_88, axis=1) + 0.8 * np.sum(on_88[:, :34], axis=1)
+            ).astype(np.float32)
+            env = raw_env.copy()
+            if num_frames >= 3:
+                env[1:-1] = 0.25 * raw_env[:-2] + 0.50 * raw_env[1:-1] + 0.25 * raw_env[2:]
+
+            w_comb = 100  # +/- 2.0 s (~4.02 s sliding window)
+            lo_c = np.maximum(0, idx_all - w_comb)
+            hi_c = np.minimum(num_frames, idx_all + w_comb + 1)
+            win_len = (hi_c - lo_c).astype(np.float32)
+
+            cs_e = np.empty(num_frames + 1, dtype=np.float32)
+            cs_e[0] = 0.0
+            np.cumsum(env, out=cs_e[1:])
+            env_c = env - (cs_e[hi_c] - cs_e[lo_c]) / win_len
+
+            cs_e2 = np.empty(num_frames + 1, dtype=np.float32)
+            cs_e2[0] = 0.0
+            np.cumsum(env_c * env_c, out=cs_e2[1:])
+            e2_sum = np.maximum(0.0, cs_e2[hi_c] - cs_e2[lo_c])
+            has_e = e2_sum > 1e-4
+            # Normalized by exact periodic comb energy 1.5 * e2_sum (single cumsum per lag -> ~3 ms for 5-min piece!)
+            inv_norm = np.where(has_e, 1.0 / np.maximum(1e-4, 1.5 * e2_sum), 0.0).astype(np.float32)
+
+            cs_tmp = np.empty(num_frames + 1, dtype=np.float32)
+            cs_tmp[0] = 0.0
+            comb = np.empty(num_frames, dtype=np.float32)
+            corr_buf = np.empty((NUM_IBI_BINS, num_frames), dtype=np.float32)
+
+            for k, lag in enumerate(_IBI_LAGS_50HZ):
+                lag2 = 2 * lag
+                comb.fill(0.0)
+                if lag < num_frames:
+                    comb[lag:] += 0.5 * env_c[:-lag]
+                    comb[:-lag] += 0.5 * env_c[lag:]
+                if lag2 < num_frames:
+                    comb[lag2:] += 0.25 * env_c[:-lag2]
+                    comb[:-lag2] += 0.25 * env_c[lag2:]
+                np.cumsum(env_c * comb, out=cs_tmp[1:])
+                corr_buf[k] = np.clip((cs_tmp[hi_c] - cs_tmp[lo_c]) * inv_norm, -1.0, 1.0)
+            x[:, 208 : 208 + NUM_IBI_BINS] = corr_buf.T
+
+            # 6. Sub-harmonic / metrical ratio periodicity summary (channels 257..262)
+            # 12 bins/octave: 2x=+12, 3x=+19, 4x=+24, 1/2x=-12, 1/3x=-19, 2/3x=-7
+            pos_corr = np.maximum(0.0, x[:, 208 : 208 + NUM_IBI_BINS])
+            k_peak = np.argmax(pos_corr, axis=1)
+            c_1x = pos_corr[idx_all, k_peak]
+            has_pk = c_1x > 0.05
+            denom_1x = np.maximum(0.05, c_1x)
+            for ch_off, delta in enumerate((12, 19, 24, -12, -19, -7)):
+                best_v = np.zeros(num_frames, dtype=np.float32)
+                for jit in (-1, 0, 1):
+                    kt = k_peak + (delta + jit)
+                    in_b = (kt >= 0) & (kt < NUM_IBI_BINS)
+                    if np.any(in_b):
+                        vals = np.zeros(num_frames, dtype=np.float32)
+                        vals[in_b] = pos_corr[idx_all[in_b], kt[in_b]]
+                        best_v = np.maximum(best_v, vals)
+                x[:, 257 + ch_off] = np.where(has_pk, np.clip(best_v / denom_1x, 0.0, 1.0), 0.0)
+
+        # 7. Tempo-adaptive chroma self-similarity at 1x, 2x, 4x local median distinct-onset IOI (channels 269..271)
+        if M1_INPUT_DIM >= 272:
+            lo_ch = np.maximum(0, idx_all - 5)
+            hi_ch = np.minimum(num_frames, idx_all + 6)
+            chroma_sm = cs_c[hi_ch] - cs_c[lo_ch]
+            c_norm_val = np.linalg.norm(chroma_sm, axis=1, keepdims=True)
+            chroma_unit = np.where(c_norm_val > 1e-4, chroma_sm / np.maximum(1e-4, c_norm_val), 0.0)
+            lag_1x = np.clip(np.rint(loc_ioi_sec * FRAME_RATE_HZ).astype(np.int32), 6, 75)
+            for ch_off, mult in enumerate((1, 2, 4)):
+                lag = lag_1x * mult
+                p_idx = np.clip(idx_all - lag, 0, num_frames - 1)
+                n_idx = np.clip(idx_all + lag, 0, num_frames - 1)
+                has_p = (idx_all - lag) >= 0
+                has_n = (idx_all + lag) < num_frames
+                sim_p = np.sum(chroma_unit * chroma_unit[p_idx], axis=1) * has_p
+                sim_n = np.sum(chroma_unit * chroma_unit[n_idx], axis=1) * has_n
+                cnt_pn = has_p.astype(np.float64) + has_n.astype(np.float64)
+                x[:, 269 + ch_off] = np.where(
+                    cnt_pn > 0.0, np.clip((sim_p + sim_n) / np.maximum(1.0, cnt_pn), 0.0, 1.0), 0.0
+                ).astype(np.float32)
 
     return x
 
@@ -303,7 +541,7 @@ def build_model1_targets(
     *,
     compute_ibi_soft: bool = True,
 ) -> Dict[str, np.ndarray]:
-    """Build frame-level (50 Hz) and token-level (12.5 Hz) supervision targets for Model 1.
+    """Build frame-level (50 Hz) and token-level (25 Hz) supervision targets for Model 1.
 
     When `compute_ibi_soft=False`, skips allocating the `[T, 49]` Gaussian tensor on CPU and
     instead writes compact `ibi_pos` (`[T]` float32) so JAX computes `ibi_soft` on GPU!
@@ -311,6 +549,8 @@ def build_model1_targets(
     t_tok = (num_frames + M1_STRIDE - 1) // M1_STRIDE
     event = np.full(num_frames, EVENT_NO_EVENT, dtype=np.int32)
     event_mask = np.ones(num_frames, dtype=np.float32)
+    subbeat = np.zeros(num_frames, dtype=np.float32)
+    subbeat_mask = np.zeros(num_frames, dtype=np.float32)
     subframe = np.zeros(num_frames, dtype=np.float32)
     subframe_mask = np.zeros(num_frames, dtype=np.float32)
     ibi_soft = np.zeros((num_frames, NUM_IBI_BINS), dtype=np.float32) if compute_ibi_soft else None
@@ -329,6 +569,8 @@ def build_model1_targets(
         out = {
             "event": event,
             "event_mask": event_mask,
+            "subbeat": subbeat,
+            "subbeat_mask": subbeat_mask,
             "subframe": subframe,
             "subframe_mask": subframe_mask,
             "ibi_pos": ibi_pos,
@@ -357,9 +599,28 @@ def build_model1_targets(
     else:
         near_db = np.zeros(n_b, dtype=bool)
 
+    # Pre-resolve compound-metre flag per time segment so sub-beat pulses target 1/3,2/3 (compound) vs 1/2 (simple)
+    sorted_ts = sorted(time_signatures, key=lambda x: x[0]) if time_signatures else []
+    ts_starts = [t_s for t_s, _, _ in sorted_ts]
+    ts_is_cmp = [
+        bool(PULSE_GROUPING_IS_COMPOUND[ts_to_pulse_grouping_id(ts_obj, annotated_bpb=ann_bpb)])
+        for _, ts_obj, ann_bpb in sorted_ts
+    ]
+
+    def _is_compound_at(t_sec: float) -> bool:
+        if not ts_starts:
+            return False
+        seg = 0
+        for si, st in enumerate(ts_starts):
+            if st <= t_sec + 1e-3:
+                seg = si
+            else:
+                break
+        return ts_is_cmp[seg]
+
     log2_base = math.log2(0.625)
 
-    # 1. Event, subframe, incoming IBI, and continuous beat phase
+    # 1. Event, subframe, incoming IBI, continuous beat phase, and sub-beat pulse targets
     for i in range(n_b):
         b_sec = float(beats_arr[i])
         btype = beat_types[i] if i < len(beat_types) else "b"
@@ -385,7 +646,8 @@ def build_model1_targets(
         # Incoming IBI from previous reliable beat
         if i > 0:
             prev_type = beat_types[i - 1] if (i - 1) < len(beat_types) else "b"
-            dt = b_sec - float(beats_arr[i - 1])
+            b_prev = float(beats_arr[i - 1])
+            dt = b_sec - b_prev
             if prev_type != "bR" and 0.12 <= dt <= 3.5:
                 pos = max(0.0, min(float(NUM_IBI_BINS - 1), 24.0 + 12.0 * (math.log2(dt) - log2_base)))
                 bin_t = int(round(pos))
@@ -403,25 +665,32 @@ def build_model1_targets(
                         if ibi_soft is not None:
                             ibi_soft[nb] = soft_t
 
-                f_prev = max(0, int(math.floor(float(beats_arr[i - 1]) * FRAME_RATE_HZ)))
+                f_prev = max(0, int(math.floor(b_prev * FRAME_RATE_HZ)))
                 f_cur = min(num_frames - 1, int(math.ceil(b_sec * FRAME_RATE_HZ)))
                 if f_cur > f_prev:
                     ts = np.arange(f_prev, f_cur + 1, dtype=np.float64) * FRAME_HOP_SEC
-                    phi = (ts - float(beats_arr[i - 1])) / dt
+                    phi = (ts - b_prev) / dt
                     valid = (phi >= 0.0) & (phi <= 1.0)
                     idxs = np.arange(f_prev, f_cur + 1)[valid]
                     ang = (2.0 * math.pi) * phi[valid]
                     phase_sc[idxs, 0] = np.sin(ang).astype(np.float32)
                     phase_sc[idxs, 1] = np.cos(ang).astype(np.float32)
                     phase_mask[idxs] = 1.0
+                    subbeat_mask[idxs] = 1.0
+
+                # Sub-beat pulse targets: 1/3 and 2/3 for compound metres, 1/2 for simple metres
+                sub_fracs = (1.0 / 3.0, 2.0 / 3.0) if _is_compound_at(b_prev) else (0.5,)
+                for sf in sub_fracs:
+                    f_sub = int(round((b_prev + sf * dt) * FRAME_RATE_HZ))
+                    if 0 <= f_sub < num_frames:
+                        subbeat[f_sub] = 1.0
 
     # Mask frames outside [first_beat - 0.5s, last_beat + 0.5s] softly for metre/phase
     first_tok = max(0, int(math.floor(float(beats_arr[0]) * FRAME_RATE_HZ / M1_STRIDE)))
     last_tok = min(t_tok, int(math.ceil(float(beats_arr[-1]) * FRAME_RATE_HZ / M1_STRIDE)) + 1)
 
-    # 2. Metre & TS-change boundary targets at 12.5 Hz (80 ms/token)
-    if time_signatures:
-        sorted_ts = sorted(time_signatures, key=lambda x: x[0])
+    # 2. Metre & TS-change boundary targets at 25 Hz (40 ms/token)
+    if sorted_ts:
         tok_times = (np.arange(t_tok, dtype=np.float64) + 0.5) * (FRAME_HOP_SEC * M1_STRIDE)
         for seg_idx, (t_start, ts_obj, ann_bpb) in enumerate(sorted_ts):
             t_end = sorted_ts[seg_idx + 1][0] if seg_idx + 1 < len(sorted_ts) else 1e9
@@ -443,6 +712,8 @@ def build_model1_targets(
     out = {
         "event": event,
         "event_mask": event_mask,
+        "subbeat": subbeat,
+        "subbeat_mask": subbeat_mask,
         "subframe": subframe,
         "subframe_mask": subframe_mask,
         "ibi_pos": ibi_pos,
@@ -467,9 +738,9 @@ def slice_model1_window(
     *,
     window_frames: int = M1_WINDOW_FRAMES,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[Dict[str, np.ndarray]]]:
-    """Slice a fixed-shape `[window_frames, 192]` window + `valid_mask[window_frames]` + aligned targets.
+    """Slice a fixed-shape `[window_frames, 272]` window + `valid_mask[window_frames]` + aligned targets.
 
-    `start_frame` is snapped to a multiple of `M1_STRIDE` (4) so 50 Hz frames and 12.5 Hz tokens
+    `start_frame` is snapped to a multiple of `M1_STRIDE` (2) so 50 Hz frames and 25 Hz tokens
     remain strictly phase-aligned.
     """
     start_frame = int(start_frame) - (int(start_frame) % M1_STRIDE)
@@ -495,6 +766,8 @@ def slice_model1_window(
     t_out: Dict[str, np.ndarray] = {
         "event": np.zeros((window_frames,), dtype=np.int32),
         "event_mask": np.zeros((window_frames,), dtype=np.float32),
+        "subbeat": np.zeros((window_frames,), dtype=np.float32),
+        "subbeat_mask": np.zeros((window_frames,), dtype=np.float32),
         "subframe": np.zeros((window_frames,), dtype=np.float32),
         "subframe_mask": np.zeros((window_frames,), dtype=np.float32),
         "ibi_pos": np.zeros((window_frames,), dtype=np.float32),
@@ -512,7 +785,19 @@ def slice_model1_window(
         t_out["ibi_soft"] = np.zeros((window_frames, NUM_IBI_BINS), dtype=np.float32)
 
     if src_hi > src_lo:
-        frame_keys = ("event", "event_mask", "subframe", "subframe_mask", "ibi_pos", "ibi_bin", "ibi_mask", "phase_sc", "phase_mask")
+        frame_keys = (
+            "event",
+            "event_mask",
+            "subbeat",
+            "subbeat_mask",
+            "subframe",
+            "subframe_mask",
+            "ibi_pos",
+            "ibi_bin",
+            "ibi_mask",
+            "phase_sc",
+            "phase_mask",
+        )
         if has_ibi_soft:
             frame_keys = frame_keys + ("ibi_soft",)
         for k in frame_keys:
@@ -531,24 +816,29 @@ def slice_model1_window(
     return x_win, valid_mask, t_out
 
 
-_PC_KEY_INDICES: Tuple[np.ndarray, ...] = tuple(
-    np.array([k for k in range(88) if (k + 21) % 12 == pc], dtype=np.int32) for pc in range(12)
-)
-
-
 def extract_global_context_frames(
     x_full: np.ndarray,
     *,
     stride: int = M1_GLOBAL_STRIDE,
 ) -> np.ndarray:
-    """Pool full-piece 50 Hz Model 1 frames `[T, 208]` into coarse `0.64 s` (`1.56 Hz`) tokens `[T_g, 48]`.
+    """Pool full-piece 50 Hz Model 1 frames `[T, 272]` into coarse `0.64 s` (`1.56 Hz`) tokens `[T_g, 64]`.
 
-    Channels (`48` total):
-      - `0..11` : 12-dim pitch-class onset energy (max across octaves, mean over valid frames)
-      - `12..23`: 12-dim pitch-class active chroma (max across octaves, mean over valid frames)
-      - `24..27`: 4-register onset densities (`x[:, 182:186]`)
-      - `28..31`: sustain pedal val, pedal onset impulse, max vel, pitch span (`x[:, [177, 180, 189, 188]]`)
-      - `32..47`: 16 pre-grid musical-rhythm features (`x[:, 192:208]`)
+    Uses BOTH max-pooling (for 1-frame impulse events: note onsets, bass arrivals, pedal edges,
+    agogic peaks, chroma/register novelty) and mean-pooling (for sustained harmony, density,
+    and smooth periodicity ratios) so sharp events are NOT diluted by `1/32`!
+
+    Channels (`64` total):
+      - `0..11` : 12-dim pitch-class onset energy (MAX over octaves & MAX over 32 frames)
+      - `12..23`: 12-dim pitch-class active chroma (MAX over octaves, MEAN over valid frames)
+      - `24..27`: 4-register onset densities (`x[:, 182:186]`, MEAN)
+      - `28..31`: 4-register onset impulse peaks (`x[:, 182:186]`, MAX)
+      - `32..37`: pedal val MEAN, pedal on MAX, pedal rel MAX, max vel MAX, pitch span MAX, bass root-chg MAX
+      - `38..45`: chroma beat-nov MAX, chroma bar-nov MAX, reg-nov MAX, agogic pk MAX, max-dur MAX,
+                  ioi-ratio MAX, bass prev-IOI MEAN, local onset rate MEAN
+      - `46..51`: 6 sub-harmonic / metrical ratio periodicity summaries (`x[:, 257:263]`, MEAN)
+      - `52..57`: 6 register-separated IOI & binary-vs-ternary salience (`x[:, 263:269]`, MEAN)
+      - `58..60`: 3 tempo-adaptive chroma self-similarity lags (`x[:, 269:272]`, MEAN)
+      - `61..63`: periodicity peak strength MEAN, peak lag bin norm MEAN, global B/T salience MEAN (`x[:, 204]`)
     """
     n_f, d_in = x_full.shape
     if n_f == 0:
@@ -561,28 +851,67 @@ def extract_global_context_frames(
     else:
         xp = x_full
     xb = xp.reshape(n_g, stride, d_in)  # [T_g, 32, D]
-    # Valid frame mask inside each 32-frame bin (avoid diluting tail bin by zero padding)
+
     v_mask = np.zeros((n_g * stride,), dtype=np.float32)
     v_mask[:n_f] = 1.0
-    vm = v_mask.reshape(n_g, stride)
+    vm = v_mask.reshape(n_g, stride)  # [T_g, 32]
+    vm_bool = vm > 0.5
     v_cnt = np.maximum(1.0, np.sum(vm, axis=1, keepdims=True))  # [T_g, 1]
+
+    def _masked_mean_1d(arr: np.ndarray) -> np.ndarray:
+        return np.sum(arr * vm, axis=1) / v_cnt[:, 0]
+
+    def _masked_mean_2d(arr: np.ndarray) -> np.ndarray:
+        return np.sum(arr * vm[:, :, None], axis=1) / v_cnt
+
+    def _masked_max_1d(arr: np.ndarray) -> np.ndarray:
+        return np.max(np.where(vm_bool, arr, -1e9), axis=1).astype(np.float32)
+
+    def _masked_max_2d(arr: np.ndarray) -> np.ndarray:
+        return np.max(np.where(vm_bool[:, :, None], arr, -1e9), axis=1).astype(np.float32)
 
     g = np.zeros((n_g, M1_GLOBAL_DIM), dtype=np.float32)
     on_88 = xb[:, :, :88]
     ac_88 = xb[:, :, 88:176]
     for pc, ks in enumerate(_PC_KEY_INDICES):
-        g[:, pc] = np.sum(np.max(on_88[:, :, ks], axis=-1) * vm, axis=1) / v_cnt[:, 0]
-        g[:, 12 + pc] = np.sum(np.max(ac_88[:, :, ks], axis=-1) * vm, axis=1) / v_cnt[:, 0]
+        g[:, pc] = _masked_max_1d(np.max(on_88[:, :, ks], axis=-1))
+        g[:, 12 + pc] = _masked_mean_1d(np.max(ac_88[:, :, ks], axis=-1))
 
-    g[:, 24:28] = np.sum(xb[:, :, 182:186] * vm[:, :, None], axis=1) / v_cnt
-    g[:, 28] = np.sum(xb[:, :, 177] * vm, axis=1) / v_cnt[:, 0]
-    g[:, 29] = np.sum(xb[:, :, 180] * vm, axis=1) / v_cnt[:, 0]
-    g[:, 30] = np.sum(xb[:, :, 189] * vm, axis=1) / v_cnt[:, 0]
-    g[:, 31] = np.sum(xb[:, :, 188] * vm, axis=1) / v_cnt[:, 0]
+    g[:, 24:28] = _masked_mean_2d(xb[:, :, 182:186])
+    g[:, 28:32] = _masked_max_2d(xb[:, :, 182:186])
 
-    extra_c = min(16, max(0, d_in - 192))
-    if extra_c > 0:
-        g[:, 32 : 32 + extra_c] = np.sum(xb[:, :, 192 : 192 + extra_c] * vm[:, :, None], axis=1) / v_cnt
+    g[:, 32] = _masked_mean_1d(xb[:, :, 177])
+    g[:, 33] = _masked_max_1d(xb[:, :, 180])
+    g[:, 34] = _masked_max_1d(xb[:, :, 181])
+    g[:, 35] = _masked_max_1d(xb[:, :, 189])
+    g[:, 36] = _masked_max_1d(xb[:, :, 188])
+
+    if d_in >= 208:
+        g[:, 37] = _masked_max_1d(xb[:, :, 198])
+        g[:, 38] = _masked_max_1d(xb[:, :, 199])
+        g[:, 39] = _masked_max_1d(xb[:, :, 200])
+        g[:, 40] = _masked_max_1d(xb[:, :, 201])
+        g[:, 41] = _masked_max_1d(xb[:, :, 205])
+        g[:, 42] = _masked_max_1d(xb[:, :, 195])
+        g[:, 43] = _masked_max_1d(xb[:, :, 194])
+        g[:, 44] = _masked_mean_1d(xb[:, :, 196])
+        g[:, 45] = _masked_mean_1d(xb[:, :, 203])
+        g[:, 63] = _masked_mean_1d(xb[:, :, 204])
+
+    if d_in >= 263:
+        g[:, 46:52] = _masked_mean_2d(xb[:, :, 257:263])
+        pos_c = np.maximum(0.0, xb[:, :, 208 : 208 + NUM_IBI_BINS])
+        pk_val = np.max(pos_c, axis=-1)
+        pk_bin = np.argmax(pos_c, axis=-1).astype(np.float32) / float(NUM_IBI_BINS - 1)
+        g[:, 61] = _masked_mean_1d(pk_val)
+        g[:, 62] = _masked_mean_1d(pk_bin)
+
+    if d_in >= 269:
+        g[:, 52:58] = _masked_mean_2d(xb[:, :, 263:269])
+
+    if d_in >= 272:
+        g[:, 58:61] = _masked_mean_2d(xb[:, :, 269:272])
+
     return g
 
 

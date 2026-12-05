@@ -41,12 +41,15 @@ from .vocab import (
     FRAME_HOP_SEC,
     FRAME_RATE_HZ,
     M1_GLOBAL_STRIDE,
+    M1_GLOBAL_TOKENS,
     M1_HOP_FRAMES,
     M1_INPUT_DIM,
     M1_STRIDE,
     M1_TOKENS,
     M1_WINDOW_FRAMES,
     NUM_IBI_BINS,
+    NUM_PULSE_GROUPINGS,
+    NUM_WRITTEN_TS,
 )
 
 
@@ -466,9 +469,9 @@ def _sample_window_from_cached(
         t_lo = float(rng.uniform(0.0, item.duration_sec - src_span))
     t_hi = t_lo + src_span
 
-    # Piecewise-smooth local hesitation / fermata / phrase-end ritard warp (35% of samples)
+    # Piecewise-smooth local hesitation / fermata / phrase-end ritard warp (25% of samples, gentler amplitude)
     hesitations: List[Tuple[float, float, float]] = []  # (center_u, width_u, delay_sec)
-    if rng.random() < 0.35:
+    if rng.random() < 0.25:
         eff_win_sec = min(win_sec, max(2.0, (item.duration_sec - t_lo) * stretch))
         n_hes = int(rng.integers(1, 3))
         for k in range(n_hes):
@@ -479,8 +482,8 @@ def _sample_window_from_cached(
             else:
                 c_lo, c_hi = 0.54 * eff_win_sec, 0.90 * eff_win_sec
             center_u = float(rng.uniform(c_lo, max(c_lo + 0.05, c_hi)))
-            width_u = float(rng.uniform(0.4, 1.8))
-            delay_sec = float(rng.uniform(0.15, 0.75))
+            width_u = float(rng.uniform(0.5, 1.8))
+            delay_sec = float(rng.uniform(0.10, 0.50))
             hesitations.append((center_u, width_u, delay_sec))
     total_hes_delay = sum(d for _, _, d in hesitations)
 
@@ -513,21 +516,21 @@ def _sample_window_from_cached(
     vel_scale = float(rng.uniform(0.84, 1.16))
     jitter_std = float(rng.uniform(0.0, 0.005))
 
-    # Realistic human execution imperfection (35% of samples): note dropout (3-8%),
-    # LH/RH hand asynchrony (+/-12-30 ms) or slight chord roll, and 1-2% stray/stumble ghost notes
-    if rng.random() < 0.35:
-        drop_rate = float(rng.uniform(0.03, 0.08))
-        stumble_rate = float(rng.uniform(0.01, 0.02))
+    # Realistic human execution imperfection (28% of samples): gentler note dropout (2-5.5%),
+    # LH/RH hand asynchrony (+/-12-26 ms) or slight chord roll, and 0.5-1.5% stray/stumble ghost notes
+    if rng.random() < 0.28:
+        drop_rate = float(rng.uniform(0.02, 0.055))
+        stumble_rate = float(rng.uniform(0.005, 0.015))
         async_mode = float(rng.random())
         if async_mode < 0.55:
-            hand_async = float(rng.uniform(0.012, 0.030)) * (1.0 if rng.random() < 0.5 else -1.0)
+            hand_async = float(rng.uniform(0.012, 0.026)) * (1.0 if rng.random() < 0.5 else -1.0)
             roll_slope = 0.0
         elif async_mode < 0.85:
             hand_async = 0.0
-            roll_slope = float(rng.uniform(0.0006, 0.0018)) * (1.0 if rng.random() < 0.5 else -1.0)
+            roll_slope = float(rng.uniform(0.0005, 0.0015)) * (1.0 if rng.random() < 0.5 else -1.0)
         else:
-            hand_async = float(rng.uniform(0.012, 0.024)) * (1.0 if rng.random() < 0.5 else -1.0)
-            roll_slope = float(rng.uniform(0.0005, 0.0012)) * (1.0 if rng.random() < 0.5 else -1.0)
+            hand_async = float(rng.uniform(0.010, 0.022)) * (1.0 if rng.random() < 0.5 else -1.0)
+            roll_slope = float(rng.uniform(0.0004, 0.0010)) * (1.0 if rng.random() < 0.5 else -1.0)
     else:
         drop_rate = 0.0
         stumble_rate = 0.0
@@ -684,8 +687,9 @@ def sample_training_batch(
     work_buckets: Optional[Dict[str, List[List[CachedPieceData]]]] = None,
     rubato_bank: Optional[Sequence[np.ndarray]] = None,
     global_tokens: int = 0,
+    global_dropout_prob: float = 0.40,
 ) -> Dict[str, np.ndarray]:
-    """Sample a work-balanced batch of `[B, 1536, 208]` windows (plus optional global context)."""
+    """Sample a work-balanced batch of `[B, 1536, 272]` windows (plus optional global context with 40% dropout)."""
     w_pdmx, w_clean, w_v040, w_deg = mix_weights
     avail = [
         ("pdmx", w_pdmx if len(pdmx_scores) > 0 else 0.0),
@@ -717,6 +721,10 @@ def sample_training_batch(
         xs.append(xw)
         masks.append(mw)
         if xg is not None and gm is not None:
+            # 40% global-context dropout so Model 1 cannot memorize the 138 ASAP works' global signatures!
+            if global_dropout_prob > 0.0 and rng.random() < global_dropout_prob:
+                xg = np.zeros_like(xg)
+                gm = np.zeros_like(gm)
             xgs.append(xg)
             gms.append(gm)
         for k, v in tw.items():
@@ -754,8 +762,27 @@ def _m1_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float, 
 
 
 # ---------------------------------------------------------------------------
-# Multi-Task Loss Function (with Octave Hard-Negative Contrast!)
+# Multi-Task Loss Function (Prior-Calibrated Soft Focal BCE + Octave Contrast)
 # ---------------------------------------------------------------------------
+def _gaussian_peak_smooth(imp: jax.Array, sigma: float = 1.25, radius: int = 4) -> jax.Array:
+    """Apply exact peak-preserving Gaussian smoothing (`sigma=1.25` frames) to `[B, T]` binary impulses."""
+    out = imp
+    for d in range(1, radius + 1):
+        w = float(math.exp(-0.5 * (d / sigma) ** 2))
+        left = jnp.pad(imp[:, :-d], ((0, 0), (d, 0))) * w
+        right = jnp.pad(imp[:, d:], ((0, 0), (0, d))) * w
+        out = jnp.maximum(out, jnp.maximum(left, right))
+    return out
+
+
+def _soft_focal_bce(logits: jax.Array, targets: jax.Array, mask: jax.Array, gamma: float = 1.5) -> jax.Array:
+    """Prior-calibrated soft-target Focal BCE (`|y - p|^gamma * BCE(z, y)`), preserving true log-odds."""
+    probs = jax.nn.sigmoid(logits)
+    bce = optax.sigmoid_binary_cross_entropy(logits, targets)
+    focal = (jnp.abs(targets - probs) ** gamma) * bce
+    return jnp.sum(focal * mask) / jnp.maximum(1.0, jnp.sum(mask))
+
+
 def compute_model1_loss(
     model: SymbolicBeatTrackerNNX,
     batch: Dict[str, jax.Array],
@@ -769,20 +796,44 @@ def compute_model1_loss(
     global_mask = batch["global_mask"].astype(jnp.float32) if "global_mask" in batch else None
     out = model(x, valid_mask, x_global, global_mask, deterministic=deterministic, rngs=rngs)
 
-    # 1. Balanced 3-way event CE (no_event=0, other_beat=1, downbeat=2)
+    # 1. Prior-calibrated Gaussian-smoothed (sigma=1.25) Focal BCE (gamma=1.5) for beat, downbeat & subbeat
+    #    paired with a mild non-inflated 3-way CE so event_logits carry calibrated [no_event, other_beat, downbeat] log-odds.
     ev_logits = out["event_logits"].astype(jnp.float32)
     ev_tgt = batch["event"]
     ev_mask = batch["event_mask"] * valid_mask
+
+    beat_imp = (ev_tgt != EVENT_NO_EVENT).astype(jnp.float32)
+    db_imp = (ev_tgt == EVENT_DOWNBEAT).astype(jnp.float32)
+    beat_soft = _gaussian_peak_smooth(beat_imp, sigma=1.25, radius=4)
+    db_soft = _gaussian_peak_smooth(db_imp, sigma=1.25, radius=4)
+    # Include +/-1,2 Gaussian shoulder frames around reliable beats while still masking unreliable bR zones
+    soft_ev_mask = jnp.where((ev_mask > 0.5) | (beat_soft > 0.05), valid_mask, 0.0)
+
+    # Exact marginal log-odds from 3-way event logits
+    beat_logit = jnp.logaddexp(ev_logits[..., 1], ev_logits[..., 2]) - ev_logits[..., 0]
+    db_logit = ev_logits[..., 2] - jnp.logaddexp(ev_logits[..., 0], ev_logits[..., 1])
+
+    loss_beat_focal = 10.0 * _soft_focal_bce(beat_logit, beat_soft, soft_ev_mask, gamma=1.5)
+    loss_db_focal = 16.0 * _soft_focal_bce(db_logit, db_soft, soft_ev_mask, gamma=1.5)
+
+    # Mild non-inflated 3-way CE (gentle capped weights avoid +3.61 log-odds inflation!)
     ce_all = optax.softmax_cross_entropy_with_integer_labels(ev_logits, ev_tgt)
+    mild_w = jnp.where(
+        ev_tgt == EVENT_DOWNBEAT,
+        2.5,
+        jnp.where(ev_tgt == EVENT_OTHER_BEAT, 1.8, 1.0),
+    )
+    loss_ce_mild = jnp.sum(ce_all * mild_w * ev_mask) / jnp.maximum(1.0, jnp.sum(mild_w * ev_mask))
+    loss_event = loss_beat_focal + loss_db_focal + 0.40 * loss_ce_mild
 
-    is_neg = (ev_tgt == EVENT_NO_EVENT).astype(jnp.float32) * ev_mask
-    is_beat = (ev_tgt == EVENT_OTHER_BEAT).astype(jnp.float32) * ev_mask
-    is_db = (ev_tgt == EVENT_DOWNBEAT).astype(jnp.float32) * ev_mask
-
-    loss_neg = jnp.sum(ce_all * is_neg) / jnp.maximum(1.0, jnp.sum(is_neg))
-    loss_beat = jnp.sum(ce_all * is_beat) / jnp.maximum(1.0, jnp.sum(is_beat))
-    loss_db = jnp.sum(ce_all * is_db) / jnp.maximum(1.0, jnp.sum(is_db))
-    loss_event = 0.40 * loss_neg + 0.40 * loss_beat + 0.40 * loss_db
+    # Auxiliary sub-beat pulse head (Gaussian soft Focal BCE, teaches beat vs subdivision separation!)
+    sb_logits = out["subbeat_logits"].astype(jnp.float32)
+    if "subbeat" in batch:
+        sb_soft = _gaussian_peak_smooth(batch["subbeat"].astype(jnp.float32), sigma=1.25, radius=4)
+        sb_mask = batch["subbeat_mask"].astype(jnp.float32) * valid_mask
+        loss_subbeat = 8.0 * _soft_focal_bce(sb_logits, sb_soft, sb_mask, gamma=1.5)
+    else:
+        loss_subbeat = jnp.asarray(0.0, dtype=jnp.float32)
 
     # 2. 49-bin incoming log-IBI soft CE + explicit ±12-bin (octave) hard-negative penalty
     ibi_logits = out["ibi_logits"].astype(jnp.float32)
@@ -818,15 +869,15 @@ def compute_model1_loss(
     sf_err = optax.huber_loss(sf_pred, batch["subframe"], delta=0.1)
     loss_subframe = jnp.sum(sf_err * sf_mask) / jnp.maximum(1.0, jnp.sum(sf_mask))
 
-    # 5. Bar-scale pulse grouping (10-way) & written TS (15-way) at 12.5 Hz with label smoothing (0.06)
+    # 5. Bar-scale pulse grouping (10-way) & written TS (18-way) at 25 Hz with label smoothing (0.06)
     m_mask = batch["metre_mask"]
-    grp_oh = jax.nn.one_hot(batch["grouping"], 10)
-    grp_smooth = grp_oh * 0.94 + (0.06 / 10.0)
+    grp_oh = jax.nn.one_hot(batch["grouping"], NUM_PULSE_GROUPINGS)
+    grp_smooth = grp_oh * 0.94 + (0.06 / float(NUM_PULSE_GROUPINGS))
     grp_ce = optax.softmax_cross_entropy(out["grouping_logits"].astype(jnp.float32), grp_smooth)
     loss_grouping = jnp.sum(grp_ce * m_mask) / jnp.maximum(1.0, jnp.sum(m_mask))
 
-    wts_oh = jax.nn.one_hot(batch["written_ts"], 15)
-    wts_smooth = wts_oh * 0.94 + (0.06 / 15.0)
+    wts_oh = jax.nn.one_hot(batch["written_ts"], NUM_WRITTEN_TS)
+    wts_smooth = wts_oh * 0.94 + (0.06 / float(NUM_WRITTEN_TS))
     wts_ce = optax.softmax_cross_entropy(out["written_ts_logits"].astype(jnp.float32), wts_smooth)
     loss_written_ts = jnp.sum(wts_ce * m_mask) / jnp.maximum(1.0, jnp.sum(m_mask))
 
@@ -839,9 +890,10 @@ def compute_model1_loss(
 
     total = (
         1.00 * loss_event
+        + 0.25 * loss_subbeat
         + 0.38 * loss_ibi
         + 0.28 * loss_grouping
-        + 0.14 * loss_written_ts
+        + 0.16 * loss_written_ts
         + 0.18 * loss_phase
         + 0.08 * loss_change
         + 0.05 * loss_subframe
@@ -849,6 +901,9 @@ def compute_model1_loss(
     metrics = {
         "total": total,
         "event": loss_event,
+        "beat_focal": loss_beat_focal,
+        "db_focal": loss_db_focal,
+        "subbeat": loss_subbeat,
         "ibi": loss_ibi,
         "grouping": loss_grouping,
         "written_ts": loss_written_ts,
@@ -937,10 +992,11 @@ def predict_piece_model1(
     acc_ibi = np.zeros((total_f, NUM_IBI_BINS), dtype=np.float64)
     acc_ph = np.zeros((total_f, 2), dtype=np.float64)
     acc_sf = np.zeros((total_f,), dtype=np.float64)
+    acc_sb = np.zeros((total_f,), dtype=np.float64)
     w_f = np.zeros((total_f,), dtype=np.float64)
 
-    acc_grp = np.zeros((total_tok, 10), dtype=np.float64)
-    acc_wts = np.zeros((total_tok, 15), dtype=np.float64)
+    acc_grp = np.zeros((total_tok, NUM_PULSE_GROUPINGS), dtype=np.float64)
+    acc_wts = np.zeros((total_tok, NUM_WRITTEN_TS), dtype=np.float64)
     acc_chg = np.zeros((total_tok,), dtype=np.float64)
     w_t = np.zeros((total_tok,), dtype=np.float64)
 
@@ -982,6 +1038,11 @@ def predict_piece_model1(
         ibi_np = np.asarray(jax.nn.softmax(out["ibi_logits"][:real_n], axis=-1), dtype=np.float32)
         ph_np = np.asarray(out["phase_sc"][:real_n], dtype=np.float32)
         sf_np = np.asarray(out["subframe"][:real_n], dtype=np.float32)
+        sb_np = (
+            np.asarray(jax.nn.sigmoid(out["subbeat_logits"][:real_n]), dtype=np.float32)
+            if "subbeat_logits" in out
+            else np.zeros_like(sf_np)
+        )
         grp_np = np.asarray(out["grouping_logits"][:real_n], dtype=np.float32)
         wts_np = np.asarray(out["written_ts_logits"][:real_n], dtype=np.float32)
         chg_np = np.asarray(jax.nn.sigmoid(out["ts_change_logits"][:real_n]), dtype=np.float32)
@@ -1001,6 +1062,7 @@ def predict_piece_model1(
             acc_ibi[s : s + flen] += ibi_np[i, :flen] * wf[:, None]
             acc_ph[s : s + flen] += ph_np[i, :flen] * wf[:, None]
             acc_sf[s : s + flen] += sf_np[i, :flen] * wf
+            acc_sb[s : s + flen] += sb_np[i, :flen] * wf
             w_f[s : s + flen] += wf
 
             ts_idx = s // M1_STRIDE
@@ -1033,6 +1095,7 @@ def predict_piece_model1(
         "ibi_probs": ibi_probs,
         "phase_sc": (acc_ph / w_f[:, None]).astype(np.float32),
         "subframe": (acc_sf / w_f).astype(np.float32),
+        "subbeat_probs": (acc_sb / w_f).astype(np.float32),
         "grouping_logits": (acc_grp / w_t[:, None]).astype(np.float32),
         "written_ts_logits": (acc_wts / w_t[:, None]).astype(np.float32),
         "ts_change_probs": (acc_chg / w_t).astype(np.float32),
@@ -1148,31 +1211,35 @@ def evaluate_model1_dev(
         dbf1 = float(mir_eval.beat.f_measure(ref_db, est_db)) if len(est_db) >= 1 and len(ref_db) >= 1 else 0.0
         cmlt = float(mir_eval.beat.continuity(ref_b, est_b)[1]) if len(est_b) >= 2 else 0.0
         md = compute_metre_diagnostics(item.beats_sec, item.time_signatures, grid)
-        return item.canonical_work_id, bf1, dbf1, cmlt, md.pulse_grouping_acc
+        return item.canonical_work_id, bf1, dbf1, cmlt, md.pulse_grouping_acc, md.written_ts_acc
 
     with ThreadPoolExecutor(max_workers=12) as ex:
         results = list(ex.map(_eval_one, zip(items_slice, preds)))
 
-    bf1s, dbf1s, cmlts, grp_accs = [], [], [], []
-    by_work: Dict[str, List[Tuple[float, float, float]]] = {}
-    for wid, bf1, dbf1, cmlt, gacc in results:
+    bf1s, dbf1s, cmlts, grp_accs, wts_accs = [], [], [], [], []
+    by_work: Dict[str, List[Tuple[float, float, float, float]]] = {}
+    for wid, bf1, dbf1, cmlt, gacc, wacc in results:
         bf1s.append(bf1)
         dbf1s.append(dbf1)
         cmlts.append(cmlt)
         grp_accs.append(gacc)
-        by_work.setdefault(wid, []).append((bf1, dbf1, gacc))
+        wts_accs.append(wacc)
+        by_work.setdefault(wid, []).append((bf1, dbf1, gacc, wacc))
 
     w_bf1 = float(np.mean([np.mean([v[0] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
     w_dbf1 = float(np.mean([np.mean([v[1] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
     w_grp = float(np.mean([np.mean([v[2] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
+    w_wts = float(np.mean([np.mean([v[3] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
     return {
         "dev_beat_f1": float(np.mean(bf1s)) if bf1s else 0.0,
         "dev_db_f1": float(np.mean(dbf1s)) if dbf1s else 0.0,
         "dev_cmlt": float(np.mean(cmlts)) if cmlts else 0.0,
         "dev_grouping_acc": float(np.mean(grp_accs)) if grp_accs else 0.0,
+        "dev_written_ts_acc": float(np.mean(wts_accs)) if wts_accs else 0.0,
         "dev_work_beat_f1": w_bf1,
         "dev_work_db_f1": w_dbf1,
         "dev_work_grp": w_grp,
+        "dev_work_wts": w_wts,
     }
 
 
@@ -1197,11 +1264,11 @@ def fit_reconciler_calibration(
         cached.append((item, em))
 
     best_obj = -1.0
-    best_bias = [0.0, 1.0, 0.2]
+    best_bias = [0.0, 0.0, 0.0]
     best_cfg_dict = asdict(ReconcilerConfig())
 
     with ThreadPoolExecutor(max_workers=12) as ex:
-        for b_bt, b_db in ((0.5, 0.0), (0.8, 0.2), (1.0, 0.2), (1.0, 0.5), (1.0, 1.0)):
+        for b_bt, b_db in ((-0.2, 0.0), (0.0, 0.0), (0.2, 0.0), (0.5, 0.2), (0.8, 0.2)):
             shifted = []
             for item, em in cached:
                 lg = em["event_logits"].astype(np.float64).copy()
@@ -1262,6 +1329,7 @@ def save_nnx_checkpoint(path: Path, model: nnx.Module, config: Model1Config, ext
         compute_dtype="float32",
         global_tokens=config.global_tokens,
         global_dim=config.global_dim,
+        cross_pos_dim=config.cross_pos_dim,
     )
     payload = {"config": asdict(export_cfg), "params": params_np, "extra": extra}
     tmp = path.with_suffix(".tmp")
@@ -1304,7 +1372,7 @@ def train_model1(
     num_layers: int = 6,
     dropout_rate: float = 0.15,
     pdmx_mix: float = 0.50,
-    global_tokens: int = 0,
+    global_tokens: int = M1_GLOBAL_TOKENS,
     grad_accum: int = 1,
     num_workers: int = 12,
     seed: int = 42,
@@ -1493,7 +1561,7 @@ def train_model1(
                 ms_step = (dt / step) * 1000.0
                 print(
                     f"step {step:5d}/{num_steps} ({dt:6.1f}s, {ms_step:5.1f}ms/st) | "
-                    f"tot={m_py['total']:.4f} ev={m_py['event']:.4f} ibi={m_py['ibi']:.4f} "
+                    f"tot={m_py['total']:.4f} ev={m_py['event']:.4f} sb={m_py['subbeat']:.4f} ibi={m_py['ibi']:.4f} "
                     f"grp={m_py['grouping']:.4f} wts={m_py['written_ts']:.4f} ph={m_py['phase']:.4f}",
                     flush=True,
                 )
@@ -1516,13 +1584,15 @@ def train_model1(
                 print(
                     f"  [DEV step {step}] v040 BF1={dev_v040_m['dev_beat_f1']:.3f}(w={dev_v040_m['dev_work_beat_f1']:.3f}) "
                     f"DBF1={dev_v040_m['dev_db_f1']:.3f}(w={dev_v040_m['dev_work_db_f1']:.3f}) "
-                    f"CMLt={dev_v040_m['dev_cmlt']:.3f} grp={dev_v040_m['dev_grouping_acc']:.3f}(w={dev_v040_m['dev_work_grp']:.3f})",
+                    f"CMLt={dev_v040_m['dev_cmlt']:.3f} grp={dev_v040_m['dev_grouping_acc']:.3f}(w={dev_v040_m['dev_work_grp']:.3f}) "
+                    f"wts={dev_v040_m['dev_written_ts_acc']:.3f}(w={dev_v040_m['dev_work_wts']:.3f})",
                     flush=True,
                 )
                 if score > best_score:
                     best_score = score
-                    save_nnx_checkpoint(best_path, ema_model, eval_cfg, {"step": step, "dev_v040": dev_v040_m})
+                    save_nnx_checkpoint(best_path, ema_model, eval_cfg, {"step": step, "dev_v040": dev_v040_m, "score": score})
                     saved_this_run = True
+                (output_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     finally:
         proc_pool.terminate()
         proc_pool.join()
@@ -1552,6 +1622,13 @@ def train_model1(
     }
     save_nnx_checkpoint(best_path, best_model, eval_cfg, extra)
     (output_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+    val_summary = {
+        "best_step": extra.get("step"),
+        "best_score": extra.get("score"),
+        "dev_uncalibrated": extra.get("dev_v040"),
+        "calibration": extra.get("calibration"),
+    }
+    (output_dir / "val_metrics.json").write_text(json.dumps(val_summary, indent=2), encoding="utf-8")
     print(f"Tuned reconciler on internal_dev: bias={bias}, cfg={rec_cfg_dict}, dev={cal_dev}", flush=True)
     return best_path
 
@@ -1565,7 +1642,7 @@ def main() -> None:
     p.add_argument("--degraded-cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v040_degraded")
     p.add_argument("--checkpoint", type=Path, default=Path("./audio_to_midi_checkpoints"))
     p.add_argument("--pdmx-dir", type=Path, default=Path("scorer/results/m2/pdmx_clean"))
-    p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/model1_v2_run"))
+    p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/model1_v6_run"))
     p.add_argument("--steps", type=int, default=16000)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr", type=float, default=1.4e-3)
@@ -1575,7 +1652,7 @@ def main() -> None:
     p.add_argument("--num-layers", type=int, default=6)
     p.add_argument("--dropout", type=float, default=0.15)
     p.add_argument("--pdmx-mix", type=float, default=0.45)
-    p.add_argument("--global-tokens", type=int, default=0)
+    p.add_argument("--global-tokens", type=int, default=M1_GLOBAL_TOKENS)
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--num-workers", type=int, default=12)
     args = p.parse_args()

@@ -1,9 +1,9 @@
-"""Portable StableHLO export, op audit, and FP32/FP16 parity verifier for Flax NNX Models 1 & 2."""
+"""Portable StableHLO export, op audit, and FP32/FP16 parity verifier for v0.1.0 Flax NNX models."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import jax
 import jax.export
@@ -11,8 +11,20 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
+from .beat_metre_nnx import BeatMetreConfig, BeatMetreTransformerNNX
 from .model1_nnx import Model1Config, SymbolicBeatTrackerNNX, count_parameters
-from .model2_nnx import Model2Config, NoteRefinerNNX
+from .model2_nnx import Model2Config, TwoPassNoteRefinerNNX
+from .vocab import (
+    BM_FEATURE_DIM,
+    BM_MAX_BEATS,
+    M1_GLOBAL_DIM,
+    M1_GLOBAL_TOKENS,
+    M1_INPUT_DIM,
+    M1_WINDOW_FRAMES,
+    M2_PASS1_DIM,
+    M2_PASS2_DIM,
+    M2_WINDOW_NOTES,
+)
 
 
 def _cast_floating_state(state, dtype):
@@ -160,39 +172,59 @@ def check_fp16_parity(
 
 
 def run_phase20_smoke_check(save_mlir_dir: Path | None = None) -> dict:
-    """Smoke-test both NNX models: param counts, StableHLO CPU export, op audit, FP16 parity, & 4-phase skip impulse."""
+    """Smoke-test all 4 v0.1.0 NNX graphs: param counts, StableHLO export, op audit, FP16 parity, & 2-phase skip impulse."""
     rngs = nnx.Rngs(0)
-    m1 = SymbolicBeatTrackerNNX(Model1Config(), rngs=rngs)
-    m2 = NoteRefinerNNX(Model2Config(), rngs=rngs)
+    m1 = SymbolicBeatTrackerNNX(Model1Config(global_tokens=M1_GLOBAL_TOKENS, global_dim=M1_GLOBAL_DIM), rngs=rngs)
+    bm = BeatMetreTransformerNNX(BeatMetreConfig(), rngs=rngs)
+    m2 = TwoPassNoteRefinerNNX(Model2Config(), rngs=rngs)
 
-    from .vocab import M1_INPUT_DIM
-
-    exp1, mlir1 = export_nnx_to_stablehlo(m1, (1, 1536, M1_INPUT_DIM), (1, 1536), dtype=jnp.float32, platform="cpu")
-    exp2, mlir2 = export_nnx_to_stablehlo(m2, (1, 512, 64), (1, 512), dtype=jnp.float32, platform="cpu")
+    _, mlir1 = export_nnx_to_stablehlo(
+        m1,
+        (1, M1_WINDOW_FRAMES, M1_INPUT_DIM),
+        (1, M1_WINDOW_FRAMES),
+        x_global_shape=(1, M1_GLOBAL_TOKENS, M1_GLOBAL_DIM),
+        global_mask_shape=(1, M1_GLOBAL_TOKENS),
+        dtype=jnp.float32,
+        platform="cpu",
+    )
+    _, mlir_bm = export_nnx_to_stablehlo(bm, (1, BM_MAX_BEATS, BM_FEATURE_DIM), (1, BM_MAX_BEATS), dtype=jnp.float32, platform="cpu")
+    _, mlir2_p1 = export_nnx_to_stablehlo(m2.pass1, (1, M2_WINDOW_NOTES, M2_PASS1_DIM), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
+    _, mlir2_p2 = export_nnx_to_stablehlo(m2.pass2, (1, M2_WINDOW_NOTES, M2_PASS2_DIM), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
 
     audit1 = audit_stablehlo_mlir(mlir1)
-    audit2 = audit_stablehlo_mlir(mlir2)
+    audit_bm = audit_stablehlo_mlir(mlir_bm)
+    audit2_p1 = audit_stablehlo_mlir(mlir2_p1)
+    audit2_p2 = audit_stablehlo_mlir(mlir2_p2)
 
-    # Adversarial heavily padded random inputs for FP16 parity check
     rng = np.random.default_rng(42)
-    x1 = rng.uniform(0.0, 1.0, size=(1, 1536, M1_INPUT_DIM)).astype(np.float32)
-    mask1 = np.zeros((1, 1536), dtype=np.float32)
+    x1 = rng.uniform(0.0, 1.0, size=(1, M1_WINDOW_FRAMES, M1_INPUT_DIM)).astype(np.float32)
+    mask1 = np.zeros((1, M1_WINDOW_FRAMES), dtype=np.float32)
     mask1[:, :320] = 1.0
-    parity1 = check_fp16_parity(m1, x1, mask1)
+    xg1 = rng.uniform(0.0, 1.0, size=(1, M1_GLOBAL_TOKENS, M1_GLOBAL_DIM)).astype(np.float32)
+    gm1 = np.zeros((1, M1_GLOBAL_TOKENS), dtype=np.float32)
+    gm1[:, 48:144] = 1.0
+    parity1 = check_fp16_parity(m1, x1, mask1, x_global_np=xg1, global_mask_np=gm1)
 
-    x2 = rng.uniform(-1.0, 1.0, size=(1, 512, 64)).astype(np.float32)
-    mask2 = np.zeros((1, 512), dtype=np.float32)
+    xbm = rng.uniform(-1.0, 1.0, size=(1, BM_MAX_BEATS, BM_FEATURE_DIM)).astype(np.float32)
+    mbm = np.zeros((1, BM_MAX_BEATS), dtype=np.float32)
+    mbm[:, :180] = 1.0
+    parity_bm = check_fp16_parity(bm, xbm, mbm)
+
+    x2_p1 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, M2_PASS1_DIM)).astype(np.float32)
+    x2_p2 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, M2_PASS2_DIM)).astype(np.float32)
+    mask2 = np.zeros((1, M2_WINDOW_NOTES), dtype=np.float32)
     mask2[:, :97] = 1.0
-    parity2 = check_fp16_parity(m2, x2, mask2)
+    parity2_p1 = check_fp16_parity(m2.pass1, x2_p1, mask2)
+    parity2_p2 = check_fp16_parity(m2.pass2, x2_p2, mask2)
 
-    # Verify all 4 sub-token phases in Model 1's 4-phase upsample respond distinctly to single-frame impulses
+    # Verify both sub-token phases in Model 1's 2-phase 25->50 Hz upsample respond distinctly to 1-frame impulses
     phase_peaks = []
-    for ph in range(4):
-        imp = np.zeros((1, 1536, M1_INPUT_DIM), dtype=np.float32)
+    for ph in range(2):
+        imp = np.zeros((1, M1_WINDOW_FRAMES, M1_INPUT_DIM), dtype=np.float32)
         imp[0, 100 + ph, 40] = 1.0
         imp[0, :, 176] = 1.0
-        m_all = np.ones((1, 1536), dtype=np.float32)
-        out = m1(jnp.asarray(imp), jnp.asarray(m_all), deterministic=True)
+        m_all = np.ones((1, M1_WINDOW_FRAMES), dtype=np.float32)
+        out = m1(jnp.asarray(imp), jnp.asarray(m_all), jnp.asarray(xg1), jnp.asarray(gm1), deterministic=True)
         ev = np.asarray(out["event_logits"][0, 96:108, 1])
         phase_peaks.append(int(96 + np.argmax(np.abs(ev - np.median(ev)))))
 
@@ -200,16 +232,24 @@ def run_phase20_smoke_check(save_mlir_dir: Path | None = None) -> dict:
         save_mlir_dir = Path(save_mlir_dir)
         save_mlir_dir.mkdir(parents=True, exist_ok=True)
         (save_mlir_dir / "model1_beat_tracker.mlir").write_text(mlir1, encoding="utf-8")
-        (save_mlir_dir / "model2_note_refiner.mlir").write_text(mlir2, encoding="utf-8")
+        (save_mlir_dir / "beat_metre_transformer.mlir").write_text(mlir_bm, encoding="utf-8")
+        (save_mlir_dir / "model2_pass1.mlir").write_text(mlir2_p1, encoding="utf-8")
+        (save_mlir_dir / "model2_pass2.mlir").write_text(mlir2_p2, encoding="utf-8")
 
     return {
         "model1_params": count_parameters(m1),
         "model1_audit": audit1,
         "model1_fp16_max_abs_err": parity1,
-        "model1_4phase_impulse_peaks": phase_peaks,
-        "model2_params": count_parameters(m2),
-        "model2_audit": audit2,
-        "model2_fp16_max_abs_err": parity2,
+        "model1_2phase_impulse_peaks": phase_peaks,
+        "beat_metre_params": count_parameters(bm),
+        "beat_metre_audit": audit_bm,
+        "beat_metre_fp16_max_abs_err": parity_bm,
+        "model2_pass1_params": count_parameters(m2.pass1),
+        "model2_pass1_audit": audit2_p1,
+        "model2_pass1_fp16_max_abs_err": parity2_p1,
+        "model2_pass2_params": count_parameters(m2.pass2),
+        "model2_pass2_audit": audit2_p2,
+        "model2_pass2_fp16_max_abs_err": parity2_p2,
     }
 
 
@@ -217,37 +257,39 @@ def export_trained_checkpoints(
     model1_ckpt: Path,
     model2_ckpt: Path,
     save_mlir_dir: Path,
+    *,
+    beat_metre_ckpt: Optional[Path] = None,
 ) -> dict:
-    """Export trained Model 1 & Model 2 checkpoints to StableHLO CPU MLIR & verify FP16 parity."""
+    """Export trained v0.1.0 checkpoints to StableHLO CPU MLIR & verify FP16 parity."""
+    from .beat_metre_nnx import load_beat_metre_checkpoint
     from .train_model1 import load_model1_checkpoint
     from .train_model2 import load_model2_checkpoint
 
     m1, _ = load_model1_checkpoint(model1_ckpt)
     m2, _ = load_model2_checkpoint(model2_ckpt)
+    bm = load_beat_metre_checkpoint(beat_metre_ckpt)[0] if beat_metre_ckpt is not None else None
 
     d_in = int(m1.config.input_dim)
     g_tok = int(getattr(m1.config, "global_tokens", 0))
-    g_dim = int(getattr(m1.config, "global_dim", 48))
+    g_dim = int(getattr(m1.config, "global_dim", M1_GLOBAL_DIM))
     if g_tok > 0:
         _, mlir1 = export_nnx_to_stablehlo(
             m1,
-            (1, 1536, d_in),
-            (1, 1536),
+            (1, M1_WINDOW_FRAMES, d_in),
+            (1, M1_WINDOW_FRAMES),
             x_global_shape=(1, g_tok, g_dim),
             global_mask_shape=(1, g_tok),
             dtype=jnp.float32,
             platform="cpu",
         )
     else:
-        _, mlir1 = export_nnx_to_stablehlo(m1, (1, 1536, d_in), (1, 1536), dtype=jnp.float32, platform="cpu")
-    _, mlir2 = export_nnx_to_stablehlo(m2, (1, 512, 64), (1, 512), dtype=jnp.float32, platform="cpu")
-
-    audit1 = audit_stablehlo_mlir(mlir1)
-    audit2 = audit_stablehlo_mlir(mlir2)
+        _, mlir1 = export_nnx_to_stablehlo(m1, (1, M1_WINDOW_FRAMES, d_in), (1, M1_WINDOW_FRAMES), dtype=jnp.float32, platform="cpu")
+    _, mlir2_p1 = export_nnx_to_stablehlo(m2.pass1, (1, M2_WINDOW_NOTES, M2_PASS1_DIM), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
+    _, mlir2_p2 = export_nnx_to_stablehlo(m2.pass2, (1, M2_WINDOW_NOTES, M2_PASS2_DIM), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
 
     rng = np.random.default_rng(42)
-    x1 = rng.uniform(0.0, 1.0, size=(1, 1536, d_in)).astype(np.float32)
-    mask1 = np.zeros((1, 1536), dtype=np.float32)
+    x1 = rng.uniform(0.0, 1.0, size=(1, M1_WINDOW_FRAMES, d_in)).astype(np.float32)
+    mask1 = np.zeros((1, M1_WINDOW_FRAMES), dtype=np.float32)
     mask1[:, :320] = 1.0
     if g_tok > 0:
         xg1 = rng.uniform(0.0, 1.0, size=(1, g_tok, g_dim)).astype(np.float32)
@@ -259,40 +301,63 @@ def export_trained_checkpoints(
     else:
         parity1 = check_fp16_parity(m1, x1, mask1)
 
-    x2 = rng.uniform(-1.0, 1.0, size=(1, 512, 64)).astype(np.float32)
-    mask2 = np.zeros((1, 512), dtype=np.float32)
+    x2_p1 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, M2_PASS1_DIM)).astype(np.float32)
+    x2_p2 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, M2_PASS2_DIM)).astype(np.float32)
+    mask2 = np.zeros((1, M2_WINDOW_NOTES), dtype=np.float32)
     mask2[:, :97] = 1.0
-    parity2 = check_fp16_parity(m2, x2, mask2)
+    parity2_p1 = check_fp16_parity(m2.pass1, x2_p1, mask2)
+    parity2_p2 = check_fp16_parity(m2.pass2, x2_p2, mask2)
 
     save_mlir_dir = Path(save_mlir_dir)
     save_mlir_dir.mkdir(parents=True, exist_ok=True)
     (save_mlir_dir / "model1_beat_tracker.mlir").write_text(mlir1, encoding="utf-8")
-    (save_mlir_dir / "model2_note_refiner.mlir").write_text(mlir2, encoding="utf-8")
+    (save_mlir_dir / "model2_pass1.mlir").write_text(mlir2_p1, encoding="utf-8")
+    (save_mlir_dir / "model2_pass2.mlir").write_text(mlir2_p2, encoding="utf-8")
 
-    return {
+    result = {
         "model1_ckpt": str(model1_ckpt),
         "model1_params": count_parameters(m1),
-        "model1_audit": audit1,
+        "model1_audit": audit_stablehlo_mlir(mlir1),
         "model1_fp16_max_abs_err": parity1,
         "model2_ckpt": str(model2_ckpt),
-        "model2_params": count_parameters(m2),
-        "model2_audit": audit2,
-        "model2_fp16_max_abs_err": parity2,
+        "model2_pass1_params": count_parameters(m2.pass1),
+        "model2_pass1_audit": audit_stablehlo_mlir(mlir2_p1),
+        "model2_pass1_fp16_max_abs_err": parity2_p1,
+        "model2_pass2_params": count_parameters(m2.pass2),
+        "model2_pass2_audit": audit_stablehlo_mlir(mlir2_p2),
+        "model2_pass2_fp16_max_abs_err": parity2_p2,
     }
+    if bm is not None:
+        bm_dim = int(bm.config.feature_dim)
+        _, mlir_bm = export_nnx_to_stablehlo(
+            bm, (1, int(bm.config.max_beats), bm_dim), (1, int(bm.config.max_beats)), dtype=jnp.float32, platform="cpu"
+        )
+        xbm = rng.uniform(-1.0, 1.0, size=(1, int(bm.config.max_beats), bm_dim)).astype(np.float32)
+        mbm = np.zeros((1, int(bm.config.max_beats)), dtype=np.float32)
+        mbm[:, :180] = 1.0
+        (save_mlir_dir / "beat_metre_transformer.mlir").write_text(mlir_bm, encoding="utf-8")
+        result["beat_metre_ckpt"] = str(beat_metre_ckpt)
+        result["beat_metre_params"] = count_parameters(bm)
+        result["beat_metre_audit"] = audit_stablehlo_mlir(mlir_bm)
+        result["beat_metre_fp16_max_abs_err"] = check_fp16_parity(bm, xbm, mbm)
+    return result
 
 
 if __name__ == "__main__":
     import argparse
     import json
 
-    p = argparse.ArgumentParser(description="Export Flax NNX Models 1 & 2 to StableHLO MLIR and verify FP16 parity.")
+    p = argparse.ArgumentParser(description="Export v0.1.0 Flax NNX models to StableHLO MLIR and verify FP16 parity.")
     p.add_argument("--model1-ckpt", type=Path, default=None)
     p.add_argument("--model2-ckpt", type=Path, default=None)
+    p.add_argument("--beat-metre-ckpt", type=Path, default=None)
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/mlir_export"))
     args = p.parse_args()
 
     if args.model1_ckpt and args.model2_ckpt:
-        res = export_trained_checkpoints(args.model1_ckpt, args.model2_ckpt, args.output_dir)
+        res = export_trained_checkpoints(
+            args.model1_ckpt, args.model2_ckpt, args.output_dir, beat_metre_ckpt=args.beat_metre_ckpt
+        )
     elif args.model1_ckpt or args.model2_ckpt:
         raise ValueError("Pass both --model1-ckpt and --model2-ckpt, or neither for the smoke check.")
     else:

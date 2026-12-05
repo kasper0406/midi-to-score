@@ -1,18 +1,26 @@
 //! Pure-Rust bounded semi-Markov Viterbi beat & metre reconciler.
 //!
 //! Mirrors the exact mathematical objective of `scorer/m2/reconciler.py`:
-//! - Candidate thinning (<= 2,500 per 5 min) with reserved user-locked slots.
+//! - Dynamic token stride (`stride = max(1, round(n_frames / n_tok))`, supporting 25 Hz & 12.5 Hz).
+//! - Tight candidate thinning (`block_size = 4`, 80 ms) unlocking Presto Scherzos (~180 ms IBI)
+//!   with reserved user-locked slots and 320 ms coarse bridge protection.
 //! - Relative log-odds event scoring (`log p_t^c - log p_t^0`) + downbeat bonus.
+//! - Interior + endpoint-vs-midpoint phase scoring (`cos(u), cos(v), cos(mid)`) rejecting `0.5x`
+//!   subdivision locks.
 //! - 12-bin/octave coarse tempo state (`8..125` frames/beat) reading 49-bin IBI emissions
-//!   normalized by training prior + Huber smoothness + 1-bit non-consecutive fermata edges.
-//! - Tempo-band-preserving beam pruning (width 16) across half-octave bands.
+//!   normalized by training prior + Huber smoothness + 1-bit non-consecutive fermata edges +
+//!   optional tempo-band constraints for top-K octave hypothesis extraction.
+//! - Diverse beam pruning (default width 32) preserving `(tempo_band, grouping)` AND all bar phases
+//!   `phi` for leading groupings to prevent early bar-phase lock-in on unaccompanied openings.
+//! - Post-DP exact `bpb`-state global bar-phase alignment Viterbi over the decoded beat sequence
+//!   respecting user downbeat locks and metre-change barlines.
 //! - User override locks (`downbeat`, `beat`, `grouping`, `tempo_scale`) never skipped over.
 
 use std::cmp::Ordering;
 
 pub const FRAME_RATE_HZ: f64 = 50.0;
 pub const FRAME_HOP_SEC: f64 = 1.0 / FRAME_RATE_HZ; // 0.02 s
-pub const M1_STRIDE: usize = 4;
+pub const M1_STRIDE: usize = 2; // 25 Hz default (reconcile_dp_core computes dynamic stride)
 
 pub const NUM_IBI_BINS: usize = 49;
 pub const IBI_BASE_SEC: f64 = 0.625;
@@ -26,9 +34,12 @@ pub const MIN_IBI_FRAMES: i32 = 8;
 pub const MAX_IBI_FRAMES: i32 = 125;
 pub const MAX_FERMATA_FRAMES: i32 = 250;
 
-const RING_SIZE: usize = 512;
+// MAX_FERMATA_FRAMES = 250 < 256 and seed_end_frame = 250 < 256 -> zero ring collisions!
+const RING_SIZE: usize = 256;
 const RING_MASK: usize = RING_SIZE - 1;
 const NUM_TEMPO_BANDS: usize = 9; // 49 bins / 6 -> 0..=8
+const COARSE_BRIDGE_BLOCK: usize = 16; // 320 ms coarse connectivity guarantee
+const MAX_STATE_ID: usize = NUM_IBI_BINS * NUM_PULSE_GROUPINGS * 8 * 2; // 7840 (15.6 KB u16 LUT -> L1 cache!)
 
 /// Trait for `f32` / `f64` input slices so both Python float32/float64 and CoreML f32
 /// buffers can be consumed without intermediate Python-side float64 copies.
@@ -53,6 +64,7 @@ impl FloatElem for f64 {
 #[derive(Clone, Copy, Debug)]
 pub struct ReconcilerConfig {
     pub max_candidates_per_5min: usize,
+    pub candidate_block_size: usize,
     pub beam_width: usize,
     pub ibi_weight: f64,
     pub grouping_weight: f64,
@@ -64,13 +76,17 @@ pub struct ReconcilerConfig {
     pub downbeat_bonus: f64,
     pub phase_weight: f64,
     pub phase_resync_cost: f64,
+    pub tempo_band_min_bin: usize,
+    pub tempo_band_max_bin: usize,
+    pub global_phase_align: bool,
 }
 
 impl Default for ReconcilerConfig {
     fn default() -> Self {
         Self {
             max_candidates_per_5min: 2500,
-            beam_width: 24,
+            candidate_block_size: 4,
+            beam_width: 32,
             ibi_weight: 0.65,
             grouping_weight: 0.80,
             huber_weight: 0.50,
@@ -81,6 +97,9 @@ impl Default for ReconcilerConfig {
             downbeat_bonus: 0.0,
             phase_weight: 1.0,
             phase_resync_cost: 9.0,
+            tempo_band_min_bin: 0,
+            tempo_band_max_bin: NUM_IBI_BINS - 1,
+            global_phase_align: true,
         }
     }
 }
@@ -163,85 +182,286 @@ struct TempEntry {
     prev_node_idx: i32,
 }
 
-struct RingSlot {
-    entries: Vec<TempEntry>,
-    /// Open-addressed hash table: 0 = empty, non-zero = ((state as u32 + 1) << 16) | (entry_idx as u32)
-    table: Vec<u32>,
-    mask: usize,
+#[derive(Clone, Copy)]
+struct BeamItem {
+    score: f64,
+    prev_idx: i32,
+    k: usize,
+    m: usize,
+    phi: usize,
+    next_phi: usize,
+    ff: usize,
 }
 
-impl RingSlot {
-    fn new() -> Self {
-        let cap = 512;
+#[derive(Clone, Copy)]
+struct DestItem {
+    rank: f64,
+    cj: usize,
+    d: i32,
+    ph_term: f64,
+}
+
+impl Default for DestItem {
+    fn default() -> Self {
         Self {
-            entries: Vec::with_capacity(128),
-            table: vec![0u32; cap],
-            mask: cap - 1,
+            rank: f64::NEG_INFINITY,
+            cj: 0,
+            d: 0,
+            ph_term: 0.0,
+        }
+    }
+}
+
+#[inline(always)]
+fn dest_better(a: &DestItem, b: &DestItem) -> bool {
+    match a.rank.total_cmp(&b.rank) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => match a.cj.cmp(&b.cj) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => a.d > b.d,
+        },
+    }
+}
+
+/// Zero-allocation inline top-2 (+ optional mandatory lock) accumulator per tempo bin.
+#[derive(Clone, Copy, Default)]
+struct Top2Bin {
+    count: u8,
+    has_mandatory: bool,
+    items: [DestItem; 3],
+    mandatory: DestItem,
+}
+
+impl Top2Bin {
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.count = 0;
+        self.has_mandatory = false;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, item: DestItem, mandatory_ci: usize) {
+        match self.count {
+            0 => {
+                self.items[0] = item;
+                self.count = 1;
+            }
+            1 => {
+                if dest_better(&item, &self.items[0]) {
+                    self.items[1] = self.items[0];
+                    self.items[0] = item;
+                } else {
+                    self.items[1] = item;
+                }
+                self.count = 2;
+            }
+            _ => {
+                if dest_better(&item, &self.items[0]) {
+                    let evicted = self.items[1];
+                    if evicted.cj == mandatory_ci {
+                        self.mandatory = evicted;
+                        self.has_mandatory = true;
+                    }
+                    self.items[1] = self.items[0];
+                    self.items[0] = item;
+                } else if dest_better(&item, &self.items[1]) {
+                    let evicted = self.items[1];
+                    if evicted.cj == mandatory_ci {
+                        self.mandatory = evicted;
+                        self.has_mandatory = true;
+                    }
+                    self.items[1] = item;
+                } else if item.cj == mandatory_ci {
+                    self.mandatory = item;
+                    self.has_mandatory = true;
+                }
+            }
         }
     }
 
     #[inline(always)]
-    fn hash_state(state: u16, mask: usize) -> usize {
-        ((state as usize).wrapping_mul(0x9E37_79B9) >> 4) & mask
+    fn finalize(&mut self) -> &[DestItem] {
+        if self.has_mandatory && self.count == 2 {
+            self.items[2] = self.mandatory;
+            self.count = 3;
+            self.has_mandatory = false;
+        }
+        &self.items[..self.count as usize]
+    }
+}
+
+// Push-only ring buckets + single L1-resident `state_to_idx` dedup table are used in `reconcile_dp_core`.
+
+/// Exact `bpb`-state Viterbi over the decoded beat sequence to find the globally optimal
+/// bar-phase alignment across the entire piece (resolving unaccompanied fugue pickups and
+/// preventing early bar-phase lock-in while respecting all user downbeat locks and metre boundaries).
+fn align_global_bar_phase(
+    path_ci: &[usize],
+    path_m: &[usize],
+    orig_phi: &[usize],
+    lo_beat: &[f64],
+    lo_db: &[f64],
+    cand_is_locked_db: &[bool],
+    phase_resync_cost: f64,
+) -> Option<(Vec<usize>, f64)> {
+    let n_beats = path_ci.len();
+    if n_beats < 2 {
+        return None;
     }
 
-    fn rehash(&mut self, new_cap: usize) {
-        self.table.resize(new_cap, 0);
-        self.table.fill(0);
-        self.mask = new_cap - 1;
-        for (idx, e) in self.entries.iter().enumerate() {
-            let mut pos = Self::hash_state(e.state, self.mask);
-            while self.table[pos] != 0 {
-                pos = (pos + 1) & self.mask;
+    const NEG_INF: f64 = -1e18;
+    let mut prev_dp = [NEG_INF; 8];
+    let mut cur_dp = [NEG_INF; 8];
+    let mut bp = vec![[0u8; 8]; n_beats];
+
+    let trans_pen = |m_prev: usize,
+                     m_cur: usize,
+                     prev_phi: usize,
+                     phi: usize,
+                     cur_locked_db: bool|
+     -> Option<f64> {
+        let bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[m_prev];
+        let expected_phi = (prev_phi + 1) % bpb_prev;
+        if m_cur == m_prev {
+            if phi == expected_phi {
+                Some(0.0)
+            } else if phi == 0 && (prev_phi >= 1 || cur_locked_db) {
+                if phase_resync_cost < 1e8 {
+                    Some(phase_resync_cost)
+                } else if cur_locked_db {
+                    Some(9.0)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            self.table[pos] = ((e.state as u32 + 1) << 16) | (idx as u32);
+        } else if phi == 0 {
+            if prev_phi + 1 == bpb_prev {
+                Some(0.0)
+            } else if prev_phi >= 1 || cur_locked_db {
+                Some(phase_resync_cost.min(9.0))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    // Evaluate original path's phase score under the exact same objective
+    let mut orig_sc = {
+        let ci0 = path_ci[0];
+        let p0 = orig_phi[0];
+        if cand_is_locked_db[ci0] && p0 != 0 {
+            NEG_INF
+        } else if p0 == 0 {
+            lo_db[ci0]
+        } else {
+            lo_beat[ci0]
+        }
+    };
+    if orig_sc > NEG_INF * 0.5 {
+        for b in 1..n_beats {
+            let ci = path_ci[b];
+            let p_cur = orig_phi[b];
+            if cand_is_locked_db[ci] && p_cur != 0 {
+                orig_sc = NEG_INF;
+                break;
+            }
+            if let Some(pen) = trans_pen(
+                path_m[b - 1],
+                path_m[b],
+                orig_phi[b - 1],
+                p_cur,
+                cand_is_locked_db[ci],
+            ) {
+                let ev_sc = if p_cur == 0 { lo_db[ci] } else { lo_beat[ci] };
+                orig_sc += ev_sc - pen;
+            } else {
+                orig_sc = NEG_INF;
+                break;
+            }
         }
     }
 
-    #[inline]
-    fn insert_max(&mut self, state: u16, score: f64, prev_node_idx: i32) {
-        let key_tag = (state as u32 + 1) << 16;
-        let mut pos = Self::hash_state(state, self.mask);
-        loop {
-            let val = self.table[pos];
-            if val == 0 {
-                if (self.entries.len() + 1) * 2 > self.table.len() {
-                    let new_cap = self.table.len() * 2;
-                    self.rehash(new_cap);
-                    // Re-probe after rehash
-                    pos = Self::hash_state(state, self.mask);
-                    while self.table[pos] != 0 {
-                        pos = (pos + 1) & self.mask;
+    // Initialize b = 0 across all valid bar phases
+    let bpb0 = PULSE_GROUPING_BEATS_PER_BAR[path_m[0]];
+    let ci0 = path_ci[0];
+    for phi in 0..bpb0 {
+        if cand_is_locked_db[ci0] && phi != 0 {
+            continue;
+        }
+        prev_dp[phi] = if phi == 0 { lo_db[ci0] } else { lo_beat[ci0] };
+    }
+
+    // Forward exact Viterbi
+    for b in 1..n_beats {
+        cur_dp.fill(NEG_INF);
+        let ci = path_ci[b];
+        let m_prev = path_m[b - 1];
+        let m_cur = path_m[b];
+        let bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[m_prev];
+        let bpb_cur = PULSE_GROUPING_BEATS_PER_BAR[m_cur];
+        let locked = cand_is_locked_db[ci];
+
+        for phi in 0..bpb_cur {
+            if locked && phi != 0 {
+                continue;
+            }
+            if m_cur != m_prev && phi != 0 {
+                continue;
+            }
+            let ev_sc = if phi == 0 { lo_db[ci] } else { lo_beat[ci] };
+            let mut best_sc = NEG_INF;
+            let mut best_prev = 0u8;
+            for prev_phi in 0..bpb_prev {
+                let ps = prev_dp[prev_phi];
+                if ps <= NEG_INF * 0.5 {
+                    continue;
+                }
+                if let Some(pen) = trans_pen(m_prev, m_cur, prev_phi, phi, locked) {
+                    let cand = ps + ev_sc - pen;
+                    if cand > best_sc {
+                        best_sc = cand;
+                        best_prev = prev_phi as u8;
                     }
                 }
-                let idx = self.entries.len();
-                self.entries.push(TempEntry {
-                    state,
-                    score,
-                    prev_node_idx,
-                });
-                self.table[pos] = key_tag | (idx as u32);
-                return;
             }
-            if (val & 0xFFFF_0000) == key_tag {
-                let idx = (val & 0xFFFF) as usize;
-                if score > self.entries[idx].score {
-                    self.entries[idx].score = score;
-                    self.entries[idx].prev_node_idx = prev_node_idx;
-                }
-                return;
-            }
-            pos = (pos + 1) & self.mask;
+            cur_dp[phi] = best_sc;
+            bp[b][phi] = best_prev;
+        }
+        prev_dp = cur_dp;
+    }
+
+    let last_bpb = PULSE_GROUPING_BEATS_PER_BAR[path_m[n_beats - 1]];
+    let mut best_end_sc = NEG_INF;
+    let mut best_last_phi = 0usize;
+    for phi in 0..last_bpb {
+        if prev_dp[phi] > best_end_sc {
+            best_end_sc = prev_dp[phi];
+            best_last_phi = phi;
         }
     }
 
-    #[inline]
-    fn clear(&mut self) {
-        if !self.entries.is_empty() {
-            self.entries.clear();
-            self.table.fill(0);
-        }
+    if best_end_sc <= NEG_INF * 0.5 || best_end_sc <= orig_sc + 1e-12 {
+        return None;
     }
+
+    let mut aligned = vec![0usize; n_beats];
+    aligned[n_beats - 1] = best_last_phi;
+    for b in (1..n_beats).rev() {
+        aligned[b - 1] = bp[b][aligned[b]] as usize;
+    }
+
+    let delta = if orig_sc > NEG_INF * 0.5 {
+        best_end_sc - orig_sc
+    } else {
+        0.0
+    };
+    Some((aligned, delta))
 }
 
 /// Core semi-Markov Viterbi DP reconciler over flat slices.
@@ -252,6 +472,7 @@ impl RingSlot {
 /// - `subframe`: `n_frames`
 /// - `grp_logits`: `n_tok * 10`
 /// - `chg_probs`: `n_tok`
+/// - `phase_sc`: optional `n_frames * 2` (`[sin(2*pi*phi), cos(2*pi*phi)]`)
 /// - `ibi_prior`: optional `49`
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_dp_core<T: FloatElem>(
@@ -315,7 +536,19 @@ pub fn reconcile_dp_core<T: FloatElem>(
         });
     }
 
-    // 1. Normalized grouping log-probs at 12.5 Hz + mean across piece
+    let tok_stride = (((n_frames as f64) / (n_tok as f64)).round_ties_even() as usize).max(1);
+    let block_size = cfg.candidate_block_size.max(1);
+    let beam_width = cfg.beam_width.max(1);
+    let tb_min = cfg.tempo_band_min_bin.min(NUM_IBI_BINS - 1);
+    let tb_max = cfg.tempo_band_max_bin.min(NUM_IBI_BINS - 1);
+    if tb_min > tb_max {
+        return Err(ReconcileError::InvalidShape(
+            "tempo_band_min_bin must be <= tempo_band_max_bin",
+        ));
+    }
+    let has_tempo_band = tb_min > 0 || tb_max < NUM_IBI_BINS - 1;
+
+    // 1. Normalized grouping log-probs at dynamic token rate + mean across piece
     let mut grp_lp = vec![0.0_f64; n_tok * NUM_PULSE_GROUPINGS];
     let mut mean_grp = [0.0_f64; NUM_PULSE_GROUPINGS];
     for tok in 0..n_tok {
@@ -414,7 +647,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
     for (&f, &t) in locked_db_frames.iter().zip(locked_db_times.iter()) {
         if f < n_frames {
             is_locked_db[f] = true;
-            locked_time[f] = t; // downbeat lock overrides beat lock time if same frame
+            locked_time[f] = t;
             if !chosen[f] {
                 chosen[f] = true;
                 num_chosen += 1;
@@ -431,14 +664,13 @@ pub fn reconcile_dp_core<T: FloatElem>(
         p_ev[f] = p1 + p2;
     }
 
-    // Candidate thinning proportional to duration (<= 2,500 per 5 min)
+    // Candidate thinning proportional to duration (default <= 2,500 per 5 min with 80 ms blocks)
     let dur_min = ((n_frames as f64 * FRAME_HOP_SEC) / 60.0).max(0.5);
     let max_cands = ((cfg.max_candidates_per_5min as f64) * (dur_min / 5.0))
         .round_ties_even()
         .max(300.0) as usize;
 
-    // 3a. Top event frame in every 160 ms (8-frame) block
-    let block_size = 8usize;
+    // 3a. Top event frame in every `block_size` (default 4 = 80 ms) block
     for start in (0..n_frames).step_by(block_size) {
         let end = (start + block_size).min(n_frames);
         let mut best_f = start;
@@ -477,17 +709,44 @@ pub fn reconcile_dp_core<T: FloatElem>(
         }
     }
 
-    // 3c. Trim non-locked candidates if piece exceeds budget
+    // 3c. Trim non-locked candidates if piece exceeds budget, protecting 320 ms coarse bridges
+    //     whenever budget allows so silent spans never disconnect the DP graph.
     if num_chosen > max_cands {
+        let mut protected = vec![false; n_frames];
+        let mut num_protected = 0usize;
+        for f in 0..n_frames {
+            if is_locked_db[f] || is_locked_beat[f] {
+                protected[f] = true;
+                num_protected += 1;
+            }
+        }
+        let num_coarse_blocks = (n_frames + COARSE_BRIDGE_BLOCK - 1) / COARSE_BRIDGE_BLOCK;
+        if num_protected + num_coarse_blocks <= max_cands {
+            for start in (0..n_frames).step_by(COARSE_BRIDGE_BLOCK) {
+                let end = (start + COARSE_BRIDGE_BLOCK).min(n_frames);
+                let mut best_f = start;
+                let mut best_v = -1.0_f64;
+                for f in start..end {
+                    if chosen[f] && p_ev[f] > best_v {
+                        best_v = p_ev[f];
+                        best_f = f;
+                    }
+                }
+                if best_v >= 0.0 && !protected[best_f] {
+                    protected[best_f] = true;
+                    num_protected += 1;
+                }
+            }
+        }
         let mut unlocked: Vec<(f64, usize)> = Vec::with_capacity(num_chosen);
         for f in 0..n_frames {
-            if chosen[f] && !is_locked_db[f] && !is_locked_beat[f] {
+            if chosen[f] && !protected[f] {
                 unlocked.push((p_ev[f], f));
                 chosen[f] = false;
             }
         }
         unlocked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let keep_n = max_cands.saturating_sub(num_locked_unique);
+        let keep_n = max_cands.saturating_sub(num_protected.max(num_locked_unique));
         for &(_, f) in unlocked.iter().take(keep_n) {
             chosen[f] = true;
         }
@@ -519,11 +778,14 @@ pub fn reconcile_dp_core<T: FloatElem>(
         });
     }
 
-    // 4. Precompute candidate-indexed log-odds, log-IBI ratios, and lock flags
+    // 4. Precompute candidate-indexed log-odds, scaled IBI ratios, token indices, and lock flags
     let mut lo_beat = Vec::with_capacity(num_c);
     let mut lo_db = Vec::with_capacity(num_c);
+    let mut cand_ev_max = Vec::with_capacity(num_c);
     let mut cand_p_ev = Vec::with_capacity(num_c);
-    let mut log_ibi_ratio = vec![0.0_f64; num_c * NUM_IBI_BINS];
+    let mut cand_tok = Vec::with_capacity(num_c);
+    let mut cand_chg_pen_base = Vec::with_capacity(num_c);
+    let mut weighted_ibi = vec![0.0_f64; num_c * NUM_IBI_BINS];
     let mut cand_is_locked_db = Vec::with_capacity(num_c);
     let mut cand_is_locked_beat = Vec::with_capacity(num_c);
     let mut locked_cand_positions: Vec<usize> = Vec::new();
@@ -535,15 +797,23 @@ pub fn reconcile_dp_core<T: FloatElem>(
         let log_p0 = event_probs[ev_base].to_f64().clamp(1e-6, 1.0).ln();
         let log_p1 = event_probs[ev_base + 1].to_f64().clamp(1e-6, 1.0).ln();
         let log_p2 = event_probs[ev_base + 2].to_f64().clamp(1e-6, 1.0).ln();
-        lo_beat.push((log_p1 - log_p0) * cfg.event_logodds_scale);
-        lo_db.push((log_p2 - log_p0) * cfg.event_logodds_scale + cfg.downbeat_bonus);
+        let lb = (log_p1 - log_p0) * cfg.event_logodds_scale;
+        let ld = (log_p2 - log_p0) * cfg.event_logodds_scale + cfg.downbeat_bonus;
+        lo_beat.push(lb);
+        lo_db.push(ld);
+        cand_ev_max.push(lb.max(ld));
         cand_p_ev.push(p_ev[f]);
+
+        let tok_t = (n_tok - 1).min(f / tok_stride);
+        cand_tok.push(tok_t);
+        let chg_p = chg_probs[tok_t].to_f64().clamp(1e-5, 1.0 - 1e-5);
+        cand_chg_pen_base.push(cfg.metre_change_cost * (1.0 - 0.20 * chg_p));
 
         let ibi_src = f * NUM_IBI_BINS;
         let ibi_dst = ci * NUM_IBI_BINS;
         for k in 0..NUM_IBI_BINS {
-            log_ibi_ratio[ibi_dst + k] =
-                ibi_probs[ibi_src + k].to_f64().clamp(1e-6, 1.0).ln() - prior_log[k];
+            weighted_ibi[ibi_dst + k] = cfg.ibi_weight
+                * (ibi_probs[ibi_src + k].to_f64().clamp(1e-6, 1.0).ln() - prior_log[k]);
         }
 
         let db = is_locked_db[f];
@@ -573,7 +843,15 @@ pub fn reconcile_dp_core<T: FloatElem>(
         cand_tempo_scale.push(t_sc);
     }
 
-    // 5. Nominal opening tempo bins from first 30 s IBI mass
+    // Precompute Huber smoothness penalty table for delta in 0..=3
+    let smooth_lut = [
+        cfg.huber_weight * huber(0.0, cfg.huber_delta_bins),
+        cfg.huber_weight * huber(1.0, cfg.huber_delta_bins),
+        cfg.huber_weight * huber(2.0, cfg.huber_delta_bins),
+        cfg.huber_weight * huber(3.0, cfg.huber_delta_bins),
+    ];
+
+    // 5. Nominal opening tempo bins from first 30 s IBI mass (respecting tempo-band constraints)
     let init_window = n_frames.min((30.0 * FRAME_RATE_HZ) as usize);
     let mut init_ibi = [0.0_f64; NUM_IBI_BINS];
     for f in 0..init_window {
@@ -586,9 +864,25 @@ pub fn reconcile_dp_core<T: FloatElem>(
     for v in &mut init_ibi {
         *v *= inv_init;
     }
-    let mut bin_order: Vec<usize> = (0..NUM_IBI_BINS).collect();
+
+    let (seed_k_lo, seed_k_hi) = if has_tempo_band {
+        let t_sc0 = cand_tempo_scale[0];
+        let shift = if (t_sc0 - 1.0).abs() > 1e-12 && t_sc0 > 0.0 {
+            (IBI_BINS_PER_OCTAVE * t_sc0.log2()).round_ties_even() as isize
+        } else {
+            0
+        };
+        let lo = (tb_min as isize + shift).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize;
+        let hi = (tb_max as isize + shift).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize;
+        (lo.min(hi), lo.max(hi))
+    } else {
+        (0, NUM_IBI_BINS - 1)
+    };
+
+    let mut bin_order: Vec<usize> = (seed_k_lo..=seed_k_hi).collect();
     bin_order.sort_by(|&a, &b| init_ibi[a].total_cmp(&init_ibi[b]).then_with(|| a.cmp(&b)));
-    let mut seed_bins: Vec<usize> = bin_order[NUM_IBI_BINS - 8..]
+    let take_start = bin_order.len().saturating_sub(8);
+    let mut seed_bins: Vec<usize> = bin_order[take_start..]
         .iter()
         .copied()
         .filter(|&b| {
@@ -599,10 +893,17 @@ pub fn reconcile_dp_core<T: FloatElem>(
     seed_bins.sort_unstable();
     seed_bins.dedup();
     if seed_bins.is_empty() {
-        seed_bins = vec![18, 24, 30];
+        if has_tempo_band {
+            let mid = (seed_k_lo + seed_k_hi) / 2;
+            seed_bins = vec![seed_k_lo, mid, seed_k_hi];
+            seed_bins.sort_unstable();
+            seed_bins.dedup();
+        } else {
+            seed_bins = vec![18, 24, 30];
+        }
     }
 
-    // Precompute coarse bin LUT for t_scale == 1.0 and d in [0..=MAX_IBI_FRAMES]
+    // Precompute coarse bin LUT for d in [0..=MAX_IBI_FRAMES]
     let mut coarse_bin_lut = [0usize; (MAX_IBI_FRAMES as usize) + 1];
     for d in 0..=(MAX_IBI_FRAMES as usize) {
         coarse_bin_lut[d] = frames_to_coarse_bin(d as i32);
@@ -612,18 +913,19 @@ pub fn reconcile_dp_core<T: FloatElem>(
         bin_centers_frames[k] = ibi_bin_center_sec(k) * FRAME_RATE_HZ;
     }
 
-    // 6. Initialize ring buffer & flat DP arena
-    let mut ring: Vec<RingSlot> = (0..RING_SIZE).map(|_| RingSlot::new()).collect();
-    let mut dp_nodes: Vec<DpNode> = Vec::with_capacity(num_c * cfg.beam_width.min(32));
+    // 6. Initialize push-only ring buckets, single L1-resident dedup table, & flat DP arena
+    let mut ring: Vec<Vec<TempEntry>> = (0..RING_SIZE).map(|_| Vec::with_capacity(128)).collect();
+    let mut state_to_idx = vec![u16::MAX; MAX_STATE_ID];
+    let mut dedup: Vec<TempEntry> = Vec::with_capacity(256);
+    let mut dp_nodes: Vec<DpNode> = Vec::with_capacity(num_c * beam_width.min(36));
     let mut cand_node_ranges: Vec<(usize, usize)> = vec![(0, 0); num_c];
 
     let first_lock_ci = locked_cand_positions.first().copied().unwrap_or(num_c);
-    let seed_end_frame = (3.5 * FRAME_RATE_HZ) as usize; // 175
+    let seed_end_frame = (5.0 * FRAME_RATE_HZ) as usize; // 250 (< RING_SIZE=256)
 
-    let seed_candidate = |ci: usize, slot: &mut RingSlot| {
+    let seed_candidate = |ci: usize, slot: &mut Vec<TempEntry>| {
         let f = cand_frames[ci];
-        let tok = (n_tok - 1).min(f / M1_STRIDE);
-        let tok_base = tok * NUM_PULSE_GROUPINGS;
+        let tok_base = cand_tok[ci] * NUM_PULSE_GROUPINGS;
         let mut single_grp = [0usize; 1];
         let allowed_g: &[usize] = if let Some(g_id) = cand_locked_grp[ci] {
             single_grp[0] = g_id;
@@ -646,13 +948,17 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 let base_sc = ev_sc + g_score - time_pen;
                 for &k in &seed_bins {
                     let st = encode_state(k, m, phi, 0);
-                    slot.insert_max(st, base_sc, -1);
+                    slot.push(TempEntry {
+                        state: st,
+                        score: base_sc,
+                        prev_node_idx: -1,
+                    });
                 }
             }
         }
     };
 
-    // Seed early candidates (all have f <= 175, hence ci <= 175 < RING_SIZE)
+    // Seed early candidates (all have f <= 250, hence ci <= 250 < RING_SIZE=256)
     for ci in 0..num_c {
         if ci > first_lock_ci {
             break;
@@ -664,13 +970,30 @@ pub fn reconcile_dp_core<T: FloatElem>(
         seed_candidate(ci, &mut ring[ci & RING_MASK]);
     }
 
-    // Reusable scratch buffers for zero inner-loop heap allocation
-    let mut dest_bins: [Vec<(f64, usize, i32, f64)>; NUM_IBI_BINS] =
-        std::array::from_fn(|_| Vec::with_capacity(8));
-    let mut touched_bins: Vec<usize> = Vec::with_capacity(NUM_IBI_BINS);
-    let mut fermata_dests: Vec<(f64, usize, i32)> = Vec::with_capacity(16);
+    // Reusable zero-allocation scratch buffers
+    let mut dest_bins: [Top2Bin; NUM_IBI_BINS] = [Top2Bin::default(); NUM_IBI_BINS];
+    let mut fermata_bin = Top2Bin::default();
+    let mut beam_items: Vec<BeamItem> = Vec::with_capacity(beam_width);
     let mut kept_flags: Vec<bool> = Vec::with_capacity(256);
     let mut ranked: Vec<(f64, u16, usize)> = Vec::with_capacity(256);
+    let mut kept_list: Vec<(u16, usize)> = Vec::with_capacity(beam_width);
+    let mut band_order: Vec<(f64, u16, usize)> = Vec::with_capacity(NUM_TEMPO_BANDS);
+    let mut grp_order: Vec<(f64, u16, usize, usize)> = Vec::with_capacity(NUM_PULSE_GROUPINGS);
+    let mut phi_order: Vec<(f64, u16, usize)> = Vec::with_capacity(16);
+
+    const ALL_49_MASK: u64 = (1u64 << NUM_IBI_BINS) - 1;
+    let mut ferm_range_masks = [0u64; NUM_IBI_BINS];
+    for k in 0..NUM_IBI_BINS {
+        let lo = NUM_IBI_BINS.min(k + 4);
+        let hi = NUM_IBI_BINS.min(k + 18);
+        if lo < hi {
+            ferm_range_masks[k] = (((1u64 << (hi - lo)) - 1) << lo) & ALL_49_MASK;
+        }
+    }
+
+    let has_grp_locks = !grouping_locks.is_empty();
+    let use_phase = phase_sc.is_some() && cfg.phase_weight > 0.0;
+    let resync_enabled = cfg.phase_resync_cost < 1e8;
 
     // 7. Forward semi-Markov DP over candidate frames
     let mut lock_ptr = 0usize;
@@ -692,145 +1015,257 @@ pub fn reconcile_dp_core<T: FloatElem>(
             num_c
         };
 
-        // If first_lock_ci was beyond seed_end_frame, inject its seed right before pruning it
         if ci == first_lock_ci && cand_frames[ci] > seed_end_frame {
             seed_candidate(ci, &mut ring[ci & RING_MASK]);
         }
 
-        // Prune dp[ci] and persist surviving beam states into flat `dp_nodes`
+        // Deduplicate incoming pushes into `dedup` via L1-resident `state_to_idx` (zero hash probing!)
         let slot_idx = ci & RING_MASK;
-        let node_start = dp_nodes.len();
+        dedup.clear();
         {
-            let entries = &ring[slot_idx].entries;
-            if !entries.is_empty() {
-                if entries.len() <= cfg.beam_width {
-                    ranked.clear();
-                    for (idx, e) in entries.iter().enumerate() {
-                        ranked.push((e.score, e.state, idx));
-                    }
-                    ranked.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-                    for &(_, _, idx) in &ranked {
-                        let e = entries[idx];
-                        dp_nodes.push(DpNode {
-                            score: e.score,
-                            prev_node_idx: e.prev_node_idx,
-                            state: e.state,
-                        });
-                    }
+            let raw = &mut ring[slot_idx];
+            for &e in raw.iter() {
+                let st = e.state as usize;
+                let idx = state_to_idx[st];
+                if idx == u16::MAX {
+                    state_to_idx[st] = dedup.len() as u16;
+                    dedup.push(e);
                 } else {
-                    let mut band_best_sc = [f64::NEG_INFINITY; NUM_TEMPO_BANDS];
-                    let mut band_best_st = [u16::MAX; NUM_TEMPO_BANDS];
-                    let mut band_best_idx = [usize::MAX; NUM_TEMPO_BANDS];
-                    let mut grp_best_sc = [f64::NEG_INFINITY; NUM_PULSE_GROUPINGS];
-                    let mut grp_best_st = [u16::MAX; NUM_PULSE_GROUPINGS];
-                    let mut grp_best_idx = [usize::MAX; NUM_PULSE_GROUPINGS];
-                    for (idx, e) in entries.iter().enumerate() {
-                        let (k, m, _, _) = decode_state(e.state);
-                        let band = k / 6;
-                        if band_best_idx[band] == usize::MAX
-                            || e.score > band_best_sc[band]
-                            || (e.score == band_best_sc[band] && e.state < band_best_st[band])
-                        {
-                            band_best_sc[band] = e.score;
-                            band_best_st[band] = e.state;
-                            band_best_idx[band] = idx;
-                        }
-                        if m < NUM_PULSE_GROUPINGS
-                            && (grp_best_idx[m] == usize::MAX
-                                || e.score > grp_best_sc[m]
-                                || (e.score == grp_best_sc[m] && e.state < grp_best_st[m]))
+                    let dst = &mut dedup[idx as usize];
+                    if e.score > dst.score {
+                        dst.score = e.score;
+                        dst.prev_node_idx = e.prev_node_idx;
+                    }
+                }
+            }
+            raw.clear();
+        }
+        for e in &dedup {
+            state_to_idx[e.state as usize] = u16::MAX;
+        }
+
+        // Prune dp[ci] preserving (tempo_band, grouping, bar-phase phi for top-2 groupings)
+        let node_start = dp_nodes.len();
+        if !dedup.is_empty() {
+            let entries = &dedup;
+            if entries.len() <= beam_width {
+                ranked.clear();
+                for (idx, e) in entries.iter().enumerate() {
+                    ranked.push((e.score, e.state, idx));
+                }
+                ranked.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+                for &(_, _, idx) in &ranked {
+                    let e = entries[idx];
+                    dp_nodes.push(DpNode {
+                        score: e.score,
+                        prev_node_idx: e.prev_node_idx,
+                        state: e.state,
+                    });
+                }
+            } else {
+                let mut band_best_sc = [f64::NEG_INFINITY; NUM_TEMPO_BANDS];
+                let mut band_best_st = [u16::MAX; NUM_TEMPO_BANDS];
+                let mut band_best_idx = [usize::MAX; NUM_TEMPO_BANDS];
+                let mut grp_best_sc = [f64::NEG_INFINITY; NUM_PULSE_GROUPINGS];
+                let mut grp_best_st = [u16::MAX; NUM_PULSE_GROUPINGS];
+                let mut grp_best_idx = [usize::MAX; NUM_PULSE_GROUPINGS];
+                let mut gp_best_sc = [f64::NEG_INFINITY; NUM_PULSE_GROUPINGS * 8];
+                let mut gp_best_st = [u16::MAX; NUM_PULSE_GROUPINGS * 8];
+                let mut gp_best_idx = [usize::MAX; NUM_PULSE_GROUPINGS * 8];
+
+                for (idx, e) in entries.iter().enumerate() {
+                    let (k, m, phi, _) = decode_state(e.state);
+                    let band = k / 6;
+                    if band_best_idx[band] == usize::MAX
+                        || e.score > band_best_sc[band]
+                        || (e.score == band_best_sc[band] && e.state < band_best_st[band])
+                    {
+                        band_best_sc[band] = e.score;
+                        band_best_st[band] = e.state;
+                        band_best_idx[band] = idx;
+                    }
+                    if m < NUM_PULSE_GROUPINGS {
+                        if grp_best_idx[m] == usize::MAX
+                            || e.score > grp_best_sc[m]
+                            || (e.score == grp_best_sc[m] && e.state < grp_best_st[m])
                         {
                             grp_best_sc[m] = e.score;
                             grp_best_st[m] = e.state;
                             grp_best_idx[m] = idx;
                         }
+                        let gp_slot = m * 8 + (phi & 7);
+                        if gp_best_idx[gp_slot] == usize::MAX
+                            || e.score > gp_best_sc[gp_slot]
+                            || (e.score == gp_best_sc[gp_slot] && e.state < gp_best_st[gp_slot])
+                        {
+                            gp_best_sc[gp_slot] = e.score;
+                            gp_best_st[gp_slot] = e.state;
+                            gp_best_idx[gp_slot] = idx;
+                        }
                     }
+                }
 
-                    kept_flags.clear();
-                    kept_flags.resize(entries.len(), false);
-                    let mut kept_cnt = 0usize;
-                    let mut kept_list: Vec<(u16, usize)> = Vec::with_capacity(cfg.beam_width);
-                    let mut band_order: Vec<(f64, u16, usize)> = Vec::with_capacity(NUM_TEMPO_BANDS);
-                    for b in 0..NUM_TEMPO_BANDS {
-                        if band_best_idx[b] != usize::MAX {
-                            band_order.push((band_best_sc[b], band_best_st[b], band_best_idx[b]));
-                        }
-                    }
-                    band_order.sort_unstable_by(|a, b| {
-                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                    });
-                    for &(_, st, idx) in &band_order {
-                        if kept_cnt >= cfg.beam_width {
-                            break;
-                        }
-                        if !kept_flags[idx] {
-                            kept_flags[idx] = true;
-                            kept_list.push((st, idx));
-                            kept_cnt += 1;
-                        }
-                    }
-                    let mut grp_order: Vec<(f64, u16, usize)> = Vec::with_capacity(NUM_PULSE_GROUPINGS);
-                    for g in 0..NUM_PULSE_GROUPINGS {
-                        if grp_best_idx[g] != usize::MAX {
-                            grp_order.push((grp_best_sc[g], grp_best_st[g], grp_best_idx[g]));
-                        }
-                    }
-                    grp_order.sort_unstable_by(|a, b| {
-                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                    });
-                    for &(_, st, idx) in &grp_order {
-                        if kept_cnt >= cfg.beam_width {
-                            break;
-                        }
-                        if !kept_flags[idx] {
-                            kept_flags[idx] = true;
-                            kept_list.push((st, idx));
-                            kept_cnt += 1;
-                        }
-                    }
+                kept_flags.clear();
+                kept_flags.resize(entries.len(), false);
+                kept_list.clear();
+                let mut kept_cnt = 0usize;
 
-                    if kept_cnt < cfg.beam_width {
-                        ranked.clear();
-                        for (idx, e) in entries.iter().enumerate() {
-                            if !kept_flags[idx] {
-                                ranked.push((e.score, e.state, idx));
+                // Pass 1: best per tempo band
+                band_order.clear();
+                for b in 0..NUM_TEMPO_BANDS {
+                    if band_best_idx[b] != usize::MAX {
+                        band_order.push((band_best_sc[b], band_best_st[b], band_best_idx[b]));
+                    }
+                }
+                band_order
+                    .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for &(_, st, idx) in &band_order {
+                    if kept_cnt >= beam_width {
+                        break;
+                    }
+                    if !kept_flags[idx] {
+                        kept_flags[idx] = true;
+                        kept_list.push((st, idx));
+                        kept_cnt += 1;
+                    }
+                }
+
+                // Pass 2: best per grouping
+                grp_order.clear();
+                for g in 0..NUM_PULSE_GROUPINGS {
+                    if grp_best_idx[g] != usize::MAX {
+                        grp_order.push((grp_best_sc[g], grp_best_st[g], grp_best_idx[g], g));
+                    }
+                }
+                grp_order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for &(_, st, idx, _) in &grp_order {
+                    if kept_cnt >= beam_width {
+                        break;
+                    }
+                    if !kept_flags[idx] {
+                        kept_flags[idx] = true;
+                        kept_list.push((st, idx));
+                        kept_cnt += 1;
+                    }
+                }
+
+                // Pass 3: reserve all bar phases `phi` for top-2 leading groupings
+                if kept_cnt < beam_width {
+                    phi_order.clear();
+                    let n_lead = grp_order.len().min(2);
+                    for &(_, _, _, g) in &grp_order[..n_lead] {
+                        let bpb = PULSE_GROUPING_BEATS_PER_BAR[g];
+                        for phi in 0..bpb {
+                            let gp_slot = g * 8 + phi;
+                            let idx = gp_best_idx[gp_slot];
+                            if idx != usize::MAX && !kept_flags[idx] {
+                                phi_order.push((gp_best_sc[gp_slot], gp_best_st[gp_slot], idx));
                             }
                         }
-                        ranked.sort_unstable_by(|a, b| {
-                            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                        });
-                        let need = cfg.beam_width - kept_cnt;
-                        for &(_, st, idx) in ranked.iter().take(need) {
+                    }
+                    phi_order
+                        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for &(_, st, idx) in &phi_order {
+                        if kept_cnt >= beam_width {
+                            break;
+                        }
+                        if !kept_flags[idx] {
+                            kept_flags[idx] = true;
                             kept_list.push((st, idx));
+                            kept_cnt += 1;
                         }
                     }
-                    kept_list.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    for &(_, idx) in &kept_list {
-                        let e = entries[idx];
-                        dp_nodes.push(DpNode {
-                            score: e.score,
-                            prev_node_idx: e.prev_node_idx,
-                            state: e.state,
+                }
+
+                // Pass 4: fill remaining slots by global rank (O(N) selection, bit-exact!)
+                if kept_cnt < beam_width {
+                    ranked.clear();
+                    for (idx, e) in entries.iter().enumerate() {
+                        if !kept_flags[idx] {
+                            ranked.push((e.score, e.state, idx));
+                        }
+                    }
+                    let need = beam_width - kept_cnt;
+                    if ranked.len() > need {
+                        ranked.select_nth_unstable_by(need, |a, b| {
+                            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
                         });
                     }
+                    for &(_, st, idx) in ranked.iter().take(need) {
+                        kept_list.push((st, idx));
+                    }
+                }
+                kept_list.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                for &(_, idx) in &kept_list {
+                    let e = entries[idx];
+                    dp_nodes.push(DpNode {
+                        score: e.score,
+                        prev_node_idx: e.prev_node_idx,
+                        state: e.state,
+                    });
                 }
             }
         }
-        ring[slot_idx].clear();
         let node_end = dp_nodes.len();
         cand_node_ranges[ci] = (node_start, node_end);
         if node_start == node_end {
             continue;
         }
 
+        // Decode surviving beam once + compute exact reachable kp bitmasks
+        beam_items.clear();
+        let mut k_mask: u64 = 0;
+        let mut ferm_kp_mask: u64 = 0;
+        let mut any_non_fermata = false;
+        for node_idx in node_start..node_end {
+            let node = dp_nodes[node_idx];
+            let (k, m, phi, ff) = decode_state(node.state);
+            k_mask |= 1u64 << k;
+            if ff == 0 {
+                any_non_fermata = true;
+                ferm_kp_mask |= ferm_range_masks[k];
+            }
+            let bpb = PULSE_GROUPING_BEATS_PER_BAR[m];
+            beam_items.push(BeamItem {
+                score: node.score,
+                prev_idx: node_idx as i32,
+                k,
+                m,
+                phi,
+                next_phi: (phi + 1) % bpb,
+                ff,
+            });
+        }
+
+        let norm_kp_mask = (k_mask
+            | (k_mask << 1)
+            | (k_mask << 2)
+            | (k_mask << 3)
+            | (k_mask >> 1)
+            | (k_mask >> 2)
+            | (k_mask >> 3))
+            & ALL_49_MASK;
+        let gather_kp_mask = norm_kp_mask | ferm_kp_mask;
+
         let f_s = cand_frames[ci];
         let t_scale = cand_tempo_scale[ci];
         let is_unit_scale = (t_scale - 1.0).abs() < 1e-12;
         let max_cj = (num_c - 1).min(next_mandatory_ci);
+        let mandatory_in_range = if next_mandatory_ci <= max_cj {
+            next_mandatory_ci
+        } else {
+            usize::MAX
+        };
 
-        // Pre-gather candidate destinations cj > ci within [MIN_IBI_FRAMES, MAX_FERMATA_FRAMES]
-        touched_bins.clear();
-        fermata_dests.clear();
+        // Pre-gather top-2 candidate destinations per reachable bin (zero heap allocs, zero sorts!)
+        let mut touched_mask: u64 = 0;
+        fermata_bin.clear();
+
+        let cos_u = if let Some(ph) = phase_sc {
+            ph[f_s * 2 + 1].to_f64()
+        } else {
+            0.0
+        };
 
         let mut cj = ci + 1;
         while cj <= max_cj {
@@ -840,244 +1275,306 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 break;
             }
             if d >= MIN_IBI_FRAMES {
-                let kp = if is_unit_scale && d <= MAX_IBI_FRAMES {
-                    coarse_bin_lut[d as usize]
-                } else {
-                    let d_scaled = (d as f64 * t_scale).round_ties_even() as i32;
-                    frames_to_coarse_bin(d_scaled)
-                };
-                let ev_max = lo_beat[cj].max(lo_db[cj]);
                 if d <= MAX_IBI_FRAMES {
-                    let ibi_sc = cfg.ibi_weight * log_ibi_ratio[cj * NUM_IBI_BINS + kp];
-                    let ph_term = if let Some(ph) = phase_sc {
-                        if cfg.phase_weight > 0.0 {
+                    let raw_bin = coarse_bin_lut[d as usize];
+                    if has_tempo_band && (raw_bin < tb_min || raw_bin > tb_max) {
+                        cj += 1;
+                        continue;
+                    }
+                    let kp = if is_unit_scale {
+                        raw_bin
+                    } else {
+                        let d_scaled = (d as f64 * t_scale).round_ties_even() as i32;
+                        frames_to_coarse_bin(d_scaled)
+                    };
+                    if ((gather_kp_mask >> kp) & 1) != 0 {
+                        let ibi_sc = weighted_ibi[cj * NUM_IBI_BINS + kp];
+                        let ph_term = if use_phase {
+                            let ph = phase_sc.unwrap();
                             let du = d as usize;
                             let f14 = f_s + du / 4;
                             let f12 = f_s + du / 2;
                             let f34 = f_s + (3 * du) / 4;
-                            cfg.phase_weight
-                                * (ph[f14 * 2].to_f64()
-                                    - ph[f12 * 2 + 1].to_f64()
-                                    - ph[f34 * 2].to_f64())
-                                / 3.0
+                            let cos_mid = ph[f12 * 2 + 1].to_f64();
+                            let interior = (ph[f14 * 2].to_f64()
+                                - cos_mid
+                                - ph[f34 * 2].to_f64())
+                                / 3.0;
+                            let cos_v = ph[f_t * 2 + 1].to_f64();
+                            let ep_mid = 0.5 * (cos_u + cos_v) - cos_mid;
+                            let sub_pen = cos_u.min(cos_v).min(0.0);
+                            cfg.phase_weight * (interior + 0.5 * ep_mid + 0.5 * sub_pen)
                         } else {
                             0.0
-                        }
-                    } else {
-                        0.0
-                    };
-                    let rank_sc = ev_max + ibi_sc + ph_term;
-                    if dest_bins[kp].is_empty() {
-                        touched_bins.push(kp);
+                        };
+                        let rank_sc = cand_ev_max[cj] + ibi_sc + ph_term;
+                        touched_mask |= 1u64 << kp;
+                        dest_bins[kp].push(
+                            DestItem {
+                                rank: rank_sc,
+                                cj,
+                                d,
+                                ph_term,
+                            },
+                            mandatory_in_range,
+                        );
                     }
-                    dest_bins[kp].push((rank_sc, cj, d, ph_term));
-                } else {
-                    fermata_dests.push((ev_max, cj, d));
+                } else if any_non_fermata {
+                    fermata_bin.push(
+                        DestItem {
+                            rank: cand_ev_max[cj],
+                            cj,
+                            d,
+                            ph_term: 0.0,
+                        },
+                        mandatory_in_range,
+                    );
                 }
             }
             cj += 1;
         }
 
-        // Keep top-2 destinations per neighbor bin (plus mandatory lock if in range)
-        for &kp in &touched_bins {
-            let lst = &mut dest_bins[kp];
-            if lst.len() > 2 {
-                lst.sort_unstable_by(|a, b| {
-                    b.0.total_cmp(&a.0)
-                        .then_with(|| b.1.cmp(&a.1))
-                        .then_with(|| b.2.cmp(&a.2))
-                });
-                let mut mandatory_item: Option<(f64, usize, i32, f64)> = None;
-                if next_mandatory_ci <= max_cj {
-                    for &item in &lst[2..] {
-                        if item.1 == next_mandatory_ci {
-                            mandatory_item = Some(item);
-                            break;
+        // Expand normal transitions only over (touched_mask & norm_kp_mask)
+        let mut norm_iter = touched_mask & norm_kp_mask;
+        while norm_iter != 0 {
+            let kp = norm_iter.trailing_zeros() as usize;
+            norm_iter &= norm_iter - 1;
+            let dests = dest_bins[kp].finalize();
+
+            let mut norm_nodes = [0usize; 64];
+            let mut norm_sc = [0.0_f64; 64];
+            let mut n_norm = 0usize;
+            for (bi, item) in beam_items.iter().enumerate() {
+                let dk = item.k.abs_diff(kp);
+                if dk <= 3 && n_norm < 64 {
+                    norm_nodes[n_norm] = bi;
+                    norm_sc[n_norm] = item.score - smooth_lut[dk];
+                    n_norm += 1;
+                }
+            }
+            if n_norm == 0 {
+                continue;
+            }
+
+            for &dest in dests {
+                let cj_idx = dest.cj;
+                let f_t = cand_frames[cj_idx];
+                let tok_base = cand_tok[cj_idx] * NUM_PULSE_GROUPINGS;
+                let ibi_plus_ph = weighted_ibi[cj_idx * NUM_IBI_BINS + kp] + dest.ph_term;
+                let d_sec_grp = cfg.grouping_weight * (dest.d as f64) * FRAME_HOP_SEC;
+                let ev_db = lo_db[cj_idx];
+                let ev_bt = lo_beat[cj_idx];
+                let locked_db_t = cand_is_locked_db[cj_idx];
+                let locked_grp_t = cand_locked_grp[cj_idx];
+                let chg_pen_base = cand_chg_pen_base[cj_idx];
+                let dst_slot = &mut ring[cj_idx & RING_MASK];
+
+                let mut best_db_sc = [f64::NEG_INFINITY; NUM_PULSE_GROUPINGS];
+                let mut best_db_prev = [-1i32; NUM_PULSE_GROUPINGS];
+                let mut any_db = false;
+
+                let mut single_grp = [0usize; 1];
+                let cand_ms: &[usize] = if let Some(g_id) = locked_grp_t {
+                    single_grp[0] = g_id;
+                    &single_grp
+                } else {
+                    &active_groupings
+                };
+
+                let mut grp_terms = [0.0_f64; NUM_PULSE_GROUPINGS];
+                for g in 0..NUM_PULSE_GROUPINGS {
+                    grp_terms[g] = grp_lp[tok_base + g] * d_sec_grp;
+                }
+
+                let mut zero_chg_mask = [false; NUM_PULSE_GROUPINGS];
+                if has_grp_locks {
+                    for &(lo_f, hi_f, lg) in grouping_locks {
+                        if lo_f <= f_t && f_t < hi_f && lg < NUM_PULSE_GROUPINGS {
+                            zero_chg_mask[lg] = true;
                         }
                     }
                 }
-                lst.truncate(2);
-                if let Some(m_item) = mandatory_item {
-                    lst.push(m_item);
-                }
-            }
-        }
-        if fermata_dests.len() > 2 {
-            fermata_dests.sort_unstable_by(|a, b| {
-                b.0.total_cmp(&a.0)
-                    .then_with(|| b.1.cmp(&a.1))
-                    .then_with(|| b.2.cmp(&a.2))
-            });
-            let mut mandatory_f: Option<(f64, usize, i32)> = None;
-            if next_mandatory_ci <= max_cj {
-                for &item in &fermata_dests[2..] {
-                    if item.1 == next_mandatory_ci {
-                        mandatory_f = Some(item);
-                        break;
-                    }
-                }
-            }
-            fermata_dests.truncate(2);
-            if let Some(m_item) = mandatory_f {
-                fermata_dests.push(m_item);
-            }
-        }
 
-        // Expand all surviving beam states at `ci`
-        let has_grp_locks = !grouping_locks.is_empty();
-        for node_idx in node_start..node_end {
-            let node = dp_nodes[node_idx];
-            let (k, m, phi, fermata_flag) = decode_state(node.state);
-            let cur_sc = node.score;
-            let prev_idx_i32 = node_idx as i32;
-            let bpb = PULSE_GROUPING_BEATS_PER_BAR[m];
-            let next_phi = (phi + 1) % bpb;
-
-            // Normal transitions: kp in [k-3, k+3]
-            let kp_lo = k.saturating_sub(3);
-            let kp_hi = NUM_IBI_BINS.min(k + 4);
-            for kp in kp_lo..kp_hi {
-                let dests = &dest_bins[kp];
-                if dests.is_empty() {
-                    continue;
-                }
-                let smooth_pen =
-                    cfg.huber_weight * huber((kp as f64) - (k as f64), cfg.huber_delta_bins);
-                for &(_rank, cj_idx, d, ph_term) in dests {
-                    let f_t = cand_frames[cj_idx];
-                    let tok_t = (n_tok - 1).min(f_t / M1_STRIDE);
-                    let tok_base = tok_t * NUM_PULSE_GROUPINGS;
-                    let ibi_term = cfg.ibi_weight * log_ibi_ratio[cj_idx * NUM_IBI_BINS + kp];
-                    let d_sec = (d as f64) * FRAME_HOP_SEC;
-                    let dst_slot = &mut ring[cj_idx & RING_MASK];
-
-                    if next_phi == 0 {
-                        let ev_term = lo_db[cj_idx];
-                        let mut single_grp = [0usize; 1];
-                        let cand_ms: &[usize] = if let Some(g_id) = cand_locked_grp[cj_idx] {
-                            single_grp[0] = g_id;
-                            &single_grp
-                        } else {
-                            &active_groupings
-                        };
+                for idx_n in 0..n_norm {
+                    let item = &beam_items[norm_nodes[idx_n]];
+                    let base_sc = norm_sc[idx_n] + ibi_plus_ph;
+                    if item.next_phi == 0 {
+                        let base_db = base_sc + ev_db;
                         for &m_next in cand_ms {
                             if m_next >= NUM_PULSE_GROUPINGS {
                                 continue;
                             }
-                            let grp_term = cfg.grouping_weight * grp_lp[tok_base + m_next] * d_sec;
-                            let chg_pen = if m_next != m {
-                                let mut zero_pen = false;
-                                if has_grp_locks {
-                                    for &(lo_f, hi_f, lg) in grouping_locks {
-                                        if lo_f <= f_t && f_t < hi_f && lg == m_next {
-                                            zero_pen = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if zero_pen {
-                                    0.0
-                                } else {
-                                    let chg_p = chg_probs[tok_t].to_f64().clamp(1e-5, 1.0 - 1e-5);
-                                    cfg.metre_change_cost * (1.0 - 0.20 * chg_p)
-                                }
+                            let chg_pen = if m_next != item.m && !zero_chg_mask[m_next] {
+                                chg_pen_base
                             } else {
                                 0.0
                             };
-                            let new_sc = cur_sc + ev_term + ibi_term + grp_term + ph_term
-                                - smooth_pen
-                                - chg_pen;
-                            let new_st = encode_state(kp, m_next, 0, 0);
-                            dst_slot.insert_max(new_st, new_sc, prev_idx_i32);
+                            let new_sc = base_db + grp_terms[m_next] - chg_pen;
+                            if new_sc > best_db_sc[m_next] {
+                                best_db_sc[m_next] = new_sc;
+                                best_db_prev[m_next] = item.prev_idx;
+                                any_db = true;
+                            }
                         }
                     } else {
-                        if !cand_is_locked_db[cj_idx] {
-                            let ev_term = lo_beat[cj_idx];
-                            let grp_term = cfg.grouping_weight * grp_lp[tok_base + m] * d_sec;
+                        if !locked_db_t {
+                            let new_sc = base_sc + ev_bt + grp_terms[item.m];
+                            dst_slot.push(TempEntry {
+                                state: encode_state(kp, item.m, item.next_phi, 0),
+                                score: new_sc,
+                                prev_node_idx: item.prev_idx,
+                            });
+                        }
+                        if item.phi >= 1 && resync_enabled {
+                            let m_resync = locked_grp_t.unwrap_or(item.m);
                             let new_sc =
-                                cur_sc + ev_term + ibi_term + grp_term + ph_term - smooth_pen;
-                            let new_st = encode_state(kp, m, next_phi, 0);
-                            dst_slot.insert_max(new_st, new_sc, prev_idx_i32);
-                        }
-                        // Penalized bar-phase resync (recovers downbeat phase after a beat slip without switching metre;
-                        // requires phi >= 1 so consecutive 1-beat bars are never emitted under multi-beat metres)
-                        if phi >= 1 && cfg.phase_resync_cost < 1e8 {
-                            let m_resync = cand_locked_grp[cj_idx].unwrap_or(m);
-                            let ev_term = lo_db[cj_idx];
-                            let grp_term =
-                                cfg.grouping_weight * grp_lp[tok_base + m_resync] * d_sec;
-                            let new_sc = cur_sc + ev_term + ibi_term + grp_term + ph_term
-                                - smooth_pen
-                                - cfg.phase_resync_cost;
-                            let new_st = encode_state(kp, m_resync, 0, 0);
-                            dst_slot.insert_max(new_st, new_sc, prev_idx_i32);
+                                base_sc + ev_db + grp_terms[m_resync] - cfg.phase_resync_cost;
+                            if new_sc > best_db_sc[m_resync] {
+                                best_db_sc[m_resync] = new_sc;
+                                best_db_prev[m_resync] = item.prev_idx;
+                                any_db = true;
+                            }
                         }
                     }
                 }
-            }
 
-            // Non-consecutive fermata edges (1.25x..2.55x nominal IBI, covering both <=MAX_IBI_FRAMES
-            // bins beyond k+3 and >MAX_IBI_FRAMES fermata destinations!)
-            if fermata_flag == 0 {
-                let nom_d = bin_centers_frames[k];
-                let d_lo = 1.25 * nom_d;
-                let d_hi = 2.55 * nom_d;
-                let fk_lo = NUM_IBI_BINS.min(k + 4);
-                let fk_hi = NUM_IBI_BINS.min(k + 18);
-                for kp_f in fk_lo..fk_hi {
-                    let f_dests_k = &dest_bins[kp_f];
-                    if f_dests_k.is_empty() {
-                        continue;
-                    }
-                    for &(_rank, cj_idx, d, _ph) in f_dests_k {
-                        let d_f = d as f64;
-                        if d_f < d_lo || d_f > d_hi {
+                if beam_items.len() > 64 {
+                    for item in beam_items.iter().skip(64) {
+                        let dk = item.k.abs_diff(kp);
+                        if dk > 3 {
                             continue;
                         }
-                        if cand_is_locked_db[cj_idx] && next_phi != 0 {
-                            continue;
+                        let base_sc = item.score - smooth_lut[dk] + ibi_plus_ph;
+                        if item.next_phi == 0 {
+                            let base_db = base_sc + ev_db;
+                            for &m_next in cand_ms {
+                                if m_next >= NUM_PULSE_GROUPINGS {
+                                    continue;
+                                }
+                                let chg_pen = if m_next != item.m && !zero_chg_mask[m_next] {
+                                    chg_pen_base
+                                } else {
+                                    0.0
+                                };
+                                let new_sc = base_db + grp_terms[m_next] - chg_pen;
+                                if new_sc > best_db_sc[m_next] {
+                                    best_db_sc[m_next] = new_sc;
+                                    best_db_prev[m_next] = item.prev_idx;
+                                    any_db = true;
+                                }
+                            }
+                        } else {
+                            if !locked_db_t {
+                                let new_sc = base_sc + ev_bt + grp_terms[item.m];
+                                dst_slot.push(TempEntry {
+                                    state: encode_state(kp, item.m, item.next_phi, 0),
+                                    score: new_sc,
+                                    prev_node_idx: item.prev_idx,
+                                });
+                            }
+                            if item.phi >= 1 && resync_enabled {
+                                let m_resync = locked_grp_t.unwrap_or(item.m);
+                                let new_sc =
+                                    base_sc + ev_db + grp_terms[m_resync] - cfg.phase_resync_cost;
+                                if new_sc > best_db_sc[m_resync] {
+                                    best_db_sc[m_resync] = new_sc;
+                                    best_db_prev[m_resync] = item.prev_idx;
+                                    any_db = true;
+                                }
+                            }
                         }
-                        let m_next_f = if next_phi == 0 {
-                            cand_locked_grp[cj_idx].unwrap_or(m)
-                        } else {
-                            m
-                        };
-                        let ev_term = if next_phi == 0 {
-                            lo_db[cj_idx]
-                        } else {
-                            lo_beat[cj_idx]
-                        };
-                        let new_sc = cur_sc + ev_term - cfg.fermata_cost;
-                        let new_st = encode_state(k, m_next_f, next_phi, 1);
-                        ring[cj_idx & RING_MASK].insert_max(new_st, new_sc, prev_idx_i32);
                     }
                 }
-                for &(_ev_m, cj_idx, d) in &fermata_dests {
-                    let d_f = d as f64;
-                    if d_f < d_lo || d_f > d_hi {
-                        continue;
+
+                if any_db {
+                    for m_next in 0..NUM_PULSE_GROUPINGS {
+                        if best_db_prev[m_next] >= 0 {
+                            dst_slot.push(TempEntry {
+                                state: encode_state(kp, m_next, 0, 0),
+                                score: best_db_sc[m_next],
+                                prev_node_idx: best_db_prev[m_next],
+                            });
+                        }
                     }
-                    if cand_is_locked_db[cj_idx] && next_phi != 0 {
-                        continue;
-                    }
-                    let m_next_f = if next_phi == 0 {
-                        cand_locked_grp[cj_idx].unwrap_or(m)
-                    } else {
-                        m
-                    };
-                    let ev_term = if next_phi == 0 {
-                        lo_db[cj_idx]
-                    } else {
-                        lo_beat[cj_idx]
-                    };
-                    let new_sc = cur_sc + ev_term - cfg.fermata_cost;
-                    let new_st = encode_state(k, m_next_f, next_phi, 1);
-                    ring[cj_idx & RING_MASK].insert_max(new_st, new_sc, prev_idx_i32);
                 }
             }
         }
 
-        for &kp in &touched_bins {
+        // Expand non-consecutive fermata edges using exact bitmask dispatch
+        if any_non_fermata {
+            let inv_t_scale = 1.0 / t_scale.max(0.25);
+            let ferm_touched = touched_mask & ferm_kp_mask;
+            let f_dests = if fermata_bin.count > 0 {
+                fermata_bin.finalize()
+            } else {
+                &[]
+            };
+
+            if ferm_touched != 0 || !f_dests.is_empty() {
+                for item in &beam_items {
+                    if item.ff != 0 {
+                        continue;
+                    }
+                    let nom_d = bin_centers_frames[item.k] * inv_t_scale;
+                    let d_lo = 1.25 * nom_d;
+                    let d_hi = 2.55 * nom_d;
+                    let base_f_sc = item.score - cfg.fermata_cost;
+
+                    let mut fm = ferm_touched & ferm_range_masks[item.k];
+                    while fm != 0 {
+                        let kp_f = fm.trailing_zeros() as usize;
+                        fm &= fm - 1;
+                        let f_bin_dests = dest_bins[kp_f].finalize();
+                        for &dest in f_bin_dests {
+                            let d_f = dest.d as f64;
+                            if d_f < d_lo || d_f > d_hi {
+                                continue;
+                            }
+                            let cj_idx = dest.cj;
+                            if cand_is_locked_db[cj_idx] && item.next_phi != 0 {
+                                continue;
+                            }
+                            let (m_next_f, ev_term) = if item.next_phi == 0 {
+                                (cand_locked_grp[cj_idx].unwrap_or(item.m), lo_db[cj_idx])
+                            } else {
+                                (item.m, lo_beat[cj_idx])
+                            };
+                            ring[cj_idx & RING_MASK].push(TempEntry {
+                                state: encode_state(item.k, m_next_f, item.next_phi, 1),
+                                score: base_f_sc + ev_term,
+                                prev_node_idx: item.prev_idx,
+                            });
+                        }
+                    }
+
+                    for &dest in f_dests {
+                        let d_f = dest.d as f64;
+                        if d_f < d_lo || d_f > d_hi {
+                            continue;
+                        }
+                        let cj_idx = dest.cj;
+                        if cand_is_locked_db[cj_idx] && item.next_phi != 0 {
+                            continue;
+                        }
+                        let (m_next_f, ev_term) = if item.next_phi == 0 {
+                            (cand_locked_grp[cj_idx].unwrap_or(item.m), lo_db[cj_idx])
+                        } else {
+                            (item.m, lo_beat[cj_idx])
+                        };
+                        ring[cj_idx & RING_MASK].push(TempEntry {
+                            state: encode_state(item.k, m_next_f, item.next_phi, 1),
+                            score: base_f_sc + ev_term,
+                            prev_node_idx: item.prev_idx,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut clr = touched_mask;
+        while clr != 0 {
+            let kp = clr.trailing_zeros() as usize;
+            clr &= clr - 1;
             dest_bins[kp].clear();
         }
     }
@@ -1109,14 +1606,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
         return Err(ReconcileError::InfeasibleLocks);
     }
 
-    // 9. Backtrack optimal path using candidate indices
-    // Note: each node doesn't store its `ci`, so we look up `ci` or store `(ci, state)`?
-    // Wait: we can map `node_idx` -> `ci` OR even simpler: add `ci: u32` to `DpNode` (or binary search `cand_node_ranges`)!
-    // Storing `ci: u32` in `DpNode` makes backtracking pure O(num_beats) with zero searches!
-    // Let's binary-search `cand_node_ranges` or wait — let's check: `cand_node_ranges` is sorted!
-    // Actually, binary search over 2,500 items 600 times is ~600 * 11 comparisons (< 10 us), OR we can just
-    // add `ci` to `DpNode`? Keeping `DpNode` compact (16 bytes) is great, and binary search in
-    // `cand_node_ranges` takes < 5 microseconds! Let's do binary search on `cand_node_ranges`.
+    // 9. Backtrack optimal path
     let mut path_rev: Vec<(usize, u16)> = Vec::with_capacity(num_c / 3);
     let mut cur_node = best_end_node_idx;
     while cur_node >= 0 {
@@ -1140,25 +1630,50 @@ pub fn reconcile_dp_core<T: FloatElem>(
     path_rev.reverse();
 
     let n_beats = path_rev.len();
+    let mut path_ci = Vec::with_capacity(n_beats);
+    let mut path_m = Vec::with_capacity(n_beats);
+    let mut path_phi = Vec::with_capacity(n_beats);
+    for &(ci, st) in &path_rev {
+        let (_k, m, phi, _ff) = decode_state(st);
+        path_ci.push(ci);
+        path_m.push(m);
+        path_phi.push(phi);
+    }
+
+    // 10. Post-DP exact `bpb`-state global bar-phase alignment pass
+    if cfg.global_phase_align && n_beats >= 2 {
+        if let Some((aligned_phi, delta_sc)) = align_global_bar_phase(
+            &path_ci,
+            &path_m,
+            &path_phi,
+            &lo_beat,
+            &lo_db,
+            &cand_is_locked_db,
+            cfg.phase_resync_cost,
+        ) {
+            path_phi = aligned_phi;
+            best_end_sc += delta_sc;
+        }
+    }
+
     let mut beats_sec = Vec::with_capacity(n_beats);
     let mut downbeat_indices = Vec::with_capacity(n_beats / 3 + 1);
     let mut bar_groupings = Vec::with_capacity(n_beats / 3 + 1);
     let mut beat_confs = Vec::with_capacity(n_beats);
 
-    for (b_idx, &(ci, st)) in path_rev.iter().enumerate() {
-        let (_k, m, phi, _ff) = decode_state(st);
+    for b_idx in 0..n_beats {
+        let ci = path_ci[b_idx];
         beats_sec.push(cand_times[ci]);
         beat_confs.push(cand_p_ev[ci]);
-        if phi == 0 {
+        if path_phi[b_idx] == 0 {
             downbeat_indices.push(b_idx);
-            bar_groupings.push(m);
+            bar_groupings.push(path_m[b_idx]);
         }
     }
 
     if downbeat_indices.is_empty() && !beats_sec.is_empty() {
-        let (_, m0, _, _) = decode_state(path_rev[0].1);
         downbeat_indices.push(0);
-        bar_groupings.push(m0);
+        bar_groupings.push(path_m[0]);
     }
 
     Ok(ReconcileDpOutput {
@@ -1175,13 +1690,96 @@ pub fn reconcile_dp_core<T: FloatElem>(
 mod tests {
     use super::*;
 
+    fn make_soft_ibi(ibi_sec: f64, sigma: f64) -> [f32; NUM_IBI_BINS] {
+        let pos = 24.0 + 12.0 * (ibi_sec / 0.625).log2();
+        let mut soft = [0.0_f32; NUM_IBI_BINS];
+        let mut sum = 0.0_f64;
+        for k in 0..NUM_IBI_BINS {
+            let d = (k as f64 - pos) / sigma;
+            let v = (-0.5 * d * d).exp();
+            soft[k] = v as f32;
+            sum += v;
+        }
+        for v in &mut soft {
+            *v /= sum as f32;
+        }
+        soft
+    }
+
     #[test]
-    fn test_clean_4_4_smoke() {
-        let ibi_sec = 0.5_f64;
-        let num_beats = 24usize;
-        let dur_sec = (num_beats + 2) as f64 * ibi_sec;
+    fn test_clean_4_4_smoke_25hz_and_12_5hz() {
+        for stride in [2usize, 4usize] {
+            let ibi_sec = 0.5_f64;
+            let num_beats = 24usize;
+            let dur_sec = (num_beats + 2) as f64 * ibi_sec;
+            let n_f = (dur_sec * FRAME_RATE_HZ).round() as usize;
+            let n_tok = (n_f + stride - 1) / stride;
+
+            let mut ev = vec![0.0_f32; n_f * 3];
+            for f in 0..n_f {
+                ev[f * 3] = 0.985;
+                ev[f * 3 + 1] = 0.010;
+                ev[f * 3 + 2] = 0.005;
+            }
+            let sub = vec![0.0_f32; n_f];
+            let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
+            let soft = make_soft_ibi(ibi_sec, 0.8);
+
+            for k in 0..num_beats {
+                let t_sec = 0.4 + k as f64 * ibi_sec;
+                let f = (t_sec * FRAME_RATE_HZ).round() as usize;
+                if f < n_f {
+                    if k % 4 == 0 {
+                        ev[f * 3] = 0.05;
+                        ev[f * 3 + 1] = 0.10;
+                        ev[f * 3 + 2] = 0.85;
+                    } else {
+                        ev[f * 3] = 0.08;
+                        ev[f * 3 + 1] = 0.85;
+                        ev[f * 3 + 2] = 0.07;
+                    }
+                    ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft);
+                }
+            }
+
+            let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+            for tok in 0..n_tok {
+                grp[tok * NUM_PULSE_GROUPINGS + 2] = 3.0; // 4-sim
+            }
+            let chg = vec![0.01_f32; n_tok];
+
+            let res = reconcile_dp_core(
+                &ev,
+                &ibi,
+                &sub,
+                &grp,
+                &chg,
+                None,
+                n_f,
+                n_tok,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                &ReconcilerConfig::default(),
+            )
+            .unwrap();
+
+            assert!(res.beats_sec.len() >= 20);
+            assert!(res.bar_groupings.iter().all(|&g| g == 2));
+        }
+    }
+
+    #[test]
+    fn test_presto_180ms_3_4_block_size_4() {
+        let ibi_sec = 0.18_f64; // 9 frames/beat (Chopin Scherzo Presto!)
+        let num_beats = 48usize;
+        let dur_sec = 0.4 + (num_beats + 2) as f64 * ibi_sec;
         let n_f = (dur_sec * FRAME_RATE_HZ).round() as usize;
-        let n_tok = (n_f + M1_STRIDE - 1) / M1_STRIDE;
+        let n_tok = (n_f + 1) / 2;
 
         let mut ev = vec![0.0_f32; n_f * 3];
         for f in 0..n_f {
@@ -1191,41 +1789,27 @@ mod tests {
         }
         let sub = vec![0.0_f32; n_f];
         let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
-
-        // Soft target at 0.5s
-        let pos = 24.0 + 12.0 * (0.5_f64 / 0.625).log2();
-        let mut soft = [0.0_f32; NUM_IBI_BINS];
-        let mut sum = 0.0_f64;
-        for k in 0..NUM_IBI_BINS {
-            let d = (k as f64 - pos) / 0.8;
-            let v = (-0.5 * d * d).exp();
-            soft[k] = v as f32;
-            sum += v;
-        }
-        for v in &mut soft {
-            *v /= sum as f32;
-        }
+        let soft = make_soft_ibi(ibi_sec, 0.7);
 
         for k in 0..num_beats {
             let t_sec = 0.4 + k as f64 * ibi_sec;
             let f = (t_sec * FRAME_RATE_HZ).round() as usize;
             if f < n_f {
-                if k % 4 == 0 {
-                    ev[f * 3] = 0.05;
+                if k % 3 == 0 {
+                    ev[f * 3] = 0.04;
                     ev[f * 3 + 1] = 0.10;
-                    ev[f * 3 + 2] = 0.85;
+                    ev[f * 3 + 2] = 0.86;
                 } else {
-                    ev[f * 3] = 0.08;
-                    ev[f * 3 + 1] = 0.85;
-                    ev[f * 3 + 2] = 0.07;
+                    ev[f * 3] = 0.06;
+                    ev[f * 3 + 1] = 0.88;
+                    ev[f * 3 + 2] = 0.06;
                 }
                 ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft);
             }
         }
-
         let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
         for tok in 0..n_tok {
-            grp[tok * NUM_PULSE_GROUPINGS + 2] = 3.0; // 4-sim
+            grp[tok * NUM_PULSE_GROUPINGS + 1] = 3.0; // 3-sim
         }
         let chg = vec![0.01_f32; n_tok];
 
@@ -1249,7 +1833,190 @@ mod tests {
         )
         .unwrap();
 
-        assert!(res.beats_sec.len() >= 20);
-        assert!(res.bar_groupings.iter().all(|&g| g == 2));
+        assert_eq!(res.beats_sec.len(), num_beats);
+        assert!(res.bar_groupings.iter().all(|&g| g == 1));
+    }
+
+    #[test]
+    fn test_phase_rejects_half_ibi_subdivision_lock() {
+        let true_ibi = 0.60_f64;
+        let num_beats = 20usize;
+        let n_f = ((0.4 + (num_beats + 2) as f64 * true_ibi) * FRAME_RATE_HZ).round() as usize;
+        let n_tok = (n_f + 1) / 2;
+
+        let mut ev = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev[f * 3] = 0.985;
+            ev[f * 3 + 1] = 0.010;
+            ev[f * 3 + 2] = 0.005;
+        }
+        let soft_1x = make_soft_ibi(true_ibi, 0.7);
+        let soft_half = make_soft_ibi(true_ibi * 0.5, 0.7);
+        let mut bimodal = [0.0_f32; NUM_IBI_BINS];
+        for k in 0..NUM_IBI_BINS {
+            bimodal[k] = 0.5 * soft_1x[k] + 0.5 * soft_half[k];
+        }
+        let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
+        for f in 0..n_f {
+            ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&bimodal);
+        }
+
+        for k in 0..(num_beats * 2) {
+            let t = 0.4 + k as f64 * (true_ibi * 0.5);
+            let f = (t * FRAME_RATE_HZ).round() as usize;
+            if f < n_f {
+                if k % 2 == 0 {
+                    if (k / 2) % 4 == 0 {
+                        ev[f * 3] = 0.15;
+                        ev[f * 3 + 1] = 0.25;
+                        ev[f * 3 + 2] = 0.60;
+                    } else {
+                        ev[f * 3] = 0.20;
+                        ev[f * 3 + 1] = 0.70;
+                        ev[f * 3 + 2] = 0.10;
+                    }
+                } else {
+                    ev[f * 3] = 0.35;
+                    ev[f * 3 + 1] = 0.55;
+                    ev[f * 3 + 2] = 0.10;
+                }
+            }
+        }
+        let sub = vec![0.0_f32; n_f];
+        let mut phase_sc = vec![0.0_f32; n_f * 2];
+        for f in 0..n_f {
+            let t = f as f64 * FRAME_HOP_SEC;
+            let angle = 2.0 * std::f64::consts::PI * (t - 0.4) / true_ibi;
+            phase_sc[f * 2] = angle.sin() as f32;
+            phase_sc[f * 2 + 1] = angle.cos() as f32;
+        }
+        let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for tok in 0..n_tok {
+            grp[tok * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg = vec![0.01_f32; n_tok];
+
+        let res_no_phase = reconcile_dp_core(
+            &ev,
+            &ibi,
+            &sub,
+            &grp,
+            &chg,
+            None,
+            n_f,
+            n_tok,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &ReconcilerConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            res_no_phase.beats_sec.len() >= 34,
+            "control without phase_sc should lock 0.5x (~40 beats), got {}",
+            res_no_phase.beats_sec.len()
+        );
+
+        let res = reconcile_dp_core(
+            &ev,
+            &ibi,
+            &sub,
+            &grp,
+            &chg,
+            Some(&phase_sc),
+            n_f,
+            n_tok,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &ReconcilerConfig::default(),
+        )
+        .unwrap();
+
+        assert!(
+            res.beats_sec.len() <= 23 && res.beats_sec.len() >= 18,
+            "expected ~20 true beats, got {}",
+            res.beats_sec.len()
+        );
+    }
+
+    #[test]
+    fn test_fugue_unaccompanied_opening_global_bar_phase_recovery() {
+        let ibi_sec = 0.5_f64;
+        let num_beats = 48usize;
+        let n_f = ((0.4 + (num_beats + 2) as f64 * ibi_sec) * FRAME_RATE_HZ).round() as usize;
+        let n_tok = (n_f + 1) / 2;
+
+        let mut ev = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev[f * 3] = 0.985;
+            ev[f * 3 + 1] = 0.010;
+            ev[f * 3 + 2] = 0.005;
+        }
+        let soft = make_soft_ibi(ibi_sec, 0.7);
+        let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
+
+        for k in 0..num_beats {
+            let f = ((0.4 + k as f64 * ibi_sec) * FRAME_RATE_HZ).round() as usize;
+            if f < n_f {
+                if k < 12 {
+                    if k % 4 == 0 {
+                        ev[f * 3] = 0.05;
+                        ev[f * 3 + 1] = 0.42;
+                        ev[f * 3 + 2] = 0.53;
+                    } else {
+                        ev[f * 3] = 0.05;
+                        ev[f * 3 + 1] = 0.55;
+                        ev[f * 3 + 2] = 0.40;
+                    }
+                } else if k % 4 == 2 {
+                    ev[f * 3] = 0.04;
+                    ev[f * 3 + 1] = 0.08;
+                    ev[f * 3 + 2] = 0.88;
+                } else {
+                    ev[f * 3] = 0.05;
+                    ev[f * 3 + 1] = 0.88;
+                    ev[f * 3 + 2] = 0.07;
+                }
+                ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft);
+            }
+        }
+        let sub = vec![0.0_f32; n_f];
+        let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for tok in 0..n_tok {
+            grp[tok * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg = vec![0.01_f32; n_tok];
+
+        let res = reconcile_dp_core(
+            &ev,
+            &ibi,
+            &sub,
+            &grp,
+            &chg,
+            None,
+            n_f,
+            n_tok,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &ReconcilerConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(res.downbeat_indices[0], 2);
+        assert!(res.downbeat_indices.iter().all(|&i| i % 4 == 2));
     }
 }

@@ -1,21 +1,31 @@
-"""Global bounded semi-Markov Viterbi reconciler + bar-level written-TS resolver + M3 override engine.
+"""Global bounded semi-Markov Viterbi reconciler + bar-level written-TS resolver + top-K hypotheses.
 
-Python reference implementation matching the exact mathematical objective designed for
-our shared Rust core (`rust-plugins/src/reconciler.rs`):
-  - Exact prefix no-event log-odds scoring: even frames dropped by candidate thinning contribute
-    their `log p_t^0`, preventing beat skipping or subdivision hallucination.
-  - Candidate thinning (<= 2,500 frames per 5 min) with reserved M3 user-locked slots.
-  - Coarse DP tempo state (12 bins/octave, 8..125 frames/beat) evaluating exact 49-bin incoming IBI
-    emissions (divided by training prior) + Huber smoothness + 1-bit non-consecutive fermata flag.
-  - Tempo-band-preserving beam (width 16) retaining competing half-octave hypotheses across
-    ambiguous passages until cadential/accompaniment evidence resolves them.
-  - Post-DP bar-level Viterbi resolving written TS denominators (`2/2` vs `2/4`, `12/16` vs `12/8`).
+Python reference implementation matching the exact mathematical objective of our shared Rust core
+(`scorer/rust_reconciler/src/core.rs`):
+  - Dynamic token stride (`stride = max(1, round(T_frames / T_tokens))`) supporting both 25 Hz
+    (Model 1 v6) and 12.5 Hz emissions.
+  - Tight candidate thinning (`block_size = 4`, 80 ms) unlocking fast Presto Scherzos (~180 ms IBI),
+    with reserved user-locked slots and 320 ms coarse-bridge connectivity protection.
+  - Relative log-odds event scoring (`log p_t^c - log p_t^0`) + downbeat bonus.
+  - Interior + endpoint-vs-midpoint phase scoring (`cos(u), cos(v), cos(mid)`) rejecting `0.5x`
+    half-IBI subdivision locks.
+  - Coarse DP tempo state (12 bins/octave, 8..125 frames/beat) evaluating 49-bin incoming IBI
+    emissions (normalized by training prior) + Huber smoothness + 1-bit non-consecutive fermatas +
+    optional tempo-band constraints for top-K octave exploration.
+  - Diverse beam pruning (default width 32) retaining best states across `(tempo_band, grouping)`
+    AND all bar phases `phi` for leading groupings to prevent early bar-phase lock-in.
+  - Post-DP exact `bpb`-state global bar-phase alignment Viterbi over the decoded beat sequence
+    resolving unaccompanied fugue pickups while respecting user downbeat locks & metre barlines.
+  - Post-DP bar-level Viterbi resolving written TS denominators (`2/2` vs `2/4`, `3/8` vs `3/4`).
+  - `reconcile_beats_topk`: generates up to `K` genuinely distinct `BeatGridV2` hypotheses
+    (primary, alternative tempo-octaves, competing bar groupings, written-scale siblings) for
+    closed-loop Model 2 score-consistency reranking.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -25,10 +35,12 @@ from .vocab import (
     FRAME_HOP_SEC,
     FRAME_RATE_HZ,
     IBI_BIN_CENTERS_SEC,
+    IBI_BINS_PER_OCTAVE,
     M1_STRIDE,
     NUM_IBI_BINS,
     NUM_PULSE_GROUPINGS,
     PULSE_GROUPING_BEATS_PER_BAR,
+    PULSE_GROUPING_NAMES,
     WRITTEN_TS_NAMES,
     compatible_written_ts_ids,
     ibi_sec_to_bin,
@@ -36,7 +48,7 @@ from .vocab import (
 )
 
 try:
-    from scorer_reconciler import reconcile_dp_rust as _reconcile_dp_rust
+    from scorer_reconciler import reconcile_beats_v2 as _reconcile_dp_rust
 except ImportError:
     _reconcile_dp_rust = None
 
@@ -47,12 +59,25 @@ DP_GROUPINGS: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7)  # 2-sim, 3-sim, 4-sim, 2-
 MIN_IBI_FRAMES: int = 8
 MAX_IBI_FRAMES: int = 125
 MAX_FERMATA_FRAMES: int = 250
+COARSE_BRIDGE_BLOCK: int = 16  # 320 ms coarse connectivity guarantee
+
+# Repertoire-level confusable bar-grouping siblings for top-K hypothesis generation
+_GROUPING_SIBLINGS: Dict[int, Tuple[int, ...]] = {
+    0: (2, 3, 1),  # 2-sim -> 4-sim, 2-cmp (6/8), 3-sim
+    1: (3, 2, 4),  # 3-sim -> 2-cmp (6/8), 4-sim, 3-cmp (9/8)
+    2: (0, 1, 5),  # 4-sim -> 2-sim, 3-sim, 4-cmp (12/8)
+    3: (1, 5, 0),  # 2-cmp -> 3-sim, 4-cmp, 2-sim
+    4: (1, 3, 5),  # 3-cmp -> 3-sim, 2-cmp, 4-cmp
+    5: (3, 2, 4),  # 4-cmp -> 2-cmp, 4-sim, 3-cmp
+    7: (2, 1, 0),  # 5-sim -> 4-sim, 3-sim, 2-sim
+}
 
 
 @dataclass(frozen=True)
 class ReconcilerConfig:
     max_candidates_per_5min: int = 2500
-    beam_width: int = 24
+    candidate_block_size: int = 4  # 80 ms (unlocks Presto ~180 ms IBI Scherzos)
+    beam_width: int = 32
     ibi_weight: float = 0.65
     grouping_weight: float = 0.80
     huber_weight: float = 0.50
@@ -64,6 +89,9 @@ class ReconcilerConfig:
     downbeat_bonus: float = 0.0
     phase_weight: float = 1.0
     phase_resync_cost: float = 9.0
+    tempo_band_min_bin: int = 0
+    tempo_band_max_bin: int = NUM_IBI_BINS - 1
+    global_phase_align: bool = True
 
 
 def _huber(x: float, delta: float) -> float:
@@ -78,30 +106,41 @@ def _frames_to_coarse_bin(d_frames: int) -> int:
     return ibi_sec_to_bin(max(0.10, d_frames * FRAME_HOP_SEC))
 
 
+def _compute_tok_stride(n_frames: int, n_tok: int) -> int:
+    if n_tok <= 0:
+        return M1_STRIDE
+    return max(1, int(round(n_frames / n_tok)))
+
+
 def _select_candidates(
     event_probs: np.ndarray,
     subframe: np.ndarray,
     *,
     max_candidates: int,
     locked_frames: Sequence[int],
+    block_size: int = 4,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Select bounded beat candidate frame indices (sorted) and exact continuous timestamps.
 
-    Always reserves slots for user-locked frames first, then keeps the top event frame in every
-    200 ms (10-frame) block, then fills remaining budget with local beat/downbeat peaks.
+    Always reserves slots for user-locked frames first, keeps the top event frame in every
+    `block_size` (default 4 = 80 ms) block, fills remaining budget with local beat/downbeat peaks,
+    and protects 320 ms coarse bridges if trimming is ever triggered.
     """
     n = len(event_probs)
     p_ev = event_probs[:, 1] + event_probs[:, 2]
+    bs = max(1, int(block_size))
 
     chosen = set()
+    locked_set = set()
     for lf in locked_frames:
-        if 0 <= lf < n:
-            chosen.add(int(lf))
+        lfi = int(lf)
+        if 0 <= lfi < n:
+            chosen.add(lfi)
+            locked_set.add(lfi)
 
-    # 1. Keep highest event proposal in every 160 ms (8-frame) block so fast Presto beats & silent spans remain traversable
-    block_size = 8
-    for start in range(0, n, block_size):
-        end = min(n, start + block_size)
+    # 1. Keep highest event proposal in every `bs`-frame block (default 80 ms)
+    for start in range(0, n, bs):
+        end = min(n, start + bs)
         best = start + int(np.argmax(p_ev[start:end]))
         chosen.add(best)
 
@@ -119,16 +158,149 @@ def _select_candidates(
                 break
             chosen.add(t)
 
-    # Trim non-locked candidates if piece is extremely long
+    # 3. Trim non-locked candidates if piece exceeds budget, protecting 320 ms coarse bridges
     if len(chosen) > max_candidates:
-        locked_set = set(int(lf) for lf in locked_frames if 0 <= lf < n)
-        unlocked = sorted((t for t in chosen if t not in locked_set), key=lambda t: (-float(p_ev[t]), t))
-        keep_n = max(0, max_candidates - len(locked_set))
-        chosen = locked_set | set(unlocked[:keep_n])
+        protected = set(locked_set)
+        num_coarse_blocks = (n + COARSE_BRIDGE_BLOCK - 1) // COARSE_BRIDGE_BLOCK
+        if len(protected) + num_coarse_blocks <= max_candidates:
+            for start in range(0, n, COARSE_BRIDGE_BLOCK):
+                end = min(n, start + COARSE_BRIDGE_BLOCK)
+                best_f = start
+                best_v = -1.0
+                for f in range(start, end):
+                    if f in chosen and float(p_ev[f]) > best_v:
+                        best_v = float(p_ev[f])
+                        best_f = f
+                if best_v >= 0.0:
+                    protected.add(best_f)
+        unlocked = sorted((t for t in chosen if t not in protected), key=lambda t: (-float(p_ev[t]), t))
+        keep_n = max(0, max_candidates - max(len(protected), len(locked_set)))
+        chosen = protected | set(unlocked[:keep_n])
 
     cand_frames = np.array(sorted(chosen), dtype=np.int32)
     cand_times = (cand_frames.astype(np.float64) + subframe[cand_frames].astype(np.float64)) * FRAME_HOP_SEC
     return cand_frames, cand_times
+
+
+def _align_global_bar_phase(
+    path_ci: Sequence[int],
+    path_m: Sequence[int],
+    orig_phi: Sequence[int],
+    lo_beat_cand: Sequence[float],
+    lo_db_cand: Sequence[float],
+    cand_is_locked_db: Sequence[bool],
+    phase_resync_cost: float,
+) -> Optional[Tuple[List[int], float]]:
+    """Exact `bpb`-state Viterbi over decoded beat sequence for global bar-phase alignment."""
+    n_beats = len(path_ci)
+    if n_beats < 2:
+        return None
+
+    neg_inf = -1e18
+
+    def trans_pen(
+        m_prev: int, m_cur: int, prev_phi: int, phi: int, cur_locked_db: bool
+    ) -> Optional[float]:
+        bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[m_prev]
+        expected_phi = (prev_phi + 1) % bpb_prev
+        if m_cur == m_prev:
+            if phi == expected_phi:
+                return 0.0
+            if phi == 0 and (prev_phi >= 1 or cur_locked_db):
+                if phase_resync_cost < 1e8:
+                    return phase_resync_cost
+                if cur_locked_db:
+                    return 9.0
+                return None
+            return None
+        if phi == 0:
+            if prev_phi + 1 == bpb_prev:
+                return 0.0
+            if prev_phi >= 1 or cur_locked_db:
+                return min(phase_resync_cost, 9.0)
+            return None
+        return None
+
+    # Evaluate original path under the exact same objective
+    ci0 = path_ci[0]
+    p0 = orig_phi[0]
+    if cand_is_locked_db[ci0] and p0 != 0:
+        orig_sc = neg_inf
+    else:
+        orig_sc = lo_db_cand[ci0] if p0 == 0 else lo_beat_cand[ci0]
+
+    if orig_sc > neg_inf * 0.5:
+        for b in range(1, n_beats):
+            ci = path_ci[b]
+            p_cur = orig_phi[b]
+            if cand_is_locked_db[ci] and p_cur != 0:
+                orig_sc = neg_inf
+                break
+            pen = trans_pen(path_m[b - 1], path_m[b], orig_phi[b - 1], p_cur, bool(cand_is_locked_db[ci]))
+            if pen is None:
+                orig_sc = neg_inf
+                break
+            ev_sc = lo_db_cand[ci] if p_cur == 0 else lo_beat_cand[ci]
+            orig_sc += ev_sc - pen
+
+    prev_dp = [neg_inf] * 8
+    bp = [[0] * 8 for _ in range(n_beats)]
+
+    bpb0 = PULSE_GROUPING_BEATS_PER_BAR[path_m[0]]
+    for phi in range(bpb0):
+        if cand_is_locked_db[ci0] and phi != 0:
+            continue
+        prev_dp[phi] = lo_db_cand[ci0] if phi == 0 else lo_beat_cand[ci0]
+
+    for b in range(1, n_beats):
+        cur_dp = [neg_inf] * 8
+        ci = path_ci[b]
+        m_prev = path_m[b - 1]
+        m_cur = path_m[b]
+        bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[m_prev]
+        bpb_cur = PULSE_GROUPING_BEATS_PER_BAR[m_cur]
+        locked = bool(cand_is_locked_db[ci])
+
+        for phi in range(bpb_cur):
+            if locked and phi != 0:
+                continue
+            if m_cur != m_prev and phi != 0:
+                continue
+            ev_sc = lo_db_cand[ci] if phi == 0 else lo_beat_cand[ci]
+            best_sc = neg_inf
+            best_prev = 0
+            for prev_phi in range(bpb_prev):
+                ps = prev_dp[prev_phi]
+                if ps <= neg_inf * 0.5:
+                    continue
+                pen = trans_pen(m_prev, m_cur, prev_phi, phi, locked)
+                if pen is not None:
+                    cand = ps + ev_sc - pen
+                    if cand > best_sc:
+                        best_sc = cand
+                        best_prev = prev_phi
+            cur_dp[phi] = best_sc
+            bp[b][phi] = best_prev
+        prev_dp = cur_dp
+
+    last_bpb = PULSE_GROUPING_BEATS_PER_BAR[path_m[n_beats - 1]]
+    best_end_sc = neg_inf
+    best_last_phi = 0
+    for phi in range(last_bpb):
+        if prev_dp[phi] > best_end_sc:
+            best_end_sc = prev_dp[phi]
+            best_last_phi = phi
+
+    if best_end_sc <= neg_inf * 0.5 or best_end_sc <= orig_sc + 1e-12:
+        return None
+
+    aligned = [0] * n_beats
+    aligned[n_beats - 1] = best_last_phi
+    for b in range(n_beats - 1, 0, -1):
+        aligned[b - 1] = bp[b][aligned[b]]
+
+    delta = (best_end_sc - orig_sc) if orig_sc > neg_inf * 0.5 else 0.0
+    return aligned, delta
 
 
 def _resolve_written_ts_per_segment(
@@ -138,6 +310,8 @@ def _resolve_written_ts_per_segment(
     written_ts_logits: np.ndarray,
     locks: Sequence[UserOverrideLock],
     cfg: ReconcilerConfig,
+    *,
+    n_frames: Optional[int] = None,
 ) -> List[MetreSegment]:
     """Resolve exact written TS (`2/2` vs `2/4`, `12/16` vs `12/8`) via bar-level Viterbi per segment."""
     num_bars = len(downbeat_indices)
@@ -155,15 +329,18 @@ def _resolve_written_ts_per_segment(
             cur_g = bar_groupings[b]
     raw_runs.append((cur_s, num_bars, cur_g))
 
-    # Precompute log-softmax of written_ts_logits at 12.5 Hz
+    # Precompute log-softmax of written_ts_logits at dynamic token rate (25 Hz or 12.5 Hz)
     wts = written_ts_logits.astype(np.float64)
     wts = wts - np.max(wts, axis=-1, keepdims=True)
     wts_lp = wts - np.log(np.sum(np.exp(wts), axis=-1, keepdims=True))
     n_tok = len(wts_lp)
+    n_wts_classes = wts_lp.shape[-1]
+    tok_stride = _compute_tok_stride(n_frames, n_tok) if n_frames is not None else M1_STRIDE
 
     segments: List[MetreSegment] = []
     for s_bar, e_bar, g_id in raw_runs:
-        compat = compatible_written_ts_ids(g_id)
+        compat_all = compatible_written_ts_ids(g_id)
+        compat = tuple(w_id for w_id in compat_all if w_id < n_wts_classes) or (0,)
         if len(compat) == 1:
             w_id = compat[0]
             segments.append(
@@ -192,8 +369,8 @@ def _resolve_written_ts_per_segment(
                 if b_abs + 1 < num_bars
                 else (beats_sec[-1] + 0.5)
             )
-            t_lo = max(0, min(n_tok - 1, int(round(tb_s * FRAME_RATE_HZ / M1_STRIDE))))
-            t_hi = max(t_lo + 1, min(n_tok, int(round(tb_e * FRAME_RATE_HZ / M1_STRIDE))))
+            t_lo = max(0, min(n_tok - 1, int(round(tb_s * FRAME_RATE_HZ / tok_stride))))
+            t_hi = max(t_lo + 1, min(n_tok, int(round(tb_e * FRAME_RATE_HZ / tok_stride))))
             mlp = np.mean(wts_lp[t_lo:t_hi], axis=0)
             for ci_w, w_id in enumerate(compat):
                 bar_lp[bi, ci_w] = float(mlp[w_id])
@@ -304,12 +481,21 @@ def _build_beat_grid_v2(
     config: ReconcilerConfig,
     best_end_sc: float,
     num_c: int,
+    *,
+    n_frames: Optional[int] = None,
 ) -> BeatGridV2:
     segments = _resolve_written_ts_per_segment(
-        beats_sec, downbeat_indices, bar_groupings, wts_logits, locks, config
+        beats_sec,
+        downbeat_indices,
+        bar_groupings,
+        wts_logits,
+        locks,
+        config,
+        n_frames=n_frames,
     )
     ibis = np.diff(np.asarray(beats_sec, dtype=np.float64)) if len(beats_sec) > 1 else np.array([0.5])
     bpm = 60.0 / max(float(np.median(ibis)), 1e-3)
+    n_b = len(beats_sec)
 
     return BeatGridV2(
         beats_sec=beats_sec,
@@ -321,8 +507,9 @@ def _build_beat_grid_v2(
         locks=list(locks),
         debug={
             "dp_score": float(best_end_sc),
+            "dp_score_per_beat": float(best_end_sc / max(1, n_b)),
             "num_candidates": float(num_c),
-            "num_beats": float(len(beats_sec)),
+            "num_beats": float(n_b),
             "num_bars": float(len(downbeat_indices)),
             "num_segments": float(len(segments)),
         },
@@ -341,13 +528,18 @@ def reconcile_beats_semi_markov(
 
     Args:
         emissions: Output dict from `predict_piece_model1` (`event_probs`, `ibi_probs`, `subframe`,
-            `grouping_logits`, `written_ts_logits`, `ts_change_probs`).
-        locks: Optional Milestone 3 user override locks (`downbeat`, `beat`, `grouping`, `tempo_scale`, `written_ts`).
+            `grouping_logits`, `written_ts_logits`, `ts_change_probs`, optional `phase_sc`).
+        locks: Optional user override locks (`downbeat`, `beat`, `grouping`, `tempo_scale`, `written_ts`).
         use_rust: Dispatch DP decoding to the compiled `scorer_reconciler` Rust extension when available.
     """
     n_frames = len(emissions["event_probs"])
     if n_frames < 20:
         return BeatGridV2([], [], [MetreSegment(0, 1, 2, 0, 1.0)])
+
+    tb_min = min(max(0, int(config.tempo_band_min_bin)), NUM_IBI_BINS - 1)
+    tb_max = min(max(0, int(config.tempo_band_max_bin)), NUM_IBI_BINS - 1)
+    if tb_min > tb_max:
+        raise ValueError("tempo_band_min_bin must be <= tempo_band_max_bin")
 
     locked_db_frames, locked_beat_frames, grouping_locks, tempo_scale_locks = _parse_user_locks(
         locks, n_frames
@@ -359,6 +551,7 @@ def reconcile_beats_semi_markov(
         if phase_arr.ndim != 2 or phase_arr.shape != (n_frames, 2):
             raise ValueError(f"phase_sc expected shape ({n_frames}, 2), got {phase_arr.shape}")
         phase_raw = phase_arr
+
     if use_rust and _reconcile_dp_rust is not None:
         beats_sec, downbeat_indices, bar_groupings, beat_confs, best_end_sc, num_c = _reconcile_dp_rust(
             np.ascontiguousarray(emissions["event_probs"]),
@@ -375,6 +568,7 @@ def reconcile_beats_semi_markov(
             np.ascontiguousarray(ibi_prior) if ibi_prior is not None else None,
             np.ascontiguousarray(phase_raw) if phase_raw is not None else None,
             max_candidates_per_5min=config.max_candidates_per_5min,
+            candidate_block_size=config.candidate_block_size,
             beam_width=config.beam_width,
             ibi_weight=config.ibi_weight,
             grouping_weight=config.grouping_weight,
@@ -386,6 +580,9 @@ def reconcile_beats_semi_markov(
             downbeat_bonus=config.downbeat_bonus,
             phase_weight=config.phase_weight,
             phase_resync_cost=config.phase_resync_cost,
+            tempo_band_min_bin=tb_min,
+            tempo_band_max_bin=tb_max,
+            global_phase_align=config.global_phase_align,
         )
         if num_c < 2:
             return BeatGridV2([], [], [MetreSegment(0, 1, 2, 0, 1.0)])
@@ -399,6 +596,7 @@ def reconcile_beats_semi_markov(
             config,
             best_end_sc,
             num_c,
+            n_frames=n_frames,
         )
 
     event_probs = np.clip(emissions["event_probs"].astype(np.float64), 1e-6, 1.0)
@@ -408,25 +606,27 @@ def reconcile_beats_semi_markov(
     wts_logits = emissions["written_ts_logits"].astype(np.float64)
     chg_probs = np.clip(emissions["ts_change_probs"].astype(np.float64), 1e-5, 1.0 - 1e-5)
 
-    # Normalized grouping log-probs at 12.5 Hz + soft piece-level prior when unlocked
+    n_tok = len(grp_logits)
+    if n_tok == 0:
+        return BeatGridV2([], [], [MetreSegment(0, 1, 2, 0, 1.0)])
+    tok_stride = _compute_tok_stride(n_frames, n_tok)
+    beam_width = max(1, int(config.beam_width))
+    has_tempo_band = tb_min > 0 or tb_max < NUM_IBI_BINS - 1
+
+    # Normalized grouping log-probs at dynamic token rate + soft piece-level prior when unlocked
     grp_shift = grp_logits - np.max(grp_logits, axis=-1, keepdims=True)
     grp_lp = grp_shift - np.log(np.sum(np.exp(grp_shift), axis=-1, keepdims=True))
-    n_tok = len(grp_lp)
     mean_grp = np.mean(grp_lp, axis=0)
     if not grouping_locks:
-        grp_p_shift = (grp_lp + mean_grp[None, :])
+        grp_p_shift = grp_lp + mean_grp[None, :]
         grp_p_shift = grp_p_shift - np.max(grp_p_shift, axis=-1, keepdims=True)
         grp_lp = grp_p_shift - np.log(np.sum(np.exp(grp_p_shift), axis=-1, keepdims=True))
     phase_sc = phase_raw.astype(np.float64) if phase_raw is not None else None
 
-    # Log probabilities & exact prefix sum of no-event log-probabilities
+    # Relative log-odds vs all-no-event baseline
     log_p0 = np.log(event_probs[:, 0])
     log_p1 = np.log(event_probs[:, 1])
     log_p2 = np.log(event_probs[:, 2])
-    # Relative log-odds vs all-no-event baseline:
-    # Score(sequence) - sum(log p0) = sum_{beat t} (log p_t^{c_t} - log p_t^0) + transition_terms!
-    # Notice: subtracting the constant sum_{u=0}^{N-1} log p_u^0 is mathematically IDENTICAL
-    # to exact prefix-sum scoring P(t-1) - P(s) + log p_t^{c_t}, and keeps all numbers well-conditioned!
     lo_beat = (log_p1 - log_p0) * config.event_logodds_scale
     lo_db = (log_p2 - log_p0) * config.event_logodds_scale + config.downbeat_bonus
 
@@ -440,11 +640,15 @@ def reconcile_beats_semi_markov(
 
     all_locked_frames = sorted(set(locked_db_frames.keys()) | set(locked_beat_frames.keys()))
 
-    # Candidate thinning proportional to duration (<= 2,500 per 5 min)
+    # Candidate thinning proportional to duration (default <= 4,000 per 5 min with 80 ms blocks)
     dur_min = max(0.5, (n_frames * FRAME_HOP_SEC) / 60.0)
     max_cands = max(300, int(round(config.max_candidates_per_5min * (dur_min / 5.0))))
     cand_frames, cand_times = _select_candidates(
-        event_probs, subframe, max_candidates=max_cands, locked_frames=all_locked_frames
+        event_probs,
+        subframe,
+        max_candidates=max_cands,
+        locked_frames=all_locked_frames,
+        block_size=config.candidate_block_size,
     )
     # Enforce exact user sub-frame timestamps on locked candidates
     for ci, f in enumerate(cand_frames):
@@ -461,13 +665,15 @@ def reconcile_beats_semi_markov(
     # Keep all 7 core repertoire groupings active (plus any extra user-locked groupings)
     active_groupings = list(DP_GROUPINGS)
     for _, _, lg in grouping_locks:
-        if lg not in active_groupings:
+        if lg < NUM_PULSE_GROUPINGS and lg not in active_groupings:
             active_groupings.append(lg)
 
-    # Precompute mandatory lock indices in cand_frames
+    # Precompute mandatory lock indices & candidate-indexed log-odds
     cand_is_locked_db = np.array([int(f) in locked_db_frames for f in cand_frames], dtype=bool)
     cand_is_locked_beat = np.array([int(f) in locked_beat_frames for f in cand_frames], dtype=bool)
     locked_cand_positions = [ci for ci in range(num_c) if cand_is_locked_db[ci] or cand_is_locked_beat[ci]]
+    lo_beat_cand = [float(lo_beat[int(f)]) for f in cand_frames]
+    lo_db_cand = [float(lo_db[int(f)]) for f in cand_frames]
 
     def allowed_groupings_at(frame_idx: int) -> List[int]:
         for lo_f, hi_f, g_id in grouping_locks:
@@ -482,94 +688,163 @@ def reconcile_beats_semi_markov(
         return 1.0
 
     # DP state key: (coarse_bin k, grouping m, phase phi, fermata_flag)
-    # Store per candidate `ci`: dict[state_key -> (score, prev_cand_idx, prev_state_key)]
     dp: List[Dict[Tuple[int, int, int, int], Tuple[float, int, Optional[Tuple[int, int, int, int]]]]] = [
         {} for _ in range(num_c)
     ]
 
-    # Precompute nominal opening tempo bins from first 30 s IBI mass (seeding multiple half-octave bands!)
+    # Nominal opening tempo bins from first 30 s IBI mass (respecting tempo-band constraints)
     init_window = min(n_frames, int(30.0 * FRAME_RATE_HZ))
     init_ibi = np.mean(ibi_probs[:init_window], axis=0)
-    seed_bins = sorted(set(int(b) for b in np.argsort(init_ibi)[-8:] if 8 <= int(round(IBI_BIN_CENTERS_SEC[b] * FRAME_RATE_HZ)) <= 125))
-    if not seed_bins:
-        seed_bins = [18, 24, 30]
+    if has_tempo_band:
+        t_sc0 = tempo_scale_at(int(cand_frames[0]))
+        shift = int(round(IBI_BINS_PER_OCTAVE * math.log2(t_sc0))) if (abs(t_sc0 - 1.0) > 1e-12 and t_sc0 > 0.0) else 0
+        lo_s = max(0, min(NUM_IBI_BINS - 1, tb_min + shift))
+        hi_s = max(0, min(NUM_IBI_BINS - 1, tb_max + shift))
+        seed_k_lo, seed_k_hi = min(lo_s, hi_s), max(lo_s, hi_s)
+    else:
+        seed_k_lo, seed_k_hi = 0, NUM_IBI_BINS - 1
 
-    # Seed opening states across early candidates (within first 3.5 s, or up to first user lock)
+    bin_order = sorted(range(seed_k_lo, seed_k_hi + 1), key=lambda b: (float(init_ibi[b]), b))
+    seed_bins = sorted(
+        set(
+            b
+            for b in bin_order[-8:]
+            if MIN_IBI_FRAMES <= int(round(float(IBI_BIN_CENTERS_SEC[b]) * FRAME_RATE_HZ)) <= MAX_IBI_FRAMES
+        )
+    )
+    if not seed_bins:
+        if has_tempo_band:
+            mid = (seed_k_lo + seed_k_hi) // 2
+            seed_bins = sorted({seed_k_lo, mid, seed_k_hi})
+        else:
+            seed_bins = [18, 24, 30]
+
+    # Precompute coarse bin LUT for d in [0..MAX_IBI_FRAMES]
+    coarse_bin_lut = [_frames_to_coarse_bin(d) for d in range(MAX_IBI_FRAMES + 1)]
+
+    # Seed opening states across early candidates (within first 5.0 s, or up to first user lock)
     first_lock_ci = locked_cand_positions[0] if locked_cand_positions else num_c
-    seed_end_frame = int(3.5 * FRAME_RATE_HZ)
-    for ci in range(num_c):
+    seed_end_frame = int(5.0 * FRAME_RATE_HZ)
+
+    def seed_candidate(ci: int) -> None:
         f = int(cand_frames[ci])
-        if ci > first_lock_ci:
-            break
-        if f > seed_end_frame and ci < first_lock_ci:
-            continue
         allowed_g = allowed_groupings_at(f)
-        tok = min(n_tok - 1, f // M1_STRIDE)
+        tok = min(n_tok - 1, f // tok_stride)
+        time_pen = 0.02 * (f / FRAME_RATE_HZ)
         for m in allowed_g:
+            if m >= NUM_PULSE_GROUPINGS:
+                continue
             bpb = PULSE_GROUPING_BEATS_PER_BAR[m]
             g_score = config.grouping_weight * float(grp_lp[tok, m])
             for phi in range(bpb):
                 if cand_is_locked_db[ci] and phi != 0:
                     continue
-                ev_sc = float(lo_db[f] if phi == 0 else lo_beat[f])
+                ev_sc = lo_db_cand[ci] if phi == 0 else lo_beat_cand[ci]
+                base_sc = ev_sc + g_score - time_pen
                 for k in seed_bins:
                     st = (k, m, phi, 0)
-                    sc = ev_sc + g_score - 0.02 * (f / FRAME_RATE_HZ)
                     prev = dp[ci].get(st)
-                    if prev is None or sc > prev[0]:
-                        dp[ci][st] = (sc, -1, None)
+                    if prev is None or base_sc > prev[0]:
+                        dp[ci][st] = (base_sc, -1, None)
+
+    for ci in range(num_c):
+        if ci > first_lock_ci:
+            break
+        if int(cand_frames[ci]) > seed_end_frame:
+            continue
+        seed_candidate(ci)
 
     def _encode_st(st: Tuple[int, int, int, int]) -> int:
         k, m, phi, ff = st
         return ((k * NUM_PULSE_GROUPINGS + m) * 8 + phi) * 2 + ff
 
-    # Beam pruning helper preserving best state per tempo band (k // 6) AND per grouping (m),
-    # with explicit total ordering (-score, encoded_state) matching Rust bit-for-bit even on ties.
+    # Diverse beam pruning preserving best state per tempo band (k // 6), per grouping (m),
+    # AND all bar phases `phi` for top-2 leading groupings, bit-exact with Rust!
     def prune_beam(
         states: Dict[Tuple[int, int, int, int], Tuple[float, int, Optional[Tuple[int, int, int, int]]]]
     ) -> Dict[Tuple[int, int, int, int], Tuple[float, int, Optional[Tuple[int, int, int, int]]]]:
-        if len(states) <= config.beam_width:
+        if len(states) <= beam_width:
             return {st: states[st] for st in sorted(states.keys(), key=_encode_st)}
         by_band: Dict[int, Tuple[float, int, Tuple[int, int, int, int]]] = {}
         by_grp: Dict[int, Tuple[float, int, Tuple[int, int, int, int]]] = {}
+        by_gp: Dict[Tuple[int, int], Tuple[float, int, Tuple[int, int, int, int]]] = {}
         for st, (sc, _, _) in states.items():
             band = st[0] // 6
             m_g = st[1]
+            phi = st[2]
             enc = _encode_st(st)
             cur = by_band.get(band)
             if cur is None or sc > cur[0] or (sc == cur[0] and enc < cur[1]):
                 by_band[band] = (sc, enc, st)
-            cur_g = by_grp.get(m_g)
-            if cur_g is None or sc > cur_g[0] or (sc == cur_g[0] and enc < cur_g[1]):
-                by_grp[m_g] = (sc, enc, st)
+            if m_g < NUM_PULSE_GROUPINGS:
+                cur_g = by_grp.get(m_g)
+                if cur_g is None or sc > cur_g[0] or (sc == cur_g[0] and enc < cur_g[1]):
+                    by_grp[m_g] = (sc, enc, st)
+                gp_key = (m_g, phi & 7)
+                cur_gp = by_gp.get(gp_key)
+                if cur_gp is None or sc > cur_gp[0] or (sc == cur_gp[0] and enc < cur_gp[1]):
+                    by_gp[gp_key] = (sc, enc, st)
+
         kept = set()
+        # Pass 1: best per tempo band
         for _sc, _enc, st in sorted(by_band.values(), key=lambda x: (-x[0], x[1])):
-            if len(kept) >= config.beam_width:
+            if len(kept) >= beam_width:
                 break
             kept.add(st)
-        for _sc, _enc, st in sorted(by_grp.values(), key=lambda x: (-x[0], x[1])):
-            if len(kept) >= config.beam_width:
+
+        # Pass 2: best per grouping
+        grp_order = sorted(by_grp.items(), key=lambda kv: (-kv[1][0], kv[1][1]))
+        for _g, (_sc, _enc, st) in grp_order:
+            if len(kept) >= beam_width:
                 break
             kept.add(st)
-        if len(kept) < config.beam_width:
+
+        # Pass 3: reserve all bar phases `phi` for top-2 leading groupings
+        if len(kept) < beam_width:
+            phi_order: List[Tuple[float, int, Tuple[int, int, int, int]]] = []
+            for g, _ in grp_order[:2]:
+                bpb = PULSE_GROUPING_BEATS_PER_BAR[g]
+                for phi in range(bpb):
+                    entry = by_gp.get((g, phi))
+                    if entry is not None and entry[2] not in kept:
+                        phi_order.append(entry)
+            phi_order.sort(key=lambda x: (-x[0], x[1]))
+            for _sc, _enc, st in phi_order:
+                if len(kept) >= beam_width:
+                    break
+                kept.add(st)
+
+        # Pass 4: fill remaining slots by global rank
+        if len(kept) < beam_width:
             ranked = sorted(states.items(), key=lambda kv: (-kv[1][0], _encode_st(kv[0])))
             for st, _ in ranked:
-                if len(kept) >= config.beam_width:
+                if len(kept) >= beam_width:
                     break
                 kept.add(st)
         return {st: states[st] for st in sorted(kept, key=_encode_st)}
 
     # Forward semi-Markov DP over candidate frames
-    # Use pointer `next_lock_ptr` so no transition ever jumps OVER a user-locked candidate!
     lock_ptr = 0
     for ci in range(num_c):
         if lock_ptr < len(locked_cand_positions) and locked_cand_positions[lock_ptr] < ci:
             lock_ptr += 1
         next_mandatory_ci = (
             locked_cand_positions[lock_ptr + 1]
-            if (lock_ptr < len(locked_cand_positions) and locked_cand_positions[lock_ptr] == ci and lock_ptr + 1 < len(locked_cand_positions))
-            else (locked_cand_positions[lock_ptr] if lock_ptr < len(locked_cand_positions) and locked_cand_positions[lock_ptr] > ci else num_c)
+            if (
+                lock_ptr < len(locked_cand_positions)
+                and locked_cand_positions[lock_ptr] == ci
+                and lock_ptr + 1 < len(locked_cand_positions)
+            )
+            else (
+                locked_cand_positions[lock_ptr]
+                if lock_ptr < len(locked_cand_positions) and locked_cand_positions[lock_ptr] > ci
+                else num_c
+            )
         )
+
+        # Mirror Rust: if first_lock_ci was beyond seed_end_frame, inject its seed right before pruning
+        if ci == first_lock_ci and int(cand_frames[ci]) > seed_end_frame:
+            seed_candidate(ci)
 
         states_ci = prune_beam(dp[ci])
         dp[ci] = states_ci
@@ -578,11 +853,10 @@ def reconcile_beats_semi_markov(
 
         f_s = int(cand_frames[ci])
         t_scale = tempo_scale_at(f_s)
+        is_unit_scale = abs(t_scale - 1.0) < 1e-12
 
-        # Pre-gather candidate destinations cj > ci within [MIN_IBI_FRAMES, MAX_FERMATA_FRAMES],
-        # never skipping over a mandatory user lock!
         max_cj = min(num_c - 1, next_mandatory_ci)
-        dest_by_bin: Dict[int, List[Tuple[float, int, int, float]]] = {}  # k' -> [(rank_score, cj, d_frames, ph_term)]
+        dest_by_bin: Dict[int, List[Tuple[float, int, int, float]]] = {}
         fermata_dests: List[Tuple[float, int, int]] = []
 
         cj = ci + 1
@@ -592,25 +866,34 @@ def reconcile_beats_semi_markov(
             if d > MAX_FERMATA_FRAMES:
                 break
             if d >= MIN_IBI_FRAMES:
-                kp = _frames_to_coarse_bin(int(round(d * t_scale)))
-                ev_max = max(float(lo_beat[f_t]), float(lo_db[f_t]))
                 if d <= MAX_IBI_FRAMES:
+                    raw_bin = coarse_bin_lut[d]
+                    if has_tempo_band and (raw_bin < tb_min or raw_bin > tb_max):
+                        cj += 1
+                        continue
+                    kp = raw_bin if is_unit_scale else _frames_to_coarse_bin(int(round(d * t_scale)))
+                    ev_max = max(lo_beat_cand[cj], lo_db_cand[cj])
                     ibi_sc = config.ibi_weight * float(log_ibi_ratio[f_t, kp])
                     if phase_sc is not None and config.phase_weight > 0.0:
                         f14 = f_s + d // 4
                         f12 = f_s + d // 2
                         f34 = f_s + (3 * d) // 4
-                        ph_term = (
-                            config.phase_weight
-                            * (float(phase_sc[f14, 0]) - float(phase_sc[f12, 1]) - float(phase_sc[f34, 0]))
-                            / 3.0
-                        )
+                        interior = (
+                            float(phase_sc[f14, 0]) - float(phase_sc[f12, 1]) - float(phase_sc[f34, 0])
+                        ) / 3.0
+                        cos_u = float(phase_sc[f_s, 1])
+                        cos_v = float(phase_sc[f_t, 1])
+                        cos_mid = float(phase_sc[f12, 1])
+                        ep_mid = 0.5 * (cos_u + cos_v) - cos_mid
+                        sub_pen = min(cos_u, cos_v, 0.0)
+                        ph_term = config.phase_weight * (interior + 0.5 * ep_mid + 0.5 * sub_pen)
                     else:
                         ph_term = 0.0
                     rank_sc = ev_max + ibi_sc + ph_term
                     lst = dest_by_bin.setdefault(kp, [])
                     lst.append((rank_sc, cj, d, ph_term))
                 else:
+                    ev_max = max(lo_beat_cand[cj], lo_db_cand[cj])
                     fermata_dests.append((ev_max, cj, d))
             cj += 1
 
@@ -648,14 +931,17 @@ def reconcile_beats_semi_markov(
                 smooth_pen = config.huber_weight * _huber(float(kp - k), config.huber_delta_bins)
                 for _rank, cj_idx, d, ph_term in dests:
                     f_t = int(cand_frames[cj_idx])
-                    tok_t = min(n_tok - 1, f_t // M1_STRIDE)
+                    tok_t = min(n_tok - 1, f_t // tok_stride)
                     ibi_term = config.ibi_weight * float(log_ibi_ratio[f_t, kp])
+                    d_sec = float(d) * FRAME_HOP_SEC
 
                     if next_phi == 0:
                         cand_ms = allowed_groupings_at(f_t)
-                        ev_term = float(lo_db[f_t])
+                        ev_term = lo_db_cand[cj_idx]
                         for m_next in cand_ms:
-                            grp_term = config.grouping_weight * float(grp_lp[tok_t, m_next]) * (float(d) * FRAME_HOP_SEC)
+                            if m_next >= NUM_PULSE_GROUPINGS:
+                                continue
+                            grp_term = config.grouping_weight * float(grp_lp[tok_t, m_next]) * d_sec
                             if m_next != m:
                                 chg_p = float(chg_probs[tok_t])
                                 chg_pen = config.metre_change_cost * (1.0 - 0.20 * chg_p)
@@ -670,34 +956,32 @@ def reconcile_beats_semi_markov(
                                 dp[cj_idx][new_st] = (new_sc, ci, st)
                     else:
                         if not cand_is_locked_db[cj_idx]:
-                            ev_term = float(lo_beat[f_t])
-                            grp_term = config.grouping_weight * float(grp_lp[tok_t, m]) * (float(d) * FRAME_HOP_SEC)
+                            ev_term = lo_beat_cand[cj_idx]
+                            grp_term = config.grouping_weight * float(grp_lp[tok_t, m]) * d_sec
                             new_sc = cur_sc + ev_term + ibi_term + grp_term + ph_term - smooth_pen
                             new_st = (kp, m, next_phi, 0)
                             prev = dp[cj_idx].get(new_st)
                             if prev is None or new_sc > prev[0]:
                                 dp[cj_idx][new_st] = (new_sc, ci, st)
-                        # Penalized bar-phase resync (recovers downbeat phase after a beat slip without switching metre;
-                        # requires phi >= 1 so consecutive 1-beat bars are never emitted under multi-beat metres)
                         if phi >= 1 and config.phase_resync_cost < 1e8:
                             m_resync = m
                             for lo_f, hi_f, lg in grouping_locks:
                                 if lo_f <= f_t < hi_f:
                                     m_resync = lg
                                     break
-                            ev_term = float(lo_db[f_t])
-                            grp_term = config.grouping_weight * float(grp_lp[tok_t, m_resync]) * (float(d) * FRAME_HOP_SEC)
-                            new_sc = cur_sc + ev_term + ibi_term + grp_term + ph_term - smooth_pen - config.phase_resync_cost
+                            ev_term = lo_db_cand[cj_idx]
+                            grp_term = config.grouping_weight * float(grp_lp[tok_t, m_resync]) * d_sec
+                            new_sc = (
+                                cur_sc + ev_term + ibi_term + grp_term + ph_term - smooth_pen - config.phase_resync_cost
+                            )
                             new_st = (kp, m_resync, 0, 0)
                             prev = dp[cj_idx].get(new_st)
                             if prev is None or new_sc > prev[0]:
                                 dp[cj_idx][new_st] = (new_sc, ci, st)
 
-            # Non-consecutive fermata edges (1.25x..2.55x nominal IBI, carrying old k forward)
-            # Search BOTH normal-range bins beyond k+3 (covering ordinary fermatas at 0.4-1.0s IBI!)
-            # AND >MAX_IBI_FRAMES destinations (`fermata_dests`).
+            # Non-consecutive fermata edges (1.25x..2.55x nominal IBI)
             if fermata_flag == 0:
-                nom_d = IBI_BIN_CENTERS_SEC[k] * FRAME_RATE_HZ
+                nom_d = float(IBI_BIN_CENTERS_SEC[k]) * FRAME_RATE_HZ / max(t_scale, 0.25)
                 d_lo = 1.25 * nom_d
                 d_hi = 2.55 * nom_d
                 for kp_f in range(min(NUM_IBI_BINS, k + 4), min(NUM_IBI_BINS, k + 18)):
@@ -716,7 +1000,7 @@ def reconcile_beats_semi_markov(
                                 if lo_f <= f_t < hi_f:
                                     m_next_f = lg
                                     break
-                        ev_term = float(lo_db[f_t] if next_phi == 0 else lo_beat[f_t])
+                        ev_term = lo_db_cand[cj_idx] if next_phi == 0 else lo_beat_cand[cj_idx]
                         new_sc = cur_sc + ev_term - config.fermata_cost
                         new_st = (k, m_next_f, next_phi, 1)
                         prev = dp[cj_idx].get(new_st)
@@ -734,7 +1018,7 @@ def reconcile_beats_semi_markov(
                             if lo_f <= f_t < hi_f:
                                 m_next_f = lg
                                 break
-                    ev_term = float(lo_db[f_t] if next_phi == 0 else lo_beat[f_t])
+                    ev_term = lo_db_cand[cj_idx] if next_phi == 0 else lo_beat_cand[cj_idx]
                     new_sc = cur_sc + ev_term - config.fermata_cost
                     new_st = (k, m_next_f, next_phi, 1)
                     prev = dp[cj_idx].get(new_st)
@@ -751,8 +1035,8 @@ def reconcile_beats_semi_markov(
     for ci in range(num_c - 1, last_lock_ci - 1, -1):
         if int(cand_frames[ci]) < end_min_frame and ci > last_lock_ci and best_end_ci >= 0:
             break
+        tail_pen = 0.02 * ((n_frames - int(cand_frames[ci])) / FRAME_RATE_HZ)
         for st, (sc, _, _) in dp[ci].items():
-            tail_pen = 0.02 * ((n_frames - int(cand_frames[ci])) / FRAME_RATE_HZ)
             tot = sc - tail_pen
             if tot > best_end_sc:
                 best_end_sc = tot
@@ -760,7 +1044,6 @@ def reconcile_beats_semi_markov(
                 best_end_st = st
 
     if best_end_ci < 0 or best_end_st is None:
-        # Fallback if contradictory locks made DP infeasible
         raise ValueError("Infeasible user override locks: no valid beat path satisfies all locks.")
 
     # Backtrack optimal path
@@ -774,22 +1057,41 @@ def reconcile_beats_semi_markov(
         cur_st = prev_st
     path.reverse()
 
+    path_ci = [ci for ci, _ in path]
+    path_m = [int(st[1]) for _, st in path]
+    path_phi = [int(st[2]) for _, st in path]
+
+    # Post-DP exact `bpb`-state global bar-phase alignment pass
+    if config.global_phase_align and len(path_ci) >= 2:
+        aligned_res = _align_global_bar_phase(
+            path_ci,
+            path_m,
+            path_phi,
+            lo_beat_cand,
+            lo_db_cand,
+            cand_is_locked_db,
+            config.phase_resync_cost,
+        )
+        if aligned_res is not None:
+            path_phi, delta_sc = aligned_res
+            best_end_sc += delta_sc
+
     beats_sec: List[float] = []
     downbeat_indices: List[int] = []
     bar_groupings: List[int] = []
     beat_confs: List[float] = []
 
-    for b_idx, (ci, (k, m, phi, _ff)) in enumerate(path):
+    for b_idx, ci in enumerate(path_ci):
         f = int(cand_frames[ci])
         beats_sec.append(float(cand_times[ci]))
         beat_confs.append(float(event_probs[f, 1] + event_probs[f, 2]))
-        if phi == 0:
+        if path_phi[b_idx] == 0:
             downbeat_indices.append(b_idx)
-            bar_groupings.append(int(m))
+            bar_groupings.append(path_m[b_idx])
 
     if not downbeat_indices and beats_sec:
         downbeat_indices = [0]
-        bar_groupings = [int(path[0][1][1])]
+        bar_groupings = [path_m[0]]
 
     return _build_beat_grid_v2(
         beats_sec,
@@ -801,4 +1103,253 @@ def reconcile_beats_semi_markov(
         config,
         best_end_sc,
         num_c,
+        n_frames=n_frames,
     )
+
+
+def _dominant_segment(grid: BeatGridV2) -> MetreSegment:
+    if not grid.metre_segments:
+        return MetreSegment(0, 1, 2, 0, 1.0)
+    return max(grid.metre_segments, key=lambda seg: max(1, seg.end_bar - seg.start_bar))
+
+
+def _downbeat_overlap_ratio(a: Sequence[float], b: Sequence[float], tol_sec: float = 0.06) -> float:
+    if not a or not b:
+        return 0.0
+    arr_b = np.asarray(b, dtype=np.float64)
+    hits = 0
+    for t in a:
+        idx = int(np.searchsorted(arr_b, t))
+        d = 1e9
+        if idx < len(arr_b):
+            d = min(d, abs(float(arr_b[idx]) - t))
+        if idx > 0:
+            d = min(d, abs(float(arr_b[idx - 1]) - t))
+        if d <= tol_sec:
+            hits += 1
+    return float(hits) / float(max(len(a), len(b)))
+
+
+def _is_distinct_grid(cand: BeatGridV2, existing: Sequence[BeatGridV2]) -> bool:
+    """Return True iff `cand` differs meaningfully in tempo octave, grouping, written TS, or barlines."""
+    c_seg = _dominant_segment(cand)
+    c_bpm = max(cand.tempo_bpm_median, 1e-3)
+    c_dbs = cand.downbeats_sec
+    for ex in existing:
+        e_seg = _dominant_segment(ex)
+        if c_seg.pulse_grouping_id != e_seg.pulse_grouping_id:
+            continue
+        if c_seg.written_ts_id != e_seg.written_ts_id:
+            continue
+        e_bpm = max(ex.tempo_bpm_median, 1e-3)
+        if abs(math.log2(c_bpm / e_bpm)) >= 0.11:
+            continue
+        if abs(len(cand.beats_sec) - len(ex.beats_sec)) > max(2, int(0.05 * max(len(cand.beats_sec), len(ex.beats_sec)))):
+            continue
+        if _downbeat_overlap_ratio(c_dbs, ex.downbeats_sec) < 0.90:
+            continue
+        return False
+    return True
+
+
+def reconcile_beats_topk(
+    emissions: Dict[str, np.ndarray],
+    notes: Optional[Sequence[object]] = None,
+    *,
+    k: int = 4,
+    locks: Sequence[UserOverrideLock] = (),
+    config: ReconcilerConfig = ReconcilerConfig(),
+    ibi_prior: Optional[np.ndarray] = None,
+    use_rust: bool = True,
+) -> List[BeatGridV2]:
+    """Generate up to `k` genuinely distinct `BeatGridV2` hypotheses (always honoring `locks`).
+
+    Hypothesis families explored:
+      1. Primary unconstrained DP solution.
+      2. Alternative tempo-octave hypotheses (`2x` slower / `0.5x` faster IBI via tempo-band +
+         tempo_scale steering in Rust).
+      3. Top competing bar grouping(s) (combining repertoire confusable siblings and piece-mean
+         grouping posteriors).
+      4. Optional written-scale sibling (e.g., `2/2` vs `2/4`, `3/8` vs `3/4`) when the dominant
+         grouping has a runner-up written TS with non-trivial posterior mass.
+    """
+    primary = reconcile_beats_semi_markov(
+        emissions,
+        locks=locks,
+        config=config,
+        ibi_prior=ibi_prior,
+        use_rust=use_rust,
+    )
+    primary.debug["hypothesis_kind"] = "primary"  # type: ignore[assignment]
+    if k <= 1 or len(primary.beats_sec) < 2:
+        return [primary]
+
+    has_tempo_lock = any(lk.kind == "tempo_scale" for lk in locks)
+    has_grouping_lock = any(lk.kind == "grouping" for lk in locks)
+    has_written_ts_lock = any(lk.kind == "written_ts" for lk in locks)
+
+    dom_seg = _dominant_segment(primary)
+    primary_grp = dom_seg.pulse_grouping_id
+    primary_wts = dom_seg.written_ts_id
+    primary_ibi = 60.0 / max(primary.tempo_bpm_median, 1e-3)
+    primary_bin = ibi_sec_to_bin(primary_ibi)
+
+    # Piece-mean emissions for prioritizing octave, grouping, and written-TS siblings
+    ibi_probs = np.asarray(emissions["ibi_probs"], dtype=np.float64)
+    mean_ibi = np.mean(np.clip(ibi_probs, 1e-6, 1.0), axis=0)
+
+    grp_logits = np.asarray(emissions["grouping_logits"], dtype=np.float64)
+    grp_shift = grp_logits - np.max(grp_logits, axis=-1, keepdims=True)
+    grp_lp = grp_shift - np.log(np.sum(np.exp(grp_shift), axis=-1, keepdims=True))
+    mean_grp_lp = np.mean(grp_lp, axis=0)
+
+    wts_logits = np.asarray(emissions["written_ts_logits"], dtype=np.float64)
+    wts_shift = wts_logits - np.max(wts_logits, axis=-1, keepdims=True)
+    wts_probs = np.exp(wts_shift - np.log(np.sum(np.exp(wts_shift), axis=-1, keepdims=True)))
+    mean_wts_p = np.mean(wts_probs, axis=0)
+    n_wts_classes = mean_wts_p.shape[-1]
+
+    def _run_candidate(
+        cand_locks: Sequence[UserOverrideLock],
+        cand_cfg: ReconcilerConfig,
+        kind: str,
+    ) -> Optional[BeatGridV2]:
+        try:
+            g = reconcile_beats_semi_markov(
+                emissions,
+                locks=cand_locks,
+                config=cand_cfg,
+                ibi_prior=ibi_prior,
+                use_rust=use_rust,
+            )
+        except ValueError:
+            return None
+        if len(g.beats_sec) < 2:
+            return None
+        # Keep only actual user locks on the returned BeatGridV2
+        g.locks = list(locks)
+        g.debug["hypothesis_kind"] = kind  # type: ignore[assignment]
+        return g
+
+    # 2. Alternative tempo-octave hypotheses (2x slower IBI & 0.5x faster IBI)
+    octave_cands: List[BeatGridV2] = []
+    if not has_tempo_lock:
+        # Optional lightweight note-IOI cue for ordering slow vs fast octave exploration
+        median_ioi: Optional[float] = None
+        if notes is not None and len(notes) >= 8:
+            onsets = sorted(float(getattr(n, "onset_sec", 0.0)) for n in notes)
+            diffs = [b - a for a, b in zip(onsets[:-1], onsets[1:]) if (b - a) > 0.03]
+            if diffs:
+                median_ioi = float(np.median(diffs))
+
+        octave_specs: List[Tuple[float, str, float, int, int]] = []
+        # 2x slower (double IBI, tempo_scale=0.5)
+        if primary_ibi * 2.0 <= 2.35 and primary_bin + 6 <= NUM_IBI_BINS - 1:
+            slow_center = min(NUM_IBI_BINS - 1, primary_bin + 12)
+            slow_mass = float(np.sum(mean_ibi[max(0, slow_center - 2) : min(NUM_IBI_BINS, slow_center + 3)]))
+            if median_ioi is not None and primary_ibi < 1.3 * median_ioi:
+                slow_mass += 0.10
+            octave_specs.append(
+                (slow_mass, "octave_2x_slower", 0.5, min(NUM_IBI_BINS - 1, primary_bin + 6), NUM_IBI_BINS - 1)
+            )
+        # 0.5x faster (half IBI, tempo_scale=2.0)
+        if primary_ibi * 0.5 >= 0.16 and primary_bin >= 6:
+            fast_center = max(0, primary_bin - 12)
+            fast_mass = float(np.sum(mean_ibi[max(0, fast_center - 2) : min(NUM_IBI_BINS, fast_center + 3)]))
+            if median_ioi is not None and primary_ibi > 4.5 * median_ioi:
+                fast_mass += 0.10
+            octave_specs.append(
+                (fast_mass, "octave_0.5x_faster", 2.0, 0, max(0, primary_bin - 6))
+            )
+
+        octave_specs.sort(key=lambda x: -x[0])
+        for _prio, kind, t_scale, b_lo, b_hi in octave_specs:
+            cand_locks = list(locks) + [UserOverrideLock(kind="tempo_scale", time_sec=0.0, value=t_scale)]
+            cand_cfg = replace(config, tempo_band_min_bin=b_lo, tempo_band_max_bin=b_hi)
+            g = _run_candidate(cand_locks, cand_cfg, kind)
+            if g is not None and _is_distinct_grid(g, [primary] + octave_cands):
+                octave_cands.append(g)
+
+    # 3. Competing bar grouping hypotheses
+    grouping_cands: List[BeatGridV2] = []
+    if not has_grouping_lock:
+        # Combine top posterior non-primary groupings with repertoire confusable siblings
+        posterior_ranked = sorted(
+            (g for g in DP_GROUPINGS if g != primary_grp),
+            key=lambda g: -float(mean_grp_lp[g]),
+        )
+        ordered_alt_grps: List[int] = []
+        if posterior_ranked:
+            ordered_alt_grps.append(posterior_ranked[0])
+        for sib in _GROUPING_SIBLINGS.get(primary_grp, ()):
+            if sib != primary_grp and sib not in ordered_alt_grps:
+                ordered_alt_grps.append(sib)
+        for g in posterior_ranked[1:]:
+            if g not in ordered_alt_grps:
+                ordered_alt_grps.append(g)
+
+        # Evaluate up to 2 top competing groupings (keeps total latency low!)
+        for alt_g in ordered_alt_grps[: max(2, k - 2)]:
+            cand_locks = list(locks) + [UserOverrideLock(kind="grouping", time_sec=0.0, value=alt_g)]
+            g = _run_candidate(cand_locks, config, f"grouping_{PULSE_GROUPING_NAMES[alt_g]}")
+            if g is not None and _is_distinct_grid(g, [primary] + octave_cands + grouping_cands):
+                grouping_cands.append(g)
+
+    # 4. Optional written-scale sibling (instant, zero extra DP cost!)
+    written_cands: List[BeatGridV2] = []
+    if not has_written_ts_lock:
+        compat = tuple(w for w in compatible_written_ts_ids(primary_grp) if w < n_wts_classes)
+        alt_wts = [w for w in compat if w != primary_wts]
+        if alt_wts:
+            compat_mass = float(sum(mean_wts_p[w] for w in compat))
+            alt_wts.sort(key=lambda w: -float(mean_wts_p[w]))
+            best_alt_w = alt_wts[0]
+            rel_mass = float(mean_wts_p[best_alt_w]) / max(compat_mass, 1e-9)
+            if rel_mass >= 0.05 or (dom_seg.runner_up_ts_id == best_alt_w and dom_seg.ts_margin < 3.0):
+                sib_grid = primary
+                for seg in primary.metre_segments:
+                    if seg.pulse_grouping_id == primary_grp and seg.written_ts_id != best_alt_w:
+                        sib_grid = sib_grid.rescale_segment_denominator(
+                            seg.start_bar, seg.end_bar, best_alt_w
+                        )
+                sib_grid.locks = list(locks)
+                # Adjust dp_score gently by written-TS log-prob ratio per bar
+                lp_diff = math.log(max(1e-6, float(mean_wts_p[best_alt_w]))) - math.log(
+                    max(1e-6, float(mean_wts_p[primary_wts]))
+                )
+                adj_dp = float(primary.debug.get("dp_score", 0.0)) + lp_diff * max(1, len(primary.downbeat_indices))
+                sib_grid.debug["dp_score"] = adj_dp
+                sib_grid.debug["dp_score_per_beat"] = adj_dp / max(1, len(sib_grid.beats_sec))
+                sib_grid.debug["hypothesis_kind"] = f"written_ts_{WRITTEN_TS_NAMES[best_alt_w]}"  # type: ignore[assignment]
+                if _is_distinct_grid(sib_grid, [primary]):
+                    written_cands.append(sib_grid)
+
+    # Assemble diverse top-K list: primary -> best octave -> best grouping -> written sibling -> extras
+    selected: List[BeatGridV2] = [primary]
+    buckets: List[List[BeatGridV2]] = [octave_cands, grouping_cands, written_cands]
+
+    # Round 1: pick the #1 candidate from each diverse family first
+    for bucket in buckets:
+        if len(selected) >= k:
+            break
+        for cand in bucket:
+            if _is_distinct_grid(cand, selected):
+                selected.append(cand)
+                break
+
+    # Round 2: fill any remaining slots up to `k` from remaining distinct candidates by normalized DP score
+    if len(selected) < k:
+        leftovers = [
+            c
+            for bucket in buckets
+            for c in bucket
+            if _is_distinct_grid(c, selected)
+        ]
+        leftovers.sort(key=lambda g: -float(g.debug.get("dp_score_per_beat", -1e9)))
+        for cand in leftovers:
+            if len(selected) >= k:
+                break
+            if _is_distinct_grid(cand, selected):
+                selected.append(cand)
+
+    return selected[:k]

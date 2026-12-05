@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from scorer.asap_loader import parse_performance_midi
+from scorer.m2.beat_metre_nnx import load_beat_metre_checkpoint
 from scorer.m2.eval_m2 import score_piece_m2
 from scorer.m2.train_model1 import load_model1_checkpoint
 from scorer.m2.train_model2 import load_model2_checkpoint
@@ -37,7 +38,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--model2-ckpt",
         type=Path,
         default=root / "checkpoints" / "model2_note_refiner.pkl",
-        help="Path to Model 2 (NoteRefinerNNX) checkpoint .pkl.",
+        help="Path to Model 2 (TwoPassNoteRefinerNNX) checkpoint .pkl.",
+    )
+    p.add_argument(
+        "--beat-metre-ckpt",
+        type=Path,
+        default=root / "checkpoints" / "beat_metre_transformer.pkl",
+        help="Optional path to BeatMetreTransformerNNX checkpoint .pkl (auto-used if present).",
+    )
+    p.add_argument(
+        "--topk-rerank",
+        type=int,
+        default=4,
+        help="Number of diverse beat/metre hypotheses to rerank with Model 2 (1 disables).",
     )
     p.add_argument(
         "--sustain-extended",
@@ -79,6 +92,9 @@ def main() -> None:
     notes, pedals = parse_performance_midi(midi_path, use_sustain_extended=args.sustain_extended)
     model1, m1_extra = load_model1_checkpoint(args.model1_ckpt)
     model2, _ = load_model2_checkpoint(args.model2_ckpt)
+    beat_metre_model = None
+    if args.beat_metre_ckpt is not None and args.beat_metre_ckpt.is_file():
+        beat_metre_model, _ = load_beat_metre_checkpoint(args.beat_metre_ckpt)
 
     t0 = time.perf_counter()
     score_result, grid_v2 = score_piece_m2(
@@ -87,6 +103,8 @@ def main() -> None:
         model1=model1,
         model1_extra=m1_extra,
         model2=model2,
+        beat_metre_model=beat_metre_model,
+        topk_rerank=args.topk_rerank,
         offset_semantics=1.0 if args.sustain_extended else 0.0,
         title=title,
         composer=args.composer,

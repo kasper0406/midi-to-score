@@ -5,7 +5,7 @@ Requires macOS / Core ML tooling environment with `coremltools` and `stablehlo-c
     pip install coremltools stablehlo-coreml
 
 Example:
-    python convert_coreml.py --mlir-dir ./stablehlo --output-dir ./coreml_models --fp16
+    python convert_coreml.py --mlir-dir ./stablehlo --output-dir ./coreml_models
 """
 
 from __future__ import annotations
@@ -20,17 +20,32 @@ MODEL1_OUTPUT_NAMES = [
     "grouping_logits",
     "ibi_logits",
     "phase_sc",
+    "subbeat_logits",
     "subframe",
     "ts_change_logits",
     "written_ts_logits",
 ]
 
-MODEL2_INPUT_NAMES = ["x", "valid_mask"]
-MODEL2_OUTPUT_NAMES = [
+BEAT_METRE_INPUT_NAMES = ["x_beats", "valid_mask"]
+BEAT_METRE_OUTPUT_NAMES = [
+    "downbeat_logits",
+    "grouping_logits",
+    "octave_logits",
+    "written_ts_logits",
+]
+
+MODEL2_PASS1_INPUT_NAMES = ["x", "valid_mask"]
+MODEL2_PASS1_OUTPUT_NAMES = [
+    "onset_logits",
+    "scale_logits",
+    "staff_logits",
+]
+
+MODEL2_PASS2_INPUT_NAMES = ["x", "valid_mask"]
+MODEL2_PASS2_OUTPUT_NAMES = [
     "duration_log_q",
     "duration_logits",
-    "onset_logits",
-    "staff_logits",
+    "spelling_logits",
     "voice_logits",
 ]
 
@@ -95,20 +110,21 @@ def main() -> None:
     args = p.parse_args()
 
     fp16 = not args.fp32
-    convert_mlir_to_mlpackage(
-        args.mlir_dir / "model1_beat_tracker.mlir",
-        args.output_dir / "MidiToScore_BeatTracker.mlpackage",
-        input_names=MODEL1_INPUT_NAMES,
-        output_names=MODEL1_OUTPUT_NAMES,
-        fp16=fp16,
-    )
-    convert_mlir_to_mlpackage(
-        args.mlir_dir / "model2_note_refiner.mlir",
-        args.output_dir / "MidiToScore_NoteRefiner.mlpackage",
-        input_names=MODEL2_INPUT_NAMES,
-        output_names=MODEL2_OUTPUT_NAMES,
-        fp16=fp16,
-    )
+    specs = [
+        ("model1_beat_tracker.mlir", "MidiToScore_BeatTracker.mlpackage", MODEL1_INPUT_NAMES, MODEL1_OUTPUT_NAMES, True),
+        ("beat_metre_transformer.mlir", "MidiToScore_BeatMetre.mlpackage", BEAT_METRE_INPUT_NAMES, BEAT_METRE_OUTPUT_NAMES, False),
+        ("model2_pass1.mlir", "MidiToScore_NoteRefinerPass1.mlpackage", MODEL2_PASS1_INPUT_NAMES, MODEL2_PASS1_OUTPUT_NAMES, True),
+        ("model2_pass2.mlir", "MidiToScore_NoteRefinerPass2.mlpackage", MODEL2_PASS2_INPUT_NAMES, MODEL2_PASS2_OUTPUT_NAMES, True),
+    ]
+    missing = [mlir_name for mlir_name, _, _, _, req in specs if req and not (args.mlir_dir / mlir_name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Required StableHLO graph(s) missing in {args.mlir_dir}: {', '.join(missing)}")
+    for mlir_name, pkg_name, in_names, out_names, _req in specs:
+        mp = args.mlir_dir / mlir_name
+        if mp.is_file():
+            convert_mlir_to_mlpackage(
+                mp, args.output_dir / pkg_name, input_names=in_names, output_names=out_names, fp16=fp16
+            )
 
 
 if __name__ == "__main__":

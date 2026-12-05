@@ -1,4 +1,4 @@
-"""Shared vocabularies, IBI bin tables, and metrical mappings for Milestone 2 models."""
+"""Shared vocabularies, IBI bin tables, and metrical mappings for Midi-to-Score v0.1.0."""
 
 from __future__ import annotations
 
@@ -10,18 +10,27 @@ import numpy as np
 from ..types import TimeSignature
 
 # ---------------------------------------------------------------------------
-# Model 1: 50 Hz Symbolic Frame Tracker Constants
+# Model 1: 50 Hz / 25 Hz Two-Scale Symbolic Beat Tracker Constants
 # ---------------------------------------------------------------------------
 FRAME_RATE_HZ: float = 50.0
 FRAME_HOP_SEC: float = 1.0 / FRAME_RATE_HZ  # 0.02 s
 M1_WINDOW_FRAMES: int = 1536  # 30.72 s
 M1_HOP_FRAMES: int = 768  # 15.36 s (50% overlap)
-M1_STRIDE: int = 4  # 50 Hz -> 12.5 Hz (384 tokens)
-M1_TOKENS: int = M1_WINDOW_FRAMES // M1_STRIDE  # 384
-M1_INPUT_DIM: int = 208  # 88 onset_vel + 88 active + 16 scalar + 16 pre-grid IOI/bass/chroma/density channels
+M1_STRIDE: int = 2  # 50 Hz -> 25 Hz (768 tokens, 40 ms resolution preserves 16th/32nd ratios)
+M1_TOKENS: int = M1_WINDOW_FRAMES // M1_STRIDE  # 768
+# 208 base (88 onset + 88 active + 16 scalar + 16 rhythm)
+# + 49 multi-lag onset-strength comb periodicity bins (matching IBI_BIN_CENTERS_SEC)
+# + 6 harmonic/sub-harmonic autocorrelation ratios (2x, 3x, 4x, 1/2x, 1/3x, 2/3x)
+# + 6 register-separated (bass/mid/treble) IOI & binary-vs-ternary salience channels
+# + 3 tempo-adaptive chroma self-similarity lags (1x, 2x, 4x local IOI)
+M1_INPUT_DIM: int = 272
 M1_GLOBAL_STRIDE: int = 32  # 32 frames @ 50 Hz = 0.64 s per coarse global token (~1.56 Hz)
 M1_GLOBAL_TOKENS: int = 192  # 192 * 0.64 s = 122.88 s centered global phrase context
-M1_GLOBAL_DIM: int = 48  # 12 onset chroma + 12 active chroma + 4 reg + 4 ped/vel/span + 16 rhythm features
+M1_GLOBAL_DIM: int = 64  # max+mean pooled global phrase summary (preserves impulse events)
+
+# Beat-Synchronous Global Metre, Phase & Written-Scale Transformer constants
+BM_MAX_BEATS: int = 1024  # Static Core ML length (~8-15 min piece in one pass)
+BM_FEATURE_DIM: int = 48  # Per-beat IBI, chroma self-sim (lags 1..8), bass/density/pedal + M1 summaries
 
 # 3-way frame event classes: guarantees downbeat subset of beat
 EVENT_NO_EVENT: int = 0
@@ -77,7 +86,7 @@ PULSE_GROUPING_BEATS_PER_BAR: Tuple[int, ...] = (2, 3, 4, 2, 3, 4, 1, 5, 8, 4)
 PULSE_GROUPING_IS_COMPOUND: Tuple[bool, ...] = (False, False, False, True, True, True, False, False, True, False)
 
 
-# 15 written time-signature classes
+# 18 written time-signature classes (includes 4/8, 4/2, 6/16)
 WRITTEN_TS_NAMES: Tuple[str, ...] = (
     "4/4",    # 0
     "3/4",    # 1
@@ -93,7 +102,10 @@ WRITTEN_TS_NAMES: Tuple[str, ...] = (
     "5/4",    # 11
     "5/8",    # 12
     "24/16",  # 13
-    "other",  # 14
+    "4/8",    # 14
+    "4/2",    # 15
+    "6/16",   # 16
+    "other",  # 17
 )
 NUM_WRITTEN_TS: int = len(WRITTEN_TS_NAMES)
 WRITTEN_TS_TO_ID: Dict[str, int] = {name: i for i, name in enumerate(WRITTEN_TS_NAMES)}
@@ -114,6 +126,9 @@ WRITTEN_TS_DEFAULT_GROUPING: Dict[str, str] = {
     "5/4": "5-sim",
     "5/8": "5-sim",
     "24/16": "8-cmp",
+    "4/8": "4-sim",
+    "4/2": "4-sim",
+    "6/16": "2-cmp",
     "other": "other",
 }
 
@@ -139,8 +154,8 @@ def compatible_written_ts_ids(pulse_grouping_id: int) -> Tuple[int, ...]:
     mapping = {
         "2-sim": ("2/4", "2/2"),
         "3-sim": ("3/4", "3/8", "3/2"),
-        "4-sim": ("4/4",),
-        "2-cmp": ("6/8", "6/4"),
+        "4-sim": ("4/4", "4/8", "4/2"),
+        "2-cmp": ("6/8", "6/4", "6/16"),
         "3-cmp": ("9/8",),
         "4-cmp": ("12/8", "12/16"),
         "1-sim": ("3/8", "2/4"),
@@ -165,28 +180,50 @@ def written_ts_quarters_per_beat(ts_id: int, pulse_grouping_id: Optional[int] = 
 
 
 # ---------------------------------------------------------------------------
-# Model 2: Beat-Conditioned Note Refiner Constants
+# Model 2: Two-Pass Beat-Conditioned Note Refiner Constants
 # ---------------------------------------------------------------------------
 M2_WINDOW_NOTES: int = 512
 M2_STRIDE_NOTES: int = 384
 M2_OVERLAP_NOTES: int = 128
 M2_VOICE_LOOKBACK: int = 32
 M2_VOICE_LOGITS: int = M2_VOICE_LOOKBACK + 2  # 32 lookback + {new_voice, chord_mate}
+M2_PASS1_DIM: int = 64
+M2_PASS2_EXTRA_DIM: int = 20  # per-staff + Pass-1-conditioned note features
+M2_PASS2_DIM: int = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM  # 84
+
+# Neural pitch spelling: predict diatonic step (C=0..B=6); accidental is uniquely determined by MIDI pitch
+DIATONIC_STEPS: Tuple[str, ...] = ("C", "D", "E", "F", "G", "A", "B")
+STEP_TO_ID: Dict[str, int] = {s: i for i, s in enumerate(DIATONIC_STEPS)}
+STEP_NATURAL_PC: Tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11)
+NUM_SPELLING_STEPS: int = 7
+
+
+def spelling_step_to_alter_octave(midi_pitch: int, step_id: int) -> Tuple[str, int, int]:
+    """Convert `(midi_pitch, diatonic step_id in 0..6)` to exact `(step, alter, octave)`."""
+    step_id = int(step_id) % 7
+    step = DIATONIC_STEPS[step_id]
+    nat_pc = STEP_NATURAL_PC[step_id]
+    pc = int(midi_pitch) % 12
+    # Minimal signed semitone difference in [-5, +6]; valid piano spellings use alter in [-2, +2]
+    diff = (pc - nat_pc + 6) % 12 - 6
+    octave = (int(midi_pitch) - diff - nat_pc) // 12 - 1
+    return step, int(diff), int(octave)
+
 
 # Signed rational onset offsets (in beats around nearest grid beat)
-# Covers binary eighths/16ths/32nds, ternary triplets/sextuplets, ±1 beat shift, and grace/fallback
+# Covers binary eighths/16ths/32nds, ternary triplets/sextuplets/16th-triplets (±1/12), ±1 beat shift, grace/fallback
 ONSET_OFFSET_BEATS: Tuple[float, ...] = (
     -1.0,
     -0.875, -5.0 / 6.0, -0.75, -2.0 / 3.0, -0.625, -0.5,
-    -0.375, -1.0 / 3.0, -0.25, -1.0 / 6.0, -0.125,
+    -0.375, -1.0 / 3.0, -0.25, -1.0 / 6.0, -0.125, -1.0 / 12.0,
     0.0,
-    0.125, 1.0 / 6.0, 0.25, 1.0 / 3.0, 0.375,
+    1.0 / 12.0, 0.125, 1.0 / 6.0, 0.25, 1.0 / 3.0, 0.375,
     0.5, 0.625, 2.0 / 3.0, 0.75, 5.0 / 6.0, 0.875,
     1.0,
 )
-ONSET_CLASS_GRACE: int = len(ONSET_OFFSET_BEATS)      # 25
-ONSET_CLASS_FALLBACK: int = len(ONSET_OFFSET_BEATS) + 1  # 26
-NUM_ONSET_CLASSES: int = len(ONSET_OFFSET_BEATS) + 2     # 27
+ONSET_CLASS_GRACE: int = len(ONSET_OFFSET_BEATS)      # 27
+ONSET_CLASS_FALLBACK: int = len(ONSET_OFFSET_BEATS) + 1  # 28
+NUM_ONSET_CLASSES: int = len(ONSET_OFFSET_BEATS) + 2     # 29
 ONSET_OFFSET_ARR: np.ndarray = np.asarray(ONSET_OFFSET_BEATS, dtype=np.float64)
 
 
@@ -198,32 +235,33 @@ def nearest_onset_class(delta_beat: float, is_grace: bool = False) -> int:
     return int(np.argmin(np.abs(ONSET_OFFSET_ARR - delta_beat)))
 
 
-# Written duration vocabulary in quarter notes (24 classes covering 1/12..6.0 quarters)
+# Written duration vocabulary in quarter notes (25 classes covering 64th..breve + grace)
 DURATION_QUARTERS_VOCAB: Tuple[float, ...] = (
-    1.0 / 12.0,  # 0: triplet 32nd
-    0.125,       # 1: 32nd
-    1.0 / 6.0,   # 2: triplet 16th
-    0.25,        # 3: 16th
-    1.0 / 3.0,   # 4: triplet 8th
-    0.375,       # 5: dotted 16th
-    0.5,         # 6: eighth
-    2.0 / 3.0,   # 7: triplet quarter
-    0.75,        # 8: dotted eighth
-    1.0,         # 9: quarter
-    1.25,        # 10: quarter + 16th
-    4.0 / 3.0,   # 11: triplet half
-    1.5,         # 12: dotted quarter
-    1.75,        # 13: double-dotted quarter
-    2.0,         # 14: half
-    2.5,         # 15: half + eighth
-    3.0,         # 16: dotted half
-    3.5,         # 17: double-dotted half
-    4.0,         # 18: whole
-    4.5,         # 19: whole + eighth
-    5.0,         # 20: whole + quarter
-    6.0,         # 21: dotted whole
-    8.0,         # 22: breve / 2 bars
-    0.0,         # 23: grace / zero-dur
+    0.0625,      # 0: 64th
+    1.0 / 12.0,  # 1: triplet 32nd
+    0.125,       # 2: 32nd
+    1.0 / 6.0,   # 3: triplet 16th
+    0.25,        # 4: 16th
+    1.0 / 3.0,   # 5: triplet 8th
+    0.375,       # 6: dotted 16th
+    0.5,         # 7: eighth
+    2.0 / 3.0,   # 8: triplet quarter
+    0.75,        # 9: dotted eighth
+    1.0,         # 10: quarter
+    1.25,        # 11: quarter + 16th
+    4.0 / 3.0,   # 12: triplet half
+    1.5,         # 13: dotted quarter
+    1.75,        # 14: double-dotted quarter
+    2.0,         # 15: half
+    2.5,         # 16: half + eighth
+    3.0,         # 17: dotted half
+    3.5,         # 18: double-dotted half
+    4.0,         # 19: whole
+    4.5,         # 20: whole + eighth
+    5.0,         # 21: whole + quarter
+    6.0,         # 22: dotted whole
+    8.0,         # 23: breve / 2 bars
+    0.0,         # 24: grace / zero-dur
 )
 NUM_DURATION_CLASSES: int = len(DURATION_QUARTERS_VOCAB)
 DURATION_LOG2_ARR: np.ndarray = np.log2(np.asarray(DURATION_QUARTERS_VOCAB[:-1], dtype=np.float64))
@@ -232,5 +270,5 @@ DURATION_LOG2_ARR: np.ndarray = np.log2(np.asarray(DURATION_QUARTERS_VOCAB[:-1],
 def nearest_duration_class(dur_quarter: float) -> int:
     if dur_quarter <= 0.02:
         return NUM_DURATION_CLASSES - 1
-    log_q = math.log2(max(0.05, float(dur_quarter)))
+    log_q = math.log2(max(0.04, float(dur_quarter)))
     return int(np.argmin(np.abs(DURATION_LOG2_ARR - log_q)))

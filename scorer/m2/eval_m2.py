@@ -42,6 +42,11 @@ from ..staff import assign_staves
 from ..transcribe import AudioTranscriber, load_cached_transcription
 from ..types import AsapPiece, NoteEvent, PedalInterval, ScoreResult
 from ..voices import assign_voices_in_staves
+from .beat_metre_nnx import (
+    load_beat_metre_checkpoint,
+    predict_beat_metre,
+    refine_grid_with_beat_metre,
+)
 from .beatgrid_v2 import BeatGridV2
 from .diagnostics import (
     compute_bar_preserving_placement_acc,
@@ -50,7 +55,8 @@ from .diagnostics import (
     work_level_bootstrap_ci,
 )
 from .features import encode_piece_frames
-from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
+from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov, reconcile_beats_topk
+from .rerank import RerankConfig, make_model2_scorer_fn, rerank_beatgrids_with_model2
 from .splits import canonical_work_id
 from .train_model1 import load_model1_checkpoint, predict_piece_model1
 from .train_model2 import (
@@ -60,6 +66,20 @@ from .train_model2 import (
 )
 
 
+def _compute_bm_candidate_score(bm_preds: Dict[str, np.ndarray]) -> float:
+    """Scalar log-score for Beat-Synchronous Metre/Octave candidate quality (1x octave + grouping sharpness)."""
+    oct_p = bm_preds.get("octave_probs")
+    grp_p = bm_preds.get("grouping_probs")
+    score = 0.0
+    if oct_p is not None and len(oct_p) > 0:
+        p1x = np.clip(oct_p[:, 1].astype(np.float64), 1e-4, 1.0)
+        score += float(np.mean(np.log(p1x)))
+    if grp_p is not None and len(grp_p) > 0:
+        pmax = np.clip(np.max(grp_p.astype(np.float64), axis=-1), 1e-4, 1.0)
+        score += 0.25 * float(np.mean(np.log(pmax)))
+    return float(score)
+
+
 def score_piece_m2(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
@@ -67,12 +87,15 @@ def score_piece_m2(
     model1,
     model1_extra: dict,
     model2=None,
+    beat_metre_model=None,
+    topk_rerank: int = 1,
+    rerank_cfg: Optional[RerankConfig] = None,
     offset_semantics: float = 0.0,
     reconciler_cfg: Optional[ReconcilerConfig] = None,
     title: str = "",
     composer: str = "",
 ) -> Tuple[ScoreResult, BeatGridV2]:
-    """Run the full Milestone 2 neural + semi-Markov reconciler pipeline on one piece."""
+    """Run the full v0.1.0 neural + semi-Markov reconciler (+ beat-metre + Top-K rerank) pipeline."""
     ordered = sorted(notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
     ordered_p = sorted(pedals, key=lambda p: (p.onset_sec, p.offset_sec))
 
@@ -81,7 +104,11 @@ def score_piece_m2(
     ev_bias = cal.get("event_bias", None)
     if reconciler_cfg is None:
         rc_dict = cal.get("reconciler_config")
-        reconciler_cfg = ReconcilerConfig(**rc_dict) if isinstance(rc_dict, dict) else ReconcilerConfig()
+        if isinstance(rc_dict, dict):
+            valid_fields = set(ReconcilerConfig.__dataclass_fields__.keys())
+            reconciler_cfg = ReconcilerConfig(**{k: v for k, v in rc_dict.items() if k in valid_fields})
+        else:
+            reconciler_cfg = ReconcilerConfig()
 
     x_full = encode_piece_frames(ordered, ordered_p, offset_semantics=offset_semantics)
     emissions = predict_piece_model1(
@@ -91,7 +118,59 @@ def score_piece_m2(
         event_temp=ev_temp,
         event_bias=np.asarray(ev_bias, dtype=np.float32) if ev_bias else None,
     )
-    grid_v2 = reconcile_beats_semi_markov(emissions, config=reconciler_cfg)
+
+    use_topk = int(topk_rerank) > 1 and (model2 is not None or beat_metre_model is not None)
+    if use_topk:
+        cand_grids = reconcile_beats_topk(
+            emissions, notes=ordered, k=int(topk_rerank), config=reconciler_cfg
+        )
+    else:
+        cand_grids = [reconcile_beats_semi_markov(emissions, config=reconciler_cfg)]
+
+    bm_scores: Optional[List[float]] = None
+    if beat_metre_model is not None:
+        refined_cands: List[BeatGridV2] = []
+        bm_scores = []
+        bm_cache: Dict[Tuple[int, float, float], Dict[str, np.ndarray]] = {}
+        for g in cand_grids:
+            hyp = str(g.debug.get("hypothesis_kind", g.debug.get("hypothesis", "primary")))
+            bkey = (
+                len(g.beats_sec),
+                round(float(g.beats_sec[0]), 4) if g.beats_sec else 0.0,
+                round(float(g.beats_sec[-1]), 4) if g.beats_sec else 0.0,
+            )
+            bm_preds = bm_cache.get(bkey)
+            if bm_preds is None:
+                bm_preds = predict_beat_metre(beat_metre_model, ordered, ordered_p, g.beats_sec, m1_preds=emissions)
+                bm_cache[bkey] = bm_preds
+            bm_scores.append(_compute_bm_candidate_score(bm_preds))
+            # Preserve explicit grouping/written-scale alternatives so reranking still compares distinct scales
+            if hyp.startswith("written_ts_") or hyp.startswith("grouping_"):
+                g_ref = g
+            else:
+                g_ref = refine_grid_with_beat_metre(g, bm_preds, m1_preds=emissions)
+                g_ref.debug["dp_score"] = g.debug.get("dp_score", 0.0)
+                if "dp_score_per_beat" in g.debug:
+                    g_ref.debug["dp_score_per_beat"] = g.debug["dp_score_per_beat"]
+                g_ref.debug["hypothesis_kind"] = hyp
+            refined_cands.append(g_ref)
+        cand_grids = refined_cands
+
+    if len(cand_grids) > 1 and model2 is not None:
+        scorer_fn = make_model2_scorer_fn(model2, offset_semantics=offset_semantics)
+        grid_v2, _diag = rerank_beatgrids_with_model2(
+            ordered,
+            ordered_p,
+            cand_grids,
+            scorer_fn,
+            beat_metre_scores=bm_scores,
+            config=rerank_cfg if rerank_cfg is not None else RerankConfig(),
+        )
+    elif len(cand_grids) > 1 and bm_scores is not None:
+        best_idx = int(np.argmax(np.asarray(bm_scores, dtype=np.float64)))
+        grid_v2 = cand_grids[best_idx]
+    else:
+        grid_v2 = cand_grids[0]
 
     if model2 is not None:
         res = decode_piece_with_model2(
@@ -142,6 +221,8 @@ def run_m2_evaluation(
     *,
     model1_ckpt: Path,
     model2_ckpt: Optional[Path],
+    beat_metre_ckpt: Optional[Path] = None,
+    topk_rerank: int = 1,
     asap_dir: Path,
     maestro_dir: Path,
     v040_cache_dir: Path,
@@ -161,6 +242,11 @@ def run_m2_evaluation(
         if not Path(model2_ckpt).is_file():
             raise FileNotFoundError(f"Model 2 checkpoint not found: {model2_ckpt}")
         model2 = load_model2_checkpoint(model2_ckpt)[0]
+    beat_metre_model = None
+    if beat_metre_ckpt is not None:
+        if not Path(beat_metre_ckpt).is_file():
+            raise FileNotFoundError(f"BeatMetre checkpoint not found: {beat_metre_ckpt}")
+        beat_metre_model = load_beat_metre_checkpoint(beat_metre_ckpt)[0]
 
     anns = load_annotations_json(asap_dir)
     entries = list_asap_entries(
@@ -204,6 +290,8 @@ def run_m2_evaluation(
                 model1=model1,
                 model1_extra=m1_extra,
                 model2=model2,
+                beat_metre_model=beat_metre_model,
+                topk_rerank=topk_rerank,
                 offset_semantics=sem,
                 title=f"{piece.title} (M2 {src})",
                 composer=piece.composer,
@@ -355,6 +443,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Evaluate Milestone 2 Flax NNX pipeline on 120 held-out (n)ASAP pieces.")
     p.add_argument("--model1-ckpt", type=Path, required=True)
     p.add_argument("--model2-ckpt", type=Path, default=None)
+    p.add_argument("--beat-metre-ckpt", type=Path, default=None)
+    p.add_argument("--topk-rerank", type=int, default=1)
     p.add_argument("--asap-dir", type=Path, default=Path("./datasets/asap-dataset"))
     p.add_argument("--maestro-dir", type=Path, default=Path("./datasets/maestro-v3.0.0"))
     p.add_argument("--v040-cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v040")
@@ -366,6 +456,8 @@ def main() -> None:
     run_m2_evaluation(
         model1_ckpt=args.model1_ckpt,
         model2_ckpt=args.model2_ckpt,
+        beat_metre_ckpt=args.beat_metre_ckpt,
+        topk_rerank=args.topk_rerank,
         asap_dir=args.asap_dir,
         maestro_dir=args.maestro_dir,
         v040_cache_dir=args.v040_cache,

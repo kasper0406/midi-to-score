@@ -35,7 +35,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..types import TimeSignature
 from .splits import DEFAULT_ASAP_DIR, canonical_work_id
-from .synth import ScoreBar, ScoreNote
+from .synth import ScoreBar, ScoreNote, clean_spurious_short_ts_bars
 
 DEFAULT_PDMX_DIR = Path("./datasets/pdmx")
 DEFAULT_OUTPUT_DIR = Path("scorer/results/m2/pdmx_clean")
@@ -800,6 +800,20 @@ def parse_musicxml_bytes(
     if has_unpitched and enforce_sanity:
         return None, "unpitched_or_percussion"
 
+    # Filter/merge spurious isolated 1-bar 1/4 and 1/8 MuseScore pickup/coda TS switches
+    if len(bars) >= 2:
+        cleaned_sb = clean_spurious_short_ts_bars([b.to_score_bar() for b in bars])
+        bars = [
+            ParsedBar(
+                start_q=sb.start_q,
+                len_q=sb.len_q,
+                ts_num=sb.ts_num,
+                ts_den=sb.ts_den,
+                beats_per_bar=sb.beats_per_bar,
+            )
+            for sb in cleaned_sb
+        ]
+
     # Sort tie-collapsed notes by (onset_q, staff, -pitch) and validate pitch/grid invariants
     raw_notes.sort(key=lambda r: (r[0], r[3], -int(r[2])))  # type: ignore[arg-type]
 
@@ -1501,7 +1515,9 @@ def load_pdmx_clean_scores(
                 if not line:
                     continue
                 rec = json.loads(line)
-                bars = [ScoreBar(float(b[0]), float(b[1]), int(b[2]), int(b[3])) for b in rec["bars"]]
+                bars = clean_spurious_short_ts_bars(
+                    [ScoreBar(float(b[0]), float(b[1]), int(b[2]), int(b[3])) for b in rec["bars"]]
+                )
                 notes = [
                     ScoreNote(float(n[0]), float(n[1]), int(n[2]), int(n[3]), int(n[4]))
                     for n in rec["notes"]

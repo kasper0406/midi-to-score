@@ -1,12 +1,13 @@
-"""Flax NNX Model 1: 50 Hz Symbolic Frame Beat / Downbeat / IBI / Metre Tracker (~1.25M params).
+"""Flax NNX Model 1 v6: 50 Hz / 25 Hz Position-Aware Two-Scale Symbolic Beat Tracker.
 
 Designed from day 1 for clean static-shape Core ML / ANE export via
 `jax.export(..., platforms=("cpu",))` -> `stablehlo-coreml`:
-  - Static input `[B, 1536, 192]` + `valid_mask[B, 1536]`
-  - Stride-4 NWC Conv1D stem + full-rate 50 Hz skip connection
-  - 5 Python-unrolled Bidirectional Transformer blocks (no `lax.scan` / `while_loop`)
-  - Rotate-half RoPE + explicit `einsum` attention + finite `-1e4` additive masks via `jnp.where`
-  - Learned 4-phase linear upsampling (no transposed conv)
+  - Static local input `[B, 1536, 272]` + `valid_mask[B, 1536]`
+  - Optional global phrase context `[B, 192, 64]` + `global_mask[B, 192]` (~123 s centered)
+  - Stride-2 NWC Conv1D stem (50 Hz -> 25 Hz, 768 tokens, 40 ms resolution) + 50 Hz skip connection
+  - 6 Python-unrolled Bidirectional RoPE Transformer blocks (no `lax.scan` / `while_loop`)
+  - Position-aware cross-attention with continuous relative-time sinusoidal encodings
+  - Learned 2-phase linear upsampling (no transposed conv) + auxiliary sub-beat pulse head
 """
 
 from __future__ import annotations
@@ -19,7 +20,9 @@ import jax.numpy as jnp
 from flax import nnx
 
 from .vocab import (
+    FRAME_HOP_SEC,
     M1_GLOBAL_DIM,
+    M1_GLOBAL_STRIDE,
     M1_INPUT_DIM,
     M1_STRIDE,
     M1_TOKENS,
@@ -34,7 +37,7 @@ from .vocab import (
 @dataclass(frozen=True)
 class Model1Config:
     window_frames: int = M1_WINDOW_FRAMES  # 1536
-    input_dim: int = M1_INPUT_DIM  # 208
+    input_dim: int = M1_INPUT_DIM  # 272
     skip_dim: int = 64
     d_model: int = 192
     num_heads: int = 6
@@ -43,8 +46,9 @@ class Model1Config:
     dropout_rate: float = 0.15
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"  # "bfloat16" during training, "float32" for eval/Core ML export
-    global_tokens: int = 0  # 0 = local-only (v3/v4), 192 = two-scale ~123 s global phrase context (v5)
-    global_dim: int = M1_GLOBAL_DIM  # 48
+    global_tokens: int = 0  # 0 = local-only, 192 = two-scale ~123 s global phrase context (v6 default in train_model1)
+    global_dim: int = M1_GLOBAL_DIM  # 64
+    cross_pos_dim: int = 64  # continuous relative-time sinusoidal encoding dim for cross-attention
 
 
 def resolve_jnp_dtype(name: str):
@@ -59,6 +63,23 @@ def precompute_rope_cos_sin(seq_len: int, head_dim: int, theta: float = 10000.0)
     freqs = jnp.einsum("t,d->td", pos, inv_freq)  # [T, half]
     emb = jnp.concatenate([freqs, freqs], axis=-1)  # [T, head_dim]
     return jnp.cos(emb)[None, None, :, :], jnp.sin(emb)[None, None, :, :]
+
+
+def precompute_sinusoidal_time_pe(
+    times_sec: jax.Array,
+    dim: int,
+    *,
+    min_period_sec: float = 0.5,
+    max_period_sec: float = 128.0,
+) -> jax.Array:
+    """Precompute fixed continuous-time sinusoidal positional encodings `[1, L, dim]`."""
+    half = dim // 2
+    log_p = jnp.linspace(jnp.log(min_period_sec), jnp.log(max_period_sec), half, dtype=jnp.float32)
+    periods = jnp.exp(log_p)
+    omega = (2.0 * jnp.pi) / periods
+    angles = jnp.einsum("t,d->td", times_sec.astype(jnp.float32), omega)
+    pe = jnp.concatenate([jnp.sin(angles), jnp.cos(angles)], axis=-1)
+    return pe[None, :, :]
 
 
 def apply_rotate_half_rope(x: jax.Array, cos: jax.Array, sin: jax.Array) -> jax.Array:
@@ -138,7 +159,7 @@ class CoreMLTransformerBlock(nnx.Module):
 
 
 class CoreMLCrossAttentionBlock(nnx.Module):
-    """Pre-LayerNorm Cross-Attention + FFN block (local queries attending to global coarse context)."""
+    """Position-aware Pre-LayerNorm Cross-Attention + FFN block (local queries attending to global context)."""
 
     def __init__(
         self,
@@ -146,6 +167,7 @@ class CoreMLCrossAttentionBlock(nnx.Module):
         num_heads: int,
         ffn_mult: int = 2,
         dropout_rate: float = 0.1,
+        pos_dim: int = 64,
         compute_dtype=None,
         *,
         rngs: nnx.Rngs,
@@ -154,12 +176,16 @@ class CoreMLCrossAttentionBlock(nnx.Module):
         self.num_heads = num_heads
         self.head_dim = d_model // num_heads
         self.scale = float(self.head_dim) ** -0.5
+        self.pos_dim = pos_dim
         norm_dtype = jnp.float32 if compute_dtype == jnp.bfloat16 else None
 
         self.norm_q = nnx.LayerNorm(d_model, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
         self.norm_kv = nnx.LayerNorm(d_model, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
         self.q_proj = nnx.Linear(d_model, d_model, use_bias=True, dtype=compute_dtype, param_dtype=jnp.float32, rngs=rngs)
         self.kv_proj = nnx.Linear(d_model, 2 * d_model, use_bias=True, dtype=compute_dtype, param_dtype=jnp.float32, rngs=rngs)
+        # Learned projections of continuous relative-time sinusoidal encodings into q and k (100% Core ML safe)
+        self.q_pos_proj = nnx.Linear(pos_dim, d_model, use_bias=False, dtype=compute_dtype, param_dtype=jnp.float32, rngs=rngs)
+        self.k_pos_proj = nnx.Linear(pos_dim, d_model, use_bias=False, dtype=compute_dtype, param_dtype=jnp.float32, rngs=rngs)
         self.proj = nnx.Linear(d_model, d_model, use_bias=True, dtype=compute_dtype, param_dtype=jnp.float32, rngs=rngs)
         self.attn_drop = nnx.Dropout(dropout_rate, rngs=rngs)
 
@@ -173,6 +199,8 @@ class CoreMLCrossAttentionBlock(nnx.Module):
         q_in: jax.Array,
         kv_in: jax.Array,
         kv_valid_mask: jax.Array,
+        q_pos: jax.Array | None = None,
+        k_pos: jax.Array | None = None,
         *,
         deterministic: bool = True,
         rngs: nnx.Rngs | None = None,
@@ -181,11 +209,18 @@ class CoreMLCrossAttentionBlock(nnx.Module):
         g = kv_in.shape[1]
         dt = q_in.dtype
 
-        q = self.q_proj(self.norm_q(q_in).astype(dt)).reshape(b, t, self.num_heads, self.head_dim)
-        q = jnp.transpose(q, (0, 2, 1, 3))  # [B, H, T, Dh]
-        kv = self.kv_proj(self.norm_kv(kv_in).astype(dt)).reshape(b, g, 2, self.num_heads, self.head_dim)
-        k = jnp.transpose(kv[:, :, 0], (0, 2, 1, 3))  # [B, H, G, Dh]
-        v = jnp.transpose(kv[:, :, 1], (0, 2, 1, 3))
+        q_lin = self.q_proj(self.norm_q(q_in).astype(dt))
+        if q_pos is not None:
+            q_lin = q_lin + self.q_pos_proj(q_pos.astype(dt))
+        q = jnp.transpose(q_lin.reshape(b, t, self.num_heads, self.head_dim), (0, 2, 1, 3))  # [B, H, T, Dh]
+
+        kv_lin = self.kv_proj(self.norm_kv(kv_in).astype(dt))
+        k_lin = kv_lin[..., : self.d_model]
+        v_lin = kv_lin[..., self.d_model :]
+        if k_pos is not None:
+            k_lin = k_lin + self.k_pos_proj(k_pos.astype(dt))
+        k = jnp.transpose(k_lin.reshape(b, g, self.num_heads, self.head_dim), (0, 2, 1, 3))  # [B, H, G, Dh]
+        v = jnp.transpose(v_lin.reshape(b, g, self.num_heads, self.head_dim), (0, 2, 1, 3))
 
         scores = jnp.einsum("bhtd,bhgd->bhtg", q, k) * jnp.asarray(self.scale, dtype=dt)
         scores = jnp.where(kv_valid_mask[:, None, None, :], scores, jnp.asarray(-1e4, dtype=scores.dtype))
@@ -201,7 +236,7 @@ class CoreMLCrossAttentionBlock(nnx.Module):
 
 
 class SymbolicBeatTrackerNNX(nnx.Module):
-    """50 Hz symbolic frame tracker outputting calibrated beat/downbeat/IBI/phase/metre heads."""
+    """50 Hz / 25 Hz symbolic frame tracker outputting calibrated beat/downbeat/subbeat/IBI/phase/metre heads."""
 
     def __init__(self, config: Model1Config = Model1Config(), *, rngs: nnx.Rngs) -> None:
         self.config = config
@@ -225,10 +260,10 @@ class SymbolicBeatTrackerNNX(nnx.Module):
         )
         self.stem_skip_norm = nnx.LayerNorm(s, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
 
-        # Stride-4 downsampling stem (50 Hz -> 25 Hz -> 12.5 Hz)
-        self.down1 = nnx.Conv(s, d, kernel_size=(5,), strides=(2,), padding="SAME", dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        # Stride-2 downsampling stem (50 Hz -> 25 Hz: 1536 -> 768 tokens, 40 ms resolution!)
+        self.down1 = nnx.Conv(s, d, kernel_size=(5,), strides=(M1_STRIDE,), padding="SAME", dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.down1_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
-        self.down2 = nnx.Conv(d, d, kernel_size=(5,), strides=(2,), padding="SAME", dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.down2 = nnx.Conv(d, d, kernel_size=(3,), strides=(1,), padding="SAME", dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.down2_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
 
         # Python-unrolled Transformer layers (stored in nnx.List for clean NNX state tracking)
@@ -247,7 +282,7 @@ class SymbolicBeatTrackerNNX(nnx.Module):
         )
         self.tok_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
 
-        # Learned 4-phase upsample (12.5 Hz -> 50 Hz) + full-rate skip fusion
+        # Learned 2-phase upsample (25 Hz -> 50 Hz) + full-rate 50 Hz skip fusion
         self.up_proj = nnx.Linear(d, M1_STRIDE * s, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.fuse_norm = nnx.LayerNorm(s, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
         self.fuse_mlp = nnx.Linear(s, s, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
@@ -257,8 +292,9 @@ class SymbolicBeatTrackerNNX(nnx.Module):
         self.ibi_head = nnx.Linear(s, NUM_IBI_BINS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.phase_head = nnx.Linear(s, 2, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.subframe_head = nnx.Linear(s, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.subbeat_head = nnx.Linear(s, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
 
-        # 12.5 Hz bar-scale metre heads
+        # 25 Hz bar-scale metre heads (aligned at M1_TOKENS = 768)
         self.grouping_head = nnx.Linear(d, NUM_PULSE_GROUPINGS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.written_ts_head = nnx.Linear(d, NUM_WRITTEN_TS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.ts_change_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
@@ -270,7 +306,7 @@ class SymbolicBeatTrackerNNX(nnx.Module):
         self.rope_cos = nnx.Variable(cos)
         self.rope_sin = nnx.Variable(sin)
 
-        # Optional two-scale global phrase-context encoder + mid/top cross-attention (v5)
+        # Optional two-scale global phrase-context encoder + position-aware mid/top cross-attention (v6)
         if config.global_tokens > 0:
             self.global_proj = nnx.Linear(config.global_dim, d, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
             self.global_pos = nnx.Param(
@@ -295,11 +331,24 @@ class SymbolicBeatTrackerNNX(nnx.Module):
             )
             self.global_rope_cos = nnx.Variable(g_cos)
             self.global_rope_sin = nnx.Variable(g_sin)
+
+            # Fixed continuous relative-time sinusoidal positional encodings for query ([-15.36s, +15.36s])
+            # and key ([-61.44s, +61.44s]) so local token t aligns directly with global bars at +/-4s, 8s, 16s!
+            t_local = (
+                (jnp.arange(self.num_tokens, dtype=jnp.float32) + 0.5) - 0.5 * float(self.num_tokens)
+            ) * float(FRAME_HOP_SEC * M1_STRIDE)
+            t_global = (
+                (jnp.arange(config.global_tokens, dtype=jnp.float32) + 0.5) - 0.5 * float(config.global_tokens)
+            ) * float(FRAME_HOP_SEC * M1_GLOBAL_STRIDE)
+            self.local_cross_pos = nnx.Variable(precompute_sinusoidal_time_pe(t_local, config.cross_pos_dim))
+            self.global_cross_pos = nnx.Variable(precompute_sinusoidal_time_pe(t_global, config.cross_pos_dim))
+
             self.cross_mid = CoreMLCrossAttentionBlock(
                 d_model=d,
                 num_heads=config.num_heads,
                 ffn_mult=2,
                 dropout_rate=config.dropout_rate,
+                pos_dim=config.cross_pos_dim,
                 compute_dtype=cdtype,
                 rngs=rngs,
             )
@@ -308,6 +357,7 @@ class SymbolicBeatTrackerNNX(nnx.Module):
                 num_heads=config.num_heads,
                 ffn_mult=2,
                 dropout_rate=config.dropout_rate,
+                pos_dim=config.cross_pos_dim,
                 compute_dtype=cdtype,
                 rngs=rngs,
             )
@@ -325,10 +375,10 @@ class SymbolicBeatTrackerNNX(nnx.Module):
         """Forward pass.
 
         Args:
-            x: `[B, 1536, 208]` float32/bfloat16/float16 symbolic frame tensor.
+            x: `[B, 1536, 272]` float32/bfloat16/float16 symbolic frame tensor.
             valid_mask: `[B, 1536]` float/bool validity mask (`1` valid, `0` pad).
-            x_global: Optional `[B, G, 48]` centered coarse global phrase context (when `global_tokens > 0`).
-            global_mask: Optional `[B, G]` global validity mask (`1` valid, `0` pad).
+            x_global: Optional `[B, 192, 64]` centered coarse global phrase context (when `global_tokens > 0`).
+            global_mask: Optional `[B, 192]` global validity mask (`1` valid, `0` pad).
         """
         b, t, _ = x.shape
         x_dt = x.dtype
@@ -336,14 +386,14 @@ class SymbolicBeatTrackerNNX(nnx.Module):
         mask_f = mask_b.astype(x_dt)
         x = jnp.where(mask_b[:, :, None], x, jnp.zeros_like(x))
 
-        # 1. Full-rate skip stem
-        skip = jax.nn.gelu(self.stem_skip_norm(self.stem_skip(x)).astype(x_dt))  # [B, T, 64]
+        # 1. Full-rate 50 Hz skip stem
+        skip = jax.nn.gelu(self.stem_skip_norm(self.stem_skip(x)).astype(x_dt))  # [B, 1536, 64]
 
-        # 2. Stride-4 downsample -> [B, T/4, D]
+        # 2. Stride-2 downsample -> [B, 768, D] @ 25 Hz
         h = jax.nn.gelu(self.down1_norm(self.down1(skip)).astype(x_dt))
         h = jax.nn.gelu(self.down2_norm(self.down2(h)).astype(x_dt))
 
-        # Pool valid_mask to 12.5 Hz tokens; fall back to token 0 ONLY for all-empty rows (no scatter ops)
+        # Pool valid_mask to 25 Hz tokens; fall back to token 0 ONLY for all-empty rows (no scatter ops)
         tok_mask = jnp.max(mask_f.reshape(b, self.num_tokens, M1_STRIDE), axis=-1) > 0.5
         has_any_t = jnp.any(tok_mask, axis=1, keepdims=True)
         tok0_safe = jnp.where(has_any_t, tok_mask[:, :1], jnp.ones((b, 1), dtype=jnp.bool_))
@@ -353,6 +403,8 @@ class SymbolicBeatTrackerNNX(nnx.Module):
         g_tok = None
         g_mask_safe = None
         has_any_g = None
+        q_pos = None
+        k_pos = None
         if self.config.global_tokens > 0:
             if x_global is None:
                 x_global = jnp.zeros((b, self.config.global_tokens, self.config.global_dim), dtype=x_dt)
@@ -374,6 +426,8 @@ class SymbolicBeatTrackerNNX(nnx.Module):
             for gblk in self.global_blocks:
                 gh = gblk(gh, g_mask_safe, g_cos, g_sin, deterministic=deterministic, rngs=rngs)
             g_tok = self.global_norm(gh).astype(x_dt)
+            q_pos = self.local_cross_pos[...]
+            k_pos = self.global_cross_pos[...]
 
         cos = self.rope_cos[...]
         sin = self.rope_sin[...]
@@ -381,29 +435,34 @@ class SymbolicBeatTrackerNNX(nnx.Module):
         for bi, block in enumerate(self.blocks):
             h = block(h, tok_mask_safe, cos, sin, deterministic=deterministic, rngs=rngs)
             if g_tok is not None and has_any_g is not None and bi == mid_idx:
-                h_cross = self.cross_mid(h, g_tok, g_mask_safe, deterministic=deterministic, rngs=rngs)
+                h_cross = self.cross_mid(
+                    h, g_tok, g_mask_safe, q_pos=q_pos, k_pos=k_pos, deterministic=deterministic, rngs=rngs
+                )
                 h = jnp.where(has_any_g[:, :, None], h_cross, h)
 
         if g_tok is not None and has_any_g is not None:
-            h_cross = self.cross_top(h, g_tok, g_mask_safe, deterministic=deterministic, rngs=rngs)
+            h_cross = self.cross_top(
+                h, g_tok, g_mask_safe, q_pos=q_pos, k_pos=k_pos, deterministic=deterministic, rngs=rngs
+            )
             h = jnp.where(has_any_g[:, :, None], h_cross, h)
 
-        h_tok = self.tok_norm(h).astype(x_dt)  # [B, 384, D]
+        h_tok = self.tok_norm(h).astype(x_dt)  # [B, 768, D]
         h_tok_masked = h_tok * tok_mask.astype(x_dt)[:, :, None]
 
-        # 3. Learned 4-phase upsample + skip fusion -> [B, 1536, 64]
+        # 3. Learned 2-phase upsample + 50 Hz skip fusion -> [B, 1536, 64]
         up = self.up_proj(h_tok).reshape(b, t, self.config.skip_dim)
         fused = jax.nn.gelu(self.fuse_mlp(self.fuse_norm(up + skip).astype(x_dt)))
         fused = fused * mask_f[:, :, None]
 
         return {
-            "event_logits": self.event_head(fused),          # [B, 1536, 3]
-            "ibi_logits": self.ibi_head(fused),              # [B, 1536, 49]
-            "phase_sc": jnp.tanh(self.phase_head(fused)),    # [B, 1536, 2]
-            "subframe": 0.5 * jnp.tanh(self.subframe_head(fused)[..., 0]),  # [B, 1536]
-            "grouping_logits": self.grouping_head(h_tok_masked),    # [B, 384, 10]
-            "written_ts_logits": self.written_ts_head(h_tok_masked),  # [B, 384, 15]
-            "ts_change_logits": self.ts_change_head(h_tok_masked)[..., 0],  # [B, 384]
+            "event_logits": self.event_head(fused),                           # [B, 1536, 3]
+            "ibi_logits": self.ibi_head(fused),                               # [B, 1536, 49]
+            "phase_sc": jnp.tanh(self.phase_head(fused)),                     # [B, 1536, 2]
+            "subframe": 0.5 * jnp.tanh(self.subframe_head(fused)[..., 0]),    # [B, 1536]
+            "subbeat_logits": self.subbeat_head(fused)[..., 0],               # [B, 1536]
+            "grouping_logits": self.grouping_head(h_tok_masked),              # [B, 768, 10]
+            "written_ts_logits": self.written_ts_head(h_tok_masked),          # [B, 768, 18]
+            "ts_change_logits": self.ts_change_head(h_tok_masked)[..., 0],    # [B, 768]
         }
 
 

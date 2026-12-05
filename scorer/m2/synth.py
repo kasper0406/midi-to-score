@@ -66,8 +66,73 @@ class SynthPerformance:
     perf_to_score_idx: List[Optional[int]]
 
 
+_SPURIOUS_SHORT_TS = {(1, 4), (1, 8)}
+
+# TS-conditioned base IBI (seconds/beat) log-normal priors: (median_ibi_sec, log_sigma)
+_TS_IBI_PRIOR: Dict[Tuple[int, int], Tuple[float, float]] = {
+    (2, 2): (0.82, 0.30),    # Alla breve: slower half-note beat, higher notes/beat than 2/4
+    (3, 2): (0.90, 0.30),
+    (4, 2): (0.92, 0.28),
+    (2, 4): (0.50, 0.34),
+    (3, 4): (0.58, 0.40),    # Wide: covers Presto Scherzos (~0.18s) through slow Adagios (~1.6s)
+    (4, 4): (0.62, 0.36),
+    (3, 8): (0.36, 0.34),    # Faster eighth-note beat than 3/4
+    (4, 8): (0.44, 0.32),
+    (6, 8): (0.68, 0.34),    # Dotted-quarter beat
+    (6, 4): (0.92, 0.30),
+    (6, 16): (0.44, 0.30),
+    (9, 8): (0.72, 0.34),
+    (12, 8): (0.74, 0.34),
+    (12, 16): (0.46, 0.30),  # Faster dotted-eighth beat than 12/8
+    (24, 16): (0.44, 0.30),
+    (5, 4): (0.58, 0.32),
+    (5, 8): (0.40, 0.32),
+}
+
+
+def clean_spurious_short_ts_bars(bars: Sequence[ScoreBar]) -> List[ScoreBar]:
+    """Filter/merge spurious isolated 1-bar `1/4` and `1/8` MuseScore pickup/coda TS switches."""
+    n = len(bars)
+    if n <= 1:
+        return list(bars)
+
+    cleaned: List[ScoreBar] = []
+    for i, bar in enumerate(bars):
+        cur_ts = (bar.ts_num, bar.ts_den)
+        if cur_ts not in _SPURIOUS_SHORT_TS:
+            cleaned.append(bar)
+            continue
+
+        prev_ts = (cleaned[-1].ts_num, cleaned[-1].ts_den) if cleaned else None
+        next_ts = (bars[i + 1].ts_num, bars[i + 1].ts_den) if (i + 1) < n else None
+        is_isolated = (prev_ts != cur_ts) and (next_ts != cur_ts)
+        if not is_isolated:
+            cleaned.append(bar)
+            continue
+
+        if not cleaned and next_ts is not None:
+            # Leading 1-bar 1/4 or 1/8 pickup -> relabel to following bar's TS (keep pickup len_q)
+            cleaned.append(ScoreBar(bar.start_q, bar.len_q, next_ts[0], next_ts[1]))
+        elif cleaned:
+            pbar = cleaned[-1]
+            p_full_q = pbar.time_signature.quarters_per_bar
+            # If previous bar was incomplete and combining completes 1 full bar, merge them back!
+            if (pbar.len_q < p_full_q - 1e-3) and abs((pbar.len_q + bar.len_q) - p_full_q) <= 1e-3:
+                cleaned[-1] = ScoreBar(pbar.start_q, pbar.len_q + bar.len_q, pbar.ts_num, pbar.ts_den)
+            elif i == n - 1:
+                # Trailing boundary 1-bar 1/4 or 1/8 coda/partial bar -> relabel to surrounding TS
+                cleaned.append(ScoreBar(bar.start_q, bar.len_q, pbar.ts_num, pbar.ts_den))
+            else:
+                # Preserve genuine interior short-bar time signature changes (e.g., 4/4 -> 1/4 -> 4/4)
+                cleaned.append(bar)
+        else:
+            cleaned.append(bar)
+    return cleaned
+
+
 def _build_score_beat_grid(bars: Sequence[ScoreBar]) -> Tuple[np.ndarray, List[bool], List[Tuple[int, TimeSignature, int]]]:
     """Enumerate all score beats in quarter-note coordinates along with downbeat flags & TS changes."""
+    bars = clean_spurious_short_ts_bars(bars)
     beat_qs: List[float] = []
     is_db: List[bool] = []
     ts_changes: List[Tuple[int, TimeSignature, int]] = []  # (beat_idx, ts, bpb)
@@ -111,6 +176,27 @@ def extract_rubato_bank(beats_list: Sequence[Sequence[float]], min_beats: int = 
     return bank
 
 
+def sample_ts_conditioned_base_ibi(
+    primary_ts: Optional[TimeSignature],
+    onsets_per_beat: Optional[float],
+    rng: np.random.Generator,
+) -> float:
+    """Sample a plausible base IBI in `[0.16, 2.2]s` conditioned on written TS and score note density."""
+    if primary_ts is not None:
+        mu_ibi, sigma_ibi = _TS_IBI_PRIOR.get((primary_ts.numerator, primary_ts.denominator), (0.60, 0.36))
+    else:
+        mu_ibi, sigma_ibi = (0.60, 0.36)
+
+    # Adjust median IBI smoothly by score onset density (dense 2/2 or 32nd-note Adagios -> slower beat;
+    # sparse Presto Scherzos -> faster beat!)
+    if onsets_per_beat is not None and math.isfinite(onsets_per_beat) and onsets_per_beat > 0.0:
+        dens_shift = 0.18 * max(-1.2, min(1.6, math.log2(max(0.5, float(onsets_per_beat)) / 2.5)))
+        mu_ibi = mu_ibi * (2.0 ** dens_shift)
+
+    base_ibi = float(np.exp(rng.normal(math.log(max(0.16, mu_ibi)), sigma_ibi)))
+    return max(0.16, min(2.2, base_ibi))
+
+
 def _sample_rubato_beat_times(
     beat_qs: np.ndarray,
     is_db: Sequence[bool],
@@ -118,12 +204,12 @@ def _sample_rubato_beat_times(
     *,
     rubato_regime: Optional[str] = None,
     rubato_bank: Optional[Sequence[np.ndarray]] = None,
+    primary_ts: Optional[TimeSignature] = None,
+    onsets_per_beat: Optional[float] = None,
 ) -> np.ndarray:
-    """Sample expressive beat timestamps in seconds (using real transplanted rubato curves or parametric synthesis)."""
+    """Sample expressive beat timestamps in seconds (TS+density conditioned, IBI in `[0.16, 2.2]s`)."""
     n = len(beat_qs)
-    # Plausible piano base IBI (seconds per beat): ~38..300 BPM (covers Presto scherzos & Adagios)
-    base_ibi = float(np.exp(rng.normal(math.log(0.62), 0.38)))
-    base_ibi = max(0.20, min(1.55, base_ibi))
+    base_ibi = sample_ts_conditioned_base_ibi(primary_ts, onsets_per_beat, rng)
 
     if rubato_bank and len(rubato_bank) > 0 and rubato_regime is None and rng.random() < 0.60:
         # Transplant a genuine human performance log-IBI trajectory onto this PDMX score!
@@ -188,8 +274,8 @@ def _sample_rubato_beat_times(
                 last_f = i
         log_mod += fermata
 
-    # Clamp instantaneous IBI to physical bounds [0.18s, 3.0s]
-    ibis = np.clip(base_ibi * np.exp(log_mod), 0.18, 3.0)
+    # Clamp instantaneous IBI to widened physical bounds [0.16s, 2.2s] (covers Presto 0.18s & Adagio 2.0s)
+    ibis = np.clip(base_ibi * np.exp(log_mod), 0.16, 2.2)
 
     # Integrate beat_qs -> seconds with random leading silence in [0.2, 1.2] s (O(N) vectorized!)
     t0 = float(rng.uniform(0.2, 1.2))
@@ -237,8 +323,21 @@ def synthesize_expressive_performance(
     window in score space BEFORE note/pedal synthesis (10-16x faster for long PDMX scores!).
     """
     beat_qs, is_db, ts_changes = _build_score_beat_grid(bars)
+    primary_ts = ts_changes[0][1] if ts_changes else TimeSignature(4, 4)
+    # Compute distinct score onset density (onsets per beat) for TS+density-conditioned tempo sampling
+    if score_notes and len(beat_qs) >= 1:
+        uniq_q = len({round(sn.onset_q * 24.0) for sn in score_notes})
+        onsets_per_beat: Optional[float] = float(uniq_q) / float(len(beat_qs))
+    else:
+        onsets_per_beat = None
     beats_sec = _sample_rubato_beat_times(
-        beat_qs, is_db, rng, rubato_regime=rubato_regime, rubato_bank=rubato_bank
+        beat_qs,
+        is_db,
+        rng,
+        rubato_regime=rubato_regime,
+        rubato_bank=rubato_bank,
+        primary_ts=primary_ts,
+        onsets_per_beat=onsets_per_beat,
     )
 
     # Optional window-first slicing to avoid synthesizing 80%+ discarded notes on long scores

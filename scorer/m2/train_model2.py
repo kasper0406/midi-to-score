@@ -1,4 +1,4 @@
-"""Flax NNX Model 2 (Beat-Conditioned Note Refiner) training, window stitching, and voice-lane decoder."""
+"""Flax NNX Model 2 (Two-Pass Note Refiner) training, time-domain alignment, checkpointing, and inference."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import jax
 import jax.numpy as jnp
@@ -19,39 +19,166 @@ import optax
 from flax import nnx
 
 from ..asap_loader import list_asap_entries, load_annotations_json, load_asap_piece
-from ..pitch import estimate_key_signature, spell_pitches_ps13
+from ..pitch import estimate_key_signature
 from ..quantize import simplify_pedals
 from ..transcribe import AudioTranscriber, load_cached_transcription
 from ..types import AsapPiece, NoteEvent, PedalInterval, QuantizedNote, ScoreNoteRef, ScoreResult, TimeSignature
 from .beatgrid_v2 import BeatGridV2, MetreSegment
-from .features import M2_NOTE_FEATURE_DIM, encode_note_window_features
+from .features import encode_note_window_features
+from .m2_decode import (
+    assign_voices_structured,
+    decode_durations_structured,
+    decode_onsets_structured,
+    decode_pitch_spelling_neural,
+    decode_staves_viterbi,
+    extract_note_grid_inputs,
+)
 from .model1_nnx import build_muon_optimizer, count_parameters
-from .model2_nnx import Model2Config, NoteRefinerNNX
-from .synth import ScoreBar, ScoreNote, synthesize_expressive_performance
+from .model2_nnx import (
+    Model2Config,
+    NoteRefinerPass1NNX,
+    NoteRefinerPass2NNX,
+    TwoPassNoteRefinerNNX,
+    build_pass2_extra_features,
+)
+from .synth import synthesize_expressive_performance
 from .train_model1 import load_pdmx_scores
 from .vocab import (
+    DURATION_LOG2_ARR,
     DURATION_QUARTERS_VOCAB,
-    M2_OVERLAP_NOTES,
+    M2_PASS1_DIM,
+    M2_PASS2_DIM,
     M2_STRIDE_NOTES,
     M2_VOICE_LOGITS,
     M2_VOICE_LOOKBACK,
     M2_WINDOW_NOTES,
+    NUM_DURATION_CLASSES,
     NUM_ONSET_CLASSES,
+    NUM_SPELLING_STEPS,
     ONSET_CLASS_FALLBACK,
     ONSET_CLASS_GRACE,
+    ONSET_OFFSET_ARR,
     ONSET_OFFSET_BEATS,
     PULSE_GROUPING_BEATS_PER_BAR,
     PULSE_GROUPING_TO_ID,
+    STEP_TO_ID,
     WRITTEN_TS_NAMES,
     WRITTEN_TS_TO_ID,
-    nearest_duration_class,
-    nearest_onset_class,
+    spelling_step_to_alter_octave,
     ts_to_pulse_grouping_id,
     ts_to_written_id,
     written_ts_quarters_per_beat,
 )
 
 
+# ---------------------------------------------------------------------------
+# Vectorized Time-Domain Coordinate Converters (BeatGridV2 beat <-> seconds)
+# ---------------------------------------------------------------------------
+def beat_positions_to_sec(grid: BeatGridV2, beat_pos: np.ndarray | Sequence[float]) -> np.ndarray:
+    """Exact vectorized piecewise-linear inverse of `BeatGridV2.sec_to_beat`."""
+    bp = np.asarray(beat_pos, dtype=np.float64)
+    beats = np.asarray(grid.beats_sec, dtype=np.float64)
+    nb = len(beats)
+    if nb == 0:
+        return bp * (60.0 / max(float(grid.tempo_bpm_median), 1e-3))
+    if nb == 1:
+        return beats[0] + bp * (60.0 / max(float(grid.tempo_bpm_median), 1e-3))
+    idx = np.clip(np.floor(bp).astype(np.int64), 0, nb - 2)
+    frac = bp - idx
+    out = beats[idx] + frac * (beats[idx + 1] - beats[idx])
+    lo_m = bp <= 0.0
+    if np.any(lo_m):
+        dt0 = max(float(beats[1] - beats[0]), 1e-3)
+        out[lo_m] = beats[0] + bp[lo_m] * dt0
+    hi_m = bp >= (nb - 1)
+    if np.any(hi_m):
+        dtn = max(float(beats[-1] - beats[-2]), 1e-3)
+        out[hi_m] = beats[-1] + (bp[hi_m] - (nb - 1)) * dtn
+    return out
+
+
+def sec_to_beat_positions(grid: BeatGridV2, t_sec: np.ndarray | Sequence[float]) -> np.ndarray:
+    """Exact vectorized `BeatGridV2.sec_to_beat`."""
+    ts = np.asarray(t_sec, dtype=np.float64)
+    beats = np.asarray(grid.beats_sec, dtype=np.float64)
+    nb = len(beats)
+    if nb == 0:
+        return ts * (max(float(grid.tempo_bpm_median), 1e-3) / 60.0)
+    if nb == 1:
+        ibi = 60.0 / max(float(grid.tempo_bpm_median), 1e-3)
+        return (ts - beats[0]) / ibi
+    idx = np.clip(np.searchsorted(beats, ts, side="right") - 1, 0, nb - 2)
+    span = np.maximum(beats[idx + 1] - beats[idx], 1e-6)
+    out = idx + (ts - beats[idx]) / span
+    lo_m = ts <= beats[0]
+    if np.any(lo_m):
+        dt0 = max(float(beats[1] - beats[0]), 1e-3)
+        out[lo_m] = (ts[lo_m] - beats[0]) / dt0
+    hi_m = ts >= beats[-1]
+    if np.any(hi_m):
+        dtn = max(float(beats[-1] - beats[-2]), 1e-3)
+        out[hi_m] = float(nb - 1) + (ts[hi_m] - beats[-1]) / dtn
+    return out
+
+
+def align_oracle_pulses_to_grid_time_domain(
+    oracle_pulses: np.ndarray,
+    oracle_grid: BeatGridV2,
+    target_grid: BeatGridV2,
+) -> np.ndarray:
+    """Map oracle beat coordinates onto `target_grid` strictly in the time domain (zero quarter-rate drift)."""
+    if target_grid is oracle_grid or not target_grid.beats_sec or not oracle_grid.beats_sec:
+        return np.asarray(oracle_pulses, dtype=np.float64)
+    target_sec = beat_positions_to_sec(oracle_grid, oracle_pulses)
+    return sec_to_beat_positions(target_grid, target_sec)
+
+
+def compute_grid_scale_relation(
+    notes_win: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    oracle_grid: BeatGridV2,
+    target_grid: BeatGridV2,
+    *,
+    offset_semantics: float = 0.0,
+) -> Tuple[int, float]:
+    """Compute `(scale_tgt, dur_scale_factor)` comparing `target_grid` to `oracle_grid` on `notes_win`.
+
+    - `scale_tgt` in `{0, 1, 2}` corresponds to `(0.5x, 1.0x, 2.0x)` written-scale correction factor
+      `oracle_quarters_per_sec / grid_quarters_per_sec` (Pass-1 `scale_logits` target).
+    - `dur_scale_factor` in `{0.25, 0.5, 1.0, 2.0, 4.0}` is the snapped power-of-2 ratio
+      `grid_quarters_per_sec / oracle_quarters_per_sec` used to express true musical durations in
+      `target_grid`'s quarter-note scale (equals `1.0` whenever `qpb` and beat rate match!).
+    """
+    if target_grid is oracle_grid or not notes_win or not oracle_grid.beats_sec or not target_grid.beats_sec:
+        return 1, 1.0
+
+    _, _, ora_ibi, _, ora_qpb, _ = extract_note_grid_inputs(notes_win, pedals, oracle_grid, offset_semantics=offset_semantics)
+    _, _, grd_ibi, _, grd_qpb, _ = extract_note_grid_inputs(notes_win, pedals, target_grid, offset_semantics=offset_semantics)
+
+    ora_rate = np.maximum(0.05, ora_qpb) / np.maximum(0.05, ora_ibi)  # oracle quarters / sec
+    grd_rate = np.maximum(0.05, grd_qpb) / np.maximum(0.05, grd_ibi)  # target grid quarters / sec
+
+    # `ora_over_grd` < 0.707 => target grid is ~2x too fast -> needs 0.5x correction (class 0)
+    # `ora_over_grd` > 1.414 => target grid is ~0.5x too slow -> needs 2.0x correction (class 2)
+    ora_over_grd = float(np.median(ora_rate / np.maximum(1e-4, grd_rate)))
+    log2_corr = math.log2(max(1e-4, ora_over_grd))
+    if log2_corr < -0.5:
+        scale_tgt = 0
+    elif log2_corr > 0.5:
+        scale_tgt = 2
+    else:
+        scale_tgt = 1
+
+    # Duration scaling factor: grid_quarters / oracle_quarters snapped to nearest power of 2 in [0.25, 4.0]
+    log2_dur = int(round(-log2_corr))
+    log2_dur = max(-2, min(2, log2_dur))
+    dur_scale_factor = float(2.0 ** log2_dur)
+    return scale_tgt, dur_scale_factor
+
+
+# ---------------------------------------------------------------------------
+# Oracle BeatGrid Construction & Piece-Level Reference Pulse Alignment
+# ---------------------------------------------------------------------------
 def _segments_from_time_signatures(
     beats_sec: Sequence[float],
     db_indices: Sequence[int],
@@ -135,8 +262,8 @@ def compute_piece_ref_pulses(
 ) -> Tuple[np.ndarray, float]:
     """Map piece-level cumulative score quarters onto continuous pulse coordinates via `oracle_grid.quarter_to_beat`.
 
-    Aligns once at the piece level before slicing windows so mixed-metre changes (e.g. 4/4 -> 6/8)
-    never rescale preceding bars.
+    Snaps the constant score-to-grid offset to exact downbeat/integer-beat alignment (NEVER `0.25` quarters,
+    which corrupts rubato pieces in metres like `4/8` where 1 beat = 0.5 quarters).
     """
     n = len(notes)
     ref_pulses = np.zeros((n,), dtype=np.float64)
@@ -144,20 +271,40 @@ def compute_piece_ref_pulses(
     if not valid_idx or not oracle_grid.beats_sec:
         return ref_pulses, 0.0
 
-    oracle_q = np.array(
-        [oracle_grid.beat_to_quarter(oracle_grid.sec_to_beat(notes[i].onset_sec)) for i in valid_idx],
-        dtype=np.float64,
-    )
+    on_secs = np.array([notes[i].onset_sec for i in valid_idx], dtype=np.float64)
+    oracle_b = sec_to_beat_positions(oracle_grid, on_secs)
+    oracle_q = np.array([oracle_grid.beat_to_quarter(float(b)) for b in oracle_b], dtype=np.float64)
     ref_q = np.array([score_refs[i].onset_quarter for i in valid_idx], dtype=np.float64)
     raw_q_shift = float(np.median(ref_q - oracle_q))
-    # Snap constant score-to-grid quarter offset to nearest 16th-note (0.25q) so rubato bias does not leak
-    q_shift = round(raw_q_shift * 4.0) / 4.0
+
+    qpb0 = max(0.0625, float(oracle_grid.segment_at_beat(0).quarters_per_beat))
+    # Default: snap to integer beat shifts aligned with the opening beat unit (`qpb0`)
+    q_shift = round(raw_q_shift / qpb0) * qpb0
+
+    # If score downbeat flags are present, refine using exact score-downbeat vs grid-downbeat alignment
+    # (zero rubato leakage AND handles genuine fractional-beat pickups cleanly!)
+    if oracle_grid.downbeat_indices:
+        db_arr = np.asarray(oracle_grid.downbeat_indices, dtype=np.float64)
+        db_shifts: List[float] = []
+        for loc_k, i in enumerate(valid_idx):
+            ref = score_refs[i]
+            if ref is not None and ref.is_downbeat:
+                near_db = float(db_arr[int(np.argmin(np.abs(db_arr - oracle_b[loc_k])))])
+                db_q = oracle_grid.beat_to_quarter(near_db)
+                db_shifts.append(float(ref.onset_quarter) - db_q)
+        if len(db_shifts) >= 3:
+            med_db = round(float(np.median(db_shifts)) * 48.0) / 48.0
+            if abs(med_db - raw_q_shift) <= 0.55 * qpb0:
+                q_shift = med_db
 
     for i, rq in zip(valid_idx, ref_q):
         ref_pulses[i] = oracle_grid.quarter_to_beat(float(rq) - q_shift)
     return ref_pulses, q_shift
 
 
+# ---------------------------------------------------------------------------
+# Realistic BeatGrid Perturbations (timing, bar-phase, metre, and written-scale)
+# ---------------------------------------------------------------------------
 _M2_ALT_GROUPING_MAP: Dict[int, Tuple[Tuple[int, int, int], ...]] = {
     PULSE_GROUPING_TO_ID[src_g]: tuple(
         (
@@ -168,18 +315,18 @@ _M2_ALT_GROUPING_MAP: Dict[int, Tuple[Tuple[int, int, int], ...]] = {
         for dst_g, dst_w in dsts
     )
     for src_g, dsts in (
-        ("4-sim", (("2-sim", "2/4"), ("2-sim", "2/2"))),
-        ("2-sim", (("4-sim", "4/4"),)),
-        ("3-sim", (("2-cmp", "6/8"), ("3-cmp", "9/8"))),
-        ("2-cmp", (("3-sim", "3/4"), ("4-cmp", "12/8"))),
+        ("4-sim", (("2-sim", "2/4"), ("2-sim", "2/2"), ("4-sim", "4/8"))),
+        ("2-sim", (("4-sim", "4/4"), ("2-sim", "2/2"))),
+        ("3-sim", (("2-cmp", "6/8"), ("3-cmp", "9/8"), ("3-sim", "3/8"))),
+        ("2-cmp", (("3-sim", "3/4"), ("4-cmp", "12/8"), ("2-cmp", "6/16"))),
         ("3-cmp", (("3-sim", "3/4"), ("2-cmp", "6/8"))),
-        ("4-cmp", (("2-cmp", "6/8"), ("4-sim", "4/4"))),
+        ("4-cmp", (("2-cmp", "6/8"), ("4-sim", "4/4"), ("4-cmp", "12/16"))),
     )
 }
 
 
 def perturb_beatgrid_v2(grid: BeatGridV2, rng: np.random.Generator) -> BeatGridV2:
-    """Perturb an oracle BeatGridV2 (timing jitter + real bar-phase and grouping/written-TS perturbations)."""
+    """Perturb an oracle BeatGridV2 (timing jitter, bar-phase, grouping/TS, and beat-octave scale)."""
     nb = len(grid.beats_sec)
     if nb < 4:
         return grid
@@ -196,143 +343,86 @@ def perturb_beatgrid_v2(grid: BeatGridV2, rng: np.random.Generator) -> BeatGridV
 
     db_indices = list(grid.downbeat_indices)
     segs = list(grid.metre_segments)
+    tempo_bpm = grid.tempo_bpm_median
 
-    # 1. Real bar-phase shift (30%): shift downbeats by 1..bpb-1 beats (only for bpb >= 2)
-    if segs and len(db_indices) >= 2 and segs[0].beats_per_bar >= 2 and rng.random() < 0.30:
-        bpb0 = int(segs[0].beats_per_bar)
-        shift = int(rng.integers(1, bpb0))
-        shifted = [i + shift for i in db_indices if i + shift < nb]
-        if shifted:
-            db_indices = shifted
-            n_bars = len(db_indices)
-            rebuilt_segs: List[MetreSegment] = []
-            for seg in segs:
-                s_lo = min(seg.start_bar, n_bars)
-                s_hi = min(seg.end_bar, n_bars)
-                if s_hi > s_lo:
-                    rebuilt_segs.append(
-                        MetreSegment(s_lo, s_hi, seg.pulse_grouping_id, seg.written_ts_id, seg.quarters_per_beat)
+    # 1. Real beat-octave perturbation (16%): 2x beat density (0.5x scale) or 0.5x beat density (2.0x scale)
+    r_oct = float(rng.random())
+    if r_oct < 0.08 and nb >= 8:
+        # Subsample every 2nd beat (half beat rate -> Pass-1 scale target = 2.0x)
+        phase = int(rng.integers(0, 2))
+        beats = beats[phase::2]
+        confs = confs[phase::2]
+        nb = len(beats)
+        bpb0 = max(1, segs[0].beats_per_bar) if segs else 4
+        db_indices = list(range(0, nb, bpb0)) or [0]
+        s0 = segs[0] if segs else MetreSegment(0, 1, 2, 0, 1.0)
+        segs = [MetreSegment(0, len(db_indices), s0.pulse_grouping_id, s0.written_ts_id, s0.quarters_per_beat)]
+        tempo_bpm = grid.tempo_bpm_median * 0.5
+    elif r_oct < 0.16 and nb >= 4:
+        # Insert midpoint beats (double beat rate -> Pass-1 scale target = 0.5x)
+        mids = 0.5 * (beats[:-1] + beats[1:])
+        doubled = np.empty(2 * nb - 1, dtype=np.float64)
+        doubled[0::2] = beats
+        doubled[1::2] = mids
+        beats = doubled
+        nb = len(beats)
+        confs = [float(np.clip(rng.normal(0.75, 0.15), 0.1, 1.0)) for _ in range(nb)]
+        bpb0 = max(1, segs[0].beats_per_bar) if segs else 4
+        db_indices = list(range(0, nb, bpb0)) or [0]
+        s0 = segs[0] if segs else MetreSegment(0, 1, 2, 0, 1.0)
+        segs = [MetreSegment(0, len(db_indices), s0.pulse_grouping_id, s0.written_ts_id, s0.quarters_per_beat)]
+        tempo_bpm = grid.tempo_bpm_median * 2.0
+    else:
+        # 2. Real bar-phase shift (30%): shift downbeats by 1..bpb-1 beats
+        if segs and len(db_indices) >= 2 and segs[0].beats_per_bar >= 2 and rng.random() < 0.30:
+            bpb0 = int(segs[0].beats_per_bar)
+            shift = int(rng.integers(1, bpb0))
+            shifted = [i + shift for i in db_indices if i + shift < nb]
+            if shifted:
+                db_indices = shifted
+                n_bars = len(db_indices)
+                rebuilt_segs: List[MetreSegment] = []
+                for seg in segs:
+                    s_lo = min(seg.start_bar, n_bars)
+                    s_hi = min(seg.end_bar, n_bars)
+                    if s_hi > s_lo:
+                        rebuilt_segs.append(
+                            MetreSegment(s_lo, s_hi, seg.pulse_grouping_id, seg.written_ts_id, seg.quarters_per_beat)
+                        )
+                if rebuilt_segs and rebuilt_segs[-1].end_bar < n_bars:
+                    last = rebuilt_segs[-1]
+                    rebuilt_segs[-1] = MetreSegment(
+                        last.start_bar, n_bars, last.pulse_grouping_id, last.written_ts_id, last.quarters_per_beat
                     )
-            if rebuilt_segs and rebuilt_segs[-1].end_bar < n_bars:
-                last = rebuilt_segs[-1]
-                rebuilt_segs[-1] = MetreSegment(
-                    last.start_bar, n_bars, last.pulse_grouping_id, last.written_ts_id, last.quarters_per_beat
-                )
-            elif not rebuilt_segs:
-                s0 = segs[0]
-                rebuilt_segs = [MetreSegment(0, n_bars, s0.pulse_grouping_id, s0.written_ts_id, s0.quarters_per_beat)]
-            segs = rebuilt_segs
+                elif not rebuilt_segs:
+                    s0 = segs[0]
+                    rebuilt_segs = [MetreSegment(0, n_bars, s0.pulse_grouping_id, s0.written_ts_id, s0.quarters_per_beat)]
+                segs = rebuilt_segs
 
-    # 2. Real grouping / written-TS confusion (20%): swap to realistic compatible confusable metre
-    if segs and rng.random() < 0.20:
-        g0 = segs[0].pulse_grouping_id
-        alts = _M2_ALT_GROUPING_MAP.get(g0)
-        if alts:
-            new_g, new_w, new_bpb = alts[int(rng.integers(0, len(alts)))]
-            start_b = int(db_indices[0]) % new_bpb if db_indices else 0
-            db_indices = list(range(start_b, nb, new_bpb)) or [0]
-            qpb = written_ts_quarters_per_beat(new_w, new_g)
-            segs = [MetreSegment(0, len(db_indices), new_g, new_w, qpb)]
+        # 3. Real grouping / written-TS confusion (22%): swap to realistic confusable metre
+        if segs and rng.random() < 0.22:
+            g0 = segs[0].pulse_grouping_id
+            alts = _M2_ALT_GROUPING_MAP.get(g0)
+            if alts:
+                new_g, new_w, new_bpb = alts[int(rng.integers(0, len(alts)))]
+                start_b = int(db_indices[0]) % new_bpb if db_indices else 0
+                db_indices = list(range(start_b, nb, new_bpb)) or [0]
+                qpb = written_ts_quarters_per_beat(new_w, new_g)
+                segs = [MetreSegment(0, len(db_indices), new_g, new_w, qpb)]
 
     return BeatGridV2(
         beats_sec=[float(x) for x in beats],
         downbeat_indices=db_indices,
         metre_segments=segs,
         pickup_beats=db_indices[0] if db_indices else 0,
-        tempo_bpm_median=grid.tempo_bpm_median,
+        tempo_bpm_median=tempo_bpm,
         beat_confidences=confs,
     )
 
 
-def extract_note_grid_inputs(
-    notes: Sequence[NoteEvent],
-    pedals: Sequence[PedalInterval],
-    grid: BeatGridV2,
-    *,
-    offset_semantics: float = 0.0,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute per-note BeatGrid v2 conditioning arrays aligned with `notes` (vectorized O(N log B))."""
-    n = len(notes)
-    if n == 0:
-        return (
-            np.empty(0, dtype=np.float64),
-            np.empty(0, dtype=np.float64),
-            np.empty(0, dtype=np.float64),
-            np.empty(0, dtype=np.int32),
-            np.empty(0, dtype=np.float64),
-            np.empty(0, dtype=np.float64),
-        )
-
-    onsets = np.array([nt.onset_sec for nt in notes], dtype=np.float64)
-    beats = np.asarray(grid.beats_sec, dtype=np.float64)
-    nb = len(beats)
-    if nb == 0:
-        b_pos = onsets / 0.5
-        ibis = np.full(n, 0.5, dtype=np.float64)
-    elif nb == 1:
-        b_pos = (onsets - beats[0]) / 0.5
-        ibis = np.full(n, 0.5, dtype=np.float64)
-    else:
-        idx = np.searchsorted(beats, onsets, side="right") - 1
-        idx_c = np.clip(idx, 0, nb - 2)
-        d0 = np.maximum(1e-4, beats[idx_c + 1] - beats[idx_c])
-        b_pos = idx_c + (onsets - beats[idx_c]) / d0
-        # Edge extrapolation matching BeatGridV2.sec_to_beat
-        lo_m = onsets <= beats[0]
-        if np.any(lo_m):
-            dt0 = max(1e-4, float(beats[1] - beats[0]))
-            b_pos[lo_m] = (onsets[lo_m] - beats[0]) / dt0
-        hi_m = onsets >= beats[-1]
-        if np.any(hi_m):
-            dtn = max(1e-4, float(beats[-1] - beats[-2]))
-            b_pos[hi_m] = (nb - 1) + (onsets[hi_m] - beats[-1]) / dtn
-        ibis = d0.copy()
-        ibis[lo_m] = max(1e-4, float(beats[1] - beats[0]))
-        ibis[hi_m] = max(1e-4, float(beats[-1] - beats[-2]))
-
-    # Vectorized bar, beat_in_bar, grouping_id, and quarters_per_beat lookup
-    db_arr = np.asarray(grid.downbeat_indices, dtype=np.float64) if grid.downbeat_indices else np.array([0.0])
-    num_bars = len(db_arr)
-    bar_idx = np.searchsorted(db_arr, b_pos + 1e-6, side="right") - 1
-    bib = np.empty(n, dtype=np.float64)
-    g_ids = np.empty(n, dtype=np.int32)
-    qpbs = np.empty(n, dtype=np.float64)
-
-    # Map each bar_idx -> segment properties once
-    bar_g = np.full(max(1, num_bars), grid.metre_segments[0].pulse_grouping_id, dtype=np.int32)
-    bar_qpb = np.full(max(1, num_bars), grid.metre_segments[0].quarters_per_beat, dtype=np.float64)
-    for seg in grid.metre_segments:
-        lo_b = max(0, seg.start_bar)
-        hi_b = min(num_bars, seg.end_bar)
-        if hi_b > lo_b:
-            bar_g[lo_b:hi_b] = seg.pulse_grouping_id
-            bar_qpb[lo_b:hi_b] = seg.quarters_per_beat
-
-    neg_bar = bar_idx < 0
-    if np.any(neg_bar):
-        seg0 = grid.metre_segments[0]
-        bpb0 = max(1, seg0.beats_per_bar)
-        bib[neg_bar] = (b_pos[neg_bar] - db_arr[0]) % bpb0
-        g_ids[neg_bar] = seg0.pulse_grouping_id
-        qpbs[neg_bar] = seg0.quarters_per_beat
-
-    pos_bar = ~neg_bar
-    if np.any(pos_bar):
-        b_cl = np.minimum(bar_idx[pos_bar], num_bars - 1)
-        bib[pos_bar] = np.maximum(0.0, b_pos[pos_bar] - db_arr[b_cl])
-        g_ids[pos_bar] = bar_g[b_cl]
-        qpbs[pos_bar] = bar_qpb[b_cl]
-
-    if grid.beat_confidences:
-        c_arr = np.asarray(grid.beat_confidences, dtype=np.float64)
-        b_idx_c = np.clip(np.rint(b_pos).astype(np.int32), 0, len(c_arr) - 1)
-        confs = c_arr[b_idx_c]
-    else:
-        confs = np.full(n, 0.8, dtype=np.float64)
-
-    return b_pos, bib, ibis, g_ids, qpbs, confs
-
-
+# ---------------------------------------------------------------------------
+# Window Targets Builder (Pass 1 + Pass 2: onset, staff, scale, dur, voice, spelling)
+# ---------------------------------------------------------------------------
 def build_model2_window_targets(
     notes_win: Sequence[NoteEvent],
     score_refs_win: Sequence[Optional[ScoreNoteRef]],
@@ -341,23 +431,27 @@ def build_model2_window_targets(
     *,
     ref_pulses_win: Optional[Sequence[float]] = None,
     oracle_grid: Optional[BeatGridV2] = None,
+    dur_scale_factor: float = 1.0,
+    scale_tgt: int = 1,
     window_size: int = M2_WINDOW_NOTES,
 ) -> Dict[str, np.ndarray]:
-    """Build Model 2 training targets for one `[window_size]` note window (O(N) dict voice lookback)."""
+    """Build Two-Pass Model 2 training targets for one `[window_size]` note window."""
     n = min(len(notes_win), window_size)
     onset_cls = np.zeros((window_size,), dtype=np.int32)
-    dur_cls = np.full((window_size,), 9, dtype=np.int32)
+    dur_cls = np.full((window_size,), 10, dtype=np.int32)  # quarter note default
     dur_log_q = np.zeros((window_size,), dtype=np.float32)
-    staff_tgt = np.zeros((window_size,), dtype=np.int32)  # 0=treble(1), 1=bass(2)
+    staff_tgt = np.zeros((window_size,), dtype=np.int32)  # 0=RH(treble), 1=LH(bass)
     note_mask = np.zeros((window_size,), dtype=np.float32)
 
     voice_pos = np.zeros((window_size, M2_VOICE_LOGITS), dtype=np.float32)
     voice_mask = np.zeros((window_size,), dtype=np.float32)
 
+    spelling_tgt = np.zeros((window_size,), dtype=np.int32)
+    spelling_mask = np.zeros((window_size,), dtype=np.float32)
+
     if ref_pulses_win is None and oracle_grid is not None:
         ref_pulses_win, _ = compute_piece_ref_pulses(notes_win[:n], score_refs_win[:n], oracle_grid)
 
-    # Vectorized onset/duration/staff targets for aligned notes
     valid_idx = [i for i in range(n) if score_refs_win[i] is not None]
     if valid_idx:
         v_arr = np.asarray(valid_idx, dtype=np.int32)
@@ -365,36 +459,47 @@ def build_model2_window_targets(
         ref_dur_q = np.array([score_refs_win[i].duration_quarter for i in valid_idx], dtype=np.float64)
         ref_staff = np.array([0 if score_refs_win[i].staff == 1 else 1 for i in valid_idx], dtype=np.int32)
         bp_v = np.asarray([b_pos_win[i] for i in valid_idx], dtype=np.float64)
-        qpb_v = np.maximum(0.25, np.asarray([qpb_win[i] for i in valid_idx], dtype=np.float64))
+        qpb_v = np.maximum(0.0625, np.asarray([qpb_win[i] for i in valid_idx], dtype=np.float64))
 
         if ref_pulses_win is not None:
+            # `ref_pulses_win` is already aligned in `grid` beat coordinates via time-domain mapping!
             ref_b_raw = np.asarray([ref_pulses_win[i] for i in valid_idx], dtype=np.float64)
-            # Align only integer beat-index offset (e.g. missing intro beat on pred_grid) without erasing sub-beat jitter
-            global_b_shift = float(np.rint(np.median(ref_b_raw - bp_v)))
+            delta_b = ref_b_raw - np.rint(bp_v)
         else:
             ref_b_raw = ref_on_q / qpb_v
             global_b_shift = float(np.median(ref_b_raw - bp_v))
-        delta_b = (ref_b_raw - global_b_shift) - np.rint(bp_v)
-        is_grace = ref_dur_q <= 0.02
+            delta_b = (ref_b_raw - global_b_shift) - np.rint(bp_v)
 
-        from .vocab import DURATION_LOG2_ARR, ONSET_OFFSET_ARR, NUM_DURATION_CLASSES
+        is_grace = ref_dur_q <= 0.02
+        scaled_dur_q = ref_dur_q * float(dur_scale_factor)
 
         on_c = np.argmin(np.abs(delta_b[:, None] - ONSET_OFFSET_ARR[None, :]), axis=1).astype(np.int32)
         on_c = np.where(np.abs(delta_b) > 1.15, ONSET_CLASS_FALLBACK, on_c)
         on_c = np.where(is_grace, ONSET_CLASS_GRACE, on_c)
 
-        log_q = np.log2(np.maximum(0.05, ref_dur_q))
+        log_q = np.log2(np.maximum(0.04, scaled_dur_q))
         du_c = np.argmin(np.abs(log_q[:, None] - DURATION_LOG2_ARR[None, :]), axis=1).astype(np.int32)
         du_c = np.where(is_grace, NUM_DURATION_CLASSES - 1, du_c)
 
         note_mask[v_arr] = 1.0
         onset_cls[v_arr] = on_c
         dur_cls[v_arr] = du_c
-        dur_log_q[v_arr] = np.log2(np.maximum(0.0625, ref_dur_q)).astype(np.float32)
+        dur_log_q[v_arr] = np.log2(np.maximum(0.0625, scaled_dur_q)).astype(np.float32)
         staff_tgt[v_arr] = ref_staff
 
+        # Real score pitch spelling supervision (masked where unavailable or inconsistent with MIDI pitch)
+        for i in valid_idx:
+            ref = score_refs_win[i]
+            assert ref is not None
+            step_s = str(getattr(ref, "step", "") or "").upper()
+            sid = STEP_TO_ID.get(step_s)
+            if sid is not None:
+                _, alt_chk, _ = spelling_step_to_alter_octave(notes_win[i].pitch, sid)
+                if abs(alt_chk) <= 2:
+                    spelling_tgt[i] = sid
+                    spelling_mask[i] = 1.0
+
     # O(N) hash-table multi-positive voice affinity tracking per (staff, voice)
-    # Track: cur_onset_q -> list of indices at cur onset, prev_onset_q -> list of indices at immediately preceding onset
     voice_state: Dict[Tuple[int, int], Tuple[float, List[int], float, List[int]]] = {}
     for i in valid_idx:
         ref = score_refs_win[i]
@@ -410,7 +515,6 @@ def build_model2_window_targets(
 
         last_q, last_idxs, prev_q, prev_idxs = st
         if abs(cur_q - last_q) <= 1e-3:
-            # Chord mate(s) at same onset + preceding onset group!
             found_cm = False
             found_sv = False
             for j in last_idxs:
@@ -430,7 +534,6 @@ def build_model2_window_targets(
                 voice_mask[i] = 1.0
             last_idxs.append(i)
         else:
-            # New onset in same voice -> link to `last_idxs` (within lookback 1..32)
             found_sv = False
             for j in last_idxs:
                 r = i - j
@@ -439,7 +542,6 @@ def build_model2_window_targets(
                     found_sv = True
             if found_sv:
                 voice_mask[i] = 1.0
-            # Shift last -> prev, start new last
             voice_state[key] = (cur_q, [i], last_q, last_idxs)
 
     v_sum = np.sum(voice_pos, axis=-1, keepdims=True)
@@ -450,88 +552,124 @@ def build_model2_window_targets(
         "dur_cls": dur_cls,
         "dur_log_q": dur_log_q,
         "staff_tgt": staff_tgt,
+        "scale_tgt": np.asarray(int(scale_tgt), dtype=np.int32),
         "note_mask": note_mask,
         "voice_pos": voice_pos,
         "voice_mask": voice_mask,
+        "spelling_tgt": spelling_tgt,
+        "spelling_mask": spelling_mask,
     }
 
 
+# ---------------------------------------------------------------------------
+# Joint Two-Pass Loss Function & JIT Steps
+# ---------------------------------------------------------------------------
 def compute_model2_loss(
-    model: NoteRefinerNNX,
+    model: TwoPassNoteRefinerNNX,
     batch: Dict[str, jax.Array],
     *,
     deterministic: bool = False,
     rngs: Optional[nnx.Rngs] = None,
 ) -> Tuple[jax.Array, Dict[str, jax.Array]]:
-    x = batch["x"].astype(jnp.bfloat16)
+    """Compute joint Pass-1 + Pass-2 training loss in a single forward pass."""
+    cdtype = jnp.bfloat16 if model.config.compute_dtype == "bfloat16" else jnp.float32
+    x1 = batch["x1"].astype(cdtype)
+    x2 = batch["x2"].astype(cdtype)
     valid_mask = batch["valid_mask"].astype(jnp.float32)
-    out = model(x, valid_mask, deterministic=deterministic, rngs=rngs)
+    out = model(x1, x2, valid_mask, deterministic=deterministic, rngs=rngs)
 
     nmask = batch["note_mask"].astype(jnp.float32) * valid_mask
     n_denom = jnp.maximum(1.0, jnp.sum(nmask))
 
+    # Pass 1 losses: onset, staff, window written-scale
     loss_onset = jnp.sum(
-        optax.softmax_cross_entropy_with_integer_labels(out["onset_logits"].astype(jnp.float32), batch["onset_cls"]) * nmask
+        optax.softmax_cross_entropy_with_integer_labels(
+            out["onset_logits"].astype(jnp.float32), batch["onset_cls"]
+        ) * nmask
     ) / n_denom
 
+    loss_staff = jnp.sum(
+        optax.softmax_cross_entropy_with_integer_labels(
+            out["staff_logits"].astype(jnp.float32), batch["staff_tgt"]
+        ) * nmask
+    ) / n_denom
+
+    loss_scale = jnp.mean(
+        optax.softmax_cross_entropy_with_integer_labels(
+            out["scale_logits"].astype(jnp.float32), batch["scale_tgt"]
+        )
+    )
+
+    # Pass 2 losses: duration CE + Huber log_q, multi-positive voice affinity, neural pitch spelling
     loss_dur_ce = jnp.sum(
-        optax.softmax_cross_entropy_with_integer_labels(out["duration_logits"].astype(jnp.float32), batch["dur_cls"]) * nmask
+        optax.softmax_cross_entropy_with_integer_labels(
+            out["duration_logits"].astype(jnp.float32), batch["dur_cls"]
+        ) * nmask
     ) / n_denom
 
     loss_dur_reg = jnp.sum(
-        optax.huber_loss(out["duration_log_q"].astype(jnp.float32), batch["dur_log_q"].astype(jnp.float32), delta=0.25) * nmask
+        optax.huber_loss(
+            out["duration_log_q"].astype(jnp.float32),
+            batch["dur_log_q"].astype(jnp.float32),
+            delta=0.25,
+        ) * nmask
     ) / n_denom
     loss_dur = loss_dur_ce + 0.25 * loss_dur_reg
 
-    loss_staff = jnp.sum(
-        optax.softmax_cross_entropy_with_integer_labels(out["staff_logits"].astype(jnp.float32), batch["staff_tgt"]) * nmask
-    ) / n_denom
-
-    # Multi-positive softmax CE for voice affinity
     v_logits = out["voice_logits"].astype(jnp.float32)
     v_log_probs = jax.nn.log_softmax(v_logits, axis=-1)
     v_ce = -jnp.sum(batch["voice_pos"].astype(jnp.float32) * v_log_probs, axis=-1)
     vmask = batch["voice_mask"].astype(jnp.float32) * nmask
     loss_voice = jnp.sum(v_ce * vmask) / jnp.maximum(1.0, jnp.sum(vmask))
 
-    total = 1.0 * loss_onset + 1.0 * loss_dur + 0.5 * loss_staff + 0.5 * loss_voice
+    smask = batch["spelling_mask"].astype(jnp.float32) * nmask
+    s_ce = optax.softmax_cross_entropy_with_integer_labels(
+        out["spelling_logits"].astype(jnp.float32), batch["spelling_tgt"]
+    )
+    loss_spelling = jnp.sum(s_ce * smask) / jnp.maximum(1.0, jnp.sum(smask))
+
+    total = (
+        1.0 * loss_onset
+        + 0.5 * loss_staff
+        + 0.25 * loss_scale
+        + 1.0 * loss_dur
+        + 0.5 * loss_voice
+        + 0.35 * loss_spelling
+    )
     return total, {
         "total": total,
         "onset": loss_onset,
-        "dur": loss_dur,
         "staff": loss_staff,
+        "scale": loss_scale,
+        "dur": loss_dur,
         "voice": loss_voice,
+        "spell": loss_spelling,
     }
 
 
 @nnx.jit
-def train_step_model2(
-    model: NoteRefinerNNX,
-    optimizer: nnx.Optimizer,
-    batch: Dict[str, jax.Array],
+def predict_batch_pass1(
+    pass1: NoteRefinerPass1NNX,
+    x1: jax.Array,
+    valid_mask: jax.Array,
 ) -> Dict[str, jax.Array]:
-    def loss_fn(m):
-        return compute_model2_loss(m, batch, deterministic=False)
-
-    (_loss, metrics), grads = nnx.value_and_grad(loss_fn, has_aux=True)(model)
-    optimizer.update(model, grads)
-    return metrics
+    return pass1(x1.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
 
 
 @nnx.jit
-def predict_batch_model2(
-    model: NoteRefinerNNX,
-    x: jax.Array,
+def predict_batch_pass2(
+    pass2: NoteRefinerPass2NNX,
+    x2: jax.Array,
     valid_mask: jax.Array,
 ) -> Dict[str, jax.Array]:
-    return model(x.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+    return pass2(x2.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
 
 
 # ---------------------------------------------------------------------------
-# Whole-Piece Model 2 Inference + Stitched Voice-Affinity 1-vs-2-Lane Decoder
+# Whole-Piece Two-Pass Model 2 Inference + Structured Decoding
 # ---------------------------------------------------------------------------
-def decode_piece_with_model2(
-    model2: NoteRefinerNNX,
+def predict_piece_model2(
+    model2: TwoPassNoteRefinerNNX,
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
     grid: BeatGridV2,
@@ -540,84 +678,155 @@ def decode_piece_with_model2(
     title: str = "",
     composer: str = "",
     batch_size: int = 16,
-) -> ScoreResult:
-    """Run Model 2 across overlapping 512-note windows, stitch predictions & voice edges, and build ScoreResult."""
+    return_diagnostics: bool = False,
+) -> Union[ScoreResult, Tuple[ScoreResult, Dict[str, object]]]:
+    """Run Two-Pass Model 2 across overlapping 512-note windows with structured Pass-1 & Pass-2 decoding."""
     ordered = sorted(notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
     n_total = len(ordered)
     if n_total == 0:
-        return ScoreResult(grid.to_legacy_beat_grid(), 0, "major", [], [], title=title, composer=composer)
+        empty_res = ScoreResult(grid.to_legacy_beat_grid(), 0, "major", [], [], title=title, composer=composer)
+        if return_diagnostics:
+            return empty_res, {"scale_probs": [0.0, 1.0, 0.0], "num_notes": 0}
+        return empty_res
 
     b_pos, bib, ibis, g_ids, qpbs, confs = extract_note_grid_inputs(
         ordered, pedals, grid, offset_semantics=offset_semantics
     )
 
-    # Window starts (stride 384, overlap 128)
     starts = list(range(0, max(1, n_total - M2_WINDOW_NOTES + 1), M2_STRIDE_NOTES))
     if not starts or starts[-1] + M2_WINDOW_NOTES < n_total:
         last_s = max(0, n_total - M2_WINDOW_NOTES)
         if not starts or last_s != starts[-1]:
             starts.append(last_s)
 
-    # Center-weighted accumulation across overlapping windows
     tri_w = np.minimum(
         np.arange(1, M2_WINDOW_NOTES + 1, dtype=np.float32),
         np.arange(M2_WINDOW_NOTES, 0, -1, dtype=np.float32),
     )
     tri_w = np.maximum(0.1, tri_w / (M2_WINDOW_NOTES * 0.5))
 
-    acc_onset = np.zeros((n_total, len(ONSET_OFFSET_BEATS) + 2), dtype=np.float64)
-    acc_dur = np.zeros((n_total, len(DURATION_QUARTERS_VOCAB)), dtype=np.float64)
+    # Encode Pass-1 window features once (reused for Pass 2!)
+    x1_windows: List[np.ndarray] = []
+    m_windows: List[np.ndarray] = []
+    for s in starts:
+        e = min(n_total, s + M2_WINDOW_NOTES)
+        xw, mw = encode_note_window_features(
+            ordered[s:e],
+            pedals,
+            b_pos[s:e],
+            bib[s:e],
+            ibis[s:e],
+            g_ids[s:e],
+            qpbs[s:e],
+            confs[s:e],
+            offset_semantics=offset_semantics,
+        )
+        x1_windows.append(xw)
+        m_windows.append(mw)
+
+    # ---- PASS 1: onset_logits, staff_logits, scale_logits ----
+    acc_onset = np.zeros((n_total, NUM_ONSET_CLASSES), dtype=np.float64)
     acc_staff = np.zeros((n_total, 2), dtype=np.float64)
     w_node = np.zeros((n_total,), dtype=np.float64)
-
-    # Stitched voice-affinity edges keyed by global note index pair `(i, j)` + special `{new_voice, chord_mate}`
-    edge_sum: Dict[Tuple[int, int], float] = defaultdict(float)
-    edge_w: Dict[Tuple[int, int], float] = defaultdict(float)
-    acc_v_spec = np.zeros((n_total, 2), dtype=np.float64)
+    scale_logit_sum = np.zeros((3,), dtype=np.float64)
+    scale_w_sum = 0.0
 
     for b0 in range(0, len(starts), batch_size):
-        chunk = starts[b0 : b0 + batch_size]
-        real_n = len(chunk)
-        xs, ms = [], []
-        for s in chunk:
-            e = min(n_total, s + M2_WINDOW_NOTES)
-            xw, mw = encode_note_window_features(
-                ordered[s:e],
-                pedals,
-                b_pos[s:e],
-                bib[s:e],
-                ibis[s:e],
-                g_ids[s:e],
-                qpbs[s:e],
-                confs[s:e],
-                offset_semantics=offset_semantics,
-            )
-            xs.append(xw)
-            ms.append(mw)
+        b1 = min(len(starts), b0 + batch_size)
+        real_n = b1 - b0
+        xs = list(x1_windows[b0:b1])
+        ms = list(m_windows[b0:b1])
         while len(xs) < batch_size:
             xs.append(xs[-1])
             ms.append(ms[-1])
-        out = predict_batch_model2(model2, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
-        on_np = np.asarray(out["onset_logits"][:real_n], dtype=np.float32)
-        du_np = np.asarray(out["duration_logits"][:real_n], dtype=np.float32)
-        st_np = np.asarray(out["staff_logits"][:real_n], dtype=np.float32)
-        vo_np = np.asarray(jax.nn.log_softmax(out["voice_logits"][:real_n], axis=-1), dtype=np.float32)
+        out1 = predict_batch_pass1(model2.pass1, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
+        on_np = np.asarray(out1["onset_logits"][:real_n], dtype=np.float32)
+        st_np = np.asarray(out1["staff_logits"][:real_n], dtype=np.float32)
+        sc_np = np.asarray(out1["scale_logits"][:real_n], dtype=np.float32)
 
-        for idx_c, s in enumerate(chunk):
+        for idx_c, s in enumerate(starts[b0:b1]):
             cnt = min(M2_WINDOW_NOTES, n_total - s)
             ww = tri_w[:cnt]
             if s == 0:
                 ww = np.maximum(ww, 0.5)
             if s + cnt >= n_total:
                 ww = np.maximum(ww, 0.5)
-
             acc_onset[s : s + cnt] += on_np[idx_c, :cnt] * ww[:, None]
-            acc_dur[s : s + cnt] += du_np[idx_c, :cnt] * ww[:, None]
             acc_staff[s : s + cnt] += st_np[idx_c, :cnt] * ww[:, None]
-            acc_v_spec[s : s + cnt] += vo_np[idx_c, :cnt, M2_VOICE_LOOKBACK:] * ww[:, None]
             w_node[s : s + cnt] += ww
+            scale_logit_sum += sc_np[idx_c].astype(np.float64) * float(cnt)
+            scale_w_sum += float(cnt)
 
-            # Stitch voice affinity edges in global note index space
+    w_node = np.maximum(w_node, 1e-6)
+    stitched_onset = acc_onset / w_node[:, None]
+    stitched_staff = acc_staff / w_node[:, None]
+    mean_scale = scale_logit_sum / max(1.0, scale_w_sum)
+    mean_scale -= np.max(mean_scale)
+    scale_probs = np.exp(mean_scale)
+    scale_probs = (scale_probs / np.maximum(1e-12, np.sum(scale_probs))).astype(np.float32)
+
+    # Structured Pass-1 decoding: chord-clustered onsets + beat subdivision DP + Viterbi physical staff
+    onset_beats, is_grace_p1, onset_classes, beat_modes = decode_onsets_structured(
+        ordered, b_pos, stitched_onset, grid
+    )
+    staff_ids = decode_staves_viterbi(ordered, onset_beats, stitched_staff)
+
+    # Estimate global key signature once (used both for Pass-2 pitch-spelling context & ScoreResult)
+    kf, km = estimate_key_signature(ordered)
+
+    # Deterministic whole-piece Pass-2 extra features (zero window-boundary truncation!)
+    extra_full = build_pass2_extra_features(
+        ordered,
+        grid,
+        onset_beats,
+        staff_ids,
+        key_fifths=kf,
+        key_mode=km,
+        window_size=None,
+    )
+
+    # ---- PASS 2: duration_logits, duration_log_q, voice_logits, spelling_logits ----
+    acc_dur = np.zeros((n_total, NUM_DURATION_CLASSES), dtype=np.float64)
+    acc_dur_log = np.zeros((n_total,), dtype=np.float64)
+    acc_spell = np.zeros((n_total, NUM_SPELLING_STEPS), dtype=np.float64)
+    acc_v_spec = np.zeros((n_total, 2), dtype=np.float64)
+    w_node2 = np.zeros((n_total,), dtype=np.float64)
+    edge_sum: Dict[Tuple[int, int], float] = defaultdict(float)
+    edge_w: Dict[Tuple[int, int], float] = defaultdict(float)
+
+    for b0 in range(0, len(starts), batch_size):
+        b1 = min(len(starts), b0 + batch_size)
+        real_n = b1 - b0
+        x2s: List[np.ndarray] = []
+        ms = list(m_windows[b0:b1])
+        for loc_i, s in enumerate(starts[b0:b1]):
+            cnt = min(M2_WINDOW_NOTES, n_total - s)
+            ex_pad = np.zeros((M2_WINDOW_NOTES, extra_full.shape[1]), dtype=np.float32)
+            ex_pad[:cnt] = extra_full[s : s + cnt]
+            x2s.append(np.concatenate([x1_windows[b0 + loc_i], ex_pad], axis=-1))
+        while len(x2s) < batch_size:
+            x2s.append(x2s[-1])
+            ms.append(ms[-1])
+
+        out2 = predict_batch_pass2(model2.pass2, jnp.asarray(np.stack(x2s)), jnp.asarray(np.stack(ms)))
+        du_np = np.asarray(out2["duration_logits"][:real_n], dtype=np.float32)
+        dl_np = np.asarray(out2["duration_log_q"][:real_n], dtype=np.float32)
+        sp_np = np.asarray(out2["spelling_logits"][:real_n], dtype=np.float32)
+        vo_np = np.asarray(jax.nn.log_softmax(out2["voice_logits"][:real_n], axis=-1), dtype=np.float32)
+
+        for idx_c, s in enumerate(starts[b0:b1]):
+            cnt = min(M2_WINDOW_NOTES, n_total - s)
+            ww = tri_w[:cnt]
+            if s == 0:
+                ww = np.maximum(ww, 0.5)
+            if s + cnt >= n_total:
+                ww = np.maximum(ww, 0.5)
+            acc_dur[s : s + cnt] += du_np[idx_c, :cnt] * ww[:, None]
+            acc_dur_log[s : s + cnt] += dl_np[idx_c, :cnt] * ww
+            acc_spell[s : s + cnt] += sp_np[idx_c, :cnt] * ww[:, None]
+            acc_v_spec[s : s + cnt] += vo_np[idx_c, :cnt, M2_VOICE_LOOKBACK:] * ww[:, None]
+            w_node2[s : s + cnt] += ww
+
             for loc_i in range(cnt):
                 gi = s + loc_i
                 wi = float(ww[loc_i])
@@ -628,38 +837,27 @@ def decode_piece_with_model2(
                     edge_sum[(gi, gj)] += float(row_v[r - 1]) * wi
                     edge_w[(gi, gj)] += wi
 
-    w_node = np.maximum(w_node, 1e-6)
-    pred_onset_cls = np.argmax(acc_onset / w_node[:, None], axis=-1)
-    pred_dur_cls = np.argmax(acc_dur / w_node[:, None], axis=-1)
-    pred_staff = np.where((acc_staff[:, 1] / w_node) > (acc_staff[:, 0] / w_node), 2, 1)
+    w_node2 = np.maximum(w_node2, 1e-6)
+    stitched_dur = acc_dur / w_node2[:, None]
+    stitched_dur_log = acc_dur_log / w_node2
+    stitched_spell = acc_spell / w_node2[:, None]
+    stitched_v_spec = acc_v_spec / w_node2[:, None]
 
-    # Convert stitched onset/duration predictions into QuantizedNotes
+    # Structured Pass-2 decoding: duration fusion + persistent-lane voices + neural pitch spelling
+    dur_quarters, is_grace_final, _dur_classes = decode_durations_structured(
+        ordered, grid, onset_beats, staff_ids, stitched_dur, stitched_dur_log, is_grace_p1
+    )
+
     qnotes: List[QuantizedNote] = []
     for i, nt in enumerate(ordered):
-        oc = int(pred_onset_cls[i])
-        dc = int(pred_dur_cls[i])
-        near_b = round(float(b_pos[i]))
-        if oc < len(ONSET_OFFSET_BEATS):
-            q_on_b = max(0.0, float(near_b) + ONSET_OFFSET_BEATS[oc])
-            is_grace = False
-        elif oc == ONSET_CLASS_GRACE:
-            q_on_b = max(0.0, float(b_pos[i]))
-            is_grace = True
-        else:
-            q_on_b = max(0.0, round(float(b_pos[i]) * 4.0) / 4.0)
-            is_grace = False
-
-        q_dur_q = float(DURATION_QUARTERS_VOCAB[dc])
-        if q_dur_q <= 0.02:
-            q_dur_q = 0.125
-            is_grace = True
-
+        q_on_b = float(onset_beats[i])
+        q_dur_q = float(dur_quarters[i])
         meas, b_in_m, q_seg = grid.beat_to_bar_and_beat(q_on_b)
-        qpb = max(0.25, float(q_seg.quarters_per_beat))
+        qpb = max(0.0625, float(q_seg.quarters_per_beat))
         q_on_q = grid.beat_to_quarter(q_on_b)
         q_dur_b = q_dur_q / qpb
-
-        # Check under_pedal flag for diagnostic parity
+        b_mode = beat_modes.get(int(math.floor(q_on_b)), "binary")
+        subdiv = 3 if b_mode == "ternary" else 4
         under_ped = any(p.onset_sec - 0.07 <= nt.offset_sec <= p.offset_sec + 0.07 for p in pedals)
 
         qnotes.append(
@@ -669,31 +867,29 @@ def decode_piece_with_model2(
                 onset_sec=nt.onset_sec,
                 offset_sec=nt.offset_sec,
                 velocity=nt.velocity,
-                onset_beat=float(q_on_b),
+                onset_beat=q_on_b,
                 duration_beat=float(q_dur_b),
                 onset_quarter=float(q_on_q),
-                duration_quarter=float(q_dur_q),
+                duration_quarter=q_dur_q,
                 measure=int(meas),
                 beat_in_measure=float(b_in_m),
-                subdivision=4,
-                staff=int(pred_staff[i]),
+                subdivision=subdiv,
+                staff=int(staff_ids[i]) + 1,  # 1 = treble (RH), 2 = bass (LH)
                 voice=1,
                 under_pedal=under_ped,
-                is_grace=is_grace,
+                is_grace=bool(is_grace_final[i]),
             )
         )
 
-    # Whole-piece per-staff 1-vs-2-lane voice assignment using stitched voice affinity!
-    _assign_voices_from_affinities(qnotes, edge_sum, edge_w)
+    assign_voices_structured(qnotes, edge_sum, edge_w, stitched_v_spec)
 
-    # Deterministic key signature + Meredith ps13 pitch spelling + mixed-metre pedal lines
-    kf, km = estimate_key_signature(ordered)
-    for qn, (st, al, oc) in zip(qnotes, spell_pitches_ps13([n.pitch for n in qnotes], key_fifths=kf)):
-        qn.step, qn.alter, qn.octave = st, al, oc
+    spellings = decode_pitch_spelling_neural([qn.pitch for qn in qnotes], stitched_spell, key_fifths=kf)
+    for qn, (st_ch, al, oc) in zip(qnotes, spellings):
+        qn.step, qn.alter, qn.octave = st_ch, al, oc
 
     legacy_grid = grid.to_legacy_beat_grid()
     pedal_lines = simplify_pedals(pedals, grid)
-    return ScoreResult(
+    res = ScoreResult(
         beat_grid=legacy_grid,
         key_fifths=kf,
         key_mode=km,
@@ -703,97 +899,72 @@ def decode_piece_with_model2(
         composer=composer,
         metadata={
             "model2_decoded": True,
+            "model2_two_pass": True,
+            "scale_probs": [float(x) for x in scale_probs],
             "num_segments": len(grid.metre_segments),
             "metre_segments": grid.measure_time_signatures(),
             "pickup_quarters": float(grid.beat_to_quarter(float(grid.pickup_beats))),
         },
     )
+    if return_diagnostics:
+        diag: Dict[str, object] = {
+            "scale_probs": [float(x) for x in scale_probs],
+            "fallback_rate": float(np.mean(onset_classes == ONSET_CLASS_FALLBACK)),
+            "grace_rate": float(np.mean(is_grace_final)),
+            "ternary_beat_frac": (
+                float(np.mean([1.0 if m == "ternary" else 0.0 for m in beat_modes.values()]))
+                if beat_modes
+                else 0.0
+            ),
+            "num_notes": n_total,
+        }
+        return res, diag
+    return res
 
 
-def _assign_voices_from_affinities(
-    qnotes: List[QuantizedNote],
-    edge_sum: Dict[Tuple[int, int], float],
-    edge_w: Dict[Tuple[int, int], float],
-) -> None:
-    """Assign 1-or-2 voice lanes per staff using stitched learned affinities + overlap exclusion."""
-    for staff in (1, 2):
-        idxs = [i for i, n in enumerate(qnotes) if n.staff == staff]
-        if not idxs:
-            continue
-
-        # Track last note index, end_quarter, and pitch in lane 1 and lane 2
-        lane_last_idx: Dict[int, Optional[int]] = {1: None, 2: None}
-        lane_end_q: Dict[int, float] = {1: -1e9, 2: -1e9}
-        lane_pitch: Dict[int, float] = {1: 72.0 if staff == 1 else 52.0, 2: 64.0 if staff == 1 else 44.0}
-
-        # Group simultaneous notes in this staff with identical quantized onset
-        by_on: Dict[int, List[int]] = defaultdict(list)
-        for i in idxs:
-            by_on[int(round(qnotes[i].onset_quarter * 48))].append(i)
-
-        for ok in sorted(by_on.keys()):
-            group = sorted(by_on[ok], key=lambda i: -qnotes[i].pitch)
-            t_on = qnotes[group[0]].onset_quarter
-
-            # Sub-group simultaneous notes by duration (same onset & same duration -> chord unit)
-            dur_groups: Dict[int, List[int]] = defaultdict(list)
-            for i in group:
-                dur_groups[int(round(qnotes[i].duration_quarter * 48))].append(i)
-
-            ordered_subgroups = sorted(
-                dur_groups.values(),
-                key=lambda g: sum(qnotes[x].pitch for x in g) / len(g),
-                reverse=True,
-            )
-
-            used_lanes = set()
-            for sg in ordered_subgroups:
-                best_lane = 1
-                best_sc = -1e18
-                for lane in (1, 2):
-                    if lane in used_lanes and len(ordered_subgroups) <= 2:
-                        continue
-                    overlap_pen = -3.0 if (t_on < lane_end_q[lane] - 0.06) else 0.0
-                    # Learned stitched affinity to lane's last note(s) + pitch continuity fallback
-                    li = lane_last_idx[lane]
-                    if li is not None:
-                        aff_vals = []
-                        for gi in sg:
-                            w = edge_w.get((gi, li), 0.0)
-                            if w > 0.0:
-                                aff_vals.append(edge_sum[(gi, li)] / w)
-                        learned_sc = float(np.mean(aff_vals)) if aff_vals else -2.5
-                    else:
-                        # Penalty for opening lane 2 unnecessarily
-                        learned_sc = 0.0 if lane == 1 else -1.8
-                    avg_p = sum(qnotes[x].pitch for x in sg) / len(sg)
-                    pitch_pen = -0.06 * abs(avg_p - lane_pitch[lane])
-                    # Prefer upper register in lane 1, lower in lane 2
-                    reg_bonus = 0.25 if ((lane == 1 and avg_p >= lane_pitch[2]) or (lane == 2 and avg_p < lane_pitch[1])) else 0.0
-                    sc = learned_sc + overlap_pen + pitch_pen + reg_bonus
-                    if sc > best_sc:
-                        best_sc = sc
-                        best_lane = lane
-
-                for gi in sg:
-                    qnotes[gi].voice = best_lane
-                used_lanes.add(best_lane)
-                lane_last_idx[best_lane] = sg[0]
-                lane_end_q[best_lane] = max(qnotes[x].onset_quarter + qnotes[x].duration_quarter for x in sg)
-                lane_pitch[best_lane] = sum(qnotes[x].pitch for x in sg) / len(sg)
+def decode_piece_with_model2(
+    model2: TwoPassNoteRefinerNNX,
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    grid: BeatGridV2,
+    *,
+    offset_semantics: float = 0.0,
+    title: str = "",
+    composer: str = "",
+    batch_size: int = 16,
+) -> ScoreResult:
+    """Clean alias returning `ScoreResult` from Two-Pass Model 2 inference."""
+    out = predict_piece_model2(
+        model2,
+        notes,
+        pedals,
+        grid,
+        offset_semantics=offset_semantics,
+        title=title,
+        composer=composer,
+        batch_size=batch_size,
+        return_diagnostics=False,
+    )
+    assert isinstance(out, ScoreResult)
+    return out
 
 
-def save_model2_checkpoint(path: Path, model: NoteRefinerNNX, config: Model2Config, extra: dict) -> None:
+# ---------------------------------------------------------------------------
+# Checkpointing
+# ---------------------------------------------------------------------------
+def save_model2_checkpoint(path: Path, model: TwoPassNoteRefinerNNX, config: Model2Config, extra: dict) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     _, params, _ = nnx.split(model, nnx.Param, ...)
     params_np = jax.tree.map(lambda x: np.asarray(x, dtype=np.float32), nnx.to_pure_dict(params))
     export_cfg = Model2Config(
         window_notes=config.window_notes,
-        input_dim=config.input_dim,
+        pass1_input_dim=config.pass1_input_dim,
+        pass2_input_dim=config.pass2_input_dim,
         d_model=config.d_model,
         num_heads=config.num_heads,
-        num_layers=config.num_layers,
+        pass1_layers=config.pass1_layers,
+        pass2_layers=config.pass2_layers,
         ffn_mult=config.ffn_mult,
         voice_dim=config.voice_dim,
         voice_lookback=config.voice_lookback,
@@ -808,13 +979,13 @@ def save_model2_checkpoint(path: Path, model: NoteRefinerNNX, config: Model2Conf
     tmp.replace(path)
 
 
-def load_model2_checkpoint(path: Path) -> Tuple[NoteRefinerNNX, dict]:
+def load_model2_checkpoint(path: Path) -> Tuple[TwoPassNoteRefinerNNX, dict]:
     with Path(path).open("rb") as f:
         payload = pickle.load(f)
     raw_cfg = {k: v for k, v in payload["config"].items() if k in Model2Config.__dataclass_fields__}
     raw_cfg["compute_dtype"] = "float32"
     cfg = Model2Config(**raw_cfg)
-    model = NoteRefinerNNX(cfg, rngs=nnx.Rngs(0))
+    model = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(0))
     graphdef, params, rest = nnx.split(model, nnx.Param, ...)
     loaded = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), payload["params"])
     nnx.replace_by_pure_dict(params, loaded)
@@ -822,6 +993,9 @@ def load_model2_checkpoint(path: Path) -> Tuple[NoteRefinerNNX, dict]:
     return model, payload.get("extra", {})
 
 
+# ---------------------------------------------------------------------------
+# Dataset Caching, Multiprocessing Sampler, and Static Dev Sets
+# ---------------------------------------------------------------------------
 @dataclass
 class _M2CachedPiece:
     piece_id: str
@@ -833,6 +1007,8 @@ class _M2CachedPiece:
     oracle_grid: BeatGridV2
     pred_grid: Optional[BeatGridV2]
     offset_semantics: float
+    key_fifths: int = 0
+    key_mode: str = "major"
 
 
 def _match_tx_notes_to_score_refs(piece: AsapPiece, tx_notes: Sequence[NoteEvent]) -> List[Optional[ScoreNoteRef]]:
@@ -935,6 +1111,58 @@ def _simulate_sustain_extension_notes(
     ]
 
 
+_NOISY_ONSET_JITTERS = np.array([-0.25, -1.0 / 6.0, -0.125, 0.125, 1.0 / 6.0, 0.25], dtype=np.float64)
+
+
+def _build_noisy_pass2_inputs(
+    sub_n: Sequence[NoteEvent],
+    grid: BeatGridV2,
+    bp: np.ndarray,
+    sub_rp: np.ndarray,
+    tw: Dict[str, np.ndarray],
+    key_fifths: int,
+    key_mode: str,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Build Pass-2 extra features with teacher forcing + 15% staff flip / onset jitter dropout."""
+    n = len(sub_n)
+    nmask = tw["note_mask"][:n] > 0.5
+    pitches = np.array([nt.pitch for nt in sub_n], dtype=np.int32)
+
+    # Teacher-forced quantized onset beats & staff IDs (falling back to raw bp / pitch<60 on unaligned notes)
+    tf_ob = np.where(nmask, np.maximum(0.0, sub_rp[:n]), np.maximum(0.0, np.rint(bp[:n] * 4.0) / 4.0))
+    tf_st = np.where(nmask, tw["staff_tgt"][:n], (pitches < 60).astype(np.int32))
+
+    # 15% per-note staff flip + 10% chance of contiguous hand-crossing span flip
+    flip_mask = rng.random(n) < 0.15
+    noisy_st = np.where(flip_mask, 1 - tf_st, tf_st)
+    if n >= 12 and rng.random() < 0.10:
+        span_len = int(rng.integers(4, min(13, n)))
+        span_s = int(rng.integers(0, n - span_len + 1))
+        noisy_st[span_s : span_s + span_len] = 1 - noisy_st[span_s : span_s + span_len]
+
+    # 15% per-note onset jitter so Pass 2 tolerates imperfect Pass-1 quantization
+    jit_mask = rng.random(n) < 0.15
+    jit_vals = rng.choice(_NOISY_ONSET_JITTERS, size=n)
+    noisy_ob = np.where(jit_mask, np.maximum(0.0, tf_ob + jit_vals), tf_ob)
+
+    # Key context (10% dropout to neutral C major so Pass 2 stays robust to Temperley errors)
+    if rng.random() < 0.10:
+        kf_use, km_use = 0, "major"
+    else:
+        kf_use, km_use = key_fifths, key_mode
+
+    return build_pass2_extra_features(
+        sub_n,
+        grid,
+        noisy_ob,
+        noisy_st,
+        key_fifths=kf_use,
+        key_mode=km_use,
+        window_size=M2_WINDOW_NOTES,
+    )
+
+
 def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, np.ndarray]:
     pdmx_scores = _M2_FORK_CTX["pdmx_scores"]
     train_clean = _M2_FORK_CTX["train_clean"]
@@ -949,8 +1177,15 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
                 srefs.append(None)
             else:
                 sn = snotes[sidx]
+                # Use real score step if available on ScoreNote; otherwise "" so spelling loss masks it out!
+                step_val = str(getattr(sn, "step", "") or "")
+                alter_val = int(getattr(sn, "alter", 0))
+                oct_val = int(getattr(sn, "octave", 4))
                 srefs.append(
-                    ScoreNoteRef(f"p{sidx}", sn.pitch, sn.onset_q, sn.dur_q, sn.onset_q, sn.dur_q, sn.staff, sn.voice, "C", 0, 4)
+                    ScoreNoteRef(
+                        f"p{sidx}", sn.pitch, sn.onset_q, sn.dur_q, sn.onset_q, sn.dur_q,
+                        sn.staff, sn.voice, step_val, alter_val, oct_val,
+                    )
                 )
         db_idx = [i for i, bt in enumerate(perf.beat_types) if bt == "db"] or [0]
         segs = _segments_from_time_signatures(perf.beats_sec, db_idx, perf.time_signatures)
@@ -958,6 +1193,7 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
         ref_pulses, _ = compute_piece_ref_pulses(perf.notes, srefs, oracle_grid)
         grid = perturb_beatgrid_v2(oracle_grid, local_rng) if local_rng.random() < 0.55 else oracle_grid
         nts, pds, refs, sem = perf.notes, perf.pedals, srefs, perf.offset_semantics
+        kf, km = estimate_key_signature(nts)
     else:
         pool = train_v040 if (src == "v040" and train_v040) else train_clean
         item = pool[int(local_rng.integers(0, len(pool)))]
@@ -965,44 +1201,59 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
         r_g = float(local_rng.random())
         if item.pred_grid is not None and r_g < 0.50:
             grid = item.pred_grid
-        elif r_g < 0.75:
+        elif r_g < 0.78:
             grid = perturb_beatgrid_v2(item.oracle_grid, local_rng)
         else:
             grid = item.oracle_grid
         nts, pds, refs, ref_pulses, sem = item.notes, item.pedals, item.score_refs, item.ref_pulses, item.offset_semantics
+        kf, km = item.key_fifths, item.key_mode
 
     if len(nts) == 0:
         return _m2_sample_one_fork("clean", local_rng)
+
     s = 0 if len(nts) <= M2_WINDOW_NOTES else int(local_rng.integers(0, len(nts) - M2_WINDOW_NOTES + 1))
     e = min(len(nts), s + M2_WINDOW_NOTES)
     sub_n = nts[s:e]
     sub_r = refs[s:e]
     sub_rp = ref_pulses[s:e]
-    if grid is not oracle_grid and grid.beats_sec and oracle_grid.beats_sec:
-        # Express aligned oracle quarter targets in `grid` pulse coordinates so qpb mismatches stay consistent with beat_to_quarter
-        origin_b = float(round(oracle_grid.sec_to_beat(grid.beats_sec[0])))
-        origin_q = oracle_grid.beat_to_quarter(origin_b)
-        sub_rp = np.array(
-            [grid.quarter_to_beat(oracle_grid.beat_to_quarter(float(rp)) - origin_q) for rp in sub_rp],
-            dtype=np.float64,
-        )
-    # Sustain-extension augmentation on 35% of clean MIDI windows -> doubles sustain-extended real training data
+
+    # CRITICAL FIX: Time-domain alignment whenever `grid is not oracle_grid` (zero quarter-rate drift!)
+    sub_rp = align_oracle_pulses_to_grid_time_domain(sub_rp, oracle_grid, grid)
+    scale_tgt, dur_scale = compute_grid_scale_relation(sub_n, pds, oracle_grid, grid, offset_semantics=sem)
+
+    # Sustain-extension augmentation on 35% of clean MIDI windows
     if src == "clean" and local_rng.random() < 0.35:
         sub_n = _simulate_sustain_extension_notes(sub_n, pds, local_rng)
         sem = 1.0
+
     bp, bib, ibis, g_ids, qpbs, confs = extract_note_grid_inputs(sub_n, pds, grid, offset_semantics=sem)
-    xw, mw = encode_note_window_features(sub_n, pds, bp, bib, ibis, g_ids, qpbs, confs, offset_semantics=sem)
-    tw = build_model2_window_targets(sub_n, sub_r, bp, qpbs, ref_pulses_win=sub_rp)
+    x1w, mw = encode_note_window_features(sub_n, pds, bp, bib, ibis, g_ids, qpbs, confs, offset_semantics=sem)
+    tw = build_model2_window_targets(
+        sub_n,
+        sub_r,
+        bp,
+        qpbs,
+        ref_pulses_win=sub_rp,
+        dur_scale_factor=dur_scale,
+        scale_tgt=scale_tgt,
+    )
+    extra_w = _build_noisy_pass2_inputs(sub_n, grid, bp, sub_rp, tw, kf, km, local_rng)
+    x2w = np.concatenate([x1w, extra_w], axis=-1)  # [512, 84]
+
     return {
-        "x": xw.astype(np.float16),
+        "x1": x1w.astype(np.float16),
+        "x2": x2w.astype(np.float16),
         "valid_mask": mw.astype(np.float16),
         "onset_cls": tw["onset_cls"],
         "dur_cls": tw["dur_cls"],
         "dur_log_q": tw["dur_log_q"],
         "staff_tgt": tw["staff_tgt"],
+        "scale_tgt": tw["scale_tgt"],
         "note_mask": tw["note_mask"].astype(np.float16),
         "voice_pos": tw["voice_pos"].astype(np.float16),
         "voice_mask": tw["voice_mask"].astype(np.float16),
+        "spelling_tgt": tw["spelling_tgt"],
+        "spelling_mask": tw["spelling_mask"].astype(np.float16),
     }
 
 
@@ -1014,9 +1265,11 @@ def _m2_fork_worker(args_tuple: Tuple[int, int, int, Tuple[str, ...], Tuple[floa
 
 
 def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *, use_pred_grid: bool = False):
-    """Pre-encode static dev windows once at startup so eval_dev runs in <0.05 s via batched GPU pass."""
-    xs, ms, ref_durs, ref_staffs, onset_luts, masks_valid = [], [], [], [], [], []
+    """Pre-encode static dev windows once at startup using exact time-domain onset LUTs."""
+    x1s, ms, ref_durs, ref_staffs, ref_spells, spell_vms = [], [], [], [], [], []
+    onset_luts, masks_valid, win_meta = [], [], []
     n_on_cls = len(ONSET_OFFSET_BEATS)
+
     for item in items[:max_n]:
         n_total = len(item.notes)
         if n_total == 0:
@@ -1027,21 +1280,17 @@ def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *,
             grid_use = item.pred_grid
         else:
             grid_use = item.oracle_grid
+
         bp, bib, ibis, g_ids, qpbs, confs = extract_note_grid_inputs(
             item.notes, item.pedals, grid_use, offset_semantics=item.offset_semantics
         )
-        # Align `grid_use` beat-0 origin onto `oracle_grid` quarter coordinates once per piece
-        origin_q = (
-            0.0
-            if (grid_use is item.oracle_grid or not grid_use.beats_sec or not item.oracle_grid.beats_sec)
-            else item.oracle_grid.beat_to_quarter(float(round(item.oracle_grid.sec_to_beat(grid_use.beats_sec[0]))))
-        )
-        # Non-overlapping windows covering piece cleanly for fast exact dev monitoring
+
         for s in range(0, n_total, M2_WINDOW_NOTES):
             e = min(n_total, s + M2_WINDOW_NOTES)
             cnt = e - s
-            xw, mw = encode_note_window_features(
-                item.notes[s:e],
+            sub_n = item.notes[s:e]
+            x1w, mw = encode_note_window_features(
+                sub_n,
                 item.pedals,
                 bp[s:e],
                 bib[s:e],
@@ -1053,48 +1302,75 @@ def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *,
             )
             rd = np.zeros(M2_WINDOW_NOTES, dtype=np.float32)
             rs = np.zeros(M2_WINDOW_NOTES, dtype=np.int32)
+            rsp = np.zeros(M2_WINDOW_NOTES, dtype=np.int32)
+            svm = np.zeros(M2_WINDOW_NOTES, dtype=bool)
             on_lut = np.zeros((M2_WINDOW_NOTES, NUM_ONSET_CLASSES), dtype=bool)
             vm = np.zeros(M2_WINDOW_NOTES, dtype=bool)
+
+            # Vectorized time-domain onset hit LUT for all `cnt` notes x 29 classes!
+            bp_sub = bp[s:e]
+            near_b_sub = np.rint(bp_sub)
+            cand_beats = np.empty((cnt, NUM_ONSET_CLASSES), dtype=np.float64)
+            cand_beats[:, :n_on_cls] = np.maximum(0.0, near_b_sub[:, None] + ONSET_OFFSET_ARR[None, :])
+            cand_beats[:, ONSET_CLASS_GRACE] = np.maximum(0.0, bp_sub)
+            cand_beats[:, ONSET_CLASS_FALLBACK] = np.maximum(0.0, np.rint(bp_sub * 4.0) / 4.0)
+
+            if grid_use is item.oracle_grid:
+                est_ora_b = cand_beats
+            else:
+                est_sec = beat_positions_to_sec(grid_use, cand_beats.reshape(-1))
+                est_ora_b = sec_to_beat_positions(item.oracle_grid, est_sec).reshape(cnt, NUM_ONSET_CLASSES)
+
+            est_phases = np.mod(est_ora_b, 1.0)
+            _, dur_scale = compute_grid_scale_relation(
+                sub_n, item.pedals, item.oracle_grid, grid_use, offset_semantics=item.offset_semantics
+            )
+
             for k in range(cnt):
                 ref = item.score_refs[s + k]
                 if ref is not None:
                     vm[k] = True
-                    rd[k] = max(0.0625, ref.duration_quarter)
+                    rd[k] = max(0.0625, ref.duration_quarter * dur_scale)
                     rs[k] = 1 if ref.staff == 1 else 2
-                    # Preserve piece-level score-to-grid alignment (`ref_pulses`) & convert decoded quarters into oracle beats
                     ref_phase = float(item.ref_pulses[s + k]) % 1.0
-                    bp_k = float(bp[s + k])
-                    near_b_k = float(round(bp_k))
-                    for oc in range(NUM_ONSET_CLASSES):
-                        if oc < n_on_cls:
-                            q_on_b = max(0.0, near_b_k + ONSET_OFFSET_BEATS[oc])
-                        elif oc == ONSET_CLASS_GRACE:
-                            q_on_b = max(0.0, bp_k)
-                        else:
-                            q_on_b = max(0.0, round(bp_k * 4.0) / 4.0)
-                        est_q = grid_use.beat_to_quarter(q_on_b)
-                        est_ora_b = item.oracle_grid.quarter_to_beat(est_q + origin_q)
-                        est_phase = float(est_ora_b) % 1.0
-                        d_sub = abs(est_phase - ref_phase)
-                        on_lut[k, oc] = min(d_sub, 1.0 - d_sub) <= 0.065
-            xs.append(xw)
+                    d_sub = np.abs(est_phases[k] - ref_phase)
+                    on_lut[k] = np.minimum(d_sub, 1.0 - d_sub) <= 0.065
+
+                    sid = STEP_TO_ID.get(str(ref.step or "").upper())
+                    if sid is not None:
+                        _, alt_chk, _ = spelling_step_to_alter_octave(sub_n[k].pitch, sid)
+                        if abs(alt_chk) <= 2:
+                            rsp[k] = sid
+                            svm[k] = True
+
+            x1s.append(x1w)
             ms.append(mw)
             ref_durs.append(rd)
             ref_staffs.append(rs)
+            ref_spells.append(rsp)
+            spell_vms.append(svm)
             onset_luts.append(on_lut)
             masks_valid.append(vm)
-    if not xs:
+            win_meta.append((sub_n, grid_use, bp_sub, item.key_fifths, item.key_mode))
+
+    if not x1s:
         return None
     return {
-        "x": np.stack(xs, axis=0).astype(np.float32),
+        "x1": np.stack(x1s, axis=0).astype(np.float32),
         "valid_mask": np.stack(ms, axis=0).astype(np.float32),
         "ref_dur": np.stack(ref_durs, axis=0),
         "ref_staff": np.stack(ref_staffs, axis=0),
+        "ref_spell": np.stack(ref_spells, axis=0),
+        "spell_vm": np.stack(spell_vms, axis=0),
         "onset_hit_lut": np.stack(onset_luts, axis=0),
         "vm": np.stack(masks_valid, axis=0),
+        "win_meta": win_meta,
     }
 
 
+# ---------------------------------------------------------------------------
+# Main Two-Pass Training Loop (BF16 + Muon + EMA + --grad-accum via lax.scan)
+# ---------------------------------------------------------------------------
 def train_model2(
     *,
     manifest_path: Path,
@@ -1108,22 +1384,30 @@ def train_model2(
     num_steps: int = 10000,
     warmup_steps: int = 500,
     batch_size: int = 64,
+    grad_accum: int = 1,
     lr: float = 1.4e-3,
     eval_every: int = 1000,
     d_model: int = 192,
     num_heads: int = 6,
-    num_layers: int = 5,
+    pass1_layers: int = 3,
+    pass2_layers: int = 4,
     dropout_rate: float = 0.12,
     num_workers: int = 12,
     seed: int = 43,
 ) -> Path:
-    """Train Flax NNX Model 2 on oracle + perturbed + predicted grids across (n)ASAP + PDMX."""
+    """Train Two-Pass Flax NNX Model 2 on oracle + perturbed + predicted grids across (n)ASAP + PDMX."""
     import multiprocessing as mp
     import queue
     import threading
+    from collections import deque
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    grad_accum = max(1, int(grad_accum))
+    if batch_size % grad_accum != 0:
+        raise ValueError(f"batch_size ({batch_size}) must be divisible by grad_accum ({grad_accum})")
+    micro_bs = batch_size // grad_accum
 
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     rows_by_id = {
@@ -1153,7 +1437,10 @@ def train_model2(
         ord_clean = sorted(piece.notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
         clean_refs = [piece.score_notes.get(piece.perf_to_score_id.get(n.note_id, "")) for n in ord_clean]
         clean_rp, _ = compute_piece_ref_pulses(ord_clean, clean_refs, oracle)
-        c_item = _M2CachedPiece(piece.piece_id, sp, ord_clean, piece.pedals, clean_refs, clean_rp, oracle, None, 0.0)
+        ckf, ckm = estimate_key_signature(ord_clean)
+        c_item = _M2CachedPiece(
+            piece.piece_id, sp, ord_clean, piece.pedals, clean_refs, clean_rp, oracle, None, 0.0, ckf, ckm
+        )
         (train_clean if sp == "train" else dev_clean).append(c_item)
 
         if v040_probe is not None:
@@ -1163,7 +1450,10 @@ def train_model2(
                 ord_tx = sorted(tx_notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
                 tx_refs = _match_tx_notes_to_score_refs(piece, ord_tx)
                 tx_rp, _ = compute_piece_ref_pulses(ord_tx, tx_refs, oracle)
-                v_item = _M2CachedPiece(piece.piece_id, sp, ord_tx, tx_peds, tx_refs, tx_rp, oracle, None, 1.0)
+                vkf, vkm = estimate_key_signature(ord_tx)
+                v_item = _M2CachedPiece(
+                    piece.piece_id, sp, ord_tx, tx_peds, tx_refs, tx_rp, oracle, None, 1.0, vkf, vkm
+                )
                 (train_v040 if sp == "train" else dev_v040).append(v_item)
         if idx % 150 == 0 or idx == len(entries):
             print(
@@ -1172,7 +1462,7 @@ def train_model2(
                 flush=True,
             )
 
-    # Precompute real Model 1 + Rust predicted grids (train + dev_v040) in an isolated `spawn` child BEFORE `fork`!
+    # Precompute real Model 1 + Rust predicted grids in isolated `spawn` child BEFORE `fork`
     if model1_ckpt is not None and Path(model1_ckpt).is_file():
         t_p0 = time.perf_counter()
         all_m1_items = train_clean + train_v040 + dev_v040
@@ -1187,14 +1477,13 @@ def train_model2(
                 item.pred_grid = pg
                 n_ok += 1
         print(
-            f"Precomputed {n_ok}/{len(all_m1_items)} Model 1 + Rust predicted grids for Model 2 (train+dev) in {time.perf_counter()-t_p0:.1f}s.",
+            f"Precomputed {n_ok}/{len(all_m1_items)} Model 1 + Rust predicted grids in {time.perf_counter()-t_p0:.1f}s.",
             flush=True,
         )
 
     pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path, max_scores=15000) if pdmx_clean_dir else []
     print(f"Loaded {len(pdmx_scores)} PDMX scores for Model 2 online expressive synthesis.", flush=True)
 
-    # Pre-encode static dev sets on a single fixed dev cohort (full oracle diagnostic + matched oracle/pred selection)
     dev_v040_cohort = dev_v040[:40]
     static_dev_clean = _prebuild_static_m2_dev(dev_clean[:40], max_n=40, use_pred_grid=False)
     static_dev_v040 = (
@@ -1218,33 +1507,36 @@ def train_model2(
         else _prebuild_static_m2_dev(pred_cohort, max_n=len(pred_cohort), use_pred_grid=False)
     )
 
-    # Fork 12 CPU workers BEFORE any JAX GPU initialization!
+    # Fork CPU workers BEFORE any JAX GPU initialization
     _M2_FORK_CTX["pdmx_scores"] = pdmx_scores
     _M2_FORK_CTX["train_clean"] = train_clean
     _M2_FORK_CTX["train_v040"] = train_v040
     mp_ctx = mp.get_context("fork")
     proc_pool = mp_ctx.Pool(processes=max(1, num_workers))
 
-    # Now initialize JAX GPU with BF16 Tensor Cores + pure @jax.jit + on-GPU EMA + Muon!
+    # Initialize JAX GPU (BF16 Tensor Cores + pure @jax.jit + grad_accum scan + on-GPU EMA + Muon)
     jax.config.update("jax_default_matmul_precision", "bfloat16")
     train_cfg = Model2Config(
         d_model=d_model,
         num_heads=num_heads,
-        num_layers=num_layers,
+        pass1_layers=pass1_layers,
+        pass2_layers=pass2_layers,
         dropout_rate=dropout_rate,
         compute_dtype="bfloat16",
     )
     eval_cfg = Model2Config(
         d_model=d_model,
         num_heads=num_heads,
-        num_layers=num_layers,
+        pass1_layers=pass1_layers,
+        pass2_layers=pass2_layers,
         dropout_rate=dropout_rate,
         compute_dtype="float32",
     )
-    model = NoteRefinerNNX(train_cfg, rngs=nnx.Rngs(seed))
+    model = TwoPassNoteRefinerNNX(train_cfg, rngs=nnx.Rngs(seed))
     print(
-        f"Initialized NoteRefinerNNX (d={d_model}, h={num_heads}, L={num_layers}, BF16+Muon): "
-        f"{count_parameters(model):,} trainable params",
+        f"Initialized TwoPassNoteRefinerNNX (d={d_model}, h={num_heads}, L1={pass1_layers}, L2={pass2_layers}, "
+        f"BS={batch_size}, accum={grad_accum}x{micro_bs}, BF16+Muon): "
+        f"{count_parameters(model):,} params (P1={count_parameters(model.pass1):,}, P2={count_parameters(model.pass2):,})",
         flush=True,
     )
 
@@ -1264,44 +1556,96 @@ def train_model2(
 
     @jax.jit(donate_argnums=(0, 1, 2))
     def pure_train_step_m2(p_state, o_state, e_state, batch, step_key):
-        def loss_fn(ps):
-            m = nnx.merge(graphdef, ps, rest_state)
-            return compute_model2_loss(m, batch, deterministic=False, rngs=nnx.Rngs(step_key))
+        def _micro_grad(ps, mb, mkey):
+            def loss_fn(p):
+                m = nnx.merge(graphdef, p, rest_state)
+                return compute_model2_loss(m, mb, deterministic=False, rngs=nnx.Rngs(mkey))
 
-        (_loss, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(p_state)
+            (_loss, met), g = jax.value_and_grad(loss_fn, has_aux=True)(ps)
+            return g, met
+
+        if grad_accum == 1:
+            grads, metrics = _micro_grad(p_state, batch, step_key)
+        else:
+            mb_seq = jax.tree.map(lambda a: a.reshape((grad_accum, micro_bs) + a.shape[1:]), batch)
+            mkeys = jax.random.split(step_key, grad_accum)
+            g_zero = jax.tree.map(jnp.zeros_like, p_state)
+
+            def _accum_body(g_acc, xs):
+                mb, mk = xs
+                g, met = _micro_grad(p_state, mb, mk)
+                return jax.tree.map(lambda a, b: a + b, g_acc, g), met
+
+            g_sum, met_seq = jax.lax.scan(_accum_body, g_zero, (mb_seq, mkeys))
+            grads = jax.tree.map(lambda g: g / float(grad_accum), g_sum)
+            metrics = jax.tree.map(lambda v: jnp.mean(v, axis=0), met_seq)
+
         updates, new_o = tx.update(grads, o_state, p_state)
         new_p = optax.apply_updates(p_state, updates)
         new_e = jax.tree.map(lambda e, p: ema_decay * e + (1.0 - ema_decay) * p, e_state, new_p)
         return new_p, new_o, new_e, metrics
 
-    eval_tmpl = NoteRefinerNNX(eval_cfg, rngs=nnx.Rngs(0))
+    eval_tmpl = TwoPassNoteRefinerNNX(eval_cfg, rngs=nnx.Rngs(0))
     eval_gd, _, eval_rest = nnx.split(eval_tmpl, nnx.Param, ...)
 
     @jax.jit
-    def pure_eval_batch_m2(p_state, x, vm):
+    def pure_eval_pass1(p_state, x1, vm):
         m = nnx.merge(eval_gd, p_state, eval_rest)
-        return m(x, vm, deterministic=True)
+        return m.run_pass1(x1, vm, deterministic=True)
+
+    @jax.jit
+    def pure_eval_pass2(p_state, x2, vm):
+        m = nnx.merge(eval_gd, p_state, eval_rest)
+        return m.run_pass2(x2, vm, deterministic=True)
 
     dur_vocab_arr = np.asarray(DURATION_QUARTERS_VOCAB, dtype=np.float32)
+    n_on_cls = len(ONSET_OFFSET_BEATS)
 
     def eval_static_dev(p_state, sdev) -> Dict[str, float]:
         if sdev is None:
-            return {"dur_strict": 0.0, "staff": 0.0, "subbeat": 0.0}
-        nw = sdev["x"].shape[0]
+            return {"dur_strict": 0.0, "staff": 0.0, "subbeat": 0.0, "spell": 0.0}
+        nw = sdev["x1"].shape[0]
         bs = 16
         dur_hits, staff_hits, on_hits, tot = 0, 0, 0, 0
+        spell_hits, spell_tot = 0, 0
+
         for b0 in range(0, nw, bs):
             b1 = min(nw, b0 + bs)
             real = b1 - b0
-            xb = sdev["x"][b0:b1]
+            x1b = sdev["x1"][b0:b1]
             mb = sdev["valid_mask"][b0:b1]
             if real < bs:
-                xb = np.concatenate([xb, np.repeat(xb[-1:], bs - real, axis=0)], axis=0)
+                x1b = np.concatenate([x1b, np.repeat(x1b[-1:], bs - real, axis=0)], axis=0)
                 mb = np.concatenate([mb, np.repeat(mb[-1:], bs - real, axis=0)], axis=0)
-            out = pure_eval_batch_m2(p_state, jnp.asarray(xb), jnp.asarray(mb))
-            pred_on = np.asarray(jnp.argmax(out["onset_logits"][:real], axis=-1))
-            pred_du = np.asarray(jnp.argmax(out["duration_logits"][:real], axis=-1))
-            pred_st = np.where(np.asarray(out["staff_logits"][:real, :, 1]) > np.asarray(out["staff_logits"][:real, :, 0]), 2, 1)
+
+            out1 = pure_eval_pass1(p_state, jnp.asarray(x1b), jnp.asarray(mb))
+            pred_on = np.asarray(jnp.argmax(out1["onset_logits"][:real], axis=-1))
+            pred_st01 = (np.asarray(out1["staff_logits"][:real, :, 1]) > np.asarray(out1["staff_logits"][:real, :, 0])).astype(np.int32)
+            pred_st = np.where(pred_st01 == 1, 2, 1)
+
+            # Build true Pass-2 inputs from Pass-1 predictions (end-to-end Two-Pass dev eval!)
+            x2_list = []
+            for loc_i in range(real):
+                sub_n, g_use, bp_sub, kf_i, km_i = sdev["win_meta"][b0 + loc_i]
+                cnt = len(sub_n)
+                oc_w = pred_on[loc_i, :cnt]
+                near_b = np.rint(bp_sub)
+                ob_pred = np.where(
+                    oc_w < n_on_cls,
+                    np.maximum(0.0, near_b + ONSET_OFFSET_ARR[np.minimum(oc_w, n_on_cls - 1)]),
+                    np.where(oc_w == ONSET_CLASS_GRACE, np.maximum(0.0, bp_sub), np.maximum(0.0, np.rint(bp_sub * 4.0) / 4.0)),
+                )
+                ex_w = build_pass2_extra_features(
+                    sub_n, g_use, ob_pred, pred_st01[loc_i, :cnt],
+                    key_fifths=kf_i, key_mode=km_i, window_size=M2_WINDOW_NOTES,
+                )
+                x2_list.append(np.concatenate([sdev["x1"][b0 + loc_i], ex_w], axis=-1))
+            while len(x2_list) < bs:
+                x2_list.append(x2_list[-1])
+
+            out2 = pure_eval_pass2(p_state, jnp.asarray(np.stack(x2_list)), jnp.asarray(mb))
+            pred_du = np.asarray(jnp.argmax(out2["duration_logits"][:real], axis=-1))
+            pred_sp = np.asarray(jnp.argmax(out2["spelling_logits"][:real], axis=-1))
 
             vm = sdev["vm"][b0:b1]
             if not np.any(vm):
@@ -1315,16 +1659,25 @@ def train_model2(
             lut = sdev["onset_hit_lut"][b0:b1]
             on_ok = np.take_along_axis(lut, pred_on[:, :, None], axis=-1)[..., 0]
             on_hits += int(np.sum(on_ok & vm))
+
+            svm = sdev["spell_vm"][b0:b1] & vm
+            if np.any(svm):
+                spell_tot += int(np.sum(svm))
+                spell_hits += int(np.sum((pred_sp == sdev["ref_spell"][b0:b1]) & svm))
+
         denom = max(1, tot)
-        return {"dur_strict": dur_hits / denom, "staff": staff_hits / denom, "subbeat": on_hits / denom}
+        return {
+            "dur_strict": dur_hits / denom,
+            "staff": staff_hits / denom,
+            "subbeat": on_hits / denom,
+            "spell": spell_hits / max(1, spell_tot),
+        }
 
     src_names = ("pdmx", "clean", "v040")
     w_raw = [0.40 if pdmx_scores else 0.0, 0.30, 0.30 if train_v040 else 0.0]
     w_tot = sum(w_raw)
     src_probs = tuple(w / w_tot for w in w_raw)
     task_args = [(s, seed, batch_size, src_names, src_probs) for s in range(1, num_steps + 1)]
-
-    from collections import deque
 
     cpu_q: "queue.Queue[Tuple[Optional[Dict[str, np.ndarray]], Optional[BaseException]]]" = queue.Queue(maxsize=4)
     max_in_flight = max(4, num_workers + 4)
@@ -1376,7 +1729,8 @@ def train_model2(
                 dt = time.perf_counter() - t0
                 print(
                     f"M2 step {step:5d}/{num_steps} ({dt:6.1f}s, {(dt/step)*1000.0:5.1f}ms/st) | "
-                    f"tot={mp_m['total']:.4f} on={mp_m['onset']:.4f} dur={mp_m['dur']:.4f} st={mp_m['staff']:.4f} v={mp_m['voice']:.4f}",
+                    f"tot={mp_m['total']:.4f} on={mp_m['onset']:.4f} st={mp_m['staff']:.4f} "
+                    f"sc={mp_m['scale']:.4f} dur={mp_m['dur']:.4f} v={mp_m['voice']:.4f} sp={mp_m['spell']:.4f}",
                     flush=True,
                 )
 
@@ -1390,18 +1744,22 @@ def train_model2(
                         else eval_static_dev(ema_state, static_dev_v040_ora_matched)
                     )
                     dp = eval_static_dev(ema_state, static_dev_v040_pred)
-                    sc_ora = 0.4 * dv_sel["dur_strict"] + 0.3 * dv_sel["subbeat"] + 0.3 * dv_sel["staff"]
-                    sc_pred = 0.4 * dp["dur_strict"] + 0.3 * dp["subbeat"] + 0.3 * dp["staff"]
+                    sc_ora = 0.35 * dv_sel["dur_strict"] + 0.30 * dv_sel["subbeat"] + 0.25 * dv_sel["staff"] + 0.10 * dv_sel["spell"]
+                    sc_pred = 0.35 * dp["dur_strict"] + 0.30 * dp["subbeat"] + 0.25 * dp["staff"] + 0.10 * dp["spell"]
                     sc = 0.5 * sc_ora + 0.5 * sc_pred
-                    pred_str = f"v040-pred dur={dp['dur_strict']:.3f} sub={dp['subbeat']:.3f} st={dp['staff']:.3f}"
+                    pred_str = (
+                        f"v040-pred dur={dp['dur_strict']:.3f} sub={dp['subbeat']:.3f} "
+                        f"st={dp['staff']:.3f} sp={dp['spell']:.3f}"
+                    )
                 else:
                     dp = None
-                    sc = 0.4 * dv["dur_strict"] + 0.3 * dv["subbeat"] + 0.3 * dv["staff"]
+                    sc = 0.35 * dv["dur_strict"] + 0.30 * dv["subbeat"] + 0.25 * dv["staff"] + 0.10 * dv["spell"]
                     pred_str = "v040-pred=N/A"
                 print(
-                    f"  [M2 DEV step {step}] clean dur={dc['dur_strict']:.3f} sub={dc['subbeat']:.3f} st={dc['staff']:.3f} | "
-                    f"v040-ora dur={dv['dur_strict']:.3f} sub={dv['subbeat']:.3f} st={dv['staff']:.3f} | "
-                    f"{pred_str}",
+                    f"  [M2 DEV step {step}] clean dur={dc['dur_strict']:.3f} sub={dc['subbeat']:.3f} "
+                    f"st={dc['staff']:.3f} sp={dc['spell']:.3f} | "
+                    f"v040-ora dur={dv['dur_strict']:.3f} sub={dv['subbeat']:.3f} "
+                    f"st={dv['staff']:.3f} sp={dv['spell']:.3f} | {pred_str}",
                     flush=True,
                 )
                 if sc > best_score:
@@ -1430,7 +1788,7 @@ def train_model2(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Train Milestone 2 Flax NNX Model 2 (Note Refiner).")
+    p = argparse.ArgumentParser(description="Train v0.1.0 Two-Pass Flax NNX Model 2 (Note Refiner).")
     p.add_argument("--manifest", type=Path, default=Path("scorer/results/m2/asap_splits_manifest.json"))
     p.add_argument("--asap-dir", type=Path, default=Path("./datasets/asap-dataset"))
     p.add_argument("--maestro-dir", type=Path, default=Path("./datasets/maestro-v3.0.0"))
@@ -1441,11 +1799,13 @@ def main() -> None:
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/model2_run"))
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--lr", type=float, default=1.4e-3)
     p.add_argument("--eval-every", type=int, default=1000)
     p.add_argument("--d-model", type=int, default=192)
     p.add_argument("--num-heads", type=int, default=6)
-    p.add_argument("--num-layers", type=int, default=5)
+    p.add_argument("--pass1-layers", type=int, default=3)
+    p.add_argument("--pass2-layers", type=int, default=4)
     p.add_argument("--dropout", type=float, default=0.12)
     p.add_argument("--num-workers", type=int, default=12)
     args = p.parse_args()
@@ -1461,11 +1821,13 @@ def main() -> None:
         output_dir=args.output_dir,
         num_steps=args.steps,
         batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
         lr=args.lr,
         eval_every=args.eval_every,
         d_model=args.d_model,
         num_heads=args.num_heads,
-        num_layers=args.num_layers,
+        pass1_layers=args.pass1_layers,
+        pass2_layers=args.pass2_layers,
         dropout_rate=args.dropout,
         num_workers=args.num_workers,
     )

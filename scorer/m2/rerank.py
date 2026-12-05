@@ -1,0 +1,573 @@
+"""Closed-loop Top-K BeatGridV2 hypothesis reranker using Model 2 score-consistency & parsimony.
+
+Evaluates up to `K` diverse candidate `BeatGridV2` hypotheses (from `reconcile_beats_topk`) on up
+to 2 representative 512-note windows (beginning + middle, batched into a single forward pass when
+using `make_model2_scorer_fn` for <25 ms latency) and selects the grid maximizing:
+
+    total_score =
+        dp_weight * dp_score_per_beat
+      + beat_metre_weight * beat_metre_score
+      - onset_nll_weight * mean_onset_nll
+      - fallback_weight * fallback_rate
+      - extreme_subdiv_weight * extreme_subdiv_rate
+      - scale_mismatch_weight * (-log p_scale(1x))
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+from ..types import NoteEvent, PedalInterval
+from .beatgrid_v2 import BeatGridV2
+from .features import encode_note_window_features
+from .vocab import (
+    DURATION_QUARTERS_VOCAB,
+    M2_WINDOW_NOTES,
+    ONSET_CLASS_FALLBACK,
+    ONSET_OFFSET_BEATS,
+    PULSE_GROUPING_NAMES,
+    nearest_onset_class,
+)
+
+ScaleProbsType = Optional[Union[Sequence[float], np.ndarray, Dict[str, float]]]
+Model2ScoreTuple = Tuple[float, float, float, ScaleProbsType]
+Model2ScorerFn = Callable[[Sequence[NoteEvent], Sequence[PedalInterval], BeatGridV2], Model2ScoreTuple]
+
+# Onset offset classes corresponding to fine 32nd-note / 16th-triplet clutter (denom >= 8 in beat units)
+_EXTREME_ONSET_INDICES: Tuple[int, ...] = tuple(
+    idx
+    for idx, off in enumerate(ONSET_OFFSET_BEATS)
+    if abs(off) > 1e-6
+    and abs(off * 4.0 - round(off * 4.0)) > 1e-4
+    and abs(off * 3.0 - round(off * 3.0)) > 1e-4
+)
+
+# Written duration classes corresponding to 64th / triplet-32nd / 32nd / triplet-16th clutter
+_EXTREME_DUR_INDICES: Tuple[int, ...] = tuple(
+    idx for idx, q in enumerate(DURATION_QUARTERS_VOCAB) if 0.0 < q < 0.20
+)
+
+
+@dataclass(frozen=True)
+class RerankConfig:
+    """Weights and windowing settings for closed-loop Model 2 hypothesis reranking."""
+
+    dp_weight: float = 0.25
+    beat_metre_weight: float = 1.00
+    onset_nll_weight: float = 1.50
+    fallback_weight: float = 4.00
+    extreme_subdiv_weight: float = 2.50
+    scale_mismatch_weight: float = 1.25
+    max_windows: int = 2
+    window_notes: int = M2_WINDOW_NOTES
+    normalize_dp_scores: bool = True
+
+
+@dataclass(frozen=True)
+class CandidateRerankDiagnostic:
+    """Transparent per-candidate scoring breakdown for validation and debugging."""
+
+    rank: int
+    candidate_index: int
+    hypothesis_kind: str
+    time_signature: str
+    pulse_grouping: str
+    tempo_bpm_median: float
+    num_beats: int
+    num_bars: int
+    dp_score_norm: float
+    beat_metre_score: float
+    mean_onset_nll: float
+    fallback_rate: float
+    extreme_subdiv_rate: float
+    scale_probs: Optional[Tuple[float, float, float]]
+    scale_mismatch_penalty: float
+    parsimony_penalty: float
+    total_score: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def select_representative_note_windows(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    *,
+    window_notes: int = M2_WINDOW_NOTES,
+    max_windows: int = 2,
+) -> List[Tuple[List[NoteEvent], List[PedalInterval]]]:
+    """Select up to `max_windows` representative `window_notes`-note windows (beginning + middle)."""
+    if not notes:
+        return [([], [])]
+
+    ordered = sorted(notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
+    ordered_p = sorted(pedals, key=lambda p: (p.onset_sec, p.offset_sec)) if pedals else []
+    n = len(ordered)
+    win = max(1, int(window_notes))
+
+    def _slice_pedals(w_notes: Sequence[NoteEvent]) -> List[PedalInterval]:
+        if not ordered_p or not w_notes:
+            return []
+        t_lo = w_notes[0].onset_sec - 2.0
+        t_hi = max(x.offset_sec for x in w_notes) + 2.0
+        return [p for p in ordered_p if p.offset_sec >= t_lo and p.onset_sec <= t_hi]
+
+    if n <= win or max_windows <= 1:
+        w0 = ordered[:win]
+        return [(w0, _slice_pedals(w0))]
+
+    starts = [0]
+    if max_windows >= 2:
+        mid_start = max(win // 2, (n - win) // 2)
+        mid_start = min(mid_start, n - win)
+        if mid_start > 0:
+            starts.append(mid_start)
+    if max_windows >= 3 and n > 2 * win:
+        tail_start = n - win
+        if tail_start > starts[-1]:
+            starts.append(tail_start)
+
+    windows: List[Tuple[List[NoteEvent], List[PedalInterval]]] = []
+    for s in starts[:max_windows]:
+        w_notes = ordered[s : s + win]
+        windows.append((w_notes, _slice_pedals(w_notes)))
+    return windows
+
+
+def _parse_scale_probs(scale_probs: ScaleProbsType) -> Optional[Tuple[float, float, float]]:
+    """Normalize `[p_0.5x, p_1x, p_2x]` or dict into a clean 3-tuple summing to 1.0."""
+    if scale_probs is None:
+        return None
+    if isinstance(scale_probs, dict):
+        p_half = float(scale_probs.get("0.5x", scale_probs.get(0.5, 0.0)))
+        p_one = float(scale_probs.get("1x", scale_probs.get(1.0, 0.0)))
+        p_two = float(scale_probs.get("2x", scale_probs.get(2.0, 0.0)))
+        arr = np.array([p_half, p_one, p_two], dtype=np.float64)
+    else:
+        arr = np.asarray(scale_probs, dtype=np.float64).reshape(-1)
+        if arr.size < 3:
+            return None
+        arr = arr[:3]
+    arr = np.clip(np.where(np.isfinite(arr), arr, 0.0), 1e-6, 1.0)
+    total = float(np.sum(arr))
+    if total <= 0.0:
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    arr = arr / total
+    return (float(arr[0]), float(arr[1]), float(arr[2]))
+
+
+def _scale_mismatch_penalty(scale_probs: Optional[Tuple[float, float, float]]) -> float:
+    """Return `-log(p_1x)` penalty (0.0 when Model 2 is confident grid is at 1x scale or absent)."""
+    if scale_probs is None:
+        return 0.0
+    p_1x = max(1e-6, min(1.0, float(scale_probs[1])))
+    return -math.log(p_1x)
+
+
+def compute_model2_grid_metrics_from_logits(
+    onset_logits: np.ndarray,
+    valid_mask: np.ndarray,
+    snap_onset_classes: np.ndarray,
+    *,
+    duration_logits: Optional[np.ndarray] = None,
+    scale_logits: Optional[np.ndarray] = None,
+) -> Tuple[float, float, float, Optional[Tuple[float, float, float]]]:
+    """Extract `(mean_onset_nll, fallback_rate, extreme_subdiv_rate, scale_probs)` from Model 2 logits.
+
+    Args:
+        onset_logits: `[N, C_onset]` logits for one window.
+        valid_mask: `[N]` binary float mask (1.0 for real notes, 0.0 for padding).
+        snap_onset_classes: `[N]` integer grid-snapped onset classes (`nearest_onset_class(delta_beat)`).
+        duration_logits: Optional `[N, C_dur]` written-duration logits.
+        scale_logits: Optional `[3]` or `[N, 3]` scale-factor logits (`[0.5x, 1x, 2x]`).
+    """
+    mask = np.asarray(valid_mask, dtype=np.float64) > 0.5
+    n_valid = int(np.sum(mask))
+    if n_valid == 0:
+        return 0.0, 0.0, 0.0, None
+
+    o_log = np.asarray(onset_logits, dtype=np.float64)[mask]
+    o_shift = o_log - np.max(o_log, axis=-1, keepdims=True)
+    o_log_probs = o_shift - np.log(np.sum(np.exp(o_shift), axis=-1, keepdims=True))
+    o_probs = np.exp(o_log_probs)
+    n_cls = o_probs.shape[-1]
+
+    snap_cls = np.clip(np.asarray(snap_onset_classes, dtype=np.int64)[mask], 0, n_cls - 1)
+    nll_per_note = -o_log_probs[np.arange(n_valid), snap_cls]
+    mean_onset_nll = float(np.mean(nll_per_note))
+
+    # Fallback probability mass (`ONSET_CLASS_FALLBACK` = 28 in v6, or last class if 27-class)
+    fb_idx = ONSET_CLASS_FALLBACK if ONSET_CLASS_FALLBACK < n_cls else (n_cls - 1)
+    fallback_rate = float(np.mean(o_probs[:, fb_idx]))
+
+    # Extreme subdivision clutter: 32nd / 16th-triplet onset mass + optional 64th/32nd duration mass
+    ext_onset_idx = [i for i in _EXTREME_ONSET_INDICES if i < n_cls]
+    ext_onset_mass = float(np.mean(np.sum(o_probs[:, ext_onset_idx], axis=-1))) if ext_onset_idx else 0.0
+
+    if duration_logits is not None:
+        d_log = np.asarray(duration_logits, dtype=np.float64)[mask]
+        d_shift = d_log - np.max(d_log, axis=-1, keepdims=True)
+        d_probs = np.exp(d_shift - np.log(np.sum(np.exp(d_shift), axis=-1, keepdims=True)))
+        ext_dur_idx = [i for i in _EXTREME_DUR_INDICES if i < d_probs.shape[-1]]
+        ext_dur_mass = float(np.mean(np.sum(d_probs[:, ext_dur_idx], axis=-1))) if ext_dur_idx else 0.0
+        extreme_subdiv_rate = 0.5 * (ext_onset_mass + ext_dur_mass)
+    else:
+        extreme_subdiv_rate = ext_onset_mass
+
+    scale_probs: Optional[Tuple[float, float, float]] = None
+    if scale_logits is not None:
+        s_arr = np.asarray(scale_logits, dtype=np.float64)
+        if s_arr.ndim == 2:
+            s_arr = np.mean(s_arr[mask], axis=0)
+        if s_arr.size >= 3:
+            s_arr = s_arr[:3]
+            s_shift = s_arr - np.max(s_arr)
+            sp = np.exp(s_shift) / np.sum(np.exp(s_shift))
+            scale_probs = (float(sp[0]), float(sp[1]), float(sp[2]))
+
+    return mean_onset_nll, fallback_rate, extreme_subdiv_rate, scale_probs
+
+
+def _encode_grid_window_for_model2(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    grid: BeatGridV2,
+    *,
+    offset_semantics: float = 0.0,
+    window_notes: int = M2_WINDOW_NOTES,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Encode one `(notes, pedals, grid)` window using the shared Model 2 grid-feature extractor."""
+    from .m2_decode import extract_note_grid_inputs
+
+    n = min(len(notes), window_notes)
+    sub_notes = notes[:n]
+    beat_pos, beat_in_bar, local_ibis, grouping_ids, qpbs, confs = extract_note_grid_inputs(
+        sub_notes, pedals, grid
+    )
+    snap_cls = np.zeros((window_notes,), dtype=np.int64)
+    for i in range(n):
+        bp = float(beat_pos[i])
+        snap_cls[i] = nearest_onset_class(bp - round(bp))
+
+    feats, mask = encode_note_window_features(
+        sub_notes,
+        pedals,
+        beat_pos,
+        beat_in_bar,
+        local_ibis,
+        grouping_ids,
+        qpbs,
+        confs,
+        offset_semantics=offset_semantics,
+        window_size=window_notes,
+    )
+    return feats, mask, snap_cls
+
+
+class BatchedModel2GridScorer:
+    """Single-forward-call batched Model 2 scorer for `<25 ms` top-K grid reranking."""
+
+    def __init__(
+        self,
+        model2: Any,
+        *,
+        offset_semantics: float = 0.0,
+        window_notes: int = M2_WINDOW_NOTES,
+    ) -> None:
+        self.model2 = model2
+        self.offset_semantics = float(offset_semantics)
+        self.window_notes = int(window_notes)
+
+    def __call__(
+        self,
+        notes: Sequence[NoteEvent],
+        pedals: Sequence[PedalInterval],
+        grid: BeatGridV2,
+    ) -> Model2ScoreTuple:
+        return self.score_batch([(list(notes), list(pedals))], [grid])[0]
+
+    def score_batch(
+        self,
+        windows: Sequence[Tuple[Sequence[NoteEvent], Sequence[PedalInterval]]],
+        candidate_grids: Sequence[BeatGridV2],
+    ) -> List[Model2ScoreTuple]:
+        """Evaluate all `(candidate_grid, window)` pairs in ONE batched forward call `[B, 512, D]`."""
+        import jax.numpy as jnp
+
+        n_cands = len(candidate_grids)
+        n_wins = len(windows)
+        if n_cands == 0:
+            return []
+        if n_wins == 0:
+            return [(0.0, 0.0, 0.0, None) for _ in range(n_cands)]
+
+        batch_feats: List[np.ndarray] = []
+        batch_masks: List[np.ndarray] = []
+        batch_snaps: List[np.ndarray] = []
+        batch_weights: List[int] = []
+
+        for grid in candidate_grids:
+            for w_notes, w_pedals in windows:
+                feats, mask, snap = _encode_grid_window_for_model2(
+                    w_notes,
+                    w_pedals,
+                    grid,
+                    offset_semantics=self.offset_semantics,
+                    window_notes=self.window_notes,
+                )
+                batch_feats.append(feats)
+                batch_masks.append(mask)
+                batch_snaps.append(snap)
+                batch_weights.append(max(1, min(len(w_notes), self.window_notes)))
+
+        x_b = jnp.asarray(np.stack(batch_feats, axis=0), dtype=jnp.float32)
+        m_b = jnp.asarray(np.stack(batch_masks, axis=0), dtype=jnp.float32)
+        p1_mod = getattr(self.model2, "pass1", self.model2)
+        if not hasattr(self, "_jit_p1"):
+            from flax import nnx
+
+            @nnx.jit
+            def _run_p1(mod, x_in, m_in):
+                return mod(x_in, m_in, deterministic=True)
+
+            self._jit_p1 = _run_p1
+        out = self._jit_p1(p1_mod, x_b, m_b)
+
+        onset_all = np.asarray(out["onset_logits"])
+        dur_all = np.asarray(out["duration_logits"]) if "duration_logits" in out else None
+        scale_all = np.asarray(out["scale_logits"]) if "scale_logits" in out else None
+
+        results: List[Model2ScoreTuple] = []
+        idx = 0
+        for _ci in range(n_cands):
+            w_nll = 0.0
+            w_fb = 0.0
+            w_ext = 0.0
+            w_scale = np.zeros((3,), dtype=np.float64)
+            scale_weight_sum = 0.0
+            weight_sum = 0.0
+
+            for _wi in range(n_wins):
+                w_cnt = float(batch_weights[idx])
+                nll, fb, ext, sp = compute_model2_grid_metrics_from_logits(
+                    onset_all[idx],
+                    batch_masks[idx],
+                    batch_snaps[idx],
+                    duration_logits=dur_all[idx] if dur_all is not None else None,
+                    scale_logits=scale_all[idx] if scale_all is not None else None,
+                )
+                w_nll += w_cnt * nll
+                w_fb += w_cnt * fb
+                w_ext += w_cnt * ext
+                if sp is not None:
+                    w_scale += w_cnt * np.asarray(sp, dtype=np.float64)
+                    scale_weight_sum += w_cnt
+                weight_sum += w_cnt
+                idx += 1
+
+            inv_w = 1.0 / max(1.0, weight_sum)
+            sp_agg = (
+                tuple(float(v) for v in (w_scale / scale_weight_sum))
+                if scale_weight_sum > 0.0
+                else None
+            )
+            results.append((w_nll * inv_w, w_fb * inv_w, w_ext * inv_w, sp_agg))  # type: ignore[arg-type]
+
+        return results
+
+
+def make_model2_scorer_fn(
+    model2: Any,
+    *,
+    offset_semantics: float = 0.0,
+    window_notes: int = M2_WINDOW_NOTES,
+) -> BatchedModel2GridScorer:
+    """Create a batched Model 2 scorer callable compatible with `rerank_beatgrids_with_model2`."""
+    return BatchedModel2GridScorer(
+        model2,
+        offset_semantics=offset_semantics,
+        window_notes=window_notes,
+    )
+
+
+def rerank_beatgrids_with_model2(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    candidate_grids: Sequence[BeatGridV2],
+    model2_scorer_fn: Model2ScorerFn,
+    *,
+    dp_scores: Optional[Sequence[float]] = None,
+    beat_metre_scores: Optional[Sequence[float]] = None,
+    config: RerankConfig = RerankConfig(),
+) -> Tuple[BeatGridV2, List[CandidateRerankDiagnostic]]:
+    """Rerank top-K `BeatGridV2` hypotheses using DP, optional beat-metre, and Model 2 consistency.
+
+    Args:
+        notes: Piece performance notes.
+        pedals: Piece sustain pedal intervals.
+        candidate_grids: Non-empty sequence of distinct candidate `BeatGridV2` hypotheses.
+        model2_scorer_fn: Callable `fn(notes, pedals, grid) -> (mean_onset_nll, fallback_rate,
+            extreme_subdiv_rate, scale_probs)`. If it exposes `.score_batch(windows, candidate_grids)`
+            (as created by `make_model2_scorer_fn`), all candidates and windows are evaluated in a
+            single batched forward call for `<25 ms` latency.
+        dp_scores: Optional DP log-scores aligned with `candidate_grids` (defaults to each grid's
+            `debug["dp_score"]`, normalized per beat when `config.normalize_dp_scores=True`).
+        beat_metre_scores: Optional Beat-Synchronous Metre/Octave log-scores aligned with
+            `candidate_grids`.
+        config: Reranking weights & window configuration.
+
+    Returns:
+        `(best_grid, ranked_diagnostics)` with transparent per-candidate score components sorted
+        best-first.
+    """
+    n_cands = len(candidate_grids)
+    if n_cands == 0:
+        raise ValueError("candidate_grids must be non-empty")
+    if dp_scores is not None and len(dp_scores) != n_cands:
+        raise ValueError(f"dp_scores length ({len(dp_scores)}) != candidate_grids length ({n_cands})")
+    if beat_metre_scores is not None and len(beat_metre_scores) != n_cands:
+        raise ValueError(
+            f"beat_metre_scores length ({len(beat_metre_scores)}) != candidate_grids length ({n_cands})"
+        )
+
+    windows = select_representative_note_windows(
+        notes,
+        pedals,
+        window_notes=config.window_notes,
+        max_windows=config.max_windows,
+    )
+
+    # Evaluate Model 2 consistency across all candidates (batched single forward call when supported)
+    if hasattr(model2_scorer_fn, "score_batch") and callable(getattr(model2_scorer_fn, "score_batch")):
+        m2_scores: List[Model2ScoreTuple] = list(model2_scorer_fn.score_batch(windows, candidate_grids))  # type: ignore[attr-defined]
+    else:
+        m2_scores = []
+        for grid in candidate_grids:
+            w_nll = 0.0
+            w_fb = 0.0
+            w_ext = 0.0
+            w_scale = np.zeros((3,), dtype=np.float64)
+            scale_weight_sum = 0.0
+            weight_sum = 0.0
+            for w_notes, w_pedals in windows:
+                w_cnt = float(max(1, len(w_notes)))
+                nll, fb, ext, sp_raw = model2_scorer_fn(w_notes, w_pedals, grid)
+                sp = _parse_scale_probs(sp_raw)
+                w_nll += w_cnt * float(nll)
+                w_fb += w_cnt * float(fb)
+                w_ext += w_cnt * float(ext)
+                if sp is not None:
+                    w_scale += w_cnt * np.asarray(sp, dtype=np.float64)
+                    scale_weight_sum += w_cnt
+                weight_sum += w_cnt
+            inv_w = 1.0 / max(1.0, weight_sum)
+            sp_agg: Optional[Tuple[float, float, float]] = (
+                (
+                    float(w_scale[0] / scale_weight_sum),
+                    float(w_scale[1] / scale_weight_sum),
+                    float(w_scale[2] / scale_weight_sum),
+                )
+                if scale_weight_sum > 0.0
+                else None
+            )
+            m2_scores.append((w_nll * inv_w, w_fb * inv_w, w_ext * inv_w, sp_agg))
+
+    scored: List[Tuple[float, int, CandidateRerankDiagnostic]] = []
+    for ci, grid in enumerate(candidate_grids):
+        n_beats = len(grid.beats_sec)
+        n_bars = len(grid.downbeat_indices)
+        if dp_scores is not None:
+            raw_dp = float(dp_scores[ci])
+            dp_norm = raw_dp / float(max(1, n_beats)) if config.normalize_dp_scores else raw_dp
+        else:
+            if config.normalize_dp_scores:
+                if "dp_score_per_beat" in grid.debug:
+                    dp_norm = float(grid.debug["dp_score_per_beat"])
+                else:
+                    dp_norm = float(grid.debug.get("dp_score", 0.0)) / float(max(1, n_beats))
+            else:
+                dp_norm = float(grid.debug.get("dp_score", 0.0))
+
+        bm_sc = float(beat_metre_scores[ci]) if beat_metre_scores is not None else 0.0
+
+        mean_nll, fb_rate, ext_rate, sp_raw = m2_scores[ci]
+        sp = _parse_scale_probs(sp_raw)
+        scale_pen = _scale_mismatch_penalty(sp)
+        parsimony_pen = (
+            config.fallback_weight * float(fb_rate)
+            + config.extreme_subdiv_weight * float(ext_rate)
+            + config.scale_mismatch_weight * scale_pen
+        )
+        total_sc = (
+            config.dp_weight * dp_norm
+            + config.beat_metre_weight * bm_sc
+            - config.onset_nll_weight * float(mean_nll)
+            - parsimony_pen
+        )
+
+        dom_seg = (
+            max(grid.metre_segments, key=lambda s: max(1, s.end_bar - s.start_bar))
+            if grid.metre_segments
+            else None
+        )
+        grp_label = (
+            PULSE_GROUPING_NAMES[dom_seg.pulse_grouping_id]
+            if dom_seg is not None and 0 <= dom_seg.pulse_grouping_id < len(PULSE_GROUPING_NAMES)
+            else "unknown"
+        )
+        hyp_kind = str(grid.debug.get("hypothesis_kind", f"cand_{ci}"))
+
+        diag = CandidateRerankDiagnostic(
+            rank=0,
+            candidate_index=ci,
+            hypothesis_kind=hyp_kind,
+            time_signature=grid.time_signature.label,
+            pulse_grouping=grp_label,
+            tempo_bpm_median=float(grid.tempo_bpm_median),
+            num_beats=n_beats,
+            num_bars=n_bars,
+            dp_score_norm=dp_norm,
+            beat_metre_score=bm_sc,
+            mean_onset_nll=float(mean_nll),
+            fallback_rate=float(fb_rate),
+            extreme_subdiv_rate=float(ext_rate),
+            scale_probs=sp,
+            scale_mismatch_penalty=scale_pen,
+            parsimony_penalty=parsimony_pen,
+            total_score=total_sc,
+        )
+        scored.append((total_sc, ci, diag))
+
+    # Sort best-first (higher total_score wins; ties broken by original candidate_index)
+    scored.sort(key=lambda item: (-item[0], item[1]))
+
+    ranked_diags: List[CandidateRerankDiagnostic] = []
+    for rank_idx, (_tot, _ci, diag) in enumerate(scored, start=1):
+        ranked_diags.append(
+            CandidateRerankDiagnostic(
+                rank=rank_idx,
+                candidate_index=diag.candidate_index,
+                hypothesis_kind=diag.hypothesis_kind,
+                time_signature=diag.time_signature,
+                pulse_grouping=diag.pulse_grouping,
+                tempo_bpm_median=diag.tempo_bpm_median,
+                num_beats=diag.num_beats,
+                num_bars=diag.num_bars,
+                dp_score_norm=diag.dp_score_norm,
+                beat_metre_score=diag.beat_metre_score,
+                mean_onset_nll=diag.mean_onset_nll,
+                fallback_rate=diag.fallback_rate,
+                extreme_subdiv_rate=diag.extreme_subdiv_rate,
+                scale_probs=diag.scale_probs,
+                scale_mismatch_penalty=diag.scale_mismatch_penalty,
+                parsimony_penalty=diag.parsimony_penalty,
+                total_score=diag.total_score,
+            )
+        )
+
+    best_grid = candidate_grids[ranked_diags[0].candidate_index]
+    return best_grid, ranked_diags

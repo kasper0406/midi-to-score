@@ -1,4 +1,4 @@
-//! C ABI wrapper for Milestone 3 iOS / Swift integration (`scorer_reconcile_v2`).
+//! C ABI v3 wrapper for iOS / Swift integration (`scorer_reconcile_v3`).
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
@@ -8,7 +8,7 @@ use crate::core::{
     NUM_PULSE_GROUPINGS,
 };
 
-pub const SCORER_RECONCILE_ABI_VERSION: u32 = 2;
+pub const SCORER_RECONCILE_ABI_VERSION: u32 = 3;
 
 pub const SCORER_STATUS_OK: i32 = 0;
 pub const SCORER_STATUS_INVALID_ARGS: i32 = 1;
@@ -22,8 +22,9 @@ pub const SCORER_LOCK_TEMPO_SCALE: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct ScorerReconcileConfigV2 {
+pub struct ScorerReconcileConfigV3 {
     pub max_candidates_per_5min: u32,
+    pub candidate_block_size: u32,
     pub beam_width: u32,
     pub ibi_weight: f64,
     pub grouping_weight: f64,
@@ -35,11 +36,14 @@ pub struct ScorerReconcileConfigV2 {
     pub downbeat_bonus: f64,
     pub phase_weight: f64,
     pub phase_resync_cost: f64,
+    pub tempo_band_min_bin: u32,
+    pub tempo_band_max_bin: u32,
+    pub global_phase_align: u8,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct ScorerLockV2 {
+pub struct ScorerLockV3 {
     pub kind: u32,
     pub time_sec: f64,
     /// Negative or NaN indicates open-ended (`end = n_frames`).
@@ -49,7 +53,7 @@ pub struct ScorerLockV2 {
 }
 
 #[repr(C)]
-pub struct ScorerReconcileResultV2 {
+pub struct ScorerReconcileResultV3 {
     pub status_code: i32,
     pub beats_sec: *mut f64,
     pub beat_confs: *mut f64,
@@ -67,10 +71,11 @@ pub extern "C" fn scorer_reconcile_abi_version() -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn scorer_reconcile_default_config_v2() -> ScorerReconcileConfigV2 {
+pub extern "C" fn scorer_reconcile_default_config_v3() -> ScorerReconcileConfigV3 {
     let d = ReconcilerConfig::default();
-    ScorerReconcileConfigV2 {
+    ScorerReconcileConfigV3 {
         max_candidates_per_5min: d.max_candidates_per_5min as u32,
+        candidate_block_size: d.candidate_block_size as u32,
         beam_width: d.beam_width as u32,
         ibi_weight: d.ibi_weight,
         grouping_weight: d.grouping_weight,
@@ -82,6 +87,9 @@ pub extern "C" fn scorer_reconcile_default_config_v2() -> ScorerReconcileConfigV
         downbeat_bonus: d.downbeat_bonus,
         phase_weight: d.phase_weight,
         phase_resync_cost: d.phase_resync_cost,
+        tempo_band_min_bin: d.tempo_band_min_bin as u32,
+        tempo_band_max_bin: d.tempo_band_max_bin as u32,
+        global_phase_align: if d.global_phase_align { 1 } else { 0 },
     }
 }
 
@@ -102,8 +110,8 @@ unsafe fn free_boxed_slice<T>(ptr: *mut T, len: usize) {
     }
 }
 
-fn error_result(status_code: i32) -> *mut ScorerReconcileResultV2 {
-    Box::into_raw(Box::new(ScorerReconcileResultV2 {
+fn error_result(status_code: i32) -> *mut ScorerReconcileResultV3 {
+    Box::into_raw(Box::new(ScorerReconcileResultV3 {
         status_code,
         beats_sec: std::ptr::null_mut(),
         beat_confs: std::ptr::null_mut(),
@@ -126,11 +134,11 @@ fn error_result(status_code: i32) -> *mut ScorerReconcileResultV2 {
 /// - `chg_probs_ptr` must point to `n_tok` `f32` elements.
 /// - `phase_sc_ptr` may be null, or point to `n_frames * 2` `f32` elements (`[sin, cos]`).
 /// - `ibi_prior_ptr` may be null, or point to `49` `f32` elements.
-/// - `locks_ptr` may be null if `num_locks == 0`, else points to `num_locks` `ScorerLockV2`s.
+/// - `locks_ptr` may be null if `num_locks == 0`, else points to `num_locks` `ScorerLockV3`s.
 /// - `cfg_ptr` may be null (uses defaults).
-/// - The returned pointer must be released with `scorer_reconcile_free_v2`.
+/// - The returned pointer must be released with `scorer_reconcile_free_v3`.
 #[no_mangle]
-pub unsafe extern "C" fn scorer_reconcile_v2(
+pub unsafe extern "C" fn scorer_reconcile_v3(
     event_probs_ptr: *const f32,
     ibi_probs_ptr: *const f32,
     subframe_ptr: *const f32,
@@ -140,10 +148,10 @@ pub unsafe extern "C" fn scorer_reconcile_v2(
     n_frames: usize,
     n_tok: usize,
     ibi_prior_ptr: *const f32,
-    locks_ptr: *const ScorerLockV2,
+    locks_ptr: *const ScorerLockV3,
     num_locks: usize,
-    cfg_ptr: *const ScorerReconcileConfigV2,
-) -> *mut ScorerReconcileResultV2 {
+    cfg_ptr: *const ScorerReconcileConfigV3,
+) -> *mut ScorerReconcileResultV3 {
     let res = catch_unwind(AssertUnwindSafe(|| {
         if n_frames == 0
             || n_tok == 0
@@ -181,6 +189,7 @@ pub unsafe extern "C" fn scorer_reconcile_v2(
             let c = *cfg_ptr;
             ReconcilerConfig {
                 max_candidates_per_5min: c.max_candidates_per_5min as usize,
+                candidate_block_size: (c.candidate_block_size as usize).max(1),
                 beam_width: (c.beam_width as usize).max(1),
                 ibi_weight: c.ibi_weight,
                 grouping_weight: c.grouping_weight,
@@ -192,6 +201,9 @@ pub unsafe extern "C" fn scorer_reconcile_v2(
                 downbeat_bonus: c.downbeat_bonus,
                 phase_weight: c.phase_weight,
                 phase_resync_cost: c.phase_resync_cost,
+                tempo_band_min_bin: c.tempo_band_min_bin as usize,
+                tempo_band_max_bin: c.tempo_band_max_bin as usize,
+                global_phase_align: c.global_phase_align != 0,
             }
         };
 
@@ -259,7 +271,7 @@ pub unsafe extern "C" fn scorer_reconcile_v2(
                 let (db_ptr, num_bars) = boxed_slice_ptr(db_u32);
                 let (grp_ptr, _) = boxed_slice_ptr(grp_u8);
 
-                Box::into_raw(Box::new(ScorerReconcileResultV2 {
+                Box::into_raw(Box::new(ScorerReconcileResultV3 {
                     status_code: SCORER_STATUS_OK,
                     beats_sec: beats_ptr,
                     beat_confs: confs_ptr,
@@ -282,13 +294,13 @@ pub unsafe extern "C" fn scorer_reconcile_v2(
     }
 }
 
-/// Release a `ScorerReconcileResultV2` allocated by `scorer_reconcile_v2`.
+/// Release a `ScorerReconcileResultV3` allocated by `scorer_reconcile_v3`.
 ///
 /// # Safety
-/// `ptr` must be null or a pointer previously returned by `scorer_reconcile_v2` that has not
+/// `ptr` must be null or a pointer previously returned by `scorer_reconcile_v3` that has not
 /// yet been freed.
 #[no_mangle]
-pub unsafe extern "C" fn scorer_reconcile_free_v2(ptr: *mut ScorerReconcileResultV2) {
+pub unsafe extern "C" fn scorer_reconcile_free_v3(ptr: *mut ScorerReconcileResultV3) {
     if ptr.is_null() {
         return;
     }
@@ -306,11 +318,13 @@ mod tests {
     #[test]
     fn test_ffi_roundtrip_and_null_guard() {
         assert_eq!(scorer_reconcile_abi_version(), SCORER_RECONCILE_ABI_VERSION);
-        let cfg = scorer_reconcile_default_config_v2();
-        assert_eq!(cfg.beam_width, 24);
+        let cfg = scorer_reconcile_default_config_v3();
+        assert_eq!(cfg.beam_width, 32);
+        assert_eq!(cfg.candidate_block_size, 4);
+        assert_eq!(cfg.global_phase_align, 1);
 
         let err_ptr = unsafe {
-            scorer_reconcile_v2(
+            scorer_reconcile_v3(
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
@@ -328,11 +342,12 @@ mod tests {
         assert!(!err_ptr.is_null());
         unsafe {
             assert_eq!((*err_ptr).status_code, SCORER_STATUS_INVALID_ARGS);
-            scorer_reconcile_free_v2(err_ptr);
+            scorer_reconcile_free_v3(err_ptr);
         }
 
+        // Test 25 Hz (stride=2) emissions through C ABI v2
         let n_f = 600usize;
-        let n_tok = 150usize;
+        let n_tok = 300usize;
         let mut ev = vec![0.0_f32; n_f * 3];
         for f in 0..n_f {
             ev[f * 3] = 0.985;
@@ -377,7 +392,7 @@ mod tests {
         let phase_sc = vec![0.0_f32; n_f * 2];
 
         let out_ptr = unsafe {
-            scorer_reconcile_v2(
+            scorer_reconcile_v3(
                 ev.as_ptr(),
                 ibi.as_ptr(),
                 sub.as_ptr(),
@@ -397,7 +412,7 @@ mod tests {
             assert_eq!((*out_ptr).status_code, SCORER_STATUS_OK);
             assert!((*out_ptr).num_beats >= 20);
             assert!((*out_ptr).num_bars >= 5);
-            scorer_reconcile_free_v2(out_ptr);
+            scorer_reconcile_free_v3(out_ptr);
         }
     }
 }

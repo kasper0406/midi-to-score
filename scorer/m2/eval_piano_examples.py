@@ -10,6 +10,7 @@ from typing import List, Optional, Sequence
 
 from ..musicxml import export_musicxml, validate_musicxml
 from ..transcribe import AudioTranscriber, load_cached_transcription, save_cached_transcription
+from .beat_metre_nnx import load_beat_metre_checkpoint
 from .eval_m2 import score_piece_m2
 from .train_model1 import load_model1_checkpoint
 from .train_model2 import load_model2_checkpoint
@@ -84,6 +85,8 @@ def run_piano_examples(
     examples_dir: Path,
     model1_ckpt: Path,
     model2_ckpt: Optional[Path],
+    beat_metre_ckpt: Optional[Path] = None,
+    topk_rerank: int = 1,
     v040_ckpt_dir: Path,
     output_dir: Path,
     cache_dir: Path,
@@ -98,6 +101,11 @@ def run_piano_examples(
         if not Path(model2_ckpt).is_file():
             raise FileNotFoundError(f"Model 2 checkpoint not found: {model2_ckpt}")
         model2 = load_model2_checkpoint(model2_ckpt)[0]
+    beat_metre_model = None
+    if beat_metre_ckpt is not None:
+        if not Path(beat_metre_ckpt).is_file():
+            raise FileNotFoundError(f"BeatMetre checkpoint not found: {beat_metre_ckpt}")
+        beat_metre_model = load_beat_metre_checkpoint(beat_metre_ckpt)[0]
     transcriber = AudioTranscriber(
         v040_ckpt_dir, cache_dir=cache_dir, pedal_extend_threshold=None, decoder="rust", batch_size=1
     )
@@ -123,6 +131,8 @@ def run_piano_examples(
             model1=model1,
             model1_extra=m1_extra,
             model2=model2,
+            beat_metre_model=beat_metre_model,
+            topk_rerank=topk_rerank,
             offset_semantics=1.0,
             title=ap.stem,
             composer="Real Recording (v0.4.0 -> M2)",
@@ -176,6 +186,8 @@ def main() -> None:
     p.add_argument("--examples-dir", type=Path, default=Path("./piano-examples"))
     p.add_argument("--model1-ckpt", type=Path, required=True)
     p.add_argument("--model2-ckpt", type=Path, default=None)
+    p.add_argument("--beat-metre-ckpt", type=Path, default=None)
+    p.add_argument("--topk-rerank", type=int, default=1)
     p.add_argument("--v040-ckpt", type=Path, default=Path("./audio_to_midi_checkpoints"))
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/piano_examples"))
     p.add_argument("--cache-dir", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "piano_examples_v040")
@@ -185,6 +197,8 @@ def main() -> None:
         examples_dir=args.examples_dir,
         model1_ckpt=args.model1_ckpt,
         model2_ckpt=args.model2_ckpt,
+        beat_metre_ckpt=args.beat_metre_ckpt,
+        topk_rerank=args.topk_rerank,
         v040_ckpt_dir=args.v040_ckpt,
         output_dir=args.output_dir,
         cache_dir=args.cache_dir,

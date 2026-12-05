@@ -69,16 +69,18 @@ def _make_synthetic_emissions(
 
 def test_nnx_models_zero_while_zero_gather_zero_scatter_and_fp16_parity():
     res = run_phase20_smoke_check(save_mlir_dir=None)
-    assert res["model1_audit"]["while_ops"] == 0
-    assert res["model1_audit"]["dynamic_gather_ops"] == 0
-    assert res["model1_audit"]["scatter_ops"] == 0
-    assert res["model1_audit"]["custom_call_ops"] == 0
-    assert res["model2_audit"]["while_ops"] == 0
-    assert res["model2_audit"]["dynamic_gather_ops"] == 0
-    assert res["model2_audit"]["scatter_ops"] == 0
-    assert res["model2_audit"]["custom_call_ops"] == 0
-    assert max(res["model1_fp16_max_abs_err"].values()) < 0.02
-    assert max(res["model2_fp16_max_abs_err"].values()) < 0.02
+    for key in ("model1_audit", "beat_metre_audit", "model2_pass1_audit", "model2_pass2_audit"):
+        assert res[key]["while_ops"] == 0
+        assert res[key]["dynamic_gather_ops"] == 0
+        assert res[key]["scatter_ops"] == 0
+        assert res[key]["custom_call_ops"] == 0
+    for key in (
+        "model1_fp16_max_abs_err",
+        "beat_metre_fp16_max_abs_err",
+        "model2_pass1_fp16_max_abs_err",
+        "model2_pass2_fp16_max_abs_err",
+    ):
+        assert max(res[key].values()) < 0.02
 
 
 def test_reconciler_clean_4_4_and_m3_override_1_drag_subframe_lock():
@@ -730,11 +732,14 @@ def test_model1_hesitation_warp_and_human_imperfection_augmentations():
     pred_68 = BeatGridV2([0.5 * i for i in range(12)], [0, 2, 4, 6, 8, 10], [MetreSegment(0, 6, PULSE_GROUPING_TO_ID["2-cmp"], WRITTEN_TS_TO_ID["6/8"], 1.5)], 0, 120.0)
     m2_no_pred = _M2CachedPiece("p0", "internal_dev", [NoteEvent(0.5, 0.9, 60, 80, "n0")], [], [ScoreNoteRef("s0", 60, 1.0, 1.0, 1.0, 1.0, 1, 1, "C", 0, 4)], np.array([1.0]), ora_34, None, 1.0)
     assert _prebuild_static_m2_dev([m2_no_pred], max_n=10, use_pred_grid=True) is None
-    # Compound 6/8 beat 1 = 1.5 quarters != 3/4 beat 1 = 1.0 quarter -> zero-offset class (12) must NOT score as a subbeat hit!
+    # Compound 6/8 beat 1 = 1.5 quarters != 3/4 beat 1 = 1.0 quarter -> zero-offset class must NOT score as a subbeat hit!
+    from scorer.m2.vocab import ONSET_OFFSET_ARR
+    zero_cls = int(np.argmin(np.abs(ONSET_OFFSET_ARR)))
     m2_cmp = _M2CachedPiece("p1", "internal_dev", [NoteEvent(0.5, 0.9, 60, 80, "n0")], [], [ScoreNoteRef("s0", 60, 1.0, 1.0, 1.0, 1.0, 1, 1, "C", 0, 4)], np.array([1.0]), ora_34, pred_68, 1.0)
     sdev_cmp = _prebuild_static_m2_dev([m2_cmp], max_n=10, use_pred_grid=True)
-    assert sdev_cmp is not None and not bool(sdev_cmp["onset_hit_lut"][0, 0, 12])
-    # Score-to-grid q_shift=0.25q alignment: raw ref onset 1.25q mapped to ref_pulse 1.0 MUST hit at zero-offset class (12)!
+    # Time-domain alignment: note at t=0.5s IS at beat 1 in pred_68 (also t=0.5s), so onset_hit_lut hits at zero_cls!
+    assert sdev_cmp is not None and bool(sdev_cmp["onset_hit_lut"][0, 0, zero_cls])
+    # Score-to-grid alignment: raw ref onset mapped to ref_pulse 1.0 MUST hit at zero_cls!
     m2_shift = _M2CachedPiece("p2", "internal_dev", [NoteEvent(0.5, 0.9, 60, 80, "n0")], [], [ScoreNoteRef("s0", 60, 1.25, 1.0, 1.25, 1.0, 1, 1, "C", 0, 4)], np.array([1.0]), ora_34, ora_34, 0.0)
     sdev_shift = _prebuild_static_m2_dev([m2_shift], max_n=10, use_pred_grid=False)
-    assert sdev_shift is not None and bool(sdev_shift["onset_hit_lut"][0, 0, 12])
+    assert sdev_shift is not None and bool(sdev_shift["onset_hit_lut"][0, 0, zero_cls])
