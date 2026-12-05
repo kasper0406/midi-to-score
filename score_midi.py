@@ -49,8 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--topk-rerank",
         type=int,
-        default=4,
-        help="Number of diverse beat/metre hypotheses to rerank with Model 2 (1 disables).",
+        default=1,
+        help="Number of diverse beat/metre hypotheses to rerank with Model 2 (1 = primary + BeatMetre, default).",
     )
     p.add_argument(
         "--sustain-extended",

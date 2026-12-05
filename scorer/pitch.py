@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .types import NoteEvent
+from .types import NoteEvent, QuantizedNote
 
 # Temperley (1999) CBMS key profiles (stronger than raw Krumhansl-Kessler on classical piano MIDI)
 _MAJOR_PROFILE = np.array(
@@ -115,6 +115,296 @@ def estimate_key_signature(notes: Sequence[NoteEvent]) -> Tuple[int, str]:
     return best_fifths, best_mode
 
 
+# Canonical 24 tonal states: 0..11 = major (tonic 0..11), 12..23 = minor (tonic 0..11)
+_KEY_STATES: Tuple[Tuple[int, str, int], ...] = tuple(
+    [(tonic, "major", _MAJOR_PC_TO_FIFTHS[tonic]) for tonic in range(12)]
+    + [(tonic, "minor", _MINOR_PC_TO_FIFTHS[tonic]) for tonic in range(12)]
+)
+# Signature pitch-class collection class in 0..11 (unifies relative major/minor AND enharmonic +6/-6)
+_STATE_SIG_CLASS: Tuple[int, ...] = tuple(f % 12 for _, _, f in _KEY_STATES)
+# Standard written fifths for each signature class (0..11); class 6 resolved contextually (+6 / -6)
+_SIG_CLASS_TO_FIFTHS_STD: Dict[int, int] = {
+    0: 0,
+    1: 1,
+    2: 2,
+    3: 3,
+    4: 4,
+    5: 5,
+    6: 6,
+    7: -5,
+    8: -4,
+    9: -3,
+    10: -2,
+    11: -1,
+}
+
+
+def _normalized_key_profiles() -> np.ndarray:
+    """Return `(24, 12)` unit-norm zero-mean Temperley profiles for all 24 major/minor keys."""
+    maj = _MAJOR_PROFILE - _MAJOR_PROFILE.mean()
+    maj = maj / np.linalg.norm(maj)
+    mn = _MINOR_PROFILE - _MINOR_PROFILE.mean()
+    mn = mn / np.linalg.norm(mn)
+    profs = np.empty((24, 12), dtype=np.float64)
+    for tonic in range(12):
+        profs[tonic] = np.roll(maj, tonic)
+        profs[12 + tonic] = np.roll(mn, tonic)
+    return profs
+
+
+_NORM_KEY_PROFILES = _normalized_key_profiles()
+
+
+def _resolve_written_fifths(
+    sig_class: int,
+    mode: str,
+    *,
+    initial_key: Optional[Tuple[int, str]] = None,
+    neighbor_fifths: Optional[int] = None,
+) -> int:
+    """Map signature pitch-class collection `sig_class in 0..11` to written fifths in `[-7, +7]`."""
+    if initial_key is not None and (int(initial_key[0]) % 12) == sig_class:
+        return max(-7, min(7, int(initial_key[0])))
+    if sig_class == 6:
+        if neighbor_fifths is not None:
+            return 6 if neighbor_fifths >= 0 else -6
+        return 6 if mode == "major" else -6
+    return _SIG_CLASS_TO_FIFTHS_STD[sig_class]
+
+
+def estimate_key_segments(
+    notes: Sequence[QuantizedNote],
+    *,
+    initial_key: Optional[Tuple[int, str]] = None,
+    num_bars: Optional[int] = None,
+    min_segment_bars: int = 8,
+    switch_penalty: float = 3.2,
+    rel_mode_penalty: float = 0.25,
+    global_prior_weight: float = 0.03,
+) -> List[Tuple[int, int, int, str]]:
+    """Detect deterministic mid-piece key-signature segments via dwell-constrained Viterbi DP.
+
+    Returns half-open 0-based bar intervals `[(start_bar_0idx, end_bar_0idx, fifths, mode), ...]`
+    where bar `0` corresponds to measure `1` (pickup measure `0` folds into bar `0`).
+
+    Relative major/minor keys and enharmonic ±6 signatures share the same signature class
+    `fifths % 12`, so switching between e.g. C major and A minor (or F# major and Eb minor)
+    never resets dwell or emits a redundant `<key>` change.
+    """
+    init_kf = max(-7, min(7, int(initial_key[0]))) if initial_key is not None else 0
+    init_km = str(initial_key[1]) if initial_key is not None else "major"
+
+    if not notes:
+        total_b = max(1, int(num_bars)) if num_bars is not None else 1
+        return [(0, total_b, init_kf, init_km)]
+
+    max_bar = max(max(0, int(nt.measure) - 1) for nt in notes)
+    n_bars = max(max_bar + 1, int(num_bars) if num_bars is not None else 1)
+
+    # Accumulate per-bar duration_quarter / velocity / bass-weighted pitch-class histograms
+    bar_pc = np.zeros((n_bars, 12), dtype=np.float64)
+    bar_attacks = np.zeros(n_bars, dtype=np.int32)
+    for nt in notes:
+        b = max(0, min(n_bars - 1, int(nt.measure) - 1))
+        dur = min(max(float(nt.duration_quarter), 0.125), 4.0)
+        vel = max(1, min(127, int(getattr(nt, "velocity", 64))))
+        vel_w = 0.5 + 0.5 * (vel / 127.0)
+        bass_w = 1.25 if int(nt.pitch) < 52 else 1.0
+        grace_w = 0.25 if bool(getattr(nt, "is_grace", False)) else 1.0
+        bar_pc[b, int(nt.pitch) % 12] += dur * vel_w * bass_w * grace_w
+        if not bool(getattr(nt, "is_grace", False)):
+            bar_attacks[b] += 1
+
+    # Per-bar Temperley correlation emissions, downweighted on sparse / single-pitch bars
+    emissions = np.zeros((n_bars, 24), dtype=np.float64)
+    bar_informative = np.zeros(n_bars, dtype=bool)
+    for b in range(n_bars):
+        row = bar_pc[b]
+        total_w = float(row.sum())
+        if total_w <= 1e-6:
+            continue
+        centered = row - row.mean()
+        std = float(np.linalg.norm(centered))
+        if std <= 1e-12:
+            continue
+        distinct_pcs = int(np.count_nonzero(row > 1e-9))
+        weight_conf = min(1.0, total_w / 2.0)
+        pc_conf = min(1.0, distinct_pcs / 3.0)
+        attack_conf = min(1.0, float(bar_attacks[b]) / 2.0) if bar_attacks[b] > 0 else 0.5
+        conf = weight_conf * pc_conf * attack_conf
+        emissions[b] = (_NORM_KEY_PROFILES @ (centered / std)) * conf
+        if total_w >= 0.25 and distinct_pcs >= 2:
+            bar_informative[b] = True
+
+    def _single_key_result() -> List[Tuple[int, int, int, str]]:
+        if initial_key is not None:
+            return [(0, n_bars, init_kf, init_km)]
+        tot_scores = emissions.sum(axis=0)
+        best_k = int(np.argmax(tot_scores))
+        _, mode_k, fifths_k = _KEY_STATES[best_k]
+        return [(0, n_bars, int(fifths_k), mode_k)]
+
+    L = max(1, int(min_segment_bars))
+    if n_bars < 2 * L or int(np.sum(bar_informative)) < L:
+        return _single_key_result()
+
+    # Gentle tie-breaking prior toward initial_key's signature class on informative bars
+    if initial_key is not None and global_prior_weight > 0.0:
+        init_sig = init_kf % 12
+        prior_mask = np.array([1.0 if _STATE_SIG_CLASS[k] == init_sig else 0.0 for k in range(24)], dtype=np.float64)
+        emissions = emissions + (global_prior_weight * bar_informative[:, None].astype(np.float64)) * prior_mask[None, :]
+
+    # Precompute same-signature-class vs different-signature-class transition matrices (24 x 24)
+    sig_arr = np.asarray(_STATE_SIG_CLASS, dtype=np.int32)
+    same_sig = sig_arr[:, None] == sig_arr[None, :]  # (prev_k, next_k)
+    same_pen = np.where(np.eye(24, dtype=bool), 0.0, -float(rel_mode_penalty))
+    same_pen = np.where(same_sig, same_pen, -1e18)
+
+    diff_pen = np.where(~same_sig, -float(switch_penalty), -1e18)
+
+    # Dwell-counter Viterbi DP: state = (key in 0..23, dwell_idx in 0..L-1)
+    # dwell_idx = d represents min(L, consecutive_bars_in_sig_class) - 1
+    neg_inf = -1e18
+    dp = np.full((n_bars, 24, L), neg_inf, dtype=np.float64)
+    bp_k = np.full((n_bars, 24, L), -1, dtype=np.int32)
+    bp_d = np.full((n_bars, 24, L), -1, dtype=np.int32)
+
+    dp[0, :, 0] = emissions[0]
+
+    for t in range(1, n_bars):
+        prev = dp[t - 1]  # (24, L)
+        em = emissions[t]  # (24,)
+
+        # 1. Switch to a different signature class -> enters d = 0 (only from d = L - 1, on informative bars)
+        if bar_informative[t]:
+            cand_sw = prev[:, L - 1][:, None] + diff_pen  # (24_prev, 24_next)
+            best_sw_k = np.argmax(cand_sw, axis=0)
+            best_sw_v = cand_sw[best_sw_k, np.arange(24)]
+            valid_sw = best_sw_v > (neg_inf * 0.5)
+            dp[t, valid_sw, 0] = best_sw_v[valid_sw] + em[valid_sw]
+            bp_k[t, valid_sw, 0] = best_sw_k[valid_sw]
+            bp_d[t, valid_sw, 0] = L - 1
+
+        # 2. Stay in same signature class -> d_prev in 0..L-2 advances to d_prev + 1
+        for d_prev in range(L - 1):
+            d_next = d_prev + 1
+            cand = prev[:, d_prev][:, None] + same_pen  # (24_prev, 24_next)
+            best_pk = np.argmax(cand, axis=0)
+            best_v = cand[best_pk, np.arange(24)]
+            valid = best_v > (neg_inf * 0.5)
+            if d_next < L - 1:
+                dp[t, valid, d_next] = best_v[valid] + em[valid]
+                bp_k[t, valid, d_next] = best_pk[valid]
+                bp_d[t, valid, d_next] = d_prev
+            else:
+                # Reached full dwell d = L - 1 (from d_prev = L - 2); compare against staying at L - 1 below
+                dp[t, valid, L - 1] = best_v[valid] + em[valid]
+                bp_k[t, valid, L - 1] = best_pk[valid]
+                bp_d[t, valid, L - 1] = d_prev
+
+        # 3. Stay in same signature class at saturated dwell d = L - 1 -> d = L - 1
+        # Use >= so staying wins exact ties cleanly (preferring fewer switches / later boundaries)
+        cand_stay = prev[:, L - 1][:, None] + same_pen
+        best_sk = np.argmax(cand_stay, axis=0)
+        best_sv = cand_stay[best_sk, np.arange(24)]
+        valid_stay = (best_sv > (neg_inf * 0.5)) & ((best_sv + em) >= dp[t, :, L - 1])
+        dp[t, valid_stay, L - 1] = best_sv[valid_stay] + em[valid_stay]
+        bp_k[t, valid_stay, L - 1] = best_sk[valid_stay]
+        bp_d[t, valid_stay, L - 1] = L - 1
+
+    # End-of-piece constraint: final segment must have reached full dwell (d = L - 1)
+    end_scores = dp[n_bars - 1, :, L - 1]
+    if float(np.max(end_scores)) <= neg_inf * 0.5:
+        return _single_key_result()
+
+    # Backtrack optimal state sequence
+    path_k = [0] * n_bars
+    cur_k = int(np.argmax(end_scores))
+    cur_d = L - 1
+    for t in range(n_bars - 1, -1, -1):
+        path_k[t] = cur_k
+        if t > 0:
+            pk = int(bp_k[t, cur_k, cur_d])
+            pd = int(bp_d[t, cur_k, cur_d])
+            if pk < 0 or pd < 0:
+                return _single_key_result()
+            cur_k, cur_d = pk, pd
+
+    # Merge contiguous bars sharing the same signature pitch-class collection
+    runs: List[List[object]] = []  # [start, end, sig_class, open_mode, info_count]
+    for b, k in enumerate(path_k):
+        sc = _STATE_SIG_CLASS[k]
+        mode_b = _KEY_STATES[k][1]
+        inf_b = 1 if bool(bar_informative[b]) else 0
+        if runs and runs[-1][2] == sc:
+            runs[-1][1] = b + 1
+            runs[-1][4] = int(runs[-1][4]) + inf_b
+        else:
+            runs.append([b, b + 1, sc, mode_b, inf_b])
+
+    # Drop/merge any run with insufficient informative bars (e.g., long silent intro/outro)
+    while len(runs) > 1:
+        weak_idx = next((idx for idx, r in enumerate(runs) if int(r[4]) < 2), None)
+        if weak_idx is None:
+            break
+        if weak_idx > 0:
+            runs[weak_idx - 1][1] = runs[weak_idx][1]
+            runs[weak_idx - 1][4] = int(runs[weak_idx - 1][4]) + int(runs[weak_idx][4])
+            runs.pop(weak_idx)
+        else:
+            runs[1][0] = runs[0][0]
+            runs[1][4] = int(runs[1][4]) + int(runs[0][4])
+            runs.pop(0)
+
+    if len(runs) <= 1:
+        return _single_key_result()
+
+    # Resolve written fifths per run (preserving initial_key +/-6/+/-7 when compatible)
+    resolved: List[Tuple[int, int, int, str]] = []
+    for idx, r in enumerate(runs):
+        s_b, e_b, sc, mode_r, _ = int(r[0]), int(r[1]), int(r[2]), str(r[3]), int(r[4])
+        nbr_f: Optional[int] = None
+        if resolved:
+            nbr_f = resolved[-1][2]
+        elif idx + 1 < len(runs):
+            nxt_sc = int(runs[idx + 1][2])
+            if nxt_sc != 6:
+                nbr_f = _SIG_CLASS_TO_FIFTHS_STD[nxt_sc]
+        fifths_r = _resolve_written_fifths(sc, mode_r, initial_key=initial_key, neighbor_fifths=nbr_f)
+        if resolved and resolved[-1][2] == fifths_r:
+            prev_s, _, prev_f, prev_m = resolved[-1]
+            resolved[-1] = (prev_s, e_b, prev_f, prev_m)
+        else:
+            resolved.append((s_b, e_b, fifths_r, mode_r))
+
+    if len(resolved) <= 1:
+        return _single_key_result()
+
+    return resolved
+
+
+def key_fifths_for_notes(
+    notes: Sequence[QuantizedNote],
+    key_segments: Sequence[Tuple[int, int, int, str]],
+    default_fifths: int = 0,
+) -> List[int]:
+    """Map each QuantizedNote to its active measure's key signature `fifths`."""
+    if not notes:
+        return []
+    if not key_segments:
+        return [int(default_fifths)] * len(notes)
+    out: List[int] = []
+    for nt in notes:
+        b0 = max(0, int(nt.measure) - 1)
+        kf = int(key_segments[-1][2])
+        for s_b, e_b, seg_f, _ in key_segments:
+            if s_b <= b0 < e_b:
+                kf = int(seg_f)
+                break
+        out.append(kf)
+    return out
+
+
 def _key_signature_pc_to_morph(key_fifths: int) -> Tuple[int, ...]:
     """Build a line-of-fifths centered pitch-class -> morph table for a given key signature."""
     # Center on the major tonic's line-of-fifths position (= key_fifths).
@@ -126,6 +416,11 @@ def _key_signature_pc_to_morph(key_fifths: int) -> Tuple[int, ...]:
         morph = (4 * tpc) % 7
         pc_to_morph[pc] = morph
     return tuple(pc_to_morph)
+
+
+def key_signature_pc_to_step_id(key_fifths: int) -> Tuple[int, ...]:
+    """Public alias returning line-of-fifths pitch-class -> diatonic step ID (0=C..6=B) table."""
+    return _key_signature_pc_to_morph(key_fifths)
 
 
 def _morph_to_spelling(midi_pitch: int, morph: int) -> Tuple[str, int, int]:
@@ -156,6 +451,7 @@ def spell_pitches_ps13(
     pitches: Sequence[int],
     *,
     key_fifths: int = 0,
+    note_key_fifths: Optional[Sequence[int]] = None,
     k_pre: int = 10,
     k_post: int = 40,
     key_prior_weight: float = 2.0,
@@ -165,14 +461,43 @@ def spell_pitches_ps13(
     Args:
         pitches: Time-ordered sequence of MIDI pitches.
         key_fifths: Global key signature in [-7, +7], used to initialize tonic morphs
-            and provide a light tie-breaking prior.
+            and provide a light tie-breaking prior when `note_key_fifths` is omitted.
+        note_key_fifths: Optional per-note local key signature in [-7, +7]. When provided,
+            each contiguous same-key run is spelled independently so context windows and
+            neighbor smoothing never bleed across mid-piece key-signature changes.
         k_pre: Context notes before note i (Meredith default: 10).
         k_post: Context notes after note i (Meredith default: 40).
-        key_prior_weight: Equivalent count weight for the global key signature prior.
+        key_prior_weight: Equivalent count weight for the key signature prior.
     """
     n = len(pitches)
     if n == 0:
         return []
+
+    if note_key_fifths is not None:
+        if len(note_key_fifths) != n:
+            raise ValueError(f"note_key_fifths length ({len(note_key_fifths)}) != pitches length ({n})")
+        first_kf = int(note_key_fifths[0])
+        if all(int(kf) == first_kf for kf in note_key_fifths):
+            key_fifths = first_kf
+        else:
+            out: List[Tuple[str, int, int]] = []
+            run_start = 0
+            while run_start < n:
+                run_kf = int(note_key_fifths[run_start])
+                run_end = run_start + 1
+                while run_end < n and int(note_key_fifths[run_end]) == run_kf:
+                    run_end += 1
+                out.extend(
+                    spell_pitches_ps13(
+                        pitches[run_start:run_end],
+                        key_fifths=run_kf,
+                        k_pre=k_pre,
+                        k_post=k_post,
+                        key_prior_weight=key_prior_weight,
+                    )
+                )
+                run_start = run_end
+            return out
 
     pcs = np.fromiter((int(p) % 12 for p in pitches), dtype=np.int32, count=n)
     tonic_morph = _key_signature_pc_to_morph(key_fifths)

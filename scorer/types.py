@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -202,6 +203,38 @@ class BeatGrid:
         idx = int(beat_pos)
         frac = beat_pos - idx
         return beats[idx] + frac * (beats[idx + 1] - beats[idx])
+
+    def shift_time(self, delta_sec: float) -> "BeatGrid":
+        """Return a copy of this BeatGrid with wall-clock timestamps shifted by `delta_sec`."""
+        d = float(delta_sec)
+        if not math.isfinite(d):
+            raise ValueError(f"delta_sec must be finite, got {delta_sec!r}")
+        if d == 0.0:
+            return BeatGrid(
+                beats_sec=list(self.beats_sec),
+                downbeats_sec=list(self.downbeats_sec),
+                downbeat_indices=list(self.downbeat_indices),
+                time_signature=self.time_signature,
+                pickup_beats=self.pickup_beats,
+                tempo_bpm_median=self.tempo_bpm_median,
+                debug=dict(self.debug),
+            )
+        shifted_beats = [float(t + d) for t in self.beats_sec]
+        if len(self.downbeat_indices) == len(self.downbeats_sec) and all(
+            0 <= i < len(shifted_beats) for i in self.downbeat_indices
+        ):
+            shifted_dbs = [shifted_beats[i] for i in self.downbeat_indices]
+        else:
+            shifted_dbs = [float(t + d) for t in self.downbeats_sec]
+        return BeatGrid(
+            beats_sec=shifted_beats,
+            downbeats_sec=shifted_dbs,
+            downbeat_indices=list(self.downbeat_indices),
+            time_signature=self.time_signature,
+            pickup_beats=self.pickup_beats,
+            tempo_bpm_median=self.tempo_bpm_median,
+            debug=dict(self.debug),
+        )
 
 
 @dataclass

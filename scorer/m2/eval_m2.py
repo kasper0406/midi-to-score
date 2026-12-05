@@ -36,8 +36,17 @@ from ..eval import (
     format_markdown_summary,
     select_and_export_examples,
 )
-from ..pitch import estimate_key_signature, spell_pitches_ps13
+from ..musicxml import estimate_tempo_segments
+from ..pitch import estimate_key_segments, estimate_key_signature, key_fifths_for_notes, spell_pitches_ps13
 from ..quantize import quantize_notes, simplify_pedals
+from ..silence import (
+    DEFAULT_LEAD_MARGIN_SEC,
+    DEFAULT_TAIL_MARGIN_SEC,
+    restore_score_timestamps,
+    sanitize_note_events,
+    sanitize_pedal_intervals,
+    trim_performance_silence,
+)
 from ..staff import assign_staves
 from ..transcribe import AudioTranscriber, load_cached_transcription
 from ..types import AsapPiece, NoteEvent, PedalInterval, ScoreResult
@@ -47,7 +56,7 @@ from .beat_metre_nnx import (
     predict_beat_metre,
     refine_grid_with_beat_metre,
 )
-from .beatgrid_v2 import BeatGridV2
+from .beatgrid_v2 import BeatGridV2, MetreSegment, UserOverrideLock, shift_user_locks
 from .diagnostics import (
     compute_bar_preserving_placement_acc,
     compute_beat_octave_diagnostics,
@@ -64,6 +73,7 @@ from .train_model2 import (
     decode_piece_with_model2,
     load_model2_checkpoint,
 )
+from .vocab import FRAME_HOP_SEC
 
 
 def _compute_bm_candidate_score(bm_preds: Dict[str, np.ndarray]) -> float:
@@ -92,14 +102,62 @@ def score_piece_m2(
     rerank_cfg: Optional[RerankConfig] = None,
     offset_semantics: float = 0.0,
     reconciler_cfg: Optional[ReconcilerConfig] = None,
+    locks: Sequence[UserOverrideLock] = (),
     title: str = "",
     composer: str = "",
+    trim_silence: bool = True,
+    lead_margin_sec: float = DEFAULT_LEAD_MARGIN_SEC,
+    tail_margin_sec: float = DEFAULT_TAIL_MARGIN_SEC,
 ) -> Tuple[ScoreResult, BeatGridV2]:
     """Run the full v0.1.0 neural + semi-Markov reconciler (+ beat-metre + Top-K rerank) pipeline."""
-    ordered = sorted(notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
-    ordered_p = sorted(pedals, key=lambda p: (p.onset_sec, p.offset_sec))
+    ordered = sorted(
+        sanitize_note_events(notes),
+        key=lambda n: (n.onset_sec, n.pitch, n.note_id),
+    )
+    ordered_p = sorted(
+        sanitize_pedal_intervals(pedals),
+        key=lambda p: (p.onset_sec, p.offset_sec),
+    )
 
-    cal = model1_extra.get("calibration", {})
+    if trim_silence:
+        work_notes, work_pedals, trim_offset_sec = trim_performance_silence(
+            ordered,
+            ordered_p,
+            lead_margin_sec=lead_margin_sec,
+            tail_margin_sec=tail_margin_sec,
+        )
+    else:
+        work_notes, work_pedals, trim_offset_sec = ordered, ordered_p, 0.0
+
+    if not work_notes:
+        empty_grid_v2 = BeatGridV2(
+            beats_sec=[],
+            downbeat_indices=[],
+            metre_segments=[MetreSegment(0, 1, 2, 0, 1.0)],
+            pickup_beats=0,
+            tempo_bpm_median=120.0,
+            locks=list(locks),
+        )
+        empty_res = ScoreResult(
+            beat_grid=empty_grid_v2.to_legacy_beat_grid(),
+            key_fifths=0,
+            key_mode="major",
+            notes=[],
+            pedal_lines=[],
+            title=title,
+            composer=composer,
+            metadata={
+                "metre_segments": empty_grid_v2.measure_time_signatures(),
+                "metre_qpb_segments": [(0, 1, 1.0)],
+                "pickup_quarters": 0.0,
+                "key_segments": [],
+                "tempo_segments": [],
+                "trim_offset_sec": 0.0,
+            },
+        )
+        return empty_res, empty_grid_v2
+
+    cal = model1_extra.get("calibration", {}) if isinstance(model1_extra, dict) else {}
     ev_temp = float(cal.get("event_temp", 1.0))
     ev_bias = cal.get("event_bias", None)
     if reconciler_cfg is None:
@@ -110,7 +168,15 @@ def score_piece_m2(
         else:
             reconciler_cfg = ReconcilerConfig()
 
-    x_full = encode_piece_frames(ordered, ordered_p, offset_semantics=offset_semantics)
+    x_full = encode_piece_frames(work_notes, work_pedals, offset_semantics=offset_semantics)
+    trimmed_horizon_sec = float(len(x_full)) * FRAME_HOP_SEC
+    if locks:
+        work_locks: Sequence[UserOverrideLock] = shift_user_locks(
+            locks, -trim_offset_sec, active_horizon_sec=trimmed_horizon_sec
+        )
+    else:
+        work_locks = ()
+
     emissions = predict_piece_model1(
         model1,
         x_full,
@@ -122,11 +188,14 @@ def score_piece_m2(
     use_topk = int(topk_rerank) > 1 and (model2 is not None or beat_metre_model is not None)
     if use_topk:
         cand_grids = reconcile_beats_topk(
-            emissions, notes=ordered, k=int(topk_rerank), config=reconciler_cfg
+            emissions, notes=work_notes, k=int(topk_rerank), locks=work_locks, config=reconciler_cfg
         )
     else:
-        cand_grids = [reconcile_beats_semi_markov(emissions, config=reconciler_cfg)]
+        cand_grids = [reconcile_beats_semi_markov(emissions, locks=work_locks, config=reconciler_cfg)]
 
+    has_metre_or_phase_lock = any(
+        lk.kind in ("downbeat", "beat", "grouping", "written_ts") for lk in work_locks
+    )
     bm_scores: Optional[List[float]] = None
     if beat_metre_model is not None:
         refined_cands: List[BeatGridV2] = []
@@ -141,11 +210,11 @@ def score_piece_m2(
             )
             bm_preds = bm_cache.get(bkey)
             if bm_preds is None:
-                bm_preds = predict_beat_metre(beat_metre_model, ordered, ordered_p, g.beats_sec, m1_preds=emissions)
+                bm_preds = predict_beat_metre(beat_metre_model, work_notes, work_pedals, g.beats_sec, m1_preds=emissions)
                 bm_cache[bkey] = bm_preds
             bm_scores.append(_compute_bm_candidate_score(bm_preds))
-            # Preserve explicit grouping/written-scale alternatives so reranking still compares distinct scales
-            if hyp.startswith("written_ts_") or hyp.startswith("grouping_"):
+            # Preserve explicit grouping/written-scale alternatives and user locks without overwriting them
+            if has_metre_or_phase_lock or hyp.startswith("written_ts_") or hyp.startswith("grouping_"):
                 g_ref = g
             else:
                 g_ref = refine_grid_with_beat_metre(g, bm_preds, m1_preds=emissions)
@@ -159,8 +228,8 @@ def score_piece_m2(
     if len(cand_grids) > 1 and model2 is not None:
         scorer_fn = make_model2_scorer_fn(model2, offset_semantics=offset_semantics)
         grid_v2, _diag = rerank_beatgrids_with_model2(
-            ordered,
-            ordered_p,
+            work_notes,
+            work_pedals,
             cand_grids,
             scorer_fn,
             beat_metre_scores=bm_scores,
@@ -172,11 +241,30 @@ def score_piece_m2(
     else:
         grid_v2 = cand_grids[0]
 
+    # Ensure nonempty ultra-short pieces have a valid beat grid anchor so restored timestamps stay consistent
+    if not grid_v2.beats_sec:
+        t0 = float(work_notes[0].onset_sec)
+        t1 = max(t0 + 0.5, max(float(n.offset_sec) for n in work_notes))
+        fb_beats = [float(t) for t in np.arange(t0, t1 + 0.5, 0.5)]
+        if len(fb_beats) < 2:
+            fb_beats = [t0, t0 + 0.5]
+        fb_dbs = list(range(0, len(fb_beats), 4))
+        grid_v2 = BeatGridV2(
+            beats_sec=fb_beats,
+            downbeat_indices=fb_dbs,
+            metre_segments=[MetreSegment(0, max(1, len(fb_dbs)), 2, 0, 1.0)],
+            pickup_beats=0,
+            tempo_bpm_median=120.0,
+            beat_confidences=[1.0] * len(fb_beats),
+            locks=list(work_locks),
+            debug=dict(grid_v2.debug),
+        )
+
     if model2 is not None:
         res = decode_piece_with_model2(
             model2,
-            ordered,
-            ordered_p,
+            work_notes,
+            work_pedals,
             grid_v2,
             offset_semantics=offset_semantics,
             title=title,
@@ -185,8 +273,8 @@ def score_piece_m2(
     else:
         # Model 1 + Reconciler paired with M1 rule-based downstream stages (clean ablation!)
         legacy_grid = grid_v2.to_legacy_beat_grid()
-        staves = assign_staves(ordered)
-        qnotes = quantize_notes(ordered, ordered_p, legacy_grid, staves)
+        staves = assign_staves(work_notes)
+        qnotes = quantize_notes(work_notes, work_pedals, legacy_grid, staves)
         legacy_qpb = max(0.0625, float(legacy_grid.time_signature.quarters_per_beat))
         for qn in qnotes:
             meas, bib, seg = grid_v2.beat_to_bar_and_beat(qn.onset_beat)
@@ -196,24 +284,39 @@ def score_piece_m2(
             qn.measure = int(meas)
             qn.beat_in_measure = float(bib)
         assign_voices_in_staves(qnotes)
-        kf, km = estimate_key_signature(ordered)
-        for qn, (st, al, oc) in zip(qnotes, spell_pitches_ps13([n.pitch for n in qnotes], key_fifths=kf)):
+        kf, km = estimate_key_signature(work_notes)
+        key_segments = estimate_key_segments(qnotes, initial_key=(kf, km))
+        open_kf, open_km = (key_segments[0][2], key_segments[0][3]) if key_segments else (kf, km)
+        note_kfs = key_fifths_for_notes(qnotes, key_segments, default_fifths=open_kf) if len(key_segments) > 1 else None
+        for qn, (st, al, oc) in zip(
+            qnotes, spell_pitches_ps13([n.pitch for n in qnotes], key_fifths=open_kf, note_key_fifths=note_kfs)
+        ):
             qn.step, qn.alter, qn.octave = st, al, oc
-        plines = simplify_pedals(ordered_p, grid_v2)
+        plines = simplify_pedals(work_pedals, grid_v2)
+        tempo_segments = estimate_tempo_segments(grid_v2)
+        metre_qpb_segments = [
+            (int(seg.start_bar), int(seg.end_bar), float(seg.quarters_per_beat))
+            for seg in grid_v2.metre_segments
+        ]
         res = ScoreResult(
             legacy_grid,
-            kf,
-            km,
+            open_kf,
+            open_km,
             qnotes,
             plines,
             title=title,
             composer=composer,
             metadata={
                 "metre_segments": grid_v2.measure_time_signatures(),
+                "metre_qpb_segments": metre_qpb_segments,
                 "pickup_quarters": float(grid_v2.beat_to_quarter(float(grid_v2.pickup_beats))),
+                "key_segments": key_segments,
+                "tempo_segments": tempo_segments,
             },
         )
 
+    grid_v2 = grid_v2.shift_time(trim_offset_sec)
+    res = restore_score_timestamps(res, trim_offset_sec)
     return res, grid_v2
 
 
@@ -357,8 +460,16 @@ def run_m2_evaluation(
             # Oracle BeatGridV2 ablation for Model 2 (robust-aligned subset)
             if run_oracle_m2_ablation and model2 is not None and piece.robust_note_alignment:
                 oracle_g = build_oracle_beatgrid_v2(piece)
+                oracle_notes = sanitize_note_events(nts)
+                oracle_peds = sanitize_pedal_intervals(pds)
                 res_o = decode_piece_with_model2(
-                    model2, nts, pds, oracle_g, offset_semantics=sem, title=piece.title, composer=piece.composer
+                    model2,
+                    oracle_notes,
+                    oracle_peds,
+                    oracle_g,
+                    offset_semantics=sem,
+                    title=piece.title,
+                    composer=piece.composer,
                 )
                 oracle_m2_records[src].append(
                     evaluate_score_result(piece, res_o, input_source=src, runtime_sec=0.0)

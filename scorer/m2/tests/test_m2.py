@@ -743,3 +743,272 @@ def test_model1_hesitation_warp_and_human_imperfection_augmentations():
     m2_shift = _M2CachedPiece("p2", "internal_dev", [NoteEvent(0.5, 0.9, 60, 80, "n0")], [], [ScoreNoteRef("s0", 60, 1.25, 1.0, 1.25, 1.0, 1, 1, "C", 0, 4)], np.array([1.0]), ora_34, ora_34, 0.0)
     sdev_shift = _prebuild_static_m2_dev([m2_shift], max_n=10, use_pred_grid=False)
     assert sdev_shift is not None and bool(sdev_shift["onset_hit_lut"][0, 0, zero_cls])
+
+
+def test_beatgrid_v2_shift_time_preserves_structure_and_locks():
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+
+    beats = [0.35 + 0.5 * k for k in range(13)]
+    dbs = [1, 5, 9]  # 1-beat pickup + two 4/4 bars + trailing 4/4 bar
+    segs = [MetreSegment(0, 3, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)]
+    locks = [
+        UserOverrideLock(kind="downbeat", time_sec=beats[1]),
+        UserOverrideLock(kind="grouping", time_sec=beats[1], end_time_sec=beats[9], value=2),
+    ]
+    g0 = BeatGridV2(
+        beats_sec=beats,
+        downbeat_indices=dbs,
+        metre_segments=segs,
+        pickup_beats=1,
+        tempo_bpm_median=120.0,
+        beat_confidences=[0.9] * len(beats),
+        locks=locks,
+        debug={"dp_score": 42.0},
+    )
+
+    g_shift = g0.shift_time(12.0)
+    assert g_shift.beats_sec == pytest.approx([t + 12.0 for t in beats])
+    assert g_shift.downbeats_sec == pytest.approx([t + 12.0 for t in g0.downbeats_sec])
+    assert g_shift.downbeat_indices == g0.downbeat_indices
+    assert g_shift.pickup_beats == 1
+    assert g_shift.metre_segments == g0.metre_segments
+    assert g_shift.beat_confidences == g0.beat_confidences
+    assert g_shift.debug == g0.debug
+    assert g_shift.locks[0].time_sec == pytest.approx(beats[1] + 12.0)
+    assert g_shift.locks[0].end_time_sec is None
+    assert g_shift.locks[1].time_sec == pytest.approx(beats[1] + 12.0)
+    assert g_shift.locks[1].end_time_sec == pytest.approx(beats[9] + 12.0)
+    # Metrical mapping invariant under simultaneous shift
+    assert g_shift.sec_to_beat(beats[4] + 12.0) == pytest.approx(g0.sec_to_beat(beats[4]))
+    assert g_shift.beat_to_quarter(5.0) == pytest.approx(g0.beat_to_quarter(5.0))
+    assert g_shift.beat_to_bar_and_beat(0.5) == g0.beat_to_bar_and_beat(0.5)
+
+
+def test_silence_trimming_m2_invariance_pickup_locks_and_empty(tmp_path, monkeypatch):
+    """End-to-end M2 silence trimming: invariance, 1-beat pickup preservation, lock shifting, no-op, and empty piece."""
+    import xml.etree.ElementTree as ET
+    from flax import nnx
+    from scorer.m2 import eval_m2
+    from scorer.m2.eval_m2 import score_piece_m2
+    from scorer.m2.model1_nnx import Model1Config, SymbolicBeatTrackerNNX
+    from scorer.musicxml import export_musicxml, validate_musicxml
+    from scorer.types import NoteEvent, PedalInterval
+
+    # 1. Real tiny CPU Model 1: clean piece (t0=0.35s) vs +12s leading / +15s trailing / stray pedals
+    ibi = 0.5
+    clean_notes: list[NoteEvent] = []
+    clean_pedals: list[PedalInterval] = []
+    nid = 0
+    for bar in range(6):
+        tb = 0.35 + bar * 4.0 * ibi
+        clean_pedals.append(PedalInterval(tb, tb + 3.8 * ibi, 1.0))
+        for b in range(4):
+            t = tb + b * ibi
+            clean_notes.append(NoteEvent(t, t + 0.45, 48 if b == 0 else 60 + b * 2, 90 if b == 0 else 72, f"m{nid}"))
+            nid += 1
+
+    lead_pad = 12.0
+    padded_notes = [
+        NoteEvent(n.onset_sec + lead_pad, n.offset_sec + lead_pad, n.pitch, n.velocity, n.note_id)
+        for n in clean_notes
+    ]
+    padded_pedals = (
+        [PedalInterval(1.0, 2.0, 1.0)]
+        + [PedalInterval(p.onset_sec + lead_pad, p.offset_sec + lead_pad, p.value) for p in clean_pedals]
+        + [PedalInterval(45.0, 47.0, 1.0)]
+    )
+
+    cfg = Model1Config(d_model=32, num_heads=2, num_layers=1, dropout_rate=0.0, compute_dtype="float32")
+    tiny_m1 = SymbolicBeatTrackerNNX(cfg, rngs=nnx.Rngs(0))
+
+    res_clean, g_clean = score_piece_m2(
+        clean_notes, clean_pedals, model1=tiny_m1, model1_extra={}, title="M2 Sync", trim_silence=False
+    )
+    res_pad, g_pad = score_piece_m2(
+        padded_notes, padded_pedals, model1=tiny_m1, model1_extra={}, title="M2 Sync", trim_silence=True
+    )
+
+    assert res_clean.metadata["trim_offset_sec"] == 0.0
+    assert res_pad.metadata["trim_offset_sec"] == pytest.approx(lead_pad, abs=1e-9)
+    assert g_pad.downbeat_indices == g_clean.downbeat_indices
+    assert g_pad.pickup_beats == g_clean.pickup_beats
+    assert g_pad.metre_segments == g_clean.metre_segments
+    assert res_pad.pedal_lines == res_clean.pedal_lines
+    assert g_pad.beats_sec == pytest.approx([t + lead_pad for t in g_clean.beats_sec], abs=1e-6)
+    assert g_pad.downbeats_sec == pytest.approx([t + lead_pad for t in g_clean.downbeats_sec], abs=1e-6)
+    assert res_pad.beat_grid.beats_sec == pytest.approx(g_pad.beats_sec, abs=1e-9)
+
+    for nc, np_ in zip(res_clean.notes, res_pad.notes):
+        assert (
+            np_.note_id, np_.pitch, np_.measure, np_.beat_in_measure, np_.onset_beat,
+            np_.duration_beat, np_.onset_quarter, np_.duration_quarter,
+            np_.staff, np_.voice, np_.step, np_.alter, np_.octave,
+        ) == (
+            nc.note_id, nc.pitch, nc.measure, nc.beat_in_measure, nc.onset_beat,
+            nc.duration_beat, nc.onset_quarter, nc.duration_quarter,
+            nc.staff, nc.voice, nc.step, nc.alter, nc.octave,
+        )
+        assert np_.onset_sec == pytest.approx(nc.onset_sec + lead_pad, abs=1e-9)
+        assert np_.offset_sec == pytest.approx(nc.offset_sec + lead_pad, abs=1e-9)
+
+    xml_c = tmp_path / "m2_clean.musicxml"
+    xml_p = tmp_path / "m2_padded.musicxml"
+    export_musicxml(res_clean, xml_c)
+    export_musicxml(res_pad, xml_p)
+    assert xml_p.read_text(encoding="utf-8") == xml_c.read_text(encoding="utf-8")
+    assert validate_musicxml(xml_p)["valid"] is True
+
+    # 2. Zero-shift no-op (first onset at 0.1 s) & empty piece (model1 not even invoked!)
+    near_notes = [NoteEvent(0.1 + 0.5 * k, 0.5 + 0.5 * k, 60 + (k % 5), 80, f"z{k}") for k in range(8)]
+    res_z, _ = score_piece_m2(near_notes, [], model1=tiny_m1, model1_extra={}, trim_silence=True)
+    assert res_z.metadata["trim_offset_sec"] == 0.0
+
+    res_empty, g_empty = score_piece_m2([], [PedalInterval(1.0, 2.0, 1.0)], model1=None, model1_extra={}, title="Empty M2")
+    assert res_empty.notes == [] and g_empty.beats_sec == [] and res_empty.metadata["trim_offset_sec"] == 0.0
+    xml_empty = tmp_path / "m2_empty.musicxml"
+    export_musicxml(res_empty, xml_empty)
+    assert validate_musicxml(xml_empty)["valid"] is True
+
+    # 3. 1-beat pickup / anacrusis + 10.0 s leading silence + UserOverrideLock preservation
+    pickup_pad = 10.0
+    pickup_t0 = 0.35 + pickup_pad
+    pickup_notes = [NoteEvent(pickup_t0, pickup_t0 + 0.4, 67, 65, "pu0")]
+    for bar in range(6):
+        tb = pickup_t0 + (1.0 + bar * 4.0) * ibi
+        for b in range(4):
+            t = tb + b * ibi
+            pickup_notes.append(NoteEvent(t, t + 0.4, 48 if b == 0 else 64, 92 if b == 0 else 70, f"p{bar}_{b}"))
+
+    def _fake_m1_pickup(_model, x_full, **_kwargs):
+        n_f = len(x_full)
+        n_tok = (n_f + M1_STRIDE - 1) // M1_STRIDE
+        ev = np.zeros((n_f, 3), dtype=np.float32)
+        ev[:, 0], ev[:, 1], ev[:, 2] = 0.985, 0.010, 0.005
+        sub = np.zeros((n_f,), dtype=np.float32)
+        ibi_p = np.full((n_f, NUM_IBI_BINS), 1.0 / NUM_IBI_BINS, dtype=np.float32)
+        soft = ibi_sec_to_soft_target(ibi, sigma_bins=0.8)
+        # Emit beat 0 (pickup) at 0.35 s and downbeats at beats 1, 5, 9, ...
+        for k in range(25):
+            t_sec = 0.35 + k * ibi
+            f = int(round(t_sec * FRAME_RATE_HZ))
+            if 0 <= f < n_f:
+                ev[f] = [0.04, 0.08, 0.88] if (k % 4 == 1) else [0.06, 0.88, 0.06]
+                sub[f] = (t_sec * FRAME_RATE_HZ) - f
+                ibi_p[f] = soft
+        grp = np.full((n_tok, 10), -3.0, dtype=np.float32)
+        grp[:, PULSE_GROUPING_TO_ID["4-sim"]] = 3.0
+        wts = np.full((n_tok, 15), -3.0, dtype=np.float32)
+        wts[:, WRITTEN_TS_TO_ID["4/4"]] = 3.0
+        chg = np.full((n_tok,), 0.01, dtype=np.float32)
+        return {
+            "event_probs": ev,
+            "ibi_probs": ibi_p,
+            "subframe": sub,
+            "grouping_logits": grp,
+            "written_ts_logits": wts,
+            "ts_change_probs": chg,
+        }
+
+    monkeypatch.setattr(eval_m2, "predict_piece_model1", _fake_m1_pickup)
+    # Also pass a sub-frame downbeat lock at bar 2 downbeat in ORIGINAL wall-clock seconds!
+    target_db_orig = pickup_t0 + 5.0 * ibi + 0.0037
+    locks = [UserOverrideLock(kind="downbeat", time_sec=target_db_orig)]
+    res_pu, g_pu = score_piece_m2(
+        pickup_notes,
+        [PedalInterval(0.5, 2.0, 1.0), PedalInterval(40.0, 42.0, 1.0)],
+        model1=None,
+        model1_extra={},
+        locks=locks,
+        title="M2 Pickup",
+        trim_silence=True,
+    )
+    assert res_pu.metadata["trim_offset_sec"] == pytest.approx(pickup_pad, abs=1e-9)
+    assert g_pu.pickup_beats == 1
+    assert res_pu.beat_grid.pickup_beats == 1
+    assert g_pu.beats_sec[0] == pytest.approx(pickup_t0, abs=0.02)
+    assert g_pu.downbeats_sec[0] == pytest.approx(pickup_t0 + ibi, abs=0.02)
+    assert any(abs(t - target_db_orig) < 1e-6 for t in g_pu.downbeats_sec)
+    assert g_pu.locks[0].time_sec == pytest.approx(target_db_orig, abs=1e-9)
+    assert res_pu.notes[0].measure == 0
+    assert res_pu.notes[0].onset_sec == pytest.approx(pickup_t0, abs=1e-9)
+
+    xml_pu = tmp_path / "m2_pickup.musicxml"
+    export_musicxml(res_pu, xml_pu)
+    assert validate_musicxml(xml_pu)["valid"] is True
+    root_pu = ET.parse(str(xml_pu)).getroot()
+    ms = root_pu.findall("./part/measure")
+    assert ms[0].attrib["number"] == "0" and ms[0].attrib.get("implicit") == "yes"
+    assert any(n.find("pitch") is not None for n in ms[0].findall("note"))
+    assert ms[1].attrib["number"] == "1"
+
+    # 4. Codex regressions: BeatMetre must never override user locks; trailing/NaN/horizon locks filtered
+    #    even when trim_offset_sec == 0; ultra-short 1-note piece preserves restored time origin!
+    called_refine = {"count": 0}
+
+    def _fake_predict_bm(_model, _notes, _pedals, beats_sec, m1_preds=None):
+        nb = max(1, len(beats_sec))
+        return {
+            "octave_probs": np.tile([0.05, 0.90, 0.05], (nb, 1)).astype(np.float32),
+            "grouping_probs": np.tile([0.05, 0.05, 0.80] + [0.1 / 7.0] * 7, (nb, 1)).astype(np.float32),
+        }
+
+    def _forbid_refine(*_args, **_kwargs):
+        called_refine["count"] += 1
+        raise AssertionError("refine_grid_with_beat_metre must not override user metre/downbeat locks")
+
+    monkeypatch.setattr(eval_m2, "predict_beat_metre", _fake_predict_bm)
+    monkeypatch.setattr(eval_m2, "refine_grid_with_beat_metre", _forbid_refine)
+    res_bm_lock, g_bm_lock = score_piece_m2(
+        pickup_notes,
+        [],
+        model1=None,
+        model1_extra={},
+        beat_metre_model=object(),
+        locks=[
+            UserOverrideLock(kind="downbeat", time_sec=target_db_orig),
+            UserOverrideLock(kind="downbeat", time_sec=float("nan")),
+            UserOverrideLock(kind="downbeat", time_sec=99.0),
+        ],
+        trim_silence=True,
+    )
+    assert called_refine["count"] == 0
+    assert any(abs(t - target_db_orig) < 1e-6 for t in g_bm_lock.downbeats_sec)
+    assert len(g_bm_lock.locks) == 1 and g_bm_lock.locks[0].time_sec == pytest.approx(target_db_orig)
+
+    # Zero-shift clip (t0=0.1 s) with trailing 75s lock, exact-horizon lock, NaN lock & NaN note offset
+    from scorer.m2.beatgrid_v2 import shift_user_locks
+    assert shift_user_locks([UserOverrideLock(kind="downbeat", time_sec=2.0)], 0.0, active_horizon_sec=2.0) == []
+
+    res_z_lock, g_z_lock = score_piece_m2(
+        [NoteEvent(0.1, float("nan"), 60, 80, "s0"), NoteEvent(0.6, float("inf"), 64, 80, "s1")],
+        [PedalInterval(40.0, 45.0, 1.0)],
+        model1=None,
+        model1_extra={},
+        locks=[UserOverrideLock(kind="downbeat", time_sec=75.0), UserOverrideLock(kind="downbeat", time_sec=float("nan"))],
+        trim_silence=True,
+    )
+    assert res_z_lock.metadata["trim_offset_sec"] == 0.0
+    assert g_z_lock.locks == []
+    assert all(np.isfinite(n.onset_sec) and np.isfinite(n.offset_sec) for n in res_z_lock.notes)
+
+    # Ultra-short 1-note piece at t=12.5 s where reconciler returns empty grid -> fallback preserves restored origin!
+    def _empty_m1(_model, x_full, **_kwargs):
+        n_f = len(x_full)
+        n_tok = max(1, (n_f + M1_STRIDE - 1) // M1_STRIDE)
+        return {
+            "event_probs": np.zeros((10, 3), dtype=np.float32),  # < 20 frames -> empty grid from reconciler
+            "ibi_probs": np.full((10, NUM_IBI_BINS), 1.0 / NUM_IBI_BINS, dtype=np.float32),
+            "subframe": np.zeros((10,), dtype=np.float32),
+            "grouping_logits": np.zeros((n_tok, 10), dtype=np.float32),
+            "written_ts_logits": np.zeros((n_tok, 15), dtype=np.float32),
+            "ts_change_probs": np.zeros((n_tok,), dtype=np.float32),
+        }
+
+    monkeypatch.setattr(eval_m2, "predict_piece_model1", _empty_m1)
+    res_short, g_short = score_piece_m2([NoteEvent(12.5, 12.65, 60, 80, "short0")], [], model1=None, model1_extra={})
+    assert res_short.metadata["trim_offset_sec"] == pytest.approx(12.15)
+    assert len(g_short.beats_sec) >= 2
+    assert g_short.beats_sec[0] == pytest.approx(12.5, abs=1e-6)
+    assert g_short.sec_to_beat(12.5) == pytest.approx(res_short.notes[0].onset_beat, abs=1e-6)
+    assert res_short.beat_grid.sec_to_beat(12.5) == pytest.approx(res_short.notes[0].onset_beat, abs=1e-6)
+

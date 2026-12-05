@@ -1034,18 +1034,22 @@ def predict_piece_model1(
             )
         else:
             out = predict_batch_model1(model, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
-        ev_np = np.asarray(out["event_logits"][:real_n], dtype=np.float32)
-        ibi_np = np.asarray(jax.nn.softmax(out["ibi_logits"][:real_n], axis=-1), dtype=np.float32)
-        ph_np = np.asarray(out["phase_sc"][:real_n], dtype=np.float32)
-        sf_np = np.asarray(out["subframe"][:real_n], dtype=np.float32)
-        sb_np = (
-            np.asarray(jax.nn.sigmoid(out["subbeat_logits"][:real_n]), dtype=np.float32)
-            if "subbeat_logits" in out
-            else np.zeros_like(sf_np)
-        )
-        grp_np = np.asarray(out["grouping_logits"][:real_n], dtype=np.float32)
-        wts_np = np.asarray(out["written_ts_logits"][:real_n], dtype=np.float32)
-        chg_np = np.asarray(jax.nn.sigmoid(out["ts_change_logits"][:real_n]), dtype=np.float32)
+        ev_np = np.asarray(out["event_logits"], dtype=np.float32)[:real_n]
+        ibi_lg = np.asarray(out["ibi_logits"], dtype=np.float32)[:real_n]
+        ibi_lg = ibi_lg - np.max(ibi_lg, axis=-1, keepdims=True)
+        ibi_exp = np.exp(ibi_lg)
+        ibi_np = (ibi_exp / np.maximum(1e-12, np.sum(ibi_exp, axis=-1, keepdims=True))).astype(np.float32)
+        ph_np = np.asarray(out["phase_sc"], dtype=np.float32)[:real_n]
+        sf_np = np.asarray(out["subframe"], dtype=np.float32)[:real_n]
+        if "subbeat_logits" in out:
+            sb_lg = np.asarray(out["subbeat_logits"], dtype=np.float32)[:real_n]
+            sb_np = (1.0 / (1.0 + np.exp(-np.clip(sb_lg, -30.0, 30.0)))).astype(np.float32)
+        else:
+            sb_np = np.zeros_like(sf_np)
+        grp_np = np.asarray(out["grouping_logits"], dtype=np.float32)[:real_n]
+        wts_np = np.asarray(out["written_ts_logits"], dtype=np.float32)[:real_n]
+        chg_lg = np.asarray(out["ts_change_logits"], dtype=np.float32)[:real_n]
+        chg_np = (1.0 / (1.0 + np.exp(-np.clip(chg_lg, -30.0, 30.0)))).astype(np.float32)
 
         for i, s in enumerate(chunk_starts):
             flen = min(window_frames, total_f - s)
@@ -1197,7 +1201,7 @@ def evaluate_model1_dev(
         x_in = item.x if item.x is not None else encode_piece_frames(
             item.notes, item.pedals, offset_semantics=item.offset_semantics, total_duration_sec=item.duration_sec
         )
-        preds.append(predict_piece_model1(model, x_in, batch_size=4, event_temp=event_temp, event_bias=bias_arr))
+        preds.append(predict_piece_model1(model, x_in, batch_size=2, event_temp=event_temp, event_bias=bias_arr))
 
     # PyO3 Rust reconciler releases the GIL -> parallelize across threads for ~10x faster dev eval!
     def _eval_one(pair):
@@ -1260,7 +1264,7 @@ def fit_reconciler_calibration(
         x_in = item.x if item.x is not None else encode_piece_frames(
             item.notes, item.pedals, offset_semantics=item.offset_semantics, total_duration_sec=item.duration_sec
         )
-        em = predict_piece_model1(model, x_in, batch_size=4)
+        em = predict_piece_model1(model, x_in, batch_size=2)
         cached.append((item, em))
 
     best_obj = -1.0
@@ -1268,7 +1272,7 @@ def fit_reconciler_calibration(
     best_cfg_dict = asdict(ReconcilerConfig())
 
     with ThreadPoolExecutor(max_workers=12) as ex:
-        for b_bt, b_db in ((-0.2, 0.0), (0.0, 0.0), (0.2, 0.0), (0.5, 0.2), (0.8, 0.2)):
+        for b_bt, b_db in ((-0.2, 0.0), (0.0, 0.0), (0.4, 0.2), (0.8, 0.4), (1.2, 0.6), (1.6, 0.8)):
             shifted = []
             for item, em in cached:
                 lg = em["event_logits"].astype(np.float64).copy()

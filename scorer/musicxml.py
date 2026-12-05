@@ -7,10 +7,492 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
 
 from .quantize import DIVISIONS_PER_QUARTER
-from .types import ScoreResult, TimeSignature
+from .types import QuantizedNote, ScoreResult, TimeSignature
+
+_SHARP_ORDER: Tuple[str, ...] = ("F", "C", "G", "D", "A", "E", "B")
+_FLAT_ORDER: Tuple[str, ...] = ("B", "E", "A", "D", "G", "C", "F")
+_ALTER_TO_ACCIDENTAL: Dict[int, str] = {
+    -2: "flat-flat",
+    -1: "flat",
+    0: "natural",
+    1: "sharp",
+    2: "double-sharp",
+}
+_STEP_TO_DIATONIC: Dict[str, int] = {
+    "C": 0,
+    "D": 1,
+    "E": 2,
+    "F": 3,
+    "G": 4,
+    "A": 5,
+    "B": 6,
+}
+_STEP_TO_PC: Dict[str, int] = {
+    "C": 0,
+    "D": 2,
+    "E": 4,
+    "F": 5,
+    "G": 7,
+    "A": 9,
+    "B": 11,
+}
+_PC_TO_DEFAULT_SPELLING: Tuple[Tuple[str, int], ...] = (
+    ("C", 0),
+    ("C", 1),
+    ("D", 0),
+    ("E", -1),
+    ("E", 0),
+    ("F", 0),
+    ("F", 1),
+    ("G", 0),
+    ("A", -1),
+    ("A", 0),
+    ("B", -1),
+    ("B", 0),
+)
+_CLEF_XML_SPEC: Dict[str, Tuple[str, str]] = {
+    "treble": ("G", "2"),
+    "bass": ("F", "4"),
+}
+_DEFAULT_STAFF_CLEF: Dict[int, str] = {1: "treble", 2: "bass"}
+# Staff bottom/top line diatonic steps (C4 = 28):
+# Treble (G2): E4(30)..F5(38); Bass (F4): G2(18)..A3(26)
+_CLEF_LINE_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "treble": (30, 38),
+    "bass": (18, 26),
+}
+# MusicXML 3.1 DTD sequence for <!ELEMENT attributes ...>: (rank, allow_multiple)
+_ATTRIBUTES_DTD_ORDER: Dict[str, Tuple[int, bool]] = {
+    "footnote": (0, False),
+    "level": (1, False),
+    "divisions": (2, False),
+    "key": (3, True),
+    "time": (4, True),
+    "staves": (5, False),
+    "part-symbol": (6, False),
+    "instruments": (7, False),
+    "clef": (8, True),
+    "staff-details": (9, True),
+    "transpose": (10, True),
+    "directive": (11, True),
+    "measure-style": (12, True),
+}
+
+
+def _resolve_note_spelling(
+    pitch: int,
+    step: object,
+    alter: object,
+    octave: object,
+) -> Tuple[str, int, int]:
+    """Return `(step, alter, octave)` trusting spelled fields only when they reconstruct `pitch`."""
+    p = int(pitch)
+    if (
+        isinstance(step, str)
+        and step in _STEP_TO_PC
+        and isinstance(alter, int)
+        and not isinstance(alter, bool)
+        and -2 <= alter <= 2
+        and isinstance(octave, int)
+        and not isinstance(octave, bool)
+    ):
+        if 12 * (octave + 1) + _STEP_TO_PC[step] + alter == p:
+            return step, int(alter), int(octave)
+    def_step, def_alter = _PC_TO_DEFAULT_SPELLING[p % 12]
+    def_octave = (p // 12) - 1
+    return def_step, def_alter, def_octave
+
+
+def _diatonic_step(step: str, octave: int) -> int:
+    """Return absolute diatonic step index where C4 = 28, E4 = 30, F5 = 38, G2 = 18, A3 = 26."""
+    return int(octave) * 7 + _STEP_TO_DIATONIC[step]
+
+
+def _ledger_lines(diatonic: int, clef: str) -> int:
+    """Return exact diatonic ledger-line count for `diatonic` in `'treble'` or `'bass'` clef."""
+    bottom, top = _CLEF_LINE_BOUNDS[clef]
+    if diatonic > top:
+        return (diatonic - top) // 2
+    if diatonic < bottom:
+        return (bottom - diatonic) // 2
+    return 0
+
+
+def _sweepline_interval_costs(
+    intervals: Sequence[Tuple[int, int, int, int]],
+    denom: float,
+) -> Tuple[float, float]:
+    """Compute duration-normalized `(treble_cost, bass_cost)` over `(s, e, pitch, diatonic)` intervals."""
+    if not intervals or denom <= 0.0:
+        return 0.0, 0.0
+    events: List[Tuple[int, int, Tuple[int, int]]] = []
+    for s, e, pitch, d in intervals:
+        if e > s:
+            key = (pitch, d)
+            events.append((s, 1, key))
+            events.append((e, -1, key))
+    if not events:
+        return 0.0, 0.0
+    events.sort(key=lambda ev: ev[0])
+
+    active: Dict[Tuple[int, int], int] = {}
+    cost_t = 0.0
+    cost_b = 0.0
+    idx = 0
+    n_ev = len(events)
+    t_prev = events[0][0]
+    while idx < n_ev:
+        t_cur = events[idx][0]
+        if t_cur > t_prev and active:
+            w = float(t_cur - t_prev) / denom
+            inv_n = 1.0 / float(len(active))
+            cost_t += w * inv_n * sum(_ledger_lines(d, "treble") for _, d in active)
+            cost_b += w * inv_n * sum(_ledger_lines(d, "bass") for _, d in active)
+        while idx < n_ev and events[idx][0] == t_cur:
+            _, delta, key = events[idx]
+            nxt = active.get(key, 0) + delta
+            if nxt <= 0:
+                active.pop(key, None)
+            else:
+                active[key] = nxt
+            idx += 1
+        t_prev = t_cur
+    return cost_t, cost_b
+
+
+def _append_clef_element(attrs: ET.Element, staff: int, clef_name: str) -> None:
+    """Append `<clef number="k"><sign>...</sign><line>...</line></clef>` to `<attributes>`."""
+    sign, line = _CLEF_XML_SPEC[clef_name]
+    c_el = ET.SubElement(attrs, "clef", number=str(int(staff)))
+    ET.SubElement(c_el, "sign").text = sign
+    ET.SubElement(c_el, "line").text = line
+
+
+_CLEF_CHILD_DTD_RANK: Dict[str, int] = {
+    "sign": 0,
+    "line": 1,
+    "clef-octave-change": 2,
+}
+
+
+def _validate_attributes_dtd_order(root: ET.Element) -> bool:
+    """Check MusicXML 3.1 DTD child order and cardinalities for `<attributes>` and `<clef>`."""
+    for attrs in root.findall(".//measure/attributes"):
+        last_rank = -1
+        seen_singletons: set[str] = set()
+        for child in attrs:
+            spec = _ATTRIBUTES_DTD_ORDER.get(child.tag)
+            if spec is None:
+                return False
+            rank, allow_multiple = spec
+            if rank < last_rank:
+                return False
+            if not allow_multiple:
+                if child.tag in seen_singletons:
+                    return False
+                seen_singletons.add(child.tag)
+            if child.tag == "clef":
+                clef_children = list(child)
+                if not clef_children or clef_children[0].tag != "sign" or not (clef_children[0].text or "").strip():
+                    return False
+                prev_clef_rank = -1
+                for sub in clef_children:
+                    sub_rank = _CLEF_CHILD_DTD_RANK.get(sub.tag)
+                    if sub_rank is None or sub_rank <= prev_clef_rank:
+                        return False
+                    prev_clef_rank = sub_rank
+            last_rank = rank
+    return True
+
+
+def _key_sig_alters(fifths: int) -> Dict[str, int]:
+    """Return active key-signature chromatic alteration per diatonic step for `fifths in -7..+7`."""
+    alters = {s: 0 for s in ("C", "D", "E", "F", "G", "A", "B")}
+    f = max(-7, min(7, int(fifths)))
+    if f > 0:
+        for s in _SHARP_ORDER[:f]:
+            alters[s] = 1
+    elif f < 0:
+        for s in _FLAT_ORDER[:-f]:
+            alters[s] = -1
+    return alters
+
+
+def _metronome_beat_unit(ts: TimeSignature, qpb: Optional[float] = None) -> Tuple[str, bool]:
+    """Return `(musicxml_beat_unit, dotted)` for the active metrical pulse duration."""
+    q = float(qpb) if (qpb is not None and qpb > 0.0) else float(ts.quarters_per_beat)
+    candidates = (
+        (4.0, ("whole", False)),
+        (3.0, ("half", True)),
+        (2.0, ("half", False)),
+        (1.5, ("quarter", True)),
+        (1.0, ("quarter", False)),
+        (0.75, ("eighth", True)),
+        (0.5, ("eighth", False)),
+        (0.375, ("16th", True)),
+        (0.25, ("16th", False)),
+    )
+    for ref_q, spec in candidates:
+        if abs(q - ref_q) <= 1e-3:
+            return spec
+    if ts.is_compound:
+        return ("eighth", True) if ts.denominator == 16 else ("quarter", True)
+    if ts.denominator == 2:
+        return ("half", False)
+    if ts.denominator == 8:
+        return ("eighth", False)
+    if ts.denominator == 16:
+        return ("16th", False)
+    return ("quarter", False)
+
+
+def _format_sound_tempo(beat_bpm: float, qpb: float) -> str:
+    """Format MusicXML `<sound tempo=...>` in quarter-notes/min without double-rounding."""
+    val = round(max(5.0, min(1200.0, float(beat_bpm) * float(qpb))), 2)
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def _emit_tempo_direction(
+    parent: ET.Element,
+    *,
+    beat_unit: str,
+    dotted: bool,
+    bpm_int: int,
+    sound_tempo: str,
+) -> None:
+    """Emit a MusicXML 3.1 metronome `<direction>` with `<sound tempo=...>`."""
+    direction = ET.SubElement(parent, "direction", placement="above")
+    dt = ET.SubElement(direction, "direction-type")
+    met = ET.SubElement(dt, "metronome")
+    ET.SubElement(met, "beat-unit").text = beat_unit
+    if dotted:
+        ET.SubElement(met, "beat-unit-dot")
+    ET.SubElement(met, "per-minute").text = str(int(bpm_int))
+    ET.SubElement(direction, "staff").text = "1"
+    ET.SubElement(direction, "sound", tempo=sound_tempo)
+
+
+def _lookup_bar_qpb(
+    bar_0based: int,
+    default_qpb: float,
+    qpb_segments: Optional[Sequence[Tuple[int, int, float]]],
+) -> float:
+    if not qpb_segments:
+        return max(0.0625, float(default_qpb))
+    for s_b, e_b, seg_q in qpb_segments:
+        if s_b <= bar_0based < e_b:
+            return max(0.0625, float(seg_q))
+    return max(0.0625, float(qpb_segments[-1][2]))
+
+
+def estimate_tempo_segments(
+    grid: object,
+    *,
+    min_segment_bars: int = 4,
+    min_rel_jump: float = 0.15,
+    l2_penalty: float = 0.060,
+    metre_qpb_segments: Optional[Sequence[Tuple[int, int, float]]] = None,
+) -> List[Tuple[int, int, float]]:
+    """Detect sustained mid-piece section tempo changes from a `BeatGrid` or `BeatGridV2`.
+
+    Returns half-open 0-based bar intervals `[(start_bar_0idx, end_bar_0idx, beat_bpm), ...]`
+    where `bar_0idx == 0` corresponds to measure 1 (pickup measure 0 uses bar 0's tempo).
+
+    Uses 3-bar running median outlier rejection (preserving step edges while eliminating 1-bar
+    fermatas), exact O(M^2) 1D L2 optimal partitioning in log quarter-BPM space across metre
+    boundaries, and deterministic smallest-SSE-increase post-merging for jumps < `min_rel_jump`.
+    """
+    beats_sec = np.asarray(getattr(grid, "beats_sec", ()), dtype=np.float64)
+    raw_bpm = float(getattr(grid, "tempo_bpm_median", 120.0))
+    default_bpm = float(np.clip(raw_bpm, 20.0, 300.0)) if np.isfinite(raw_bpm) else 120.0
+
+    default_ts: TimeSignature = getattr(grid, "time_signature", TimeSignature(4, 4))
+    qpb_segs: List[Tuple[int, int, float]] = []
+    if metre_qpb_segments is not None:
+        qpb_segs = [(int(s), int(e), max(0.0625, float(q))) for s, e, q in metre_qpb_segments]
+    elif hasattr(grid, "metre_segments") and getattr(grid, "metre_segments"):
+        qpb_segs = [
+            (int(seg.start_bar), int(seg.end_bar), max(0.0625, float(seg.quarters_per_beat)))
+            for seg in getattr(grid, "metre_segments")
+        ]
+    else:
+        qpb_segs = [(0, 10**6, max(0.0625, float(default_ts.quarters_per_beat)))]
+
+    n_beats = int(len(beats_sec))
+    raw_dbs = getattr(grid, "downbeat_indices", ())
+    valid_dbs = sorted({int(i) for i in raw_dbs if 0 <= int(i) < n_beats})
+    if n_beats < 2:
+        return [(0, max(1, len(valid_dbs)), default_bpm)]
+
+    if not valid_dbs:
+        bpb = max(1, int(default_ts.beats_per_bar))
+        pickup = max(0, int(getattr(grid, "pickup_beats", 0)))
+        valid_dbs = list(range(pickup, n_beats, bpb)) if pickup < n_beats else [0]
+
+    n_bars = len(valid_dbs)
+    ibis = np.diff(beats_sec)  # ibis[i] = beats_sec[i+1] - beats_sec[i]
+
+    bar_beat_bpm = np.full(n_bars, np.nan, dtype=np.float64)
+    has_evidence = np.zeros(n_bars, dtype=bool)
+    for b in range(n_bars):
+        d_start = valid_dbs[b]
+        d_end = valid_dbs[b + 1] if (b + 1 < n_bars) else (n_beats - 1)
+        if d_end <= d_start:
+            continue
+        sl = ibis[d_start:d_end]
+        good = sl[np.isfinite(sl) & (sl > 1e-3)]
+        if len(good) > 0:
+            med_ibi = float(np.median(good))
+            bar_beat_bpm[b] = float(np.clip(60.0 / med_ibi, 20.0, 300.0))
+            has_evidence[b] = True
+
+    if not np.any(has_evidence):
+        return [(0, n_bars, default_bpm)]
+
+    # Forward-fill missing bars (e.g. terminal downbeat at final beat inherits prior tempo),
+    # then backward-fill any leading missing bars.
+    last_val = np.nan
+    for b in range(n_bars):
+        if has_evidence[b]:
+            last_val = bar_beat_bpm[b]
+        elif np.isfinite(last_val):
+            bar_beat_bpm[b] = last_val
+    first_valid = int(np.argmax(has_evidence))
+    if first_valid > 0:
+        bar_beat_bpm[:first_valid] = bar_beat_bpm[first_valid]
+
+    bar_qpb = np.array(
+        [_lookup_bar_qpb(b, default_ts.quarters_per_beat, qpb_segs) for b in range(n_bars)],
+        dtype=np.float64,
+    )
+    bar_qbpm = bar_beat_bpm * bar_qpb
+    homogeneous_qpb = bool((np.max(bar_qpb) - np.min(bar_qpb)) < 1e-6)
+
+    def _emit_qbpm_runs(qbpm_runs: Sequence[Tuple[int, int]]) -> List[Tuple[int, int, float]]:
+        if len(qbpm_runs) == 1 and homogeneous_qpb:
+            return [(0, n_bars, default_bpm)]
+        out: List[Tuple[int, int, float]] = []
+        for s_b, e_b in qbpm_runs:
+            sub_s = s_b
+            while sub_s < e_b:
+                q_cur = float(bar_qpb[sub_s])
+                sub_e = sub_s + 1
+                while sub_e < e_b and abs(float(bar_qpb[sub_e]) - q_cur) < 1e-6:
+                    sub_e += 1
+                loc_beat_bpm = float(np.clip(np.median(bar_beat_bpm[sub_s:sub_e]), 20.0, 300.0))
+                out.append((int(sub_s), int(sub_e), loc_beat_bpm))
+                sub_s = sub_e
+        return out
+
+    L = max(1, int(min_segment_bars))
+    if n_bars < 2 * L:
+        return _emit_qbpm_runs([(0, n_bars)])
+
+    # 3-bar running median (interior + 3-bar endpoint window) eliminates 1-bar fermatas
+    # while preserving exact step edges of length >= 2 bars.
+    smooth_qbpm = bar_qbpm.copy()
+    if n_bars >= 3:
+        smooth_qbpm[0] = float(np.median(bar_qbpm[0:3]))
+        for b in range(1, n_bars - 1):
+            smooth_qbpm[b] = float(np.median(bar_qbpm[b - 1 : b + 2]))
+        smooth_qbpm[-1] = float(np.median(bar_qbpm[-3:]))
+
+    y = np.log(np.maximum(smooth_qbpm, 1e-3))
+    p1 = np.zeros(n_bars + 1, dtype=np.float64)
+    p2 = np.zeros(n_bars + 1, dtype=np.float64)
+    p1[1:] = np.cumsum(y)
+    p2[1:] = np.cumsum(y * y)
+
+    def _seg_sse(a: int, b: int) -> float:
+        cnt = b - a
+        if cnt <= 1:
+            return 0.0
+        s1 = float(p1[b] - p1[a])
+        s2 = float(p2[b] - p2[a])
+        return max(0.0, s2 - (s1 * s1) / float(cnt))
+
+    pen = max(0.0, float(l2_penalty))
+    # Exact O(M) early exit: if total 1-segment SSE <= pen, no split can improve the objective
+    if _seg_sse(0, n_bars) <= pen + 1e-12:
+        return _emit_qbpm_runs([(0, n_bars)])
+
+    inf = 1e18
+    dp = np.full(n_bars + 1, inf, dtype=np.float64)
+    prev_idx = np.full(n_bars + 1, -1, dtype=np.int32)
+    dp[0] = -pen
+
+    # Vectorized optimal partitioning with exact delayed PELT pruning (Killick et al. 2012)
+    # Candidate set `cand_starts` tracks valid predecessors `a` for future endpoints.
+    cand_starts = np.array([0], dtype=np.int32)
+    for b in range(L, n_bars + 1):
+        if b >= 2 * L:
+            # Add k = b - L (now reachable for all t >= b) and apply exact delayed pruning at k:
+            # any a < k with dp[a] + C(a, k) > dp[k] is strictly dominated by k for all t >= b.
+            k = b - L
+            if dp[k] < inf * 0.5:
+                cnt_k = (k - cand_starts).astype(np.float64)
+                s1_k = p1[k] - p1[cand_starts]
+                s2_k = p2[k] - p2[cand_starts]
+                sse_k = np.maximum(0.0, s2_k - (s1_k * s1_k) / np.maximum(1.0, cnt_k))
+                keep = (dp[cand_starts] + sse_k) <= (dp[k] + 1e-12)
+                cand_starts = np.append(cand_starts[keep], np.int32(k))
+
+        cnt_b = (b - cand_starts).astype(np.float64)
+        s1_b = p1[b] - p1[cand_starts]
+        s2_b = p2[b] - p2[cand_starts]
+        sse_b = np.maximum(0.0, s2_b - (s1_b * s1_b) / np.maximum(1.0, cnt_b))
+        costs = dp[cand_starts] + sse_b + pen
+        best_pos = int(np.argmin(costs))
+        dp[b] = float(costs[best_pos])
+        prev_idx[b] = int(cand_starts[best_pos])
+
+    # Backtrack intervals [(s, e), ...]
+    segs: List[Tuple[int, int]] = []
+    cur = n_bars
+    while cur > 0:
+        a = int(prev_idx[cur])
+        if a < 0:
+            segs = [(0, n_bars)]
+            break
+        segs.append((a, cur))
+        cur = a
+    segs.reverse()
+
+    # Deterministic greedy post-merge: merge adjacent segments if whole-segment median ratio
+    # is < 1 + min_rel_jump OR the local 2-bar boundary median jump is < 1 + 0.65 * min_rel_jump
+    # (rejects smooth expressive rubato waves while preserving genuine section tempo jumps).
+    min_ratio = 1.0 + max(0.0, float(min_rel_jump))
+    min_local_ratio = 1.0 + 0.65 * max(0.0, float(min_rel_jump))
+    while len(segs) > 1:
+        meds = [float(np.median(bar_qbpm[s:e])) for s, e in segs]
+        best_i = -1
+        best_dsse = inf
+        for i in range(len(segs) - 1):
+            s0, e0 = segs[i]
+            s1, e1 = segs[i + 1]
+            lo_m = min(meds[i], meds[i + 1])
+            hi_m = max(meds[i], meds[i + 1])
+            ratio = hi_m / max(lo_m, 1e-6)
+            loc_l = float(np.median(bar_qbpm[max(s0, e0 - 2) : e0]))
+            loc_r = float(np.median(bar_qbpm[s1 : min(e1, s1 + 2)]))
+            local_ratio = max(loc_l, loc_r) / max(min(loc_l, loc_r), 1e-6)
+            if ratio < min_ratio or local_ratio < min_local_ratio:
+                dsse = _seg_sse(s0, e1) - (_seg_sse(s0, e0) + _seg_sse(s1, e1))
+                if dsse < best_dsse - 1e-12:
+                    best_dsse = dsse
+                    best_i = i
+        if best_i < 0:
+            break
+        segs[best_i : best_i + 2] = [(segs[best_i][0], segs[best_i + 1][1])]
+
+    return _emit_qbpm_runs(segs)
 
 # Legal note/rest division lengths in DIVISIONS_PER_QUARTER = 24
 # Mapping: divs -> (musicxml_type, dots, time_mod_actual_normal_or_None)
@@ -63,6 +545,7 @@ class _MeasureNoteSeg:
     tie_group_id: int
     tie_start: bool = False
     tie_stop: bool = False
+    accidental: Optional[str] = None
 
 
 def _xml_voice_number(staff: int, voice: int) -> int:
@@ -83,6 +566,7 @@ def _append_note_element(
     is_chord: bool = False,
     tie_start: bool = False,
     tie_stop: bool = False,
+    accidental: Optional[str] = None,
     beam_state: Optional[str] = None,
 ) -> None:
     note_el = ET.SubElement(parent, "note")
@@ -108,6 +592,8 @@ def _append_note_element(
     ET.SubElement(note_el, "type").text = sym_type
     for _ in range(dots):
         ET.SubElement(note_el, "dot")
+    if not is_rest and accidental is not None:
+        ET.SubElement(note_el, "accidental").text = accidental
     if time_mod is not None:
         tm = ET.SubElement(note_el, "time-modification")
         ET.SubElement(tm, "actual-notes").text = str(time_mod[0])
@@ -313,6 +799,7 @@ def _split_notes_into_measures(
         return segs_by_measure, layout
 
     for group_id, nt in enumerate(result.notes):
+        step, alter, octave = _resolve_note_spelling(nt.pitch, nt.step, nt.alter, nt.octave)
         on_d = max(0, int(round(nt.onset_quarter * DIVISIONS_PER_QUARTER)))
         dur_d = max(1, int(round(nt.duration_quarter * DIVISIONS_PER_QUARTER)))
         end_d = on_d + dur_d
@@ -336,9 +823,9 @@ def _split_notes_into_measures(
                         global_onset_div=g_cur,
                         dur_div=pdur,
                         pitch=nt.pitch,
-                        step=nt.step,
-                        alter=nt.alter,
-                        octave=nt.octave,
+                        step=step,
+                        alter=alter,
+                        octave=octave,
                         staff=nt.staff,
                         voice=nt.voice,
                         tie_group_id=group_id,
@@ -444,12 +931,477 @@ def _build_reconciled_chord_records(
     return records_by_msv
 
 
-def build_musicxml_tree(result: ScoreResult) -> ET.ElementTree:
+def _key_for_bar(
+    bar_0based: int,
+    default_fifths: int,
+    default_mode: str,
+    key_segments: Optional[Sequence[Tuple[int, int, int, str]]],
+) -> Tuple[int, str]:
+    if not key_segments:
+        return max(-7, min(7, int(default_fifths))), str(default_mode or "major")
+    for s_b, e_b, seg_f, seg_m in key_segments:
+        if s_b <= bar_0based < e_b:
+            mode = str(seg_m) if str(seg_m) in ("major", "minor") else "major"
+            return max(-7, min(7, int(seg_f))), mode
+    last_f, last_m = key_segments[-1][2], key_segments[-1][3]
+    mode = str(last_m) if str(last_m) in ("major", "minor") else "major"
+    return max(-7, min(7, int(last_f))), mode
+
+
+def _tempo_for_bar(
+    bar_0based: int,
+    default_bpm: float,
+    tempo_segments: Optional[Sequence[Tuple[int, int, float]]],
+) -> float:
+    if not tempo_segments:
+        return float(np.clip(default_bpm, 20.0, 300.0))
+    for s_b, e_b, seg_bpm in tempo_segments:
+        if s_b <= bar_0based < e_b:
+            return float(np.clip(seg_bpm, 20.0, 300.0))
+    return float(np.clip(tempo_segments[-1][2], 20.0, 300.0))
+
+
+def _assign_measure_accidentals(
+    records_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]],
+    layout: _MeasureLayout,
+    key_by_measure: Dict[int, Tuple[int, str]],
+) -> None:
+    """Populate `seg.accidental` in chronological onset-batched order per `(measure, staff)`.
+
+    Uses each measure's active key-signature `fifths` (NOT piece-global `result.key_fifths`).
+    Tied continuations (`tie_stop=True`) omit printed accidentals and do not alter attack state,
+    and simultaneous same-step/octave conflicts (e.g., F natural + F sharp across voices) are
+    both marked explicitly and leave that staff/octave position ambiguous until the next attack.
+    """
+    for m in range(layout.first_measure, layout.last_measure + 1):
+        kf_m = key_by_measure[m][0]
+        ks_alters = _key_sig_alters(kf_m)
+
+        for staff in (1, 2):
+            by_onset: Dict[int, List[_MeasureNoteSeg]] = defaultdict(list)
+            for voice in (1, 2):
+                for _on_d, _dur_d, uniq_chord in records_by_msv.get((m, staff, voice), []):
+                    for seg in uniq_chord:
+                        by_onset[seg.onset_div].append(seg)
+
+            # None value in active_alter means ambiguous after simultaneous cross-relation
+            active_alter: Dict[Tuple[str, int], Optional[int]] = {}
+            for onset_div in sorted(by_onset.keys()):
+                snapshot = dict(active_alter)
+                fresh_by_pos: Dict[Tuple[str, int], List[_MeasureNoteSeg]] = defaultdict(list)
+                for seg in by_onset[onset_div]:
+                    seg.accidental = None
+                    if not seg.tie_stop:
+                        fresh_by_pos[(seg.step, seg.octave)].append(seg)
+
+                for (step, octave), group in fresh_by_pos.items():
+                    group.sort(key=lambda s: (s.voice, s.pitch, s.tie_group_id))
+                    distinct_alters = sorted({s.alter for s in group})
+                    if len(distinct_alters) == 1:
+                        a = distinct_alters[0]
+                        expected = (
+                            snapshot[(step, octave)]
+                            if (step, octave) in snapshot
+                            else ks_alters.get(step, 0)
+                        )
+                        if expected is None or a != expected:
+                            group[0].accidental = _ALTER_TO_ACCIDENTAL.get(a)
+                        active_alter[(step, octave)] = a
+                    else:
+                        seen_alt: set[int] = set()
+                        for s in group:
+                            if s.alter not in seen_alt:
+                                s.accidental = _ALTER_TO_ACCIDENTAL.get(s.alter)
+                                seen_alt.add(s.alter)
+                        active_alter[(step, octave)] = None
+
+
+def _clef_for_bar(
+    bar_0based: int,
+    default_clef: str,
+    clef_segments: Optional[Sequence[Tuple[int, int, str]]],
+) -> str:
+    if not clef_segments:
+        return default_clef
+    for s_b, e_b, clef_name in clef_segments:
+        if s_b <= bar_0based < e_b:
+            return clef_name
+    return clef_segments[-1][2]
+
+
+def _parse_clef_segments_metadata(
+    raw_clef_segs: object,
+    num_bars: int,
+) -> Dict[int, List[Tuple[int, int, str]]]:
+    """Validate and normalize explicit `metadata['clef_segments']` overrides per staff."""
+    if raw_clef_segs is None:
+        return {}
+    if not isinstance(raw_clef_segs, Mapping):
+        raise ValueError(
+            "metadata['clef_segments'] must be a mapping of staff (1 or 2) to segment lists"
+        )
+
+    parsed_by_staff: Dict[int, List[Tuple[int, int, str]]] = {}
+    for raw_staff, raw_segs in raw_clef_segs.items():
+        if isinstance(raw_staff, bool):
+            raise ValueError(f"Invalid staff key in clef_segments: {raw_staff!r}")
+        if isinstance(raw_staff, int) and raw_staff in (1, 2):
+            staff = raw_staff
+        elif isinstance(raw_staff, str) and raw_staff in ("1", "2"):
+            staff = int(raw_staff)
+        else:
+            raise ValueError(f"Invalid staff key in clef_segments: {raw_staff!r} (expected 1 or 2)")
+        if staff in parsed_by_staff:
+            raise ValueError(f"Duplicate staff key in clef_segments for staff {staff}")
+
+        if not isinstance(raw_segs, Sequence) or isinstance(raw_segs, (str, bytes)) or len(raw_segs) == 0:
+            raise ValueError(f"clef_segments[{staff}] must be a non-empty sequence of (start, end, clef)")
+
+        segs: List[Tuple[int, int, str]] = []
+        for idx, item in enumerate(raw_segs):
+            if not isinstance(item, Sequence) or isinstance(item, (str, bytes)) or len(item) != 3:
+                raise ValueError(
+                    f"clef_segments[{staff}][{idx}] must be a 3-tuple (start_bar, end_bar, clef)"
+                )
+            s_b, e_b, label = item
+            if isinstance(s_b, bool) or isinstance(e_b, bool) or not isinstance(s_b, int) or not isinstance(e_b, int):
+                raise ValueError(
+                    f"clef_segments[{staff}][{idx}] bar bounds must be ints, got ({s_b!r}, {e_b!r})"
+                )
+            if s_b < 0 or e_b <= s_b:
+                raise ValueError(
+                    f"clef_segments[{staff}][{idx}] must satisfy 0 <= start < end, got ({s_b}, {e_b})"
+                )
+            if not isinstance(label, str) or label not in _CLEF_XML_SPEC:
+                raise ValueError(
+                    f"clef_segments[{staff}][{idx}] clef must be 'treble' or 'bass', got {label!r}"
+                )
+            if idx == 0 and s_b != 0:
+                raise ValueError(
+                    f"clef_segments[{staff}] must start at bar 0, got {s_b}"
+                )
+            if idx > 0 and s_b != segs[-1][1]:
+                raise ValueError(
+                    f"clef_segments[{staff}] must be sorted and contiguous: expected start {segs[-1][1]}, got {s_b}"
+                )
+            segs.append((s_b, e_b, label))
+
+        if segs[-1][1] < num_bars:
+            raise ValueError(
+                f"clef_segments[{staff}] must cover [0, {num_bars}), ended at {segs[-1][1]}"
+            )
+        parsed_by_staff[staff] = segs
+
+    return parsed_by_staff
+
+
+def estimate_clef_segments(
+    notes: Sequence[QuantizedNote],
+    *,
+    num_bars: Optional[int] = None,
+    quarters_per_bar: float = 4.0,
+    pickup_quarters: Optional[float] = None,
+    switch_cost: float = 1.5,
+    init_penalty: Optional[float] = None,
+    terminal_penalty: Optional[float] = None,
+    layout: Optional[_MeasureLayout] = None,
+    records_by_msv: Optional[
+        Dict[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]]
+    ] = None,
+) -> Dict[int, List[Tuple[int, int, str]]]:
+    """Estimate deterministic per-staff clef segments (`'treble'` G2 vs `'bass'` F4) via 2-state Viterbi DP.
+
+    Returns `{1: [(start_bar_0idx, end_bar_0idx, clef), ...], 2: [...]}` covering `[0, n_bars)`
+    where bar `0` corresponds to measure `1` (pickup measure `0` shares bar `0`'s clef, with its
+    evidence weighted by its duration relative to measure `1`).
+
+    Per-bar emission cost is the duration-normalized mean exact diatonic ledger-line count over
+    distinct sounding `(pitch, diatonic_step)` notes on each staff, with zero emission on silent
+    intervals/bars.
+    """
+    sw = max(0.0, float(switch_cost))
+    init_pen = sw if init_penalty is None else max(0.0, float(init_penalty))
+    term_pen = sw if terminal_penalty is None else max(0.0, float(terminal_penalty))
+
+    if layout is not None and records_by_msv is not None:
+        n_bars = max(1, int(layout.last_measure))
+        emissions: Dict[int, List[Tuple[float, float]]] = {
+            1: [(0.0, 0.0)] * n_bars,
+            2: [(0.0, 0.0)] * n_bars,
+        }
+        m1_len = float(max(1, layout.length(1)))
+        for m in range(layout.first_measure, layout.last_measure + 1):
+            bar_0 = max(0, m - 1)
+            denom = m1_len if m == 0 else float(max(1, layout.length(m)))
+            for staff in (1, 2):
+                ivs: List[Tuple[int, int, int, int]] = []
+                for voice in (1, 2):
+                    for on_d, dur_d, uniq_chord in records_by_msv.get((m, staff, voice), []):
+                        end_d = on_d + dur_d
+                        for seg in uniq_chord:
+                            ivs.append((on_d, end_d, int(seg.pitch), _diatonic_step(seg.step, seg.octave)))
+                if ivs:
+                    ct, cb = _sweepline_interval_costs(ivs, denom)
+                    prev_t, prev_b = emissions[staff][bar_0]
+                    emissions[staff][bar_0] = (prev_t + ct, prev_b + cb)
+    else:
+        if not notes:
+            n_bars = max(1, int(num_bars) if num_bars is not None else 1)
+            return {1: [(0, n_bars, "treble")], 2: [(0, n_bars, "bass")]}
+
+        qpb_bar = max(0.25, float(quarters_per_bar))
+        bar_divs = max(1, int(round(qpb_bar * DIVISIONS_PER_QUARTER)))
+        denom = float(bar_divs)
+        bar_cap = max(1, int(num_bars)) if num_bars is not None else None
+
+        pickup_notes = [nt for nt in notes if int(nt.measure) == 0]
+        if pickup_quarters is not None:
+            pickup_divs = max(0, int(round(float(pickup_quarters) * DIVISIONS_PER_QUARTER)))
+        elif pickup_notes:
+            full_b0 = [
+                nt for nt in notes if int(nt.measure) >= 1 and abs(float(nt.beat_in_measure)) < 1e-6
+            ]
+            full_any = [nt for nt in notes if int(nt.measure) >= 1]
+            if full_b0:
+                est_q = min(float(nt.onset_quarter) - float(int(nt.measure) - 1) * qpb_bar for nt in full_b0)
+                pickup_divs = max(0, min(bar_divs, int(round(est_q * DIVISIONS_PER_QUARTER))))
+            elif full_any:
+                est_q = min(float(nt.onset_quarter) - float(int(nt.measure) - 1) * qpb_bar for nt in full_any)
+                pickup_divs = max(0, min(bar_divs, int(round(est_q * DIVISIONS_PER_QUARTER))))
+            else:
+                max_p_end = max(
+                    max(0, int(round(float(nt.onset_quarter) * DIVISIONS_PER_QUARTER)))
+                    + max(1, int(round(float(nt.duration_quarter) * DIVISIONS_PER_QUARTER)))
+                    for nt in pickup_notes
+                )
+                if max_p_end <= bar_divs:
+                    pickup_divs = max_p_end
+                else:
+                    rem = max_p_end % bar_divs
+                    pickup_divs = rem if rem > 0 else bar_divs
+        else:
+            pickup_divs = 0
+
+        bar_ivs: Dict[Tuple[int, int], List[Tuple[int, int, int, int]]] = defaultdict(list)
+        pickup_ivs: Dict[int, List[Tuple[int, int, int, int]]] = defaultdict(list)
+        max_seen_bar = max((max(0, int(nt.measure) - 1) for nt in notes), default=0)
+
+        def _append_full_bar_span(staff: int, cur_g: int, end_g: int, pitch: int, d_step: int) -> None:
+            nonlocal max_seen_bar
+            while cur_g < end_g:
+                b = cur_g // bar_divs
+                if bar_cap is not None and b >= bar_cap:
+                    break
+                b_start = b * bar_divs
+                seg_end = min(end_g, b_start + bar_divs)
+                if seg_end > cur_g:
+                    bar_ivs[(staff, b)].append((cur_g - b_start, seg_end - b_start, pitch, d_step))
+                    if b > max_seen_bar:
+                        max_seen_bar = b
+                cur_g = seg_end
+
+        for nt in notes:
+            staff = int(nt.staff)
+            if staff not in (1, 2):
+                continue
+            p_int = int(nt.pitch)
+            step, _, octave = _resolve_note_spelling(p_int, nt.step, nt.alter, nt.octave)
+            d_step = _diatonic_step(step, octave)
+            dur_d = max(1, int(round(float(nt.duration_quarter) * DIVISIONS_PER_QUARTER)))
+            if int(nt.measure) == 0:
+                on_d = max(0, int(round(float(nt.onset_quarter) * DIVISIONS_PER_QUARTER)))
+                end_d = on_d + dur_d
+                if pickup_divs > 0 and on_d < pickup_divs:
+                    p_end = min(end_d, pickup_divs)
+                    if p_end > on_d:
+                        pickup_ivs[staff].append((on_d, p_end, p_int, d_step))
+                if end_d > pickup_divs:
+                    _append_full_bar_span(
+                        staff, max(0, on_d - pickup_divs), end_d - pickup_divs, p_int, d_step
+                    )
+                continue
+
+            bar_0 = int(nt.measure) - 1
+            if bar_0 < 0 or (bar_cap is not None and bar_0 >= bar_cap):
+                continue
+            raw_on_d = int(round(float(nt.onset_quarter) * DIVISIONS_PER_QUARTER)) - pickup_divs
+            rel_on = raw_on_d - bar_0 * bar_divs
+            if not (0 <= rel_on < bar_divs):
+                rel_on = 0
+            cur_g = bar_0 * bar_divs + rel_on
+            _append_full_bar_span(staff, cur_g, cur_g + dur_d, p_int, d_step)
+
+        n_bars = bar_cap if bar_cap is not None else max(1, max_seen_bar + 1)
+
+        emissions = {1: [(0.0, 0.0)] * n_bars, 2: [(0.0, 0.0)] * n_bars}
+        for staff in (1, 2):
+            if pickup_ivs.get(staff):
+                pt, pb = _sweepline_interval_costs(pickup_ivs[staff], denom)
+                emissions[staff][0] = (pt, pb)
+            for b in range(n_bars):
+                ivs = bar_ivs.get((staff, b))
+                if ivs:
+                    ct, cb = _sweepline_interval_costs(ivs, denom)
+                    prev_t, prev_b = emissions[staff][b]
+                    emissions[staff][b] = (prev_t + ct, prev_b + cb)
+
+    def _is_better(
+        cand_cost: float,
+        cand_sw: int,
+        best_cost: float,
+        best_sw: int,
+        *,
+        prefer_cand_on_tie: bool,
+    ) -> bool:
+        eps = 1e-9
+        if cand_cost < best_cost - eps:
+            return True
+        if cand_cost > best_cost + eps:
+            return False
+        if cand_sw < best_sw:
+            return True
+        if cand_sw > best_sw:
+            return False
+        return prefer_cand_on_tie
+
+    state_names = ("treble", "bass")
+    result_segs: Dict[int, List[Tuple[int, int, str]]] = {}
+
+    for staff in (1, 2):
+        default_state = 0 if staff == 1 else 1
+        em = emissions[staff]
+
+        dp_cost: List[List[float]] = [[0.0, 0.0] for _ in range(n_bars)]
+        dp_sw: List[List[int]] = [[0, 0] for _ in range(n_bars)]
+        prev_st: List[List[int]] = [[-1, -1] for _ in range(n_bars)]
+
+        for c in (0, 1):
+            dp_cost[0][c] = em[0][c] + (0.0 if c == default_state else init_pen)
+            dp_sw[0][c] = 0
+
+        for b in range(1, n_bars):
+            for c in (0, 1):
+                stay_cost = dp_cost[b - 1][c] + em[b][c]
+                stay_sw = dp_sw[b - 1][c]
+                sw_cost = dp_cost[b - 1][1 - c] + sw + em[b][c]
+                sw_sw = dp_sw[b - 1][1 - c] + 1
+                # Prefer switching on exact (cost, n_switches) ties so switches across silent
+                # gaps land on the first sounding bar of the new passage rather than on rests.
+                if _is_better(sw_cost, sw_sw, stay_cost, stay_sw, prefer_cand_on_tie=True):
+                    dp_cost[b][c] = sw_cost
+                    dp_sw[b][c] = sw_sw
+                    prev_st[b][c] = 1 - c
+                else:
+                    dp_cost[b][c] = stay_cost
+                    dp_sw[b][c] = stay_sw
+                    prev_st[b][c] = c
+
+        final_cost = [
+            dp_cost[n_bars - 1][c] + (0.0 if c == default_state else term_pen)
+            for c in (0, 1)
+        ]
+        final_sw = [dp_sw[n_bars - 1][c] for c in (0, 1)]
+
+        best_c = default_state
+        other_c = 1 - default_state
+        if _is_better(
+            final_cost[other_c],
+            final_sw[other_c],
+            final_cost[default_state],
+            final_sw[default_state],
+            prefer_cand_on_tie=False,
+        ):
+            best_c = other_c
+
+        path = [0] * n_bars
+        cur_c = best_c
+        for b in range(n_bars - 1, -1, -1):
+            path[b] = cur_c
+            if b > 0:
+                cur_c = prev_st[b][cur_c]
+
+        segs: List[Tuple[int, int, str]] = []
+        run_start = 0
+        run_state = path[0]
+        for b in range(1, n_bars):
+            if path[b] != run_state:
+                segs.append((run_start, b, state_names[run_state]))
+                run_start = b
+                run_state = path[b]
+        segs.append((run_start, n_bars, state_names[run_state]))
+        result_segs[staff] = segs
+
+    return result_segs
+
+
+def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.ElementTree:
     """Build a valid MusicXML 3.1 ElementTree for a two-staff piano ScoreResult."""
     segs_by_measure, layout = _split_notes_into_measures(result)
     records_by_msv = _build_reconciled_chord_records(segs_by_measure, layout)
     first_m, last_m = layout.first_measure, layout.last_measure
     total_piece_divs = layout.total_divs
+
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+
+    raw_key_segs = meta.get("key_segments")
+    key_segments: Optional[List[Tuple[int, int, int, str]]] = None
+    if raw_key_segs:
+        key_segments = [
+            (int(s_b), int(e_b), int(kf), str(km))
+            for s_b, e_b, kf, km in raw_key_segs
+        ]
+
+    raw_tempo_segs = meta.get("tempo_segments")
+    tempo_segments: Optional[List[Tuple[int, int, float]]] = None
+    if raw_tempo_segs:
+        tempo_segments = [
+            (int(s_b), int(e_b), float(bpm))
+            for s_b, e_b, bpm in raw_tempo_segs
+        ]
+
+    raw_qpb_segs = meta.get("metre_qpb_segments")
+    qpb_segments: Optional[List[Tuple[int, int, float]]] = None
+    if raw_qpb_segs:
+        qpb_segments = [
+            (int(s_b), int(e_b), max(0.0625, float(q)))
+            for s_b, e_b, q in raw_qpb_segs
+        ]
+
+    explicit_clef_segs = _parse_clef_segments_metadata(meta.get("clef_segments"), last_m)
+    auto_clef_segs: Optional[Dict[int, List[Tuple[int, int, str]]]] = None
+    if auto_clefs and len(explicit_clef_segs) < 2:
+        auto_clef_segs = estimate_clef_segments(
+            result.notes,
+            layout=layout,
+            records_by_msv=records_by_msv,
+        )
+
+    resolved_clef_segs: Dict[int, List[Tuple[int, int, str]]] = {}
+    for staff in (1, 2):
+        if staff in explicit_clef_segs:
+            resolved_clef_segs[staff] = explicit_clef_segs[staff]
+        elif auto_clef_segs is not None:
+            resolved_clef_segs[staff] = auto_clef_segs[staff]
+        else:
+            resolved_clef_segs[staff] = [(0, last_m, _DEFAULT_STAFF_CLEF[staff])]
+
+    key_by_measure: Dict[int, Tuple[int, str]] = {}
+    tempo_by_measure: Dict[int, float] = {}
+    qpb_by_measure: Dict[int, float] = {}
+    clef_by_measure: Dict[int, Tuple[str, str]] = {}
+    for m in range(first_m, last_m + 1):
+        bar_0 = max(0, m - 1)
+        ts_m = layout.time_sigs[m]
+        key_by_measure[m] = _key_for_bar(bar_0, result.key_fifths, result.key_mode, key_segments)
+        tempo_by_measure[m] = _tempo_for_bar(bar_0, result.beat_grid.tempo_bpm_median, tempo_segments)
+        qpb_by_measure[m] = _lookup_bar_qpb(bar_0, ts_m.quarters_per_beat, qpb_segments)
+        clef_by_measure[m] = (
+            _clef_for_bar(bar_0, _DEFAULT_STAFF_CLEF[1], resolved_clef_segs[1]),
+            _clef_for_bar(bar_0, _DEFAULT_STAFF_CLEF[2], resolved_clef_segs[2]),
+        )
+
+    # Pre-pass: assign explicit MusicXML <accidental> values using each measure's active key signature
+    _assign_measure_accidentals(records_by_msv, layout, key_by_measure)
 
     # Index pedal start/stop pairs clamped strictly within [0, total_piece_divs] so every start has a stop
     pedal_events_by_measure: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
@@ -481,10 +1433,22 @@ def build_musicxml_tree(result: ScoreResult) -> ET.ElementTree:
     part = ET.SubElement(root, "part", id="P1")
 
     prev_ts: Optional[TimeSignature] = None
+    prev_kf: Optional[int] = None
+    prev_tempo_sig: Optional[Tuple[str, bool, int, str]] = None
+    prev_clefs: Optional[Tuple[str, str]] = None
     for m in range(first_m, last_m + 1):
         m_len = layout.length(m)
         ts_m = layout.time_sigs[m]
-        beat_divs = max(1, int(round(ts_m.quarters_per_beat * DIVISIONS_PER_QUARTER)))
+        qpb_m = qpb_by_measure[m]
+        kf_m, km_m = key_by_measure[m]
+        c1_m, c2_m = clef_by_measure[m]
+        raw_tempo_m = float(max(20.0, min(300.0, tempo_by_measure[m])))
+        bpm_int = int(round(raw_tempo_m))
+        beat_unit, dotted = _metronome_beat_unit(ts_m, qpb_m)
+        sound_tempo = _format_sound_tempo(raw_tempo_m, qpb_m)
+        tempo_sig = (beat_unit, dotted, bpm_int, sound_tempo)
+
+        beat_divs = max(1, int(round(qpb_m * DIVISIONS_PER_QUARTER)))
         m_attrs = {"number": str(m)}
         if m == 0:
             m_attrs["implicit"] = "yes"
@@ -494,35 +1458,59 @@ def build_musicxml_tree(result: ScoreResult) -> ET.ElementTree:
             attrs = ET.SubElement(m_el, "attributes")
             ET.SubElement(attrs, "divisions").text = str(DIVISIONS_PER_QUARTER)
             key_el = ET.SubElement(attrs, "key")
-            ET.SubElement(key_el, "fifths").text = str(int(result.key_fifths))
-            ET.SubElement(key_el, "mode").text = result.key_mode
+            ET.SubElement(key_el, "fifths").text = str(int(kf_m))
+            ET.SubElement(key_el, "mode").text = km_m
             time_el = ET.SubElement(attrs, "time")
             ET.SubElement(time_el, "beats").text = str(ts_m.numerator)
             ET.SubElement(time_el, "beat-type").text = str(ts_m.denominator)
             ET.SubElement(attrs, "staves").text = "2"
-            c1 = ET.SubElement(attrs, "clef", number="1")
-            ET.SubElement(c1, "sign").text = "G"
-            ET.SubElement(c1, "line").text = "2"
-            c2 = ET.SubElement(attrs, "clef", number="2")
-            ET.SubElement(c2, "sign").text = "F"
-            ET.SubElement(c2, "line").text = "4"
+            _append_clef_element(attrs, 1, c1_m)
+            _append_clef_element(attrs, 2, c2_m)
 
-            bpm = int(round(max(20.0, min(300.0, result.beat_grid.tempo_bpm_median))))
-            direction = ET.SubElement(m_el, "direction", placement="above")
-            dt = ET.SubElement(direction, "direction-type")
-            met = ET.SubElement(dt, "metronome")
-            ET.SubElement(met, "beat-unit").text = "quarter"
-            if ts_m.is_compound:
-                ET.SubElement(met, "beat-unit-dot")
-            ET.SubElement(met, "per-minute").text = str(bpm)
-            ET.SubElement(direction, "staff").text = "1"
-            ET.SubElement(direction, "sound", tempo=str(int(round(bpm * ts_m.quarters_per_beat))))
-        elif prev_ts is not None and (ts_m.numerator, ts_m.denominator) != (prev_ts.numerator, prev_ts.denominator):
-            attrs = ET.SubElement(m_el, "attributes")
-            time_el = ET.SubElement(attrs, "time")
-            ET.SubElement(time_el, "beats").text = str(ts_m.numerator)
-            ET.SubElement(time_el, "beat-type").text = str(ts_m.denominator)
+            _emit_tempo_direction(
+                m_el,
+                beat_unit=beat_unit,
+                dotted=dotted,
+                bpm_int=bpm_int,
+                sound_tempo=sound_tempo,
+            )
+        else:
+            key_changed = prev_kf is not None and kf_m != prev_kf
+            ts_changed = prev_ts is not None and (
+                (ts_m.numerator, ts_m.denominator) != (prev_ts.numerator, prev_ts.denominator)
+            )
+            changed_clefs: List[Tuple[int, str]] = []
+            if prev_clefs is not None and c1_m != prev_clefs[0]:
+                changed_clefs.append((1, c1_m))
+            if prev_clefs is not None and c2_m != prev_clefs[1]:
+                changed_clefs.append((2, c2_m))
+
+            if key_changed or ts_changed or changed_clefs:
+                attrs = ET.SubElement(m_el, "attributes")
+                if key_changed:
+                    key_el = ET.SubElement(attrs, "key")
+                    ET.SubElement(key_el, "fifths").text = str(int(kf_m))
+                    ET.SubElement(key_el, "mode").text = km_m
+                if ts_changed:
+                    time_el = ET.SubElement(attrs, "time")
+                    ET.SubElement(time_el, "beats").text = str(ts_m.numerator)
+                    ET.SubElement(time_el, "beat-type").text = str(ts_m.denominator)
+                for staff_num, clef_name in changed_clefs:
+                    _append_clef_element(attrs, staff_num, clef_name)
+
+            if prev_tempo_sig is not None and tempo_sig != prev_tempo_sig:
+                _emit_tempo_direction(
+                    m_el,
+                    beat_unit=beat_unit,
+                    dotted=dotted,
+                    bpm_int=bpm_int,
+                    sound_tempo=sound_tempo,
+                )
+
         prev_ts = ts_m
+        prev_kf = kf_m
+        prev_tempo_sig = tempo_sig
+        prev_clefs = (c1_m, c2_m)
 
         sv_order: List[Tuple[int, int]] = [(1, 1)]
         if records_by_msv.get((m, 1, 2)):
@@ -603,6 +1591,7 @@ def build_musicxml_tree(result: ScoreResult) -> ET.ElementTree:
                         is_chord=(c_idx > 0),
                         tie_start=seg.tie_start,
                         tie_stop=seg.tie_stop,
+                        accidental=seg.accidental,
                         beam_state=beams[idx_r] if c_idx == 0 else None,
                     )
                 cur += dur_d
@@ -621,11 +1610,11 @@ def build_musicxml_tree(result: ScoreResult) -> ET.ElementTree:
     return ET.ElementTree(root)
 
 
-def export_musicxml(result: ScoreResult, output_path: Path) -> Path:
+def export_musicxml(result: ScoreResult, output_path: Path, auto_clefs: bool = True) -> Path:
     """Write a ScoreResult to a MusicXML file with proper XML declaration and DOCTYPE."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    tree = build_musicxml_tree(result)
+    tree = build_musicxml_tree(result, auto_clefs=auto_clefs)
     xml_body = ET.tostring(tree.getroot(), encoding="unicode")
     header = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -649,6 +1638,9 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
     tie_stops = len(root.findall(".//tie[@type='stop']"))
     pedal_starts = len(root.findall(".//pedal[@type='start']"))
     pedal_stops = len(root.findall(".//pedal[@type='stop']"))
+    measures = root.findall(".//measure")
+    max_attrs_per_measure = max((len(m.findall("attributes")) for m in measures), default=0)
+    attributes_dtd_valid = _validate_attributes_dtd_order(root)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -657,7 +1649,12 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
         m21_score = music21.converter.parse(str(path))
         m21_notes = list(m21_score.recurse().notes)
 
-    valid = (tie_starts == tie_stops) and (pedal_starts == pedal_stops)
+    valid = (
+        (tie_starts == tie_stops)
+        and (pedal_starts == pedal_stops)
+        and (max_attrs_per_measure <= 1)
+        and attributes_dtd_valid
+    )
     return {
         "path": str(path),
         "partitura_notes": int(len(pt_notes)),
@@ -666,5 +1663,7 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
         "tie_stops": tie_stops,
         "pedal_starts": pedal_starts,
         "pedal_stops": pedal_stops,
+        "max_attributes_per_measure": int(max_attrs_per_measure),
+        "attributes_dtd_valid": bool(attributes_dtd_valid),
         "valid": bool(valid),
     }

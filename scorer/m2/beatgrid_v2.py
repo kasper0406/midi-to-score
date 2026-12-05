@@ -58,6 +58,44 @@ class UserOverrideLock:
     value: Optional[object] = None  # grouping_id, scale factor (0.5/2.0), written_ts_id, etc.
 
 
+def shift_user_locks(
+    locks: Sequence[UserOverrideLock],
+    delta_sec: float,
+    *,
+    active_horizon_sec: Optional[float] = None,
+) -> List[UserOverrideLock]:
+    """Shift `UserOverrideLock` timestamps by `delta_sec`, optionally dropping out-of-span locks."""
+    d = float(delta_sec)
+    if not math.isfinite(d):
+        raise ValueError(f"delta_sec must be finite, got {delta_sec!r}")
+    out: List[UserOverrideLock] = []
+    for lk in locks:
+        if not math.isfinite(lk.time_sec):
+            continue
+        if lk.end_time_sec is not None and not math.isfinite(lk.end_time_sec):
+            continue
+        t0 = float(lk.time_sec + d) if d != 0.0 else float(lk.time_sec)
+        t1 = (
+            (float(lk.end_time_sec + d) if d != 0.0 else float(lk.end_time_sec))
+            if lk.end_time_sec is not None
+            else None
+        )
+        if active_horizon_sec is not None:
+            horizon = float(active_horizon_sec)
+            if lk.kind in ("downbeat", "beat"):
+                if t0 < 0.0 or t0 >= horizon:
+                    continue
+            else:
+                if t1 is not None and t1 <= 0.0:
+                    continue
+                if t0 >= horizon:
+                    continue
+                if t1 is not None and t1 <= t0:
+                    continue
+        out.append(UserOverrideLock(kind=lk.kind, time_sec=t0, end_time_sec=t1, value=lk.value))
+    return out
+
+
 @dataclass
 class BeatGridV2:
     """Authoritative multi-metre beat grid supporting pickups, mid-piece metre changes, and M3 edits."""
@@ -299,5 +337,32 @@ class BeatGridV2:
             tempo_bpm_median=self.tempo_bpm_median,
             beat_confidences=list(self.beat_confidences),
             locks=list(self.locks),
+            debug=dict(self.debug),
+        )
+
+    def shift_time(self, delta_sec: float) -> "BeatGridV2":
+        """Return a copy of this BeatGridV2 with all wall-clock timestamps shifted by `delta_sec`."""
+        d = float(delta_sec)
+        if not math.isfinite(d):
+            raise ValueError(f"delta_sec must be finite, got {delta_sec!r}")
+        if d == 0.0:
+            return BeatGridV2(
+                beats_sec=list(self.beats_sec),
+                downbeat_indices=list(self.downbeat_indices),
+                metre_segments=list(self.metre_segments),
+                pickup_beats=self.pickup_beats,
+                tempo_bpm_median=self.tempo_bpm_median,
+                beat_confidences=list(self.beat_confidences),
+                locks=list(self.locks),
+                debug=dict(self.debug),
+            )
+        return BeatGridV2(
+            beats_sec=[float(t + d) for t in self.beats_sec],
+            downbeat_indices=list(self.downbeat_indices),
+            metre_segments=list(self.metre_segments),
+            pickup_beats=self.pickup_beats,
+            tempo_bpm_median=self.tempo_bpm_median,
+            beat_confidences=list(self.beat_confidences),
+            locks=shift_user_locks(self.locks, d),
             debug=dict(self.debug),
         )

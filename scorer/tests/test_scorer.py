@@ -301,3 +301,714 @@ def test_syncopated_pulse_dp_tracks_unplayed_beats():
     assert len(beats) >= 30
     assert abs(float(np.median(np.diff(beats))) - 0.5) < 0.03
 
+
+def _make_bar_qnotes(
+    bar_0idx: int,
+    pitches: list[int],
+    *,
+    bpm: float = 120.0,
+    staff: int = 1,
+    nid_prefix: str = "q",
+) -> list[QuantizedNote]:
+    """Synthesize a single 4/4 measure of quarter-note QuantizedNotes at `bar_0idx` (measure = bar_0idx + 1)."""
+    ibi = 60.0 / bpm
+    measure = bar_0idx + 1
+    out: list[QuantizedNote] = []
+    for i, p in enumerate(pitches):
+        beat_in_m = float(i % 4)
+        on_q = float(bar_0idx * 4) + beat_in_m
+        on_s = on_q * ibi
+        out.append(
+            QuantizedNote(
+                note_id=f"{nid_prefix}_{bar_0idx}_{i}",
+                pitch=int(p),
+                onset_sec=on_s,
+                offset_sec=on_s + 0.9 * ibi,
+                velocity=80,
+                onset_beat=on_q,
+                duration_beat=1.0,
+                onset_quarter=on_q,
+                duration_quarter=1.0,
+                measure=measure,
+                beat_in_measure=beat_in_m,
+                subdivision=1,
+                staff=staff,
+                voice=1,
+            )
+        )
+    return out
+
+
+def _make_bar_beat_grid(bar_bpms: list[float], ts: TimeSignature = TimeSignature(4, 4)):
+    """Build a synthetic BeatGrid where each bar `b` has exact beat BPM `bar_bpms[b]`."""
+    import numpy as np
+    from scorer.types import BeatGrid
+
+    bpb = ts.beats_per_bar
+    beats_sec: list[float] = []
+    downbeat_indices: list[int] = []
+    t = 0.0
+    for bpm in bar_bpms:
+        downbeat_indices.append(len(beats_sec))
+        ibi = 60.0 / bpm
+        for _ in range(bpb):
+            beats_sec.append(t)
+            t += ibi
+    # Add closing terminal beat so the last bar has full `bpb` IBIs
+    beats_sec.append(t)
+    ibis = np.diff(np.asarray(beats_sec, dtype=np.float64))
+    med_bpm = float(60.0 / np.median(ibis))
+    return BeatGrid(
+        beats_sec=beats_sec,
+        downbeats_sec=[beats_sec[i] for i in downbeat_indices],
+        downbeat_indices=downbeat_indices,
+        time_signature=ts,
+        pickup_beats=0,
+        tempo_bpm_median=med_bpm,
+    )
+
+
+def test_key_segments_sustained_modulation_c_to_e_and_accidentals(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+    from scorer.musicxml import estimate_tempo_segments
+    from scorer.pitch import estimate_key_segments, key_fifths_for_notes
+    from scorer.types import ScoreResult
+
+    # 12 bars C major (C D E F G A B) -> 12 bars E major (E F# G# A B C# D#)
+    c_maj_bar_a = [48, 60, 64, 67, 65, 69, 62, 71]  # C3 + C E G F A D B
+    c_maj_bar_b = [43, 59, 62, 67, 60, 64, 65, 67]  # G2 + B D G C E F G
+    e_maj_bar_a = [52, 64, 68, 71, 66, 69, 61, 63]  # E3 + E G# B F# A C# D#
+    e_maj_bar_b = [47, 63, 66, 71, 64, 68, 61, 64]  # B2 + D# F# B E G# C# E
+
+    qnotes: list[QuantizedNote] = []
+    for b in range(12):
+        qnotes.extend(_make_bar_qnotes(b, c_maj_bar_a if b % 2 == 0 else c_maj_bar_b))
+    for b in range(12, 24):
+        if b == 13:
+            # Measure 14 (inside E major): include explicit F natural (65) to verify <accidental>natural</accidental>
+            qnotes.extend(_make_bar_qnotes(b, [64, 66, 65, 68]))  # E4, F#4, F4, G#4
+        else:
+            qnotes.extend(_make_bar_qnotes(b, e_maj_bar_a if b % 2 == 0 else e_maj_bar_b))
+
+    key_segs = estimate_key_segments(qnotes, initial_key=(0, "major"))
+    assert len(key_segs) == 2
+    assert key_segs[0] == (0, 12, 0, "major")
+    assert key_segs[1] == (12, 24, 4, "major")
+
+    note_kfs = key_fifths_for_notes(qnotes, key_segs, default_fifths=0)
+    spellings = spell_pitches_ps13([n.pitch for n in qnotes], key_fifths=0, note_key_fifths=note_kfs)
+    for qn, (st, al, oc) in zip(qnotes, spellings):
+        qn.step, qn.alter, qn.octave = st, al, oc
+    # Force exact F natural spelling on the chromatic note in measure 14 (pitch 65)
+    for qn in qnotes:
+        if qn.measure == 14 and qn.pitch == 65:
+            qn.step, qn.alter, qn.octave = "F", 0, 4
+
+    grid = _make_bar_beat_grid([120.0] * 24)
+    tempo_segs = estimate_tempo_segments(grid)
+    res = ScoreResult(
+        beat_grid=grid,
+        key_fifths=key_segs[0][2],
+        key_mode=key_segs[0][3],
+        notes=qnotes,
+        pedal_lines=[],
+        title="C to E Modulation",
+        metadata={"key_segments": key_segs, "tempo_segments": tempo_segs},
+    )
+
+    xml_path = tmp_path / "c_to_e_mod.musicxml"
+    export_musicxml(res, xml_path)
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+    assert val["max_attributes_per_measure"] == 1
+
+    root = ET.parse(str(xml_path)).getroot()
+    measures = {int(m.attrib["number"]): m for m in root.findall(".//measure")}
+    key_measures = {
+        num: int(m.find("./attributes/key/fifths").text)
+        for num, m in measures.items()
+        if m.find("./attributes/key/fifths") is not None
+    }
+    assert key_measures == {1: 0, 13: 4}
+
+    # Measure 13 (E major): all notes are diatonic to E major -> zero printed <accidental> elements!
+    m13_accs = [el.text for el in measures[13].findall(".//note/accidental")]
+    assert m13_accs == []
+
+    # Measure 14 (E major): F#4 has no accidental, F natural MUST have <accidental>natural</accidental>!
+    m14_notes = [n for n in measures[14].findall("./note") if n.find("pitch") is not None]
+    f_nat_accs = [
+        (n.find("accidental").text if n.find("accidental") is not None else None)
+        for n in m14_notes
+        if n.find("pitch/step").text == "F" and n.find("pitch/alter") is None
+    ]
+    f_sharp_accs = [
+        (n.find("accidental").text if n.find("accidental") is not None else None)
+        for n in m14_notes
+        if n.find("pitch/step").text == "F"
+        and n.find("pitch/alter") is not None
+        and int(n.find("pitch/alter").text) == 1
+    ]
+    assert f_nat_accs == ["natural"]
+    assert f_sharp_accs == [None]
+
+
+def test_key_segments_ignores_brief_tonicization():
+    from scorer.pitch import estimate_key_segments
+
+    c_bar = [48, 60, 64, 67, 65, 69, 62, 71]
+    e_bar = [52, 64, 68, 71, 66, 69, 61, 63]
+    qnotes: list[QuantizedNote] = []
+    for b in range(24):
+        # 2-bar chromatic tonicization to E major in bars 10-11 (0-based 9-10)
+        qnotes.extend(_make_bar_qnotes(b, e_bar if b in (9, 10) else c_bar))
+
+    segs = estimate_key_segments(qnotes, initial_key=(0, "major"))
+    assert segs == [(0, 24, 0, "major")]
+
+
+def test_key_segments_relative_and_enharmonic_no_redundant_change(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+    from scorer.pitch import estimate_key_segments
+    from scorer.types import ScoreResult
+
+    # 1. C major (12 bars) -> A minor (12 bars): same fifths=0 -> must NOT emit redundant <key>
+    c_bar = [48, 60, 64, 67, 65, 69, 62, 71]
+    am_bar = [45, 57, 60, 64, 62, 65, 69, 64]
+    qnotes: list[QuantizedNote] = []
+    for b in range(24):
+        qnotes.extend(_make_bar_qnotes(b, c_bar if b < 12 else am_bar))
+
+    segs = estimate_key_segments(qnotes, initial_key=(0, "major"))
+    assert len(segs) == 1
+    assert segs[0][2] == 0
+
+    grid = _make_bar_beat_grid([120.0] * 24)
+    res = ScoreResult(
+        beat_grid=grid,
+        key_fifths=0,
+        key_mode="major",
+        notes=qnotes,
+        pedal_lines=[],
+        metadata={"key_segments": [(0, 12, 0, "major"), (12, 24, 0, "minor")]},
+    )
+    xml_path = tmp_path / "rel_minor.musicxml"
+    export_musicxml(res, xml_path)
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+    root = ET.parse(str(xml_path)).getroot()
+    # Even if metadata explicitly lists C major -> A minor (same fifths=0), XML emits only 1 <key>
+    assert len(root.findall(".//measure/attributes/key")) == 1
+
+    # 2. Enharmonic relative: F# major (+6) -> Eb minor (-6), same sig_class=6 -> 1 segment!
+    fsharp_bar = [54, 66, 70, 73, 68, 71, 61, 65]  # F# G# A# B C# D# E#
+    ebmin_bar = [51, 63, 66, 70, 65, 68, 71, 63]   # Eb F Gb Ab Bb Cb Db
+    qnotes_enh: list[QuantizedNote] = []
+    for b in range(24):
+        qnotes_enh.extend(_make_bar_qnotes(b, fsharp_bar if b < 12 else ebmin_bar))
+    segs_enh = estimate_key_segments(qnotes_enh, initial_key=(6, "major"))
+    assert len(segs_enh) == 1
+    assert segs_enh[0][2] == 6
+
+
+def test_tempo_segments_sustained_shift_vs_rubato_and_fermata(tmp_path: Path):
+    import math
+    import xml.etree.ElementTree as ET
+    from scorer.musicxml import estimate_tempo_segments
+    from scorer.types import ScoreResult
+
+    # 1. Sustained shift: 8 bars @ 60 BPM -> 8 bars @ 120 BPM
+    grid_shift = _make_bar_beat_grid([60.0] * 8 + [120.0] * 8)
+    tsegs = estimate_tempo_segments(grid_shift)
+    assert len(tsegs) == 2
+    assert tsegs[0][0] == 0 and tsegs[0][1] == 8 and abs(tsegs[0][2] - 60.0) < 1.0
+    assert tsegs[1][0] == 8 and tsegs[1][1] == 16 and abs(tsegs[1][2] - 120.0) < 1.0
+
+    qnotes = [qn for b in range(16) for qn in _make_bar_qnotes(b, [60, 64, 67, 72])]
+    res = ScoreResult(
+        beat_grid=grid_shift,
+        key_fifths=0,
+        key_mode="major",
+        notes=qnotes,
+        pedal_lines=[],
+        metadata={"tempo_segments": tsegs},
+    )
+    xml_path = tmp_path / "tempo_shift.musicxml"
+    export_musicxml(res, xml_path)
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+
+    root = ET.parse(str(xml_path)).getroot()
+    met_by_m = {}
+    for m in root.findall(".//measure"):
+        num = int(m.attrib["number"])
+        met = m.find("./direction/direction-type/metronome/per-minute")
+        snd = m.find("./direction/sound")
+        if met is not None:
+            met_by_m[num] = (int(met.text), snd.attrib["tempo"])
+    assert met_by_m == {1: (60, "60"), 9: (120, "120")}
+
+    # 2. Expressive +/-10% rubato (fast alternating AND slow sinusoidal) -> ONLY 1 metronome mark!
+    rubato_fast = [100.0 * (1.10 if b % 2 == 0 else 0.90) for b in range(16)]
+    assert len(estimate_tempo_segments(_make_bar_beat_grid(rubato_fast))) == 1
+
+    rubato_slow = [100.0 * (1.0 + 0.10 * math.sin(2.0 * math.pi * b / 16.0)) for b in range(16)]
+    grid_rub = _make_bar_beat_grid(rubato_slow)
+    tsegs_rub = estimate_tempo_segments(grid_rub)
+    assert len(tsegs_rub) == 1
+    res_rub = ScoreResult(
+        beat_grid=grid_rub,
+        key_fifths=0,
+        key_mode="major",
+        notes=qnotes,
+        pedal_lines=[],
+        metadata={"tempo_segments": tsegs_rub},
+    )
+    xml_rub = tmp_path / "rubato.musicxml"
+    export_musicxml(res_rub, xml_rub)
+    root_rub = ET.parse(str(xml_rub)).getroot()
+    assert len(root_rub.findall(".//direction/direction-type/metronome")) == 1
+
+    # 3. Single-bar fermata (bar 6 at half speed = 50 BPM inside 100 BPM) -> ONLY 1 segment!
+    fermata_bpms = [100.0] * 16
+    fermata_bpms[5] = 50.0
+    assert len(estimate_tempo_segments(_make_bar_beat_grid(fermata_bpms))) == 1
+
+
+def test_simultaneous_key_time_tempo_change_merged_attributes(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+    from scorer.types import ScoreResult
+
+    # Bars 0..7 (measures 1..8): 4/4, C major (0), 80 BPM
+    # Bars 8..15 (measures 9..16): 6/8, E major (+4), 120 dotted-quarter BPM (sound tempo = 180)
+    grid = _make_bar_beat_grid([80.0] * 8 + [120.0] * 8, ts=TimeSignature(4, 4))
+    qnotes: list[QuantizedNote] = []
+    # 8 bars of 4/4 = 32 quarters, then 8 bars of 6/8 = 24 quarters (total 56 quarters)
+    for b in range(8):
+        on_q = float(b * 4)
+        qnotes.append(
+            QuantizedNote(f"a{b}", 60, on_q * 0.75, (on_q + 1.0) * 0.75, 80, on_q, 1.0, on_q, 1.0, b + 1, 0.0, 1, 1, 1, "C", 0, 4)
+        )
+    for b in range(8):
+        on_q = 32.0 + float(b * 3)
+        qnotes.append(
+            QuantizedNote(f"b{b}", 66, on_q * 0.5, (on_q + 1.5) * 0.5, 80, on_q, 1.0, on_q, 1.5, 9 + b, 0.0, 1, 1, 1, "F", 1, 4)
+        )
+
+    res = ScoreResult(
+        beat_grid=grid,
+        key_fifths=0,
+        key_mode="major",
+        notes=qnotes,
+        pedal_lines=[],
+        metadata={
+            "metre_segments": [(0, 8, TimeSignature(4, 4)), (8, 16, TimeSignature(6, 8))],
+            "key_segments": [(0, 8, 0, "major"), (8, 16, 4, "major")],
+            "tempo_segments": [(0, 8, 80.0), (8, 16, 120.0)],
+        },
+    )
+    xml_path = tmp_path / "simultaneous_changes.musicxml"
+    export_musicxml(res, xml_path)
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+    assert val["max_attributes_per_measure"] == 1
+
+    root = ET.parse(str(xml_path)).getroot()
+    m9 = root.find("./part/measure[@number='9']")
+    assert m9 is not None
+    attrs_list = m9.findall("attributes")
+    assert len(attrs_list) == 1
+    attr_tags = [child.tag for child in attrs_list[0]]
+    assert attr_tags == ["key", "time"]  # MusicXML 3.1 DTD: <key> MUST precede <time>
+    assert int(attrs_list[0].find("key/fifths").text) == 4
+    assert int(attrs_list[0].find("time/beats").text) == 6
+    assert int(attrs_list[0].find("time/beat-type").text) == 8
+
+    # <attributes> precedes <direction> precedes <note>
+    m9_tags = [child.tag for child in m9]
+    assert m9_tags.index("attributes") < m9_tags.index("direction") < m9_tags.index("note")
+
+    met = m9.find("direction/direction-type/metronome")
+    assert met.find("beat-unit").text == "quarter"
+    assert met.find("beat-unit-dot") is not None
+    assert int(met.find("per-minute").text) == 120
+    assert m9.find("direction/sound").attrib["tempo"] == "180"
+
+    # F#4 in measure 9 (E major) must NOT emit a sharp accidental
+    m9_fsharp = m9.find("note")
+    assert m9_fsharp.find("accidental") is None
+
+
+def test_musicxml_chromatic_tie_and_simultaneous_cross_relation_accidentals(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+    from scorer.types import ScoreResult
+
+    grid = _make_bar_beat_grid([120.0] * 3, ts=TimeSignature(4, 4))
+    notes = [
+        # Measure 1 beat 4 (q=3.0 -> 5.0): F#4 tied across barline into measure 2 beat 1
+        QuantizedNote("t0", 66, 1.5, 2.5, 80, 3.0, 2.0, 3.0, 2.0, 1, 3.0, 1, 1, 1, "F", 1, 4),
+        # Measure 2 beat 3 (q=6.0 -> 7.0): fresh F#4 re-attack -> MUST print sharp!
+        QuantizedNote("t1", 66, 3.0, 3.5, 80, 6.0, 1.0, 6.0, 1.0, 2, 2.0, 1, 1, 1, "F", 1, 4),
+        # Measure 3 beat 1 (q=8.0 -> 9.0): simultaneous F#4 (voice 1) and F natural 4 (voice 2) on staff 1
+        QuantizedNote("x0", 66, 4.0, 4.5, 80, 8.0, 1.0, 8.0, 1.0, 3, 0.0, 1, 1, 1, "F", 1, 4),
+        QuantizedNote("x1", 65, 4.0, 4.5, 80, 8.0, 1.0, 8.0, 1.0, 3, 0.0, 1, 1, 2, "F", 0, 4),
+        # Measure 3 beat 2 (q=9.0 -> 10.0): fresh F natural 4 -> MUST print natural to clear ambiguity!
+        QuantizedNote("x2", 65, 4.5, 5.0, 80, 9.0, 1.0, 9.0, 1.0, 3, 1.0, 1, 1, 1, "F", 0, 4),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    xml_path = tmp_path / "tie_and_cross_rel.musicxml"
+    export_musicxml(res, xml_path)
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+
+    root = ET.parse(str(xml_path)).getroot()
+    m2 = root.find("./part/measure[@number='2']")
+    m2_pitched = [n for n in m2.findall("note") if n.find("pitch") is not None]
+    assert len(m2_pitched) == 2
+    # Tied continuation omits <accidental>; fresh re-attack emits <accidental>sharp</accidental>
+    assert m2_pitched[0].find("tie[@type='stop']") is not None
+    assert m2_pitched[0].find("accidental") is None
+    assert m2_pitched[1].find("accidental").text == "sharp"
+
+    m3 = root.find("./part/measure[@number='3']")
+    m3_v1 = [n for n in m3.findall("note") if n.find("pitch") is not None and n.find("voice").text == "1"]
+    m3_v2 = [n for n in m3.findall("note") if n.find("pitch") is not None and n.find("voice").text == "2"]
+    assert m3_v1[0].find("accidental").text == "sharp"
+    assert m3_v2[0].find("accidental").text == "natural"
+    assert m3_v1[1].find("accidental").text == "natural"
+
+
+def test_musicxml_metronome_beat_unit_pulse_interpretations(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+    from scorer.types import ScoreResult
+
+    # Test 3/8-in-1 (dotted quarter, qpb=1.5), 3/8-in-3 (eighth, qpb=0.5), 2/2 (half, qpb=2.0), 6/4 (dotted half, qpb=3.0)
+    cases = [
+        (TimeSignature(3, 8), 1.5, 60.0, "quarter", True, "90"),
+        (TimeSignature(3, 8), 0.5, 180.0, "eighth", False, "90"),
+        (TimeSignature(2, 2), 2.0, 80.0, "half", False, "160"),
+        (TimeSignature(6, 4), 3.0, 50.0, "half", True, "150"),
+    ]
+    for idx, (ts, qpb, bpm, exp_unit, exp_dot, exp_sound) in enumerate(cases):
+        grid = _make_bar_beat_grid([bpm] * 2, ts=ts)
+        notes = [
+            QuantizedNote("n0", 60, 0.0, 0.5, 80, 0.0, 1.0, 0.0, min(1.0, ts.quarters_per_bar), 1, 0.0, 1, 1, 1, "C", 0, 4)
+        ]
+        res = ScoreResult(
+            beat_grid=grid,
+            key_fifths=0,
+            key_mode="major",
+            notes=notes,
+            pedal_lines=[],
+            metadata={
+                "metre_segments": [(0, 2, ts)],
+                "metre_qpb_segments": [(0, 2, qpb)],
+                "tempo_segments": [(0, 2, bpm)],
+            },
+        )
+        xml_path = tmp_path / f"pulse_{idx}.musicxml"
+        export_musicxml(res, xml_path)
+        val = validate_musicxml(xml_path)
+        assert val["valid"] is True
+        root = ET.parse(str(xml_path)).getroot()
+        met = root.find("./part/measure[@number='1']/direction/direction-type/metronome")
+        assert met.find("beat-unit").text == exp_unit
+        assert (met.find("beat-unit-dot") is not None) == exp_dot
+        assert int(met.find("per-minute").text) == int(round(bpm))
+        assert root.find("./part/measure[@number='1']/direction/sound").attrib["tempo"] == exp_sound
+
+
+def test_tempo_segments_mixed_metre_no_drift_and_fast_scaling(tmp_path: Path):
+    import time
+    import xml.etree.ElementTree as ET
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.musicxml import build_musicxml_tree, estimate_tempo_segments
+    from scorer.types import ScoreResult
+
+    def _build_mixed(is_68_flags: list[bool], beat_bpms: list[float]) -> BeatGridV2:
+        beats: list[float] = []
+        dbs: list[int] = []
+        segs: list[MetreSegment] = []
+        t = 0.0
+        for b, (is68, bpm) in enumerate(zip(is_68_flags, beat_bpms)):
+            dbs.append(len(beats))
+            segs.append(MetreSegment(b, b + 1, 3 if is68 else 2, 3 if is68 else 0, 1.5 if is68 else 1.0))
+            for _ in range(2 if is68 else 4):
+                beats.append(t)
+                t += 60.0 / bpm
+        beats.append(t)
+        return BeatGridV2(beats, dbs, segs, tempo_bpm_median=beat_bpms[0])
+
+    # 1. Alternating 4/4 and 6/8 at steady 120 beat-BPM -> beat BPM stays 120 (never 150/100!)
+    g_alt = _build_mixed([False, True] * 6, [120.0] * 12)
+    t_alt = estimate_tempo_segments(g_alt)
+    assert all(abs(bpm - 120.0) < 1e-3 for _, _, bpm in t_alt)
+
+    # 2. Constant 100 quarter-BPM across 4/4 (100 BPM) -> 6/8 (66.667 dotted-quarter BPM):
+    #    <sound tempo> must stay "100" on both sections (no 100.5 double-rounding drift!)
+    g_qconst = _build_mixed([False] * 8 + [True] * 8, [100.0] * 8 + [100.0 / 1.5] * 8)
+    t_qconst = estimate_tempo_segments(g_qconst)
+    q_last = g_qconst.beat_to_quarter(g_qconst.downbeat_indices[-1])
+    note_last = QuantizedNote("last", 60, 0.0, 0.5, 80, float(g_qconst.downbeat_indices[-1]), 1.0, q_last, 1.0, 16, 0.0, 1, 1, 1)
+    res_qc = ScoreResult(
+        g_qconst.to_legacy_beat_grid(),
+        0,
+        "major",
+        [note_last],
+        [],
+        metadata={
+            "metre_segments": g_qconst.measure_time_signatures(),
+            "metre_qpb_segments": [(s.start_bar, s.end_bar, s.quarters_per_beat) for s in g_qconst.metre_segments],
+            "tempo_segments": t_qconst,
+        },
+    )
+    tree_qc = build_musicxml_tree(res_qc)
+    sound_by_m = {
+        int(m.attrib["number"]): m.find("direction/sound").attrib["tempo"]
+        for m in tree_qc.findall(".//measure")
+        if m.find("direction/sound") is not None
+    }
+    assert sound_by_m == {1: "100", 9: "100"}
+
+    # 3. Slow 3/8 counted in eighths (qpb=0.5) at 20 eighth-BPM -> <sound tempo="10"> (not clamped to 15!)
+    grid_slow = _make_bar_beat_grid([20.0] * 2, ts=TimeSignature(3, 8))
+    res_slow = ScoreResult(
+        beat_grid=grid_slow,
+        key_fifths=0,
+        key_mode="major",
+        notes=[QuantizedNote("n0", 60, 0.0, 0.5, 80, 0.0, 1.0, 0.0, 0.5, 1, 0.0, 1, 1, 1, "C", 0, 4)],
+        pedal_lines=[],
+        metadata={
+            "metre_segments": [(0, 2, TimeSignature(3, 8))],
+            "metre_qpb_segments": [(0, 2, 0.5)],
+            "tempo_segments": [(0, 2, 20.0)],
+        },
+    )
+    xml_slow = tmp_path / "slow_3_8.musicxml"
+    export_musicxml(res_slow, xml_slow)
+    assert validate_musicxml(xml_slow)["valid"] is True
+    root_slow = ET.parse(str(xml_slow)).getroot()
+    assert root_slow.find("./part/measure[@number='1']/direction/sound").attrib["tempo"] == "10"
+
+    # 4. 5,000-bar constant-tempo grid runs in O(M) fast path (< 0.25s)
+    grid_5k = _make_bar_beat_grid([120.0] * 5000)
+    t0 = time.perf_counter()
+    segs_5k = estimate_tempo_segments(grid_5k)
+    elapsed = time.perf_counter() - t0
+    assert segs_5k == [(0, 5000, grid_5k.tempo_bpm_median)]
+    assert elapsed < 0.25
+
+
+def _make_pickup_4_4_piece(bpm: float = 100.0, num_full_bars: int = 8, start_sec: float = 0.35):
+    """Synthesize a clean 4/4 C-major piece starting with a 1-beat pickup (beat 4) at `start_sec`."""
+    ibi = 60.0 / bpm
+    notes: list[NoteEvent] = []
+    nid = 0
+    # 1-beat pickup: light right-hand melody note on beat 4 before measure 1 downbeat
+    notes.append(NoteEvent(start_sec, start_sec + 0.85 * ibi, 67, 62, f"n{nid}"))
+    nid += 1
+
+    chord_prog = [
+        (48, [60, 64, 67]),  # C
+        (45, [60, 64, 69]),  # Am
+        (41, [60, 65, 69]),  # F
+        (43, [59, 62, 67]),  # G
+    ]
+    for bar in range(num_full_bars):
+        bass, triad = chord_prog[bar % len(chord_prog)]
+        t_bar = start_sec + (1.0 + bar * 4.0) * ibi
+        for beat in range(4):
+            t = t_bar + beat * ibi
+            if beat == 0:
+                notes.append(NoteEvent(t, t + 1.8 * ibi, bass, 96, f"n{nid}"))
+                nid += 1
+                for p in triad:
+                    notes.append(NoteEvent(t, t + 0.9 * ibi, p, 86, f"n{nid}"))
+                    nid += 1
+            elif beat == 2:
+                notes.append(NoteEvent(t, t + 1.8 * ibi, bass + 12, 82, f"n{nid}"))
+                nid += 1
+                notes.append(NoteEvent(t, t + 0.9 * ibi, triad[2], 78, f"n{nid}"))
+                nid += 1
+            else:
+                for sub in (0.0, 0.5):
+                    tsub = t + sub * ibi
+                    p = triad[int(sub * 2) % len(triad)] + 12
+                    notes.append(NoteEvent(tsub, tsub + 0.45 * ibi, p, 66, f"n{nid}"))
+                    nid += 1
+    return notes, ibi
+
+
+def test_silence_trimming_helper_edge_cases():
+    import math
+    from scorer.silence import trim_performance_silence
+
+    # Empty notes + stray pedals -> clean empty return
+    tn, tp, off = trim_performance_silence([], [PedalInterval(1.0, 5.0, 1.0)])
+    assert tn == [] and tp == [] and off == 0.0
+
+    # Piece starting near 0 (0.1 s <= 0.35 s) -> trim_offset_sec == 0.0 exact no-op on notes
+    near_notes = [NoteEvent(0.1, 0.6, 60, 80, "n0"), NoteEvent(0.6, 1.1, 64, 80, "n1")]
+    near_peds = [PedalInterval(0.1, 1.0, 1.0), PedalInterval(10.0, 12.0, 1.0)]
+    tn0, tp0, off0 = trim_performance_silence(near_notes, near_peds)
+    assert off0 == 0.0
+    assert tn0 == near_notes
+    assert tp0 == [PedalInterval(0.1, 1.0, 1.0)]  # trailing stray pedal dropped!
+
+    # NaN/+Inf offset, inverted offset, negative note onset & overlapping/zero-length clipped pedals
+    edge_notes = [
+        NoteEvent(-0.1, 0.4, 60, 80, "neg"),
+        NoteEvent(0.5, float("nan"), 64, 80, "nan_off"),
+        NoteEvent(0.7, float("inf"), 65, 80, "inf_off"),
+        NoteEvent(1.0, 0.8, 67, 80, "inv_off"),
+    ]
+    edge_peds = [
+        PedalInterval(-0.5, 0.2, 0.8),  # clipped on left to 0.0
+        PedalInterval(1.2, 5.0, 0.9),   # clipped on right to 1.0 + 0.50 = 1.50
+        PedalInterval(1.49995, 2.0, 1.0),  # clipped dur 5e-5 <= 1e-4 -> dropped
+        PedalInterval(float("nan"), 1.0, 1.0),  # non-finite -> dropped
+    ]
+    tne, tpe, offe = trim_performance_silence(edge_notes, edge_peds)
+    assert offe == 0.0
+    assert len(tne) == 4
+    assert all(math.isfinite(n.onset_sec) and math.isfinite(n.offset_sec) and n.offset_sec >= n.onset_sec for n in tne)
+    assert tne[1].offset_sec == pytest.approx(0.6)
+    assert tne[2].offset_sec == pytest.approx(0.8)
+    assert tne[3].offset_sec == pytest.approx(1.0)
+    assert tpe == [PedalInterval(0.0, 0.2, 0.8), PedalInterval(1.2, 1.5, 0.9)]
+
+    # Single-note piece with NaN/+Inf offset must not crash M1 short-piece fallback
+    res_nan = score_piece([NoteEvent(12.5, float("nan"), 60, 80, "solo_nan")], [])
+    assert len(res_nan.notes) == 1
+    assert math.isfinite(res_nan.notes[0].offset_sec)
+    assert res_nan.notes[0].onset_sec == pytest.approx(12.5)
+    assert res_nan.metadata["trim_offset_sec"] == pytest.approx(12.15)
+
+
+def test_silence_trimming_m1_invariance_and_audio_sync(tmp_path: Path):
+    base_notes, base_pedals, _ = _make_metronomic_4_4_piece(bpm=100.0, num_bars=8, with_pedal=True)
+    # Shift clean clip so its earliest note starts at exact lead_margin_sec (0.35 s)
+    clean_shift = 0.35 - min(n.onset_sec for n in base_notes)
+    clean_notes = [
+        NoteEvent(round(n.onset_sec + clean_shift, 9), round(n.offset_sec + clean_shift, 9), n.pitch, n.velocity, n.note_id)
+        for n in base_notes
+    ]
+    clean_pedals = [
+        PedalInterval(round(p.onset_sec + clean_shift, 9), round(p.offset_sec + clean_shift, 9), p.value)
+        for p in base_pedals
+    ]
+
+    # Add 12.0 s leading silence + 15.0 s trailing silence + stray pedals at t=1.0 s and t=45.0 s
+    lead_pad = 12.0
+    padded_notes = [
+        NoteEvent(n.onset_sec + lead_pad, n.offset_sec + lead_pad, n.pitch, n.velocity, n.note_id)
+        for n in clean_notes
+    ]
+    padded_pedals = (
+        [PedalInterval(1.0, 2.5, 1.0)]
+        + [PedalInterval(p.onset_sec + lead_pad, p.offset_sec + lead_pad, p.value) for p in clean_pedals]
+        + [PedalInterval(45.0, 47.0, 1.0)]
+    )
+
+    res_clean = score_piece(clean_notes, clean_pedals, title="Sync Test", composer="Unit", trim_silence=False)
+    res_padded = score_piece(padded_notes, padded_pedals, title="Sync Test", composer="Unit", trim_silence=True)
+
+    assert res_clean.metadata["trim_offset_sec"] == 0.0
+    assert res_padded.metadata["trim_offset_sec"] == pytest.approx(lead_pad, abs=1e-9)
+
+    # Identical musical score structure
+    assert res_padded.beat_grid.time_signature == res_clean.beat_grid.time_signature
+    assert res_padded.beat_grid.pickup_beats == res_clean.beat_grid.pickup_beats
+    assert res_padded.beat_grid.downbeat_indices == res_clean.beat_grid.downbeat_indices
+    assert res_padded.key_fifths == res_clean.key_fifths
+    assert res_padded.key_mode == res_clean.key_mode
+    assert res_padded.pedal_lines == res_clean.pedal_lines
+    assert len(res_padded.notes) == len(res_clean.notes)
+
+    for nc, np_ in zip(res_clean.notes, res_padded.notes):
+        assert (
+            np_.note_id, np_.pitch, np_.measure, np_.beat_in_measure, np_.onset_beat,
+            np_.duration_beat, np_.onset_quarter, np_.duration_quarter,
+            np_.staff, np_.voice, np_.step, np_.alter, np_.octave,
+        ) == (
+            nc.note_id, nc.pitch, nc.measure, nc.beat_in_measure, nc.onset_beat,
+            nc.duration_beat, nc.onset_quarter, nc.duration_quarter,
+            nc.staff, nc.voice, nc.step, nc.alter, nc.octave,
+        )
+        # Exact +12.0 s audio-playback sync restored!
+        assert np_.onset_sec == pytest.approx(nc.onset_sec + lead_pad, abs=1e-9)
+        assert np_.offset_sec == pytest.approx(nc.offset_sec + lead_pad, abs=1e-9)
+
+    assert len(res_padded.beat_grid.beats_sec) == len(res_clean.beat_grid.beats_sec)
+    for bc, bp in zip(res_clean.beat_grid.beats_sec, res_padded.beat_grid.beats_sec):
+        assert bp == pytest.approx(bc + lead_pad, abs=1e-9)
+    for dc, dp in zip(res_clean.beat_grid.downbeats_sec, res_padded.beat_grid.downbeats_sec):
+        assert dp == pytest.approx(dc + lead_pad, abs=1e-9)
+
+    # Byte-identical MusicXML engraving
+    xml_clean = tmp_path / "m1_clean.musicxml"
+    xml_padded = tmp_path / "m1_padded.musicxml"
+    export_musicxml(res_clean, xml_clean)
+    export_musicxml(res_padded, xml_padded)
+    assert xml_padded.read_text(encoding="utf-8") == xml_clean.read_text(encoding="utf-8")
+    assert validate_musicxml(xml_padded)["valid"] is True
+
+
+def test_silence_trimming_m1_preserves_pickup_anacrusis(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+
+    lead_pad = 10.0
+    notes, ibi = _make_pickup_4_4_piece(bpm=100.0, num_full_bars=10, start_sec=0.35 + lead_pad)
+    res = score_piece(notes, [PedalInterval(0.5, 2.0, 1.0)], title="Pickup Test", trim_silence=True)
+
+    assert res.metadata["trim_offset_sec"] == pytest.approx(lead_pad, abs=1e-9)
+    assert res.beat_grid.time_signature == TimeSignature(4, 4)
+    assert res.beat_grid.pickup_beats == 1
+    assert res.notes[0].measure == 0
+    assert res.notes[0].onset_sec == pytest.approx(0.35 + lead_pad, abs=1e-9)
+    # First beat is the pickup at ~10.35 s; first downbeat is 1 beat later at ~10.35 + ibi
+    assert res.beat_grid.beats_sec[0] == pytest.approx(0.35 + lead_pad, abs=0.05)
+    assert res.beat_grid.downbeats_sec[0] == pytest.approx(0.35 + lead_pad + ibi, abs=0.05)
+
+    xml_path = tmp_path / "m1_pickup.musicxml"
+    export_musicxml(res, xml_path)
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+    root = ET.parse(str(xml_path)).getroot()
+    measures = root.findall("./part/measure")
+    assert measures[0].attrib["number"] == "0"
+    assert measures[0].attrib.get("implicit") == "yes"
+    # Zero blank leading measures: measure 0 holds the pickup note directly!
+    m0_pitched = [n for n in measures[0].findall("note") if n.find("pitch") is not None]
+    assert len(m0_pitched) >= 1
+    assert measures[1].attrib["number"] == "1"
+
+
+def test_silence_trimming_m1_noop_and_empty_piece(tmp_path: Path):
+    base_notes, _, _ = _make_metronomic_4_4_piece(bpm=100.0, num_bars=4, with_pedal=False)
+    shift = 0.1 - min(n.onset_sec for n in base_notes)
+    near_notes = [
+        NoteEvent(n.onset_sec + shift, n.offset_sec + shift, n.pitch, n.velocity, n.note_id)
+        for n in base_notes
+    ]
+    res_trim = score_piece(near_notes, [], trim_silence=True)
+    res_raw = score_piece(near_notes, [], trim_silence=False)
+    assert res_trim.metadata["trim_offset_sec"] == 0.0
+    assert res_trim.beat_grid.beats_sec == res_raw.beat_grid.beats_sec
+    assert [(n.onset_sec, n.offset_sec, n.measure, n.onset_quarter) for n in res_trim.notes] == [
+        (n.onset_sec, n.offset_sec, n.measure, n.onset_quarter) for n in res_raw.notes
+    ]
+
+    # Empty note list returns a valid empty ScoreResult and exports valid MusicXML
+    res_empty = score_piece([], [PedalInterval(1.0, 2.0, 1.0)], title="Empty")
+    assert res_empty.notes == []
+    assert res_empty.pedal_lines == []
+    assert res_empty.beat_grid.beats_sec == []
+    assert res_empty.metadata["trim_offset_sec"] == 0.0
+    xml_empty = tmp_path / "m1_empty.musicxml"
+    export_musicxml(res_empty, xml_empty)
+    assert validate_musicxml(xml_empty)["valid"] is True
+
+
+
+

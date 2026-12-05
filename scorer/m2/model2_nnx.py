@@ -510,58 +510,89 @@ def build_pass2_extra_features(
         s_idx = s_idx[sub_ord]
         s_keys = ob_key[s_idx]
 
-        # Split into contiguous simultaneous quantized-onset groups
+        # Split into contiguous simultaneous quantized-onset groups (fully vectorized)
+        m_s = s_idx.size
         split_pts = np.flatnonzero(np.diff(s_keys) != 0) + 1
         starts = np.concatenate(([0], split_pts))
-        ends = np.concatenate((split_pts, [s_idx.size]))
-        n_grp = len(starts)
+        ends = np.concatenate((split_pts, [m_s]))
+        n_grp = starts.size
+        grp_sizes = ends - starts  # [n_grp]
+        grp_id = np.repeat(np.arange(n_grp, dtype=np.int64), grp_sizes)  # [m_s]
+        pos_in_grp = np.arange(m_s, dtype=np.int64) - np.repeat(starts, grp_sizes)
 
-        grp_beats = np.empty(n_grp, dtype=np.float64)
-        grp_secs = np.empty(n_grp, dtype=np.float64)
-        grp_pitches: List[np.ndarray] = []
-        grp_indices: List[np.ndarray] = []
+        s_ob = ob[s_idx]
+        s_on_sec = on_sec[s_idx]
+        s_dur_sec = dur_sec[s_idx]
+        s_pitches = pitches[s_idx]
 
-        for g in range(n_grp):
-            gi = s_idx[starts[g] : ends[g]]
-            grp_indices.append(gi)
-            gp = pitches[gi]
-            grp_pitches.append(gp)
-            grp_beats[g] = float(np.mean(ob[gi]))
-            grp_secs[g] = float(np.min(on_sec[gi]))
-            sz = gi.size
-            chord_sz[gi] = float(min(sz, 6)) / 6.0
-            if sz == 1:
-                chord_rk[gi] = 0.5
-                is_top[gi] = 1.0
-                is_bot[gi] = 1.0
-            else:
-                chord_rk[gi] = np.arange(sz, dtype=np.float64) / float(sz - 1)
-                is_top[gi] = 0.0
-                is_bot[gi] = 0.0
-                is_top[gi[-1]] = 1.0
-                is_bot[gi[0]] = 1.0
+        grp_beats = np.add.reduceat(s_ob, starts) / grp_sizes
+        grp_secs = np.minimum.reduceat(s_on_sec, starts)
 
-        for g in range(n_grp):
-            gi = grp_indices[g]
-            gp = grp_pitches[g]
-            if g > 0:
-                ioi_prev_b[gi] = max(0.0, grp_beats[g] - grp_beats[g - 1])
-                prev_p = grp_pitches[g - 1]
-                # Closest pitch in preceding same-staff onset group (captures voice leading across chords)
+        sz_per_note = grp_sizes[grp_id]
+        chord_sz[s_idx] = np.minimum(sz_per_note, 6).astype(np.float64) / 6.0
+        single_mask = sz_per_note == 1
+        chord_rk[s_idx] = np.where(
+            single_mask,
+            0.5,
+            pos_in_grp.astype(np.float64) / np.maximum(1.0, (sz_per_note - 1).astype(np.float64)),
+        )
+        is_bot[s_idx] = (pos_in_grp == 0).astype(np.float64)
+        is_top[s_idx] = (pos_in_grp == (sz_per_note - 1)).astype(np.float64)
+
+        if n_grp > 1:
+            g_ioi_prev = np.maximum(0.0, np.diff(grp_beats))
+            mask_prev = grp_id > 0
+            ioi_prev_b[s_idx[mask_prev]] = g_ioi_prev[grp_id[mask_prev] - 1]
+
+            mask_next = grp_id < (n_grp - 1)
+            idx_next = s_idx[mask_next]
+            gid_next = grp_id[mask_next]
+            ioi_next_b[idx_next] = g_ioi_prev[gid_next]
+            g_sec = np.maximum(0.0, grp_secs[gid_next + 1] - s_on_sec[mask_next])
+            gap_next_s[idx_next] = g_sec
+            dur_over_ioi[idx_next] = np.clip(s_dur_sec[mask_next] / np.maximum(0.05, g_sec), 0.0, 4.0) / 4.0
+
+            mask_last = ~mask_next
+            dur_over_ioi[s_idx[mask_last]] = np.clip(s_dur_sec[mask_last] / 0.5, 0.0, 4.0) / 4.0
+
+            # Vectorized voice-leading pitch deltas: fast path when adjacent group has size 1,
+            # exact nearest-pitch lookup only for adjacent multi-note chords.
+            s_dp_prev = np.zeros(m_s, dtype=np.float64)
+            s_dp_next = np.zeros(m_s, dtype=np.float64)
+
+            # Previous group pitch delta
+            prev_sz = grp_sizes[np.maximum(0, grp_id - 1)]
+            fast_prev = mask_prev & (prev_sz == 1)
+            if np.any(fast_prev):
+                prev_p0 = s_pitches[starts[grp_id[fast_prev] - 1]]
+                s_dp_prev[fast_prev] = np.clip((s_pitches[fast_prev] - prev_p0) / 24.0, -1.0, 1.0)
+            for g in np.flatnonzero(grp_sizes[:-1] > 1) + 1:
+                a0, a1 = int(starts[g]), int(ends[g])
+                p0, p1 = int(starts[g - 1]), int(ends[g - 1])
+                gp = s_pitches[a0:a1]
+                prev_p = s_pitches[p0:p1]
                 diff_mat = gp[:, None] - prev_p[None, :]
                 best_j = np.argmin(np.abs(diff_mat), axis=1)
-                dp_prev[gi] = np.clip(diff_mat[np.arange(gi.size), best_j] / 24.0, -1.0, 1.0)
-            if g + 1 < n_grp:
-                ioi_next_b[gi] = max(0.0, grp_beats[g + 1] - grp_beats[g])
-                g_sec = np.maximum(0.0, grp_secs[g + 1] - on_sec[gi])
-                gap_next_s[gi] = g_sec
-                dur_over_ioi[gi] = np.clip(dur_sec[gi] / np.maximum(0.05, g_sec), 0.0, 4.0) / 4.0
-                next_p = grp_pitches[g + 1]
+                s_dp_prev[a0:a1] = np.clip(diff_mat[np.arange(a1 - a0), best_j] / 24.0, -1.0, 1.0)
+            dp_prev[s_idx[mask_prev]] = s_dp_prev[mask_prev]
+
+            # Next group pitch delta
+            next_sz = grp_sizes[np.minimum(n_grp - 1, grp_id + 1)]
+            fast_next = mask_next & (next_sz == 1)
+            if np.any(fast_next):
+                next_p0 = s_pitches[starts[grp_id[fast_next] + 1]]
+                s_dp_next[fast_next] = np.clip((next_p0 - s_pitches[fast_next]) / 24.0, -1.0, 1.0)
+            for g in np.flatnonzero(grp_sizes[1:] > 1):
+                a0, a1 = int(starts[g]), int(ends[g])
+                q0, q1 = int(starts[g + 1]), int(ends[g + 1])
+                gp = s_pitches[a0:a1]
+                next_p = s_pitches[q0:q1]
                 diff_mat = next_p[None, :] - gp[:, None]
                 best_j = np.argmin(np.abs(diff_mat), axis=1)
-                dp_next[gi] = np.clip(diff_mat[np.arange(gi.size), best_j] / 24.0, -1.0, 1.0)
-            else:
-                dur_over_ioi[gi] = np.clip(dur_sec[gi] / 0.5, 0.0, 4.0) / 4.0
+                s_dp_next[a0:a1] = np.clip(diff_mat[np.arange(a1 - a0), best_j] / 24.0, -1.0, 1.0)
+            dp_next[s_idx[mask_next]] = s_dp_next[mask_next]
+        else:
+            dur_over_ioi[s_idx] = np.clip(s_dur_sec / 0.5, 0.0, 4.0) / 4.0
 
     # Key signature context (for neural pitch spelling in Pass 2)
     if key_fifths is None or key_mode is None:

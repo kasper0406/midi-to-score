@@ -19,7 +19,13 @@ import optax
 from flax import nnx
 
 from ..asap_loader import list_asap_entries, load_annotations_json, load_asap_piece
-from ..pitch import estimate_key_signature
+from ..musicxml import estimate_tempo_segments
+from ..pitch import (
+    estimate_key_segments,
+    estimate_key_signature,
+    key_fifths_for_notes,
+    key_signature_pc_to_step_id,
+)
 from ..quantize import simplify_pedals
 from ..transcribe import AudioTranscriber, load_cached_transcription
 from ..types import AsapPiece, NoteEvent, PedalInterval, QuantizedNote, ScoreNoteRef, ScoreResult, TimeSignature
@@ -883,16 +889,37 @@ def predict_piece_model2(
 
     assign_voices_structured(qnotes, edge_sum, edge_w, stitched_v_spec)
 
-    spellings = decode_pitch_spelling_neural([qn.pitch for qn in qnotes], stitched_spell, key_fifths=kf)
+    key_segments = estimate_key_segments(qnotes, initial_key=(kf, km))
+    open_kf, open_km = (key_segments[0][2], key_segments[0][3]) if key_segments else (kf, km)
+    spell_logits_eff = stitched_spell
+    if len(key_segments) > 1:
+        note_kfs = key_fifths_for_notes(qnotes, key_segments, default_fifths=open_kf)
+        spell_logits_eff = stitched_spell.copy()
+        step_tables: Dict[int, Tuple[int, ...]] = {}
+        for idx_n, (qn, loc_kf) in enumerate(zip(qnotes, note_kfs)):
+            if loc_kf != kf:
+                tbl = step_tables.get(loc_kf)
+                if tbl is None:
+                    tbl = key_signature_pc_to_step_id(loc_kf)
+                    step_tables[loc_kf] = tbl
+                # Gentle local-key diatonic tie-break for low-margin enharmonics in modulated sections
+                spell_logits_eff[idx_n, tbl[qn.pitch % 12]] += 0.75
+
+    spellings = decode_pitch_spelling_neural([qn.pitch for qn in qnotes], spell_logits_eff, key_fifths=open_kf)
     for qn, (st_ch, al, oc) in zip(qnotes, spellings):
         qn.step, qn.alter, qn.octave = st_ch, al, oc
 
     legacy_grid = grid.to_legacy_beat_grid()
     pedal_lines = simplify_pedals(pedals, grid)
+    tempo_segments = estimate_tempo_segments(grid)
+    metre_qpb_segments = [
+        (int(seg.start_bar), int(seg.end_bar), float(seg.quarters_per_beat))
+        for seg in grid.metre_segments
+    ]
     res = ScoreResult(
         beat_grid=legacy_grid,
-        key_fifths=kf,
-        key_mode=km,
+        key_fifths=open_kf,
+        key_mode=open_km,
         notes=qnotes,
         pedal_lines=pedal_lines,
         title=title,
@@ -903,7 +930,10 @@ def predict_piece_model2(
             "scale_probs": [float(x) for x in scale_probs],
             "num_segments": len(grid.metre_segments),
             "metre_segments": grid.measure_time_signatures(),
+            "metre_qpb_segments": metre_qpb_segments,
             "pickup_quarters": float(grid.beat_to_quarter(float(grid.pickup_beats))),
+            "key_segments": key_segments,
+            "tempo_segments": tempo_segments,
         },
     )
     if return_diagnostics:
@@ -1050,7 +1080,7 @@ def _precompute_m1_grids_worker(
     for pid, sem, nts, pds in payload_items:
         try:
             xf = encode_piece_frames(nts, pds, offset_semantics=sem)
-            em = predict_piece_model1(m1_model, xf, batch_size=8, event_temp=ev_t, event_bias=ev_b)
+            em = predict_piece_model1(m1_model, xf, batch_size=4, event_temp=ev_t, event_bias=ev_b)
             ems.append((pid, sem, em))
         except Exception:
             pass
