@@ -1,0 +1,740 @@
+"""Unit, export-audit, and 4 scripted Milestone 3 override tests for Milestone 2."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from scorer.m2.beatgrid_v2 import UserOverrideLock
+from scorer.m2.diagnostics import compute_beat_octave_diagnostics
+from scorer.m2.export_nnx import run_phase20_smoke_check
+from scorer.m2.reconciler import reconcile_beats_semi_markov
+from scorer.m2.synth import ScoreBar, ScoreNote, synthesize_expressive_performance
+from scorer.m2.vocab import (
+    FRAME_HOP_SEC,
+    FRAME_RATE_HZ,
+    M1_STRIDE,
+    NUM_IBI_BINS,
+    PULSE_GROUPING_TO_ID,
+    WRITTEN_TS_TO_ID,
+    ibi_sec_to_soft_target,
+)
+
+
+def _make_synthetic_emissions(
+    num_beats: int = 32,
+    ibi_sec: float = 0.5,
+    bpb: int = 4,
+    grouping_id: int = 2,  # 4-sim
+    written_ts_id: int = 0,  # 4/4
+):
+    """Build clean synthetic Model 1 probability emissions for reconciler & override tests."""
+    dur_sec = (num_beats + 2) * ibi_sec
+    n_f = int(round(dur_sec * FRAME_RATE_HZ))
+    n_tok = (n_f + M1_STRIDE - 1) // M1_STRIDE
+
+    ev = np.zeros((n_f, 3), dtype=np.float32)
+    ev[:, 0] = 0.985
+    ev[:, 1] = 0.010
+    ev[:, 2] = 0.005
+    sub = np.zeros((n_f,), dtype=np.float32)
+    ibi = np.full((n_f, NUM_IBI_BINS), 1.0 / NUM_IBI_BINS, dtype=np.float32)
+    soft = ibi_sec_to_soft_target(ibi_sec, sigma_bins=0.8)
+
+    for k in range(num_beats):
+        t_sec = 0.4 + k * ibi_sec
+        f = int(round(t_sec * FRAME_RATE_HZ))
+        if 0 <= f < n_f:
+            if k % bpb == 0:
+                ev[f] = [0.05, 0.10, 0.85]
+            else:
+                ev[f] = [0.08, 0.85, 0.07]
+            sub[f] = (t_sec * FRAME_RATE_HZ) - f
+            ibi[f] = soft
+
+    grp = np.full((n_tok, 10), -3.0, dtype=np.float32)
+    grp[:, grouping_id] = 3.0
+    wts = np.full((n_tok, 15), -3.0, dtype=np.float32)
+    wts[:, written_ts_id] = 3.0
+    chg = np.full((n_tok,), 0.01, dtype=np.float32)
+    return {
+        "event_probs": ev,
+        "ibi_probs": ibi,
+        "subframe": sub,
+        "grouping_logits": grp,
+        "written_ts_logits": wts,
+        "ts_change_probs": chg,
+    }
+
+
+def test_nnx_models_zero_while_zero_gather_zero_scatter_and_fp16_parity():
+    res = run_phase20_smoke_check(save_mlir_dir=None)
+    assert res["model1_audit"]["while_ops"] == 0
+    assert res["model1_audit"]["dynamic_gather_ops"] == 0
+    assert res["model1_audit"]["scatter_ops"] == 0
+    assert res["model1_audit"]["custom_call_ops"] == 0
+    assert res["model2_audit"]["while_ops"] == 0
+    assert res["model2_audit"]["dynamic_gather_ops"] == 0
+    assert res["model2_audit"]["scatter_ops"] == 0
+    assert res["model2_audit"]["custom_call_ops"] == 0
+    assert max(res["model1_fp16_max_abs_err"].values()) < 0.02
+    assert max(res["model2_fp16_max_abs_err"].values()) < 0.02
+
+
+def test_reconciler_clean_4_4_and_m3_override_1_drag_subframe_lock():
+    em = _make_synthetic_emissions(num_beats=24, ibi_sec=0.5, bpb=4, grouping_id=2, written_ts_id=0)
+    grid0 = reconcile_beats_semi_markov(em)
+    assert len(grid0.beats_sec) >= 20
+    assert grid0.time_signature.label == "4/4"
+
+    # Override Test 1: drag/lock a downbeat to a precise sub-frame timestamp -> exact persistence
+    target_t = 2.4137
+    lock = UserOverrideLock(kind="downbeat", time_sec=target_t)
+    grid1 = reconcile_beats_semi_markov(em, locks=[lock])
+    assert any(abs(t - target_t) < 1e-6 for t in grid1.downbeats_sec)
+
+
+def test_m3_override_2_tempo_octave_scale():
+    em = _make_synthetic_emissions(num_beats=24, ibi_sec=0.5, bpb=4, grouping_id=2, written_ts_id=0)
+    grid_base = reconcile_beats_semi_markov(em)
+    # Lock tempo_scale = 0.5 (half-speed beats -> ~half as many beats in the span)
+    lock_half = UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=20.0, value=0.5)
+    grid_half = reconcile_beats_semi_markov(em, locks=[lock_half])
+    assert len(grid_half.beats_sec) < 0.7 * len(grid_base.beats_sec)
+
+
+def test_m3_override_3_denominator_rescale_12_16_to_12_8():
+    em = _make_synthetic_emissions(
+        num_beats=24,
+        ibi_sec=0.5,
+        bpb=4,
+        grouping_id=PULSE_GROUPING_TO_ID["4-cmp"],
+        written_ts_id=WRITTEN_TS_TO_ID["12/16"],
+    )
+    grid_12_16 = reconcile_beats_semi_markov(em)
+    assert grid_12_16.time_signature.label == "12/16"
+    q_before = grid_12_16.beat_to_quarter(4.0)
+
+    # Change 12/16 -> 12/8: timestamps unchanged, written quarter positions double!
+    grid_12_8 = grid_12_16.rescale_segment_denominator(0, len(grid_12_16.downbeat_indices), WRITTEN_TS_TO_ID["12/8"])
+    assert grid_12_8.beats_sec == grid_12_16.beats_sec
+    assert grid_12_8.time_signature.label == "12/8"
+    assert grid_12_8.beat_to_quarter(4.0) == pytest.approx(2.0 * q_before)
+
+
+def test_m3_override_4_grouping_change_and_undo():
+    em = _make_synthetic_emissions(num_beats=24, ibi_sec=0.5, bpb=4, grouping_id=2, written_ts_id=0)
+    grid_orig = reconcile_beats_semi_markov(em)
+    assert grid_orig.time_signature.label == "4/4"
+
+    # Force 3-sim (3/4) from bar 2 onward
+    bar2_t = grid_orig.downbeats_sec[2]
+    locks = [
+        UserOverrideLock(kind="downbeat", time_sec=bar2_t),
+        UserOverrideLock(kind="grouping", time_sec=bar2_t, end_time_sec=20.0, value=PULSE_GROUPING_TO_ID["3-sim"]),
+    ]
+    grid_edited = reconcile_beats_semi_markov(em, locks=locks)
+    assert any(seg.pulse_grouping_id == PULSE_GROUPING_TO_ID["3-sim"] for seg in grid_edited.metre_segments)
+
+    # Undo (re-run with empty locks) restores exact original grid
+    grid_undo = reconcile_beats_semi_markov(em, locks=[])
+    assert grid_undo.beats_sec == grid_orig.beats_sec
+    assert grid_undo.downbeat_indices == grid_orig.downbeat_indices
+
+
+def test_synth_and_octave_diagnostics():
+    bars = [ScoreBar(i * 4.0, 4.0, 4, 4) for i in range(8)]
+    notes = [ScoreNote(i * 0.5, 0.5, 60 + (i % 12), 1 if i % 2 == 0 else 2, 1) for i in range(64)]
+    perf = synthesize_expressive_performance(bars, notes, np.random.default_rng(7), rubato_regime="rubato")
+    assert len(perf.beats_sec) == 32
+    assert len(perf.notes) > 40
+
+    # Double-speed beats should show high occ_half and 0 flips
+    ref_b = np.arange(0.5, 16.5, 0.5)
+    est_2x = np.arange(0.5, 16.5, 0.25)
+    od = compute_beat_octave_diagnostics(ref_b, est_2x)
+    assert od.occ_half > 0.9
+    assert od.local_octave_flips == 0
+
+
+def test_mixed_metre_model2_onset_targets_zero_error():
+    """Regression #1: 4/4 -> 6/8 mixed-metre grid must yield exact zero-offset onset targets."""
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.m2.train_model2 import (
+        build_model2_window_targets,
+        compute_piece_ref_pulses,
+        extract_note_grid_inputs,
+    )
+    from scorer.m2.vocab import ONSET_OFFSET_BEATS
+    from scorer.types import NoteEvent, ScoreNoteRef
+
+    # 4 bars of 4/4 (16 beats, qpb=1.0 -> 16.0q) followed by 4 bars of 6/8 (8 beats, qpb=1.5 -> 12.0q)
+    beats = [0.5 * i for i in range(24)]
+    db_indices = [0, 4, 8, 12, 16, 18, 20, 22]
+    segs = [
+        MetreSegment(0, 4, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0),
+        MetreSegment(4, 8, PULSE_GROUPING_TO_ID["2-cmp"], WRITTEN_TS_TO_ID["6/8"], 1.5),
+    ]
+    grid = BeatGridV2(beats, db_indices, segs, pickup_beats=0, tempo_bpm_median=120.0)
+
+    notes, refs = [], []
+    for i, t in enumerate(beats):
+        q = grid.beat_to_quarter(float(i))
+        notes.append(NoteEvent(t, t + 0.4, 60 + (i % 7), 80, f"n{i}"))
+        refs.append(ScoreNoteRef(f"s{i}", 60 + (i % 7), q, 1.0, q, 1.0, 1, 1, "C", 0, 4))
+
+    ref_pulses, q_shift = compute_piece_ref_pulses(notes, refs, grid)
+    assert q_shift == pytest.approx(0.0)
+    bp, _bib, _ibis, _gids, qpbs, _confs = extract_note_grid_inputs(notes, [], grid)
+    tgt = build_model2_window_targets(notes, refs, bp, qpbs, ref_pulses_win=ref_pulses)
+    zero_cls = int(np.argmin(np.abs(np.asarray(ONSET_OFFSET_BEATS))))
+    assert np.all(tgt["onset_cls"][: len(notes)] == zero_cls)
+
+
+def test_synthetic_pdmx_mixed_metre_segments_disjoint():
+    """Regression #2: _segments_from_time_signatures maps change timestamps to exact disjoint bar ranges."""
+    from scorer.m2.train_model2 import _segments_from_time_signatures
+    from scorer.types import TimeSignature
+
+    # 3 bars of 4/4 (beats 0..11), 2 bars of 3/4 (beats 12..17), 3 bars of 6/8 (beats 18..23)
+    beats = [0.5 * i for i in range(24)]
+    db_indices = [0, 4, 8, 12, 15, 18, 20, 22]
+    ts_list = [
+        (0.0, TimeSignature(4, 4), 4),
+        (beats[12], TimeSignature(3, 4), 3),
+        (beats[18], TimeSignature(6, 8), 2),
+    ]
+    segs = _segments_from_time_signatures(beats, db_indices, ts_list)
+    assert [(s.start_bar, s.end_bar, s.time_signature.label) for s in segs] == [
+        (0, 3, "4/4"),
+        (3, 5, "3/4"),
+        (5, 8, "6/8"),
+    ]
+
+
+def test_mixed_metre_musicxml_export_and_validation(tmp_path):
+    """Regression #3: mixed-metre 4/4 -> 3/4 MusicXML preserves per-bar lengths, <time> change, ties, and pedals."""
+    import xml.etree.ElementTree as ET
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.musicxml import export_musicxml, validate_musicxml
+    from scorer.quantize import simplify_pedals
+    from scorer.types import PedalInterval, QuantizedNote, ScoreResult
+
+    # 2 bars of 4/4 (8q) + 2 bars of 3/4 (6q) = 14q total
+    beats = [0.5 * i for i in range(14)]
+    db_indices = [0, 4, 8, 11]
+    segs = [
+        MetreSegment(0, 2, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0),
+        MetreSegment(2, 4, PULSE_GROUPING_TO_ID["3-sim"], WRITTEN_TS_TO_ID["3/4"], 1.0),
+    ]
+    grid = BeatGridV2(beats, db_indices, segs, pickup_beats=0, tempo_bpm_median=120.0)
+    qnotes = []
+    # Include a note tying across the 4/4 -> 3/4 barline (onset_q=7.0, dur_q=2.0 -> bar 2 beat 4 into bar 3 beat 1)
+    for idx, (on_q, dur_q, pitch) in enumerate([(0.0, 4.0, 60), (4.0, 3.0, 62), (7.0, 2.0, 64), (9.0, 2.0, 65), (11.0, 3.0, 67)]):
+        on_b = grid.quarter_to_beat(on_q)
+        meas, bib, _ = grid.beat_to_bar_and_beat(on_b)
+        qnotes.append(
+            QuantizedNote(
+                note_id=f"q{idx}",
+                pitch=pitch,
+                onset_sec=on_b * 0.5,
+                offset_sec=(on_b + dur_q) * 0.5,
+                velocity=80,
+                onset_beat=on_b,
+                duration_beat=dur_q,
+                onset_quarter=on_q,
+                duration_quarter=dur_q,
+                measure=meas,
+                beat_in_measure=bib,
+                subdivision=4,
+                staff=1,
+                voice=1,
+                step="C",
+                alter=0,
+                octave=4,
+            )
+        )
+    pedals = simplify_pedals([PedalInterval(0.0, 6.5)], grid)
+    res = ScoreResult(
+        beat_grid=grid.to_legacy_beat_grid(),
+        key_fifths=0,
+        key_mode="major",
+        notes=qnotes,
+        pedal_lines=pedals,
+        title="Mixed Metre Test",
+        metadata={"metre_segments": grid.measure_time_signatures()},
+    )
+    xml_path = tmp_path / "mixed.musicxml"
+    export_musicxml(res, xml_path)
+    val = validate_musicxml(xml_path)
+    assert val["valid"] and val["partitura_notes"] == 5
+    assert val["tie_starts"] == val["tie_stops"] and val["tie_starts"] >= 1
+    assert val["pedal_starts"] == val["pedal_stops"] and val["pedal_starts"] == 1
+
+    root = ET.parse(xml_path).getroot()
+    measures = root.findall(".//part/measure")
+    assert len(measures) == 4
+    ts_by_m = {}
+    for m_el in measures:
+        t_el = m_el.find("attributes/time")
+        if t_el is not None:
+            ts_by_m[int(m_el.attrib["number"])] = f"{t_el.findtext('beats')}/{t_el.findtext('beat-type')}"
+    assert ts_by_m == {1: "4/4", 3: "3/4"}
+
+
+def test_reconciler_written_ts_change_within_same_grouping():
+    """Regression #4: bar-level Viterbi recovers a 2/4 -> 2/2 change within the same 2-sim grouping."""
+    em = _make_synthetic_emissions(
+        num_beats=32,
+        ibi_sec=0.5,
+        bpb=2,
+        grouping_id=PULSE_GROUPING_TO_ID["2-sim"],
+        written_ts_id=WRITTEN_TS_TO_ID["2/4"],
+    )
+    n_tok = em["written_ts_logits"].shape[0]
+    half = n_tok // 2
+    em["written_ts_logits"][half:, :] = -4.0
+    em["written_ts_logits"][half:, WRITTEN_TS_TO_ID["2/2"]] = 4.0
+    grid = reconcile_beats_semi_markov(em)
+    labels = [seg.time_signature.label for seg in grid.metre_segments]
+    assert labels == ["2/4", "2/2"]
+
+
+def test_reconciler_ordinary_fermata_and_tied_emissions_rust_python_parity():
+    """Regressions #5 & #10: ordinary 500ms->950ms fermata works, and Python/Rust match bit-for-bit on tied emissions."""
+    # (a) Ordinary fermata: 500ms nominal IBI with one 950ms gap between beat 7 and beat 8
+    beat_times = [0.4 + 0.5 * k for k in range(8)]
+    beat_times += [beat_times[-1] + 0.95 + 0.5 * k for k in range(8)]
+    n_f = int(round((beat_times[-1] + 1.0) * FRAME_RATE_HZ))
+    n_tok = (n_f + M1_STRIDE - 1) // M1_STRIDE
+
+    ev = np.zeros((n_f, 3), dtype=np.float32)
+    ev[:, 0], ev[:, 1], ev[:, 2] = 0.99, 0.006, 0.004
+    sub = np.zeros((n_f,), dtype=np.float32)
+    ibi = np.full((n_f, NUM_IBI_BINS), 1.0 / NUM_IBI_BINS, dtype=np.float32)
+    soft_500 = ibi_sec_to_soft_target(0.5, sigma_bins=0.8)
+    for k, t_sec in enumerate(beat_times):
+        f = int(round(t_sec * FRAME_RATE_HZ))
+        ev[f] = [0.02, 0.08, 0.90] if (k % 4 == 0) else [0.03, 0.92, 0.05]
+        sub[f] = (t_sec * FRAME_RATE_HZ) - f
+        ibi[f] = soft_500
+
+    grp = np.full((n_tok, 10), -3.0, dtype=np.float32)
+    grp[:, 2] = 3.0
+    wts = np.full((n_tok, 15), -3.0, dtype=np.float32)
+    wts[:, 0] = 3.0
+    chg = np.full((n_tok,), 0.01, dtype=np.float32)
+    em_ferm = {
+        "event_probs": ev,
+        "ibi_probs": ibi,
+        "subframe": sub,
+        "grouping_logits": grp,
+        "written_ts_logits": wts,
+        "ts_change_probs": chg,
+    }
+    g_py = reconcile_beats_semi_markov(em_ferm, use_rust=False)
+    g_rs = reconcile_beats_semi_markov(em_ferm, use_rust=True)
+    assert np.allclose(g_py.beats_sec, g_rs.beats_sec, atol=1e-6)
+    assert g_py.downbeat_indices == g_rs.downbeat_indices
+    # Must preserve the ~0.95s fermata gap without inserting a spurious beat in the middle
+    gaps = np.diff(np.asarray(g_rs.beats_sec))
+    assert float(np.max(gaps)) >= 0.88
+
+    # (b) 100% tied uniform emissions: Python and Rust must break ties identically
+    n_f2 = 200
+    n_tok2 = (n_f2 + M1_STRIDE - 1) // M1_STRIDE
+    em_tied = {
+        "event_probs": np.full((n_f2, 3), [0.80, 0.15, 0.05], dtype=np.float32),
+        "ibi_probs": np.full((n_f2, NUM_IBI_BINS), 1.0 / NUM_IBI_BINS, dtype=np.float32),
+        "subframe": np.zeros((n_f2,), dtype=np.float32),
+        "grouping_logits": np.zeros((n_tok2, 10), dtype=np.float32),
+        "written_ts_logits": np.zeros((n_tok2, 15), dtype=np.float32),
+        "ts_change_probs": np.full((n_tok2,), 0.05, dtype=np.float32),
+    }
+    t_py = reconcile_beats_semi_markov(em_tied, use_rust=False)
+    t_rs = reconcile_beats_semi_markov(em_tied, use_rust=True)
+    assert np.allclose(t_py.beats_sec, t_rs.beats_sec, atol=1e-6)
+    assert t_py.downbeat_indices == t_rs.downbeat_indices
+
+
+def test_pdmx_shard_inventory_fingerprint_enforcement(tmp_path):
+    """Regression #6: resolve_pdmx_shards verifies shard SHA-256s and split manifest fingerprint."""
+    import gzip
+    import hashlib
+    import json
+    from scorer.m2.pdmx_filter import (
+        PDMX_SHARDS_MANIFEST_NAME,
+        compute_protected_works_fingerprint,
+        resolve_pdmx_shards,
+    )
+
+    m1 = tmp_path / "manifest1.json"
+    m2 = tmp_path / "manifest2.json"
+    m1.write_text(json.dumps({"rows": [{"split": "heldout_eval", "canonical_work_id": "w1", "source_score_id": "a.xml"}]}))
+    m2.write_text(json.dumps({"rows": [{"split": "heldout_eval", "canonical_work_id": "w2", "source_score_id": "b.xml"}]}))
+
+    sdir = tmp_path / "pdmx"
+    sdir.mkdir()
+    s0 = sdir / "pdmx_clean_0000.jsonl.gz"
+    with gzip.open(s0, "wt") as f:
+        f.write("{}\n")
+    # Stale unlisted shard that must be ignored
+    with gzip.open(sdir / "pdmx_clean_0001.jsonl.gz", "wt") as f:
+        f.write("{}\n")
+
+    inv = {
+        "schema_version": 1,
+        "protected_manifest_sha256": compute_protected_works_fingerprint(m1),
+        "shards": ["pdmx_clean_0000.jsonl.gz"],
+        "shard_sha256s": {"pdmx_clean_0000.jsonl.gz": hashlib.sha256(s0.read_bytes()).hexdigest()},
+    }
+    (sdir / PDMX_SHARDS_MANIFEST_NAME).write_text(json.dumps(inv))
+
+    listed = resolve_pdmx_shards(sdir, manifest_path=m1)
+    assert [p.name for p in listed] == ["pdmx_clean_0000.jsonl.gz"]
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        resolve_pdmx_shards(sdir, manifest_path=m2)
+
+    # Simulate an interrupted rebuild overwriting shard 0 without updating inventory
+    with gzip.open(s0, "wt") as f:
+        f.write('{"tampered": true}\n')
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        resolve_pdmx_shards(sdir, manifest_path=m1)
+
+
+def test_bar_preserving_placement_quantized_barline_and_mixed_metre():
+    """Regression #8: BeatGridV2.beat_to_bar_and_beat & compute_bar_preserving_placement_acc handle mixed metres."""
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.m2.diagnostics import compute_bar_preserving_placement_acc
+    from scorer.types import QuantizedNote, ScoreNoteRef
+
+    # 2 bars of 4/4 (8 beats) + 2 bars of 3/4 (6 beats)
+    beats = [0.5 * i for i in range(14)]
+    db_indices = [0, 4, 8, 11]
+    segs = [
+        MetreSegment(0, 2, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0),
+        MetreSegment(2, 4, PULSE_GROUPING_TO_ID["3-sim"], WRITTEN_TS_TO_ID["3/4"], 1.0),
+    ]
+    grid = BeatGridV2(beats, db_indices, segs, pickup_beats=0, tempo_bpm_median=120.0)
+
+    # Note played slightly early (beat 3.92 in bar 1) snapped to beat 4.0 (bar 2 beat 0)
+    m_snap, bib_snap, _ = grid.beat_to_bar_and_beat(4.0)
+    assert (m_snap, bib_snap) == (2, pytest.approx(0.0))
+
+    pairs = []
+    for b_idx in range(14):
+        q = grid.beat_to_quarter(float(b_idx))
+        m, bib, _ = grid.beat_to_bar_and_beat(float(b_idx))
+        qn = QuantizedNote(
+            f"n{b_idx}", 60, b_idx * 0.5, b_idx * 0.5 + 0.4, 80,
+            float(b_idx), 1.0, q, 1.0, m, bib, 4, 1, 1,
+        )
+        ref = ScoreNoteRef(f"s{b_idx}", 60, q, 1.0, q, 1.0, 1, 1, "C", 0, 4)
+        pairs.append((qn, ref))
+    acc = compute_bar_preserving_placement_acc(pairs, 4.0, 1.0, oracle_grid=grid, ref_q_shift=0.0)
+    assert acc == pytest.approx(1.0)
+
+
+def test_model1_stitching_covers_tail_frames():
+    """Regression #9: 1,539-frame input receives full Model 1 coverage on its final 3 frames."""
+    from flax import nnx
+    from scorer.m2.model1_nnx import Model1Config, SymbolicBeatTrackerNNX
+    from scorer.m2.train_model1 import predict_piece_model1
+    from scorer.m2.vocab import M1_INPUT_DIM
+
+    cfg = Model1Config(d_model=32, num_heads=2, num_layers=1, dropout_rate=0.0, compute_dtype="float32")
+    model = SymbolicBeatTrackerNNX(cfg, rngs=nnx.Rngs(0))
+    x = np.zeros((1539, M1_INPUT_DIM), dtype=np.float32)
+    out = predict_piece_model1(model, x, batch_size=2)
+    assert out["ibi_probs"].shape == (1539, NUM_IBI_BINS)
+    assert np.allclose(np.sum(out["ibi_probs"][-3:], axis=-1), 1.0, atol=1e-4)
+
+
+def test_reconciler_phase_parity_no_1beat_bars_and_feature_edge_cases():
+    """Regressions from Codex review: phase parity, no 1-beat 4/4 bars, NaN offsets & single-onset chords."""
+    from scorer.m2.features import encode_piece_frames
+    from scorer.m2.reconciler import ReconcilerConfig
+    from scorer.types import NoteEvent
+
+    # 1. Rust vs Python bit-exact parity with non-zero phase_sc + shape validation parity
+    em = _make_synthetic_emissions(num_beats=24, ibi_sec=0.5, bpb=4, grouping_id=2, written_ts_id=0)
+    n_f = len(em["event_probs"])
+    t = np.arange(n_f, dtype=np.float32) * 0.02
+    em["phase_sc"] = np.stack([np.sin(2 * np.pi * t / 0.5), np.cos(2 * np.pi * t / 0.5)], axis=-1)
+    g_rs = reconcile_beats_semi_markov(em, use_rust=True)
+    g_py = reconcile_beats_semi_markov(em, use_rust=False)
+    assert g_rs.beats_sec == g_py.beats_sec
+    assert g_rs.downbeat_indices == g_py.downbeat_indices
+
+    em_bad = {**em, "phase_sc": np.zeros((n_f, 3), dtype=np.float32)}
+    with pytest.raises(ValueError):
+        reconcile_beats_semi_markov(em_bad, use_rust=True)
+    with pytest.raises(ValueError):
+        reconcile_beats_semi_markov(em_bad, use_rust=False)
+
+    # 2. Phase resync never emits 1-beat bars under a 4/4 grouping lock even with extreme downbeat logits
+    em_db = _make_synthetic_emissions(num_beats=24, ibi_sec=0.5, bpb=4, grouping_id=2, written_ts_id=0)
+    f_beats = np.flatnonzero(em_db["event_probs"][:, 1:].sum(axis=1) > 0.7)
+    em_db["event_probs"][f_beats] = [0.001, 1e-6, 0.998999]
+    g_db = reconcile_beats_semi_markov(
+        em_db,
+        config=ReconcilerConfig(phase_resync_cost=9.0),
+        locks=[UserOverrideLock(kind="grouping", time_sec=0.0, value=2)],
+    )
+    assert len(g_db.downbeat_indices) >= 2
+    assert int(np.min(np.diff(g_db.downbeat_indices))) >= 2
+
+    # 3. encode_piece_frames NaN offset safety & single-onset chord stats
+    x_nan = encode_piece_frames([NoteEvent(0.0, 0.2, 60, 80, "n1"), NoteEvent(0.5, float("nan"), 61, 80, "n2")], [])
+    assert np.all(np.isfinite(x_nan))
+    x_one = encode_piece_frames([NoteEvent(0.5, 1.5, 60, 80, "n1"), NoteEvent(0.51, 1.5, 64, 80, "n2")], [])
+    assert np.all(np.isfinite(x_one)) and float(np.max(x_one[:, 203])) > 0.0
+
+
+def test_model1_two_scale_global_context_stablehlo_and_stitching(tmp_path):
+    """Two-scale Model 1 v5: clean masking, NaN isolation, 4-input StableHLO/ckpt parity, and strict validation."""
+    import jax.numpy as jnp
+    from flax import nnx
+    from scorer.m2.export_nnx import audit_stablehlo_mlir, check_fp16_parity, export_nnx_to_stablehlo
+    from scorer.m2.model1_nnx import Model1Config, SymbolicBeatTrackerNNX
+    from scorer.m2.train_model1 import (
+        load_model1_checkpoint,
+        predict_piece_model1,
+        save_nnx_checkpoint,
+    )
+    from scorer.m2.vocab import M1_GLOBAL_DIM, M1_GLOBAL_TOKENS, M1_INPUT_DIM
+
+    cfg = Model1Config(d_model=32, num_heads=2, num_layers=2, dropout_rate=0.0, global_tokens=M1_GLOBAL_TOKENS)
+    model = SymbolicBeatTrackerNNX(cfg, rngs=nnx.Rngs(0))
+
+    # Partial global shapes must fail loudly; omitted global shapes auto-infer 4-input export for two-scale models
+    with pytest.raises(ValueError):
+        export_nnx_to_stablehlo(model, (1, 1536, M1_INPUT_DIM), (1, 1536), x_global_shape=(1, M1_GLOBAL_TOKENS, M1_GLOBAL_DIM))
+    exp, mlir = export_nnx_to_stablehlo(model, (1, 1536, M1_INPUT_DIM), (1, 1536), dtype=jnp.float32, platform="cpu")
+    audit = audit_stablehlo_mlir(mlir)
+    assert audit["while_ops"] == 0 and audit["dynamic_gather_ops"] == 0 and audit["scatter_ops"] == 0 and audit["custom_call_ops"] == 0
+
+    rng = np.random.default_rng(7)
+    x1 = rng.uniform(0.0, 1.0, size=(1, 1536, M1_INPUT_DIM)).astype(np.float32)
+    m1 = np.zeros((1, 1536), dtype=np.float32); m1[:, :400] = 1.0
+    xg = rng.uniform(0.0, 1.0, size=(1, M1_GLOBAL_TOKENS, M1_GLOBAL_DIM)).astype(np.float32)
+    gm = np.zeros((1, M1_GLOBAL_TOKENS), dtype=np.float32); gm[:, 60:130] = 1.0
+
+    # Checkpoint round-trip + 4-input StableHLO execution matches direct inference on every head
+    ckpt_p = tmp_path / "m1_v5.pkl"
+    save_nnx_checkpoint(ckpt_p, model, cfg, {"ok": True})
+    reloaded, meta = load_model1_checkpoint(ckpt_p)
+    assert reloaded.config == cfg and meta == {"ok": True}
+    direct = reloaded(jnp.asarray(x1), jnp.asarray(m1), jnp.asarray(xg), jnp.asarray(gm), deterministic=True)
+    exported_out = exp.call(jnp.asarray(x1), jnp.asarray(m1), jnp.asarray(xg), jnp.asarray(gm))
+    for k, v in direct.items():
+        np.testing.assert_allclose(np.asarray(exported_out[k]), np.asarray(v), rtol=1e-4, atol=1e-5)
+
+    # Left-padded global token 0 & masked NaNs must have ZERO effect on any output head
+    xg_pad_mut = xg.copy()
+    xg_pad_mut[:, 0, :] = float("nan")
+    xg_pad_mut[:, 150, :] = float("nan")
+    x1_nan = x1.copy()
+    x1_nan[:, 500, :] = float("nan")
+    out_nan = reloaded(jnp.asarray(x1_nan), jnp.asarray(m1), jnp.asarray(xg_pad_mut), jnp.asarray(gm), deterministic=True)
+    for k, v in direct.items():
+        assert np.all(np.isfinite(np.asarray(out_nan[k])))
+        np.testing.assert_allclose(np.asarray(out_nan[k]), np.asarray(v), rtol=1e-5, atol=1e-5)
+
+    # All-empty global context must stay finite and match zeroed global input identically
+    gm_zero = np.zeros_like(gm)
+    out_empty_a = reloaded(jnp.asarray(x1), jnp.asarray(m1), jnp.asarray(xg), jnp.asarray(gm_zero), deterministic=True)
+    out_empty_b = reloaded(jnp.asarray(x1), jnp.asarray(m1), jnp.zeros_like(xg), jnp.asarray(gm_zero), deterministic=True)
+    for k in out_empty_a:
+        assert np.all(np.isfinite(np.asarray(out_empty_a[k])))
+        np.testing.assert_allclose(np.asarray(out_empty_a[k]), np.asarray(out_empty_b[k]), atol=1e-6)
+
+    with pytest.raises(ValueError):
+        check_fp16_parity(model, x1, m1)
+    errs = check_fp16_parity(model, x1, m1, x_global_np=xg, global_mask_np=gm)
+    assert all(v < 0.05 for v in errs.values())
+
+    x_piece = rng.uniform(0.0, 0.5, size=(2400, M1_INPUT_DIM)).astype(np.float32)
+    x_piece[:, 176] = 1.0
+    out = predict_piece_model1(model, x_piece, batch_size=2)
+    assert out["event_probs"].shape == (2400, 3) and np.all(np.isfinite(out["event_probs"]))
+
+
+def test_model1_hesitation_warp_and_human_imperfection_augmentations():
+    """Hesitation warp, human imperfection, pre-encode global cropping, held-boundary safety, and M2 perturbation checks."""
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.m2.features import encode_piece_frames
+    from scorer.m2.train_model1 import (
+        CachedPieceData,
+        _encode_and_slice_model1_window,
+        _protected_global_bin_range,
+        _sample_window_from_cached,
+    )
+    from scorer.m2.train_model2 import (
+        _M2_ALT_GROUPING_MAP,
+        _M2CachedPiece,
+        _prebuild_static_m2_dev,
+        perturb_beatgrid_v2,
+    )
+    from scorer.m2.vocab import (
+        EVENT_DOWNBEAT,
+        EVENT_OTHER_BEAT,
+        M1_GLOBAL_DIM,
+        M1_GLOBAL_TOKENS,
+        M1_INPUT_DIM,
+        M1_WINDOW_FRAMES,
+        compatible_written_ts_ids,
+    )
+    from scorer.types import NoteEvent, PedalInterval, ScoreNoteRef, TimeSignature
+
+    # 1. Long 90 s piece with LH+RH chords on every beat + mid-piece 4/4 -> 3/4 TS change
+    beats = [0.5 * k for k in range(180)]
+    dbs = [beats[k] for k in range(0, 96, 4)] + [beats[k] for k in range(96, 180, 3)]
+    db_set = set(dbs)
+    btypes = ["db" if b in db_set else "b" for b in beats]
+    notes = []
+    for k, bt in enumerate(beats):
+        notes.append(NoteEvent(bt, bt + 0.35, 48 + (k % 7), 78, f"lh_{k}"))
+        notes.append(NoteEvent(bt, bt + 0.35, 72 + (k % 7), 86, f"rh_{k}"))
+    pedals = [PedalInterval(2.0 * k, 2.0 * k + 1.8, 0.9) for k in range(44)]
+    ts_list = [(0.0, TimeSignature(4, 4), 4), (beats[96], TimeSignature(3, 4), 3)]
+    item = CachedPieceData(
+        piece_id="p_long",
+        canonical_work_id="w_long",
+        split="train",
+        source_kind="asap_clean",
+        steadiness="steady",
+        has_ts_change=True,
+        is_rare_metre=False,
+        offset_semantics=0.0,
+        duration_sec=90.0,
+        notes=notes,
+        pedals=pedals,
+        x=None,
+        targets=None,
+        beats_sec=beats,
+        downbeats_sec=dbs,
+        beat_types=btypes,
+        time_signatures=ts_list,
+    )
+
+    # Sample 30 windows across seeds (triggers hesitation warp, human imperfection, and global context cropping)
+    rng = np.random.default_rng(12345)
+    aligned_hits = 0
+    total_target_beats = 0
+    for _ in range(30):
+        xw, mw, tw, xg, gm = _sample_window_from_cached(item, rng, global_tokens=M1_GLOBAL_TOKENS)
+        assert xw.shape == (M1_WINDOW_FRAMES, M1_INPUT_DIM) and np.all(np.isfinite(xw))
+        assert mw.shape == (M1_WINDOW_FRAMES,) and np.all(np.isfinite(mw))
+        assert xg is not None and xg.shape == (M1_GLOBAL_TOKENS, M1_GLOBAL_DIM) and np.all(np.isfinite(xg))
+        assert gm is not None and gm.shape == (M1_GLOBAL_TOKENS,) and np.all(np.isfinite(gm))
+        for k_t, v_t in tw.items():
+            assert np.all(np.isfinite(v_t)), f"Non-finite target {k_t}"
+
+        ev = tw["event"]
+        ev_m = (tw["event_mask"] * mw) > 0.5
+        beat_frames = np.flatnonzero(ev_m & ((ev == EVENT_OTHER_BEAT) | (ev == EVENT_DOWNBEAT)))
+        assert len(beat_frames) >= 15
+        onset_frames = xw[:, :88].max(axis=1) > 0.0
+        for bf in beat_frames:
+            lo = max(0, int(bf) - 3)
+            hi = min(M1_WINDOW_FRAMES, int(bf) + 4)
+            if np.any(onset_frames[lo:hi]):
+                aligned_hits += 1
+            total_target_beats += 1
+    assert aligned_hits / max(1, total_target_beats) > 0.95
+
+    # 2. Protected global bin range at unaligned start=2308 must cover all 49 overlapping coarse bins (72..120),
+    #    and short global_tokens=16 must never erase the start of the local window
+    from scorer.m2.train_model1 import _sample_global_crop_frame_bounds
+    g_start, loc_lo, loc_hi = _protected_global_bin_range(2308, global_tokens=M1_GLOBAL_TOKENS)
+    assert g_start == 0 and loc_lo == 72 and loc_hi == 121
+    kb = _sample_global_crop_frame_bounds(0, np.random.default_rng(0), global_tokens=16, prob=1.0)
+    assert kb is not None and kb[0] == 0 and kb[1] >= M1_WINDOW_FRAMES
+
+    # 3. Held note/pedal starting before frame 0 must preserve occupancy/sustain WITHOUT inventing frame-0 attacks
+    x_held = encode_piece_frames(
+        [NoteEvent(-0.5, 0.3, 60, 80, "held"), NoteEvent(0.6, 0.9, 64, 80, "inside")],
+        [PedalInterval(-0.4, 0.5, 0.9)],
+        total_duration_sec=1.5,
+    )
+    assert float(x_held[0, 60 - 21]) == 0.0  # no invented frame-0 onset velocity
+    assert float(x_held[0, 88 + 60 - 21]) > 0.9  # held occupancy preserved at frame 0
+    assert float(x_held[0, 177]) == pytest.approx(0.9) and float(x_held[0, 180]) == 0.0  # no fake pedal-down impulse
+
+    # 4. Pre-encode global crop must not leak tempo/density stats (ch 206:208) from notes outside retained interval
+    # Place ultra-dense flurry far past the local window; when cropped out, channels 206:208 must ignore it
+    base_notes = [NoteEvent(0.5 * k, 0.5 * k + 0.3, 60, 80, f"b{k}") for k in range(60)]
+    extra_flurry = [NoteEvent(80.0 + 0.05 * k, 80.0 + 0.05 * k + 0.04, 72, 80, f"f{k}") for k in range(400)]
+    xw_a, _, _, xg_a, gm_a = _encode_and_slice_model1_window(
+        base_notes, [], [0.5 * k for k in range(60)], [2.0 * k for k in range(15)],
+        ["db" if k % 4 == 0 else "b" for k in range(60)], [(0.0, TimeSignature(4, 4), 4)],
+        offset_semantics=0.0, total_duration_sec=100.0, local_start_frame=0,
+        rng=np.random.default_rng(11), global_tokens=M1_GLOBAL_TOKENS, crop_prob=1.0,
+    )
+    xw_b, _, _, xg_b, gm_b = _encode_and_slice_model1_window(
+        base_notes + extra_flurry, [], [0.5 * k for k in range(60)], [2.0 * k for k in range(15)],
+        ["db" if k % 4 == 0 else "b" for k in range(60)], [(0.0, TimeSignature(4, 4), 4)],
+        offset_semantics=0.0, total_duration_sec=100.0, local_start_frame=0,
+        rng=np.random.default_rng(11), global_tokens=M1_GLOBAL_TOKENS, crop_prob=1.0,
+    )
+    assert np.array_equal(gm_a, gm_b)
+    # If crop excluded t>=80s (bin >= 72 + 125 > 192 -> always excluded when local_start=0 since 120 bins = 76.8s!),
+    # channels 206:208 must be identical!
+    np.testing.assert_allclose(xw_a[:, 206:208], xw_b[:, 206:208], atol=1e-6)
+    np.testing.assert_allclose(xg_a[:, 46:48], xg_b[:, 46:48], atol=1e-6)
+
+    # 5. Edge cases: empty piece, tiny 0.5 s piece with NaN offset, and synth hesitation monotonicity
+    edge_items = [
+        CachedPieceData("empty", "w0", "train", "asap_clean", "steady", False, False, 0.0, 0.0, [], [], None, None, [], [], [], []),
+        CachedPieceData(
+            "tiny", "w1", "train", "asap_clean", "steady", False, False, 0.0, 0.5,
+            [NoteEvent(0.1, float("nan"), 60, 80, "n0"), NoteEvent(0.3, 0.45, 72, 90, "n1")],
+            [], None, None, [0.1, 0.4], [0.1], ["db", "b"], [(0.0, TimeSignature(4, 4), 4)],
+        ),
+    ]
+    for e_item in edge_items:
+        for s in range(8):
+            xw, mw, tw, xg, gm = _sample_window_from_cached(e_item, np.random.default_rng(s), global_tokens=M1_GLOBAL_TOKENS)
+            assert np.all(np.isfinite(xw)) and np.all(np.isfinite(xg))
+            assert all(np.all(np.isfinite(v)) for v in tw.values())
+
+    bars = [ScoreBar(i * 4.0, 4.0, 4, 4) for i in range(16)]
+    s_notes = [ScoreNote(i * 0.5, 0.5, 52 if i % 2 == 0 else 72, 2 if i % 2 == 0 else 1, 1) for i in range(128)]
+    for s in range(12):
+        perf = synthesize_expressive_performance(bars, s_notes, np.random.default_rng(100 + s), target_window_sec=30.72)
+        assert np.all(np.diff(np.asarray(perf.beats_sec)) > 0.0)
+        assert np.all(np.diff(np.asarray(perf.downbeats_sec)) > 0.0)
+        assert all(n.offset_sec >= n.onset_sec + 0.02 for n in perf.notes)
+
+    # 6. Model 2 Experiment A regressions: compatible alt metres, strict IBI & valid segment bounds, & no oracle fallback
+    for g_id, alts in _M2_ALT_GROUPING_MAP.items():
+        for new_g, new_w, new_bpb in alts:
+            assert new_w in compatible_written_ts_ids(new_g)
+    tight_grid = BeatGridV2(
+        [0.0, 0.12, 0.24, 0.36, 0.48, 0.60, 0.72, 0.84],
+        [0, 2, 4, 6],
+        [MetreSegment(0, 4, PULSE_GROUPING_TO_ID["2-sim"], WRITTEN_TS_TO_ID["2/4"], 1.0)],
+        pickup_beats=0,
+        tempo_bpm_median=120.0,
+    )
+    for seed_p in (923, 0, 1, 2, 3, 7, 19, 42):
+        pg = perturb_beatgrid_v2(tight_grid, np.random.default_rng(seed_p))
+        assert np.all(np.diff(np.asarray(pg.beats_sec)) > 0.0)
+        assert pg.metre_segments and pg.metre_segments[-1].end_bar == len(pg.downbeat_indices)
+        for seg in pg.metre_segments:
+            assert seg.written_ts_id in compatible_written_ts_ids(seg.pulse_grouping_id)
+
+    # _prebuild_static_m2_dev(use_pred_grid=True) must skip pieces with pred_grid=None (never fall back to oracle)
+    ora_34 = BeatGridV2([0.5 * i for i in range(12)], [0, 3, 6, 9], [MetreSegment(0, 4, PULSE_GROUPING_TO_ID["3-sim"], WRITTEN_TS_TO_ID["3/4"], 1.0)], 0, 120.0)
+    pred_68 = BeatGridV2([0.5 * i for i in range(12)], [0, 2, 4, 6, 8, 10], [MetreSegment(0, 6, PULSE_GROUPING_TO_ID["2-cmp"], WRITTEN_TS_TO_ID["6/8"], 1.5)], 0, 120.0)
+    m2_no_pred = _M2CachedPiece("p0", "internal_dev", [NoteEvent(0.5, 0.9, 60, 80, "n0")], [], [ScoreNoteRef("s0", 60, 1.0, 1.0, 1.0, 1.0, 1, 1, "C", 0, 4)], np.array([1.0]), ora_34, None, 1.0)
+    assert _prebuild_static_m2_dev([m2_no_pred], max_n=10, use_pred_grid=True) is None
+    # Compound 6/8 beat 1 = 1.5 quarters != 3/4 beat 1 = 1.0 quarter -> zero-offset class (12) must NOT score as a subbeat hit!
+    m2_cmp = _M2CachedPiece("p1", "internal_dev", [NoteEvent(0.5, 0.9, 60, 80, "n0")], [], [ScoreNoteRef("s0", 60, 1.0, 1.0, 1.0, 1.0, 1, 1, "C", 0, 4)], np.array([1.0]), ora_34, pred_68, 1.0)
+    sdev_cmp = _prebuild_static_m2_dev([m2_cmp], max_n=10, use_pred_grid=True)
+    assert sdev_cmp is not None and not bool(sdev_cmp["onset_hit_lut"][0, 0, 12])
+    # Score-to-grid q_shift=0.25q alignment: raw ref onset 1.25q mapped to ref_pulse 1.0 MUST hit at zero-offset class (12)!
+    m2_shift = _M2CachedPiece("p2", "internal_dev", [NoteEvent(0.5, 0.9, 60, 80, "n0")], [], [ScoreNoteRef("s0", 60, 1.25, 1.0, 1.25, 1.0, 1, 1, "C", 0, 4)], np.array([1.0]), ora_34, ora_34, 0.0)
+    sdev_shift = _prebuild_static_m2_dev([m2_shift], max_n=10, use_pred_grid=False)
+    assert sdev_shift is not None and bool(sdev_shift["onset_hit_lut"][0, 0, 12])

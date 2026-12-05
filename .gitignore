@@ -1,0 +1,31 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Model checkpoints, StableHLO graphs, Core ML bundles, and generated outputs
+checkpoints/
+stablehlo/
+*.pkl
+*.mlir
+*.mlpackage/
+*.tgz
+*.musicxml
+*.xml
+scorer/results/
+
+# Rust build artifacts
+scorer/rust_reconciler/target/
+*.so
+*.dylib
+*.dll
+
+# Local datasets & caches
+datasets/
+piano-examples/
+.DS_Store

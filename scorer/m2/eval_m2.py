@@ -1,0 +1,379 @@
+"""End-to-end Milestone 2 evaluation harness on the exact 120 held-out (n)ASAP pieces + phone-mic examples.
+
+Evaluates:
+  - Full M2 pipeline: Flax NNX Model 1 -> Semi-Markov Reconciler -> BeatGridV2 -> Flax NNX Model 2
+    -> Deterministic Key/ps13/MusicXML.
+  - Reports ALL Milestone 1 metrics (Beat F1, CMLt, AMLt, DB F1, TS Exact/BPB, Key, Onset Sub-beat,
+    Onset IOI, Duration Strict/Scale-inv/Dry/Pedal, Staff, Spelling, Voice, MUSTER-proxy MeanER)
+    PLUS the 3 Milestone 2 diagnostics (beat-level octave occupancy & flips, metre-segment grouping/
+    written-TS/change-boundary F1, bar-preserving strict placement) and work-level 95% bootstrap CIs.
+  - Also evaluates Model 2 on oracle BeatGridV2 (proving Model 2 beats M1 rules on duration/staff/voice)
+    and Model 1 + Reconciler paired with M1 rule-based quantizer (isolating Model 1 vs Model 2 gains).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from collections import defaultdict
+from dataclasses import asdict
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ..asap_loader import (
+    list_asap_entries,
+    load_annotations_json,
+    load_asap_piece,
+)
+from ..eval import (
+    PieceEvalRecord,
+    aggregate_records,
+    build_summary_report,
+    evaluate_score_result,
+    format_markdown_summary,
+    select_and_export_examples,
+)
+from ..pitch import estimate_key_signature, spell_pitches_ps13
+from ..quantize import quantize_notes, simplify_pedals
+from ..staff import assign_staves
+from ..transcribe import AudioTranscriber, load_cached_transcription
+from ..types import AsapPiece, NoteEvent, PedalInterval, ScoreResult
+from ..voices import assign_voices_in_staves
+from .beatgrid_v2 import BeatGridV2
+from .diagnostics import (
+    compute_bar_preserving_placement_acc,
+    compute_beat_octave_diagnostics,
+    compute_metre_diagnostics,
+    work_level_bootstrap_ci,
+)
+from .features import encode_piece_frames
+from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
+from .splits import canonical_work_id
+from .train_model1 import load_model1_checkpoint, predict_piece_model1
+from .train_model2 import (
+    build_oracle_beatgrid_v2,
+    decode_piece_with_model2,
+    load_model2_checkpoint,
+)
+
+
+def score_piece_m2(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    *,
+    model1,
+    model1_extra: dict,
+    model2=None,
+    offset_semantics: float = 0.0,
+    reconciler_cfg: Optional[ReconcilerConfig] = None,
+    title: str = "",
+    composer: str = "",
+) -> Tuple[ScoreResult, BeatGridV2]:
+    """Run the full Milestone 2 neural + semi-Markov reconciler pipeline on one piece."""
+    ordered = sorted(notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
+    ordered_p = sorted(pedals, key=lambda p: (p.onset_sec, p.offset_sec))
+
+    cal = model1_extra.get("calibration", {})
+    ev_temp = float(cal.get("event_temp", 1.0))
+    ev_bias = cal.get("event_bias", None)
+    if reconciler_cfg is None:
+        rc_dict = cal.get("reconciler_config")
+        reconciler_cfg = ReconcilerConfig(**rc_dict) if isinstance(rc_dict, dict) else ReconcilerConfig()
+
+    x_full = encode_piece_frames(ordered, ordered_p, offset_semantics=offset_semantics)
+    emissions = predict_piece_model1(
+        model1,
+        x_full,
+        batch_size=8,
+        event_temp=ev_temp,
+        event_bias=np.asarray(ev_bias, dtype=np.float32) if ev_bias else None,
+    )
+    grid_v2 = reconcile_beats_semi_markov(emissions, config=reconciler_cfg)
+
+    if model2 is not None:
+        res = decode_piece_with_model2(
+            model2,
+            ordered,
+            ordered_p,
+            grid_v2,
+            offset_semantics=offset_semantics,
+            title=title,
+            composer=composer,
+        )
+    else:
+        # Model 1 + Reconciler paired with M1 rule-based downstream stages (clean ablation!)
+        legacy_grid = grid_v2.to_legacy_beat_grid()
+        staves = assign_staves(ordered)
+        qnotes = quantize_notes(ordered, ordered_p, legacy_grid, staves)
+        legacy_qpb = max(0.0625, float(legacy_grid.time_signature.quarters_per_beat))
+        for qn in qnotes:
+            meas, bib, seg = grid_v2.beat_to_bar_and_beat(qn.onset_beat)
+            qn.onset_quarter = float(grid_v2.beat_to_quarter(qn.onset_beat))
+            qn.duration_quarter = float(qn.duration_quarter * (max(0.0625, float(seg.quarters_per_beat)) / legacy_qpb))
+            qn.duration_beat = float(qn.duration_quarter / max(0.0625, float(seg.quarters_per_beat)))
+            qn.measure = int(meas)
+            qn.beat_in_measure = float(bib)
+        assign_voices_in_staves(qnotes)
+        kf, km = estimate_key_signature(ordered)
+        for qn, (st, al, oc) in zip(qnotes, spell_pitches_ps13([n.pitch for n in qnotes], key_fifths=kf)):
+            qn.step, qn.alter, qn.octave = st, al, oc
+        plines = simplify_pedals(ordered_p, grid_v2)
+        res = ScoreResult(
+            legacy_grid,
+            kf,
+            km,
+            qnotes,
+            plines,
+            title=title,
+            composer=composer,
+            metadata={
+                "metre_segments": grid_v2.measure_time_signatures(),
+                "pickup_quarters": float(grid_v2.beat_to_quarter(float(grid_v2.pickup_beats))),
+            },
+        )
+
+    return res, grid_v2
+
+
+def run_m2_evaluation(
+    *,
+    model1_ckpt: Path,
+    model2_ckpt: Optional[Path],
+    asap_dir: Path,
+    maestro_dir: Path,
+    v040_cache_dir: Path,
+    v040_ckpt_dir: Path,
+    output_dir: Path,
+    splits: Sequence[str] = ("validation", "test"),
+    export_examples_count: int = 5,
+    run_oracle_m2_ablation: bool = True,
+) -> dict:
+    """Evaluate Milestone 2 pipeline on all 120 held-out (n)ASAP pieces (`clean_midi` & `v040_audio`)."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    model1, m1_extra = load_model1_checkpoint(model1_ckpt)
+    model2 = None
+    if model2_ckpt is not None:
+        if not Path(model2_ckpt).is_file():
+            raise FileNotFoundError(f"Model 2 checkpoint not found: {model2_ckpt}")
+        model2 = load_model2_checkpoint(model2_ckpt)[0]
+
+    anns = load_annotations_json(asap_dir)
+    entries = list_asap_entries(
+        asap_dir,
+        maestro_dir,
+        annotations=anns,
+        maestro_splits=splits,
+        require_audio=True,
+    )
+    tx_probe = AudioTranscriber(
+        v040_ckpt_dir, cache_dir=v040_cache_dir, pedal_extend_threshold=None, decoder="rust"
+    )
+
+    records: List[PieceEvalRecord] = []
+    extra_diag: Dict[str, List[dict]] = defaultdict(list)
+    pieces_by_id: Dict[str, AsapPiece] = {}
+    results_by_key: Dict[Tuple[str, str], ScoreResult] = {}
+
+    oracle_m2_records: Dict[str, List[PieceEvalRecord]] = {"clean_midi": [], "v040_audio": []}
+
+    print(f"Running Milestone 2 eval on {len(entries)} held-out pieces (model2={'ON' if model2 else 'OFF'})...", flush=True)
+    for idx, e in enumerate(entries, start=1):
+        piece = load_asap_piece(e, asap_dir, maestro_dir, annotations=anns, load_score_alignment=True)
+        pieces_by_id[piece.piece_id] = piece
+        wid = canonical_work_id(piece.composer, piece.title)
+
+        cpath = tx_probe.cache_path_for(piece.piece_id)
+        if cpath is None or not cpath.is_file():
+            tx_notes, tx_peds, _ = tx_probe.transcribe_piece(piece)
+        else:
+            tx_notes, tx_peds, _ = load_cached_transcription(cpath)
+
+        for src, (nts, pds, sem) in (
+            ("clean_midi", (piece.notes, piece.pedals, 0.0)),
+            ("v040_audio", (tx_notes, tx_peds, 1.0)),
+        ):
+            t0 = time.perf_counter()
+            res, grid_v2 = score_piece_m2(
+                nts,
+                pds,
+                model1=model1,
+                model1_extra=m1_extra,
+                model2=model2,
+                offset_semantics=sem,
+                title=f"{piece.title} (M2 {src})",
+                composer=piece.composer,
+            )
+            dt = time.perf_counter() - t0
+            rec = evaluate_score_result(piece, res, input_source=src, runtime_sec=dt)
+            records.append(rec)
+            results_by_key[(piece.piece_id, src)] = res
+
+            oct_d = compute_beat_octave_diagnostics(piece.beats_sec, grid_v2.beats_sec)
+            met_d = compute_metre_diagnostics(piece.beats_sec, piece.time_signatures, grid_v2)
+
+            # Bar-preserving placement on matched pairs
+            bar_place = None
+            if piece.robust_note_alignment and piece.score_to_perf_id:
+                from ..eval import _match_transcribed_to_clean
+
+                mpairs = []
+                if src == "clean_midi":
+                    for qn in res.notes:
+                        sid = piece.perf_to_score_id.get(qn.note_id)
+                        if sid and sid in piece.score_notes:
+                            mpairs.append((qn, piece.score_notes[sid]))
+                else:
+                    est_ev = [NoteEvent(n.onset_sec, n.offset_sec, n.pitch, n.velocity, n.note_id) for n in res.notes]
+                    t2c, _, _, _ = _match_transcribed_to_clean(piece.notes, est_ev)
+                    for ei, ci in t2c.items():
+                        sid = piece.perf_to_score_id.get(piece.notes[ci].note_id)
+                        if sid and sid in piece.score_notes:
+                            mpairs.append((res.notes[ei], piece.score_notes[sid]))
+                if mpairs:
+                    from .train_model2 import compute_piece_ref_pulses
+
+                    oracle_ref = build_oracle_beatgrid_v2(piece)
+                    clean_ord = sorted(piece.notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
+                    clean_refs = [piece.score_notes.get(piece.perf_to_score_id.get(n.note_id, "")) for n in clean_ord]
+                    _, ref_q_shift = compute_piece_ref_pulses(clean_ord, clean_refs, oracle_ref)
+                    bar_place = compute_bar_preserving_placement_acc(
+                        mpairs,
+                        piece.primary_time_signature.quarters_per_bar,
+                        piece.primary_time_signature.quarters_per_beat,
+                        oracle_grid=oracle_ref,
+                        ref_q_shift=ref_q_shift,
+                    )
+
+            extra_diag[src].append(
+                {
+                    "piece_id": piece.piece_id,
+                    "work_id": wid,
+                    "steadiness": rec.steadiness_bucket,
+                    "robust": piece.robust_note_alignment,
+                    "occ_1x": oct_d.occ_1x,
+                    "occ_half": oct_d.occ_half,
+                    "occ_double": oct_d.occ_double,
+                    "local_octave_flips": oct_d.local_octave_flips,
+                    "pulse_grouping_acc": met_d.pulse_grouping_acc,
+                    "written_ts_acc": met_d.written_ts_acc,
+                    "change_boundary_f1": met_d.change_boundary_f1,
+                    "bar_preserving_acc": bar_place,
+                }
+            )
+
+            # Oracle BeatGridV2 ablation for Model 2 (robust-aligned subset)
+            if run_oracle_m2_ablation and model2 is not None and piece.robust_note_alignment:
+                oracle_g = build_oracle_beatgrid_v2(piece)
+                res_o = decode_piece_with_model2(
+                    model2, nts, pds, oracle_g, offset_semantics=sem, title=piece.title, composer=piece.composer
+                )
+                oracle_m2_records[src].append(
+                    evaluate_score_result(piece, res_o, input_source=src, runtime_sec=0.0)
+                )
+
+        if idx <= 3 or idx % 15 == 0 or idx == len(entries):
+            rc = records[-2]
+            rv = records[-1]
+            print(
+                f"[{idx:3d}/{len(entries)}] {piece.piece_id} ({rc.steadiness_bucket}): "
+                f"clean beatF1={rc.beat_f1:.3f} dbF1={rc.downbeat_f1:.3f} ts={rc.pred_time_sig}/{rc.ref_time_sig} | "
+                f"v040 beatF1={rv.beat_f1:.3f} dbF1={rv.downbeat_f1:.3f} dur={(rv.duration_acc_strict or 0):.3f} staff={(rv.staff_acc or 0):.3f}",
+                flush=True,
+            )
+
+    summary = build_summary_report(records)
+    md_summary = format_markdown_summary(summary)
+
+    # Aggregate Milestone 2 diagnostics + work-level 95% bootstrap CIs
+    m2_diag_summary: Dict[str, dict] = {}
+    for src in ("clean_midi", "v040_audio"):
+        dlist = extra_diag[src]
+        rlist = [r for r in records if r.input_source == src]
+        wids = [d["work_id"] for d in dlist]
+        chg_vals = [d["change_boundary_f1"] for d in dlist if d["change_boundary_f1"] is not None]
+        bar_vals = [d["bar_preserving_acc"] for d in dlist if d["bar_preserving_acc"] is not None]
+        m2_diag_summary[src] = {
+            "occ_1x": float(np.mean([d["occ_1x"] for d in dlist])),
+            "occ_half": float(np.mean([d["occ_half"] for d in dlist])),
+            "occ_double": float(np.mean([d["occ_double"] for d in dlist])),
+            "mean_octave_flips": float(np.mean([d["local_octave_flips"] for d in dlist])),
+            "pulse_grouping_acc": float(np.mean([d["pulse_grouping_acc"] for d in dlist])),
+            "written_ts_acc": float(np.mean([d["written_ts_acc"] for d in dlist])),
+            "change_boundary_f1": float(np.mean(chg_vals)) if chg_vals else None,
+            "bar_preserving_acc": float(np.mean(bar_vals)) if bar_vals else None,
+            "bootstrap_95ci": {
+                "beat_f1": list(work_level_bootstrap_ci(wids, [r.beat_f1 for r in rlist])),
+                "downbeat_f1": list(work_level_bootstrap_ci(wids, [r.downbeat_f1 for r in rlist])),
+                "staff_acc": list(
+                    work_level_bootstrap_ci(
+                        [d["work_id"] for d, r in zip(dlist, rlist) if r.robust_note_alignment and r.staff_acc is not None],
+                        [r.staff_acc for r in rlist if r.robust_note_alignment and r.staff_acc is not None],
+                    )
+                ),
+                "duration_acc_strict": list(
+                    work_level_bootstrap_ci(
+                        [d["work_id"] for d, r in zip(dlist, rlist) if r.robust_note_alignment and r.duration_acc_strict is not None],
+                        [r.duration_acc_strict for r in rlist if r.robust_note_alignment and r.duration_acc_strict is not None],
+                    )
+                ),
+            },
+        }
+
+    oracle_m2_summary = {
+        src: aggregate_records(lst) for src, lst in oracle_m2_records.items() if lst
+    }
+
+    examples = (
+        select_and_export_examples(pieces_by_id, results_by_key, records, output_dir, num_examples=export_examples_count)
+        if export_examples_count > 0
+        else []
+    )
+
+    payload = {
+        "summary": summary,
+        "m2_diagnostics": m2_diag_summary,
+        "oracle_model2_ablation": oracle_m2_summary,
+        "examples": examples,
+        "per_piece": [asdict(r) for r in records],
+        "per_piece_m2_diag": dict(extra_diag),
+    }
+    (output_dir / "results_m2.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    (output_dir / "summary_m2.md").write_text(md_summary, encoding="utf-8")
+    print("\n" + md_summary, flush=True)
+    print("M2 Diagnostics:", json.dumps(m2_diag_summary, indent=2), flush=True)
+    if oracle_m2_summary:
+        print("Oracle Model 2 Ablation:", json.dumps(oracle_m2_summary, indent=2), flush=True)
+    return payload
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Evaluate Milestone 2 Flax NNX pipeline on 120 held-out (n)ASAP pieces.")
+    p.add_argument("--model1-ckpt", type=Path, required=True)
+    p.add_argument("--model2-ckpt", type=Path, default=None)
+    p.add_argument("--asap-dir", type=Path, default=Path("./datasets/asap-dataset"))
+    p.add_argument("--maestro-dir", type=Path, default=Path("./datasets/maestro-v3.0.0"))
+    p.add_argument("--v040-cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v040")
+    p.add_argument("--v040-ckpt", type=Path, default=Path("./audio_to_midi_checkpoints"))
+    p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/eval"))
+    p.add_argument("--examples", type=int, default=5)
+    args = p.parse_args()
+
+    run_m2_evaluation(
+        model1_ckpt=args.model1_ckpt,
+        model2_ckpt=args.model2_ckpt,
+        asap_dir=args.asap_dir,
+        maestro_dir=args.maestro_dir,
+        v040_cache_dir=args.v040_cache,
+        v040_ckpt_dir=args.v040_ckpt,
+        output_dir=args.output_dir,
+        export_examples_count=args.examples,
+    )
+
+
+if __name__ == "__main__":
+    main()

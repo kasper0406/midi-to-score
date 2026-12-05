@@ -1,0 +1,17 @@
+[package]
+name = "scorer_reconciler"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded semi-Markov Viterbi beat & metre reconciler for audio-to-midi-scorer"
+
+[lib]
+name = "scorer_reconciler"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+python = ["pyo3", "numpy"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module"], optional = true }
+numpy = { version = "0.23", optional = true }

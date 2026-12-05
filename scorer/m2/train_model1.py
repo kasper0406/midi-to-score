@@ -1,0 +1,1608 @@
+"""Flax NNX training, evaluation, Hann-window stitching, and calibration for Model 1 (Beat/Downbeat/IBI/Metre)."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import math
+import pickle
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+from flax import nnx
+
+from ..asap_loader import (
+    list_asap_entries,
+    load_annotations_json,
+    load_asap_piece,
+)
+from ..transcribe import AudioTranscriber, load_cached_transcription
+from ..types import AsapPiece, NoteEvent, PedalInterval, TimeSignature
+from .features import (
+    build_model1_targets,
+    encode_piece_frames,
+    extract_global_context_frames,
+    slice_model1_global_window,
+    slice_model1_window,
+)
+from .model1_nnx import Model1Config, SymbolicBeatTrackerNNX, build_muon_optimizer, count_parameters
+from .synth import ScoreBar, ScoreNote, extract_rubato_bank, synthesize_expressive_performance
+from .vocab import (
+    EVENT_DOWNBEAT,
+    EVENT_NO_EVENT,
+    EVENT_OTHER_BEAT,
+    FRAME_HOP_SEC,
+    FRAME_RATE_HZ,
+    M1_GLOBAL_STRIDE,
+    M1_HOP_FRAMES,
+    M1_INPUT_DIM,
+    M1_STRIDE,
+    M1_TOKENS,
+    M1_WINDOW_FRAMES,
+    NUM_IBI_BINS,
+)
+
+
+@dataclass
+class CachedPieceData:
+    piece_id: str
+    canonical_work_id: str
+    split: str
+    source_kind: str  # 'asap_clean', 'asap_v040', 'asap_degraded'
+    steadiness: str
+    has_ts_change: bool
+    is_rare_metre: bool
+    offset_semantics: float
+    duration_sec: float
+    notes: List[NoteEvent]
+    pedals: List[PedalInterval]
+    x: Optional[np.ndarray]  # [T, 192] float16 (populated for dev; train encodes augmented windows on the fly)
+    targets: Optional[Dict[str, np.ndarray]]
+    beats_sec: List[float]
+    downbeats_sec: List[float]
+    beat_types: List[str]
+    time_signatures: List[Tuple[float, TimeSignature, int]]
+
+
+def _pack_piece_for_ram(
+    piece: AsapPiece,
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    *,
+    split: str,
+    source_kind: str,
+    canonical_work_id: str,
+    steadiness: str,
+    offset_semantics: float,
+    precompute_frames: bool = False,
+) -> CachedPieceData:
+    dur_sec = max(
+        float(piece.duration_sec),
+        float(piece.beats_sec[-1]) if piece.beats_sec else 0.0,
+        max((n.offset_sec for n in notes), default=0.0),
+    )
+    x_arr: Optional[np.ndarray] = None
+    targets: Optional[Dict[str, np.ndarray]] = None
+    if precompute_frames:
+        x_f32 = encode_piece_frames(
+            notes,
+            pedals,
+            offset_semantics=offset_semantics,
+            has_pedal_channel=True,
+            total_duration_sec=dur_sec,
+        )
+        targets = build_model1_targets(
+            x_f32.shape[0],
+            piece.beats_sec,
+            piece.downbeats_sec,
+            piece.beat_types,
+            piece.time_signatures,
+        )
+        x_arr = x_f32.astype(np.float16)
+
+    primary_ts = piece.primary_time_signature.label
+    rare = primary_ts not in ("4/4", "3/4", "2/4")
+    return CachedPieceData(
+        piece_id=piece.piece_id,
+        canonical_work_id=canonical_work_id,
+        split=split,
+        source_kind=source_kind,
+        steadiness=steadiness,
+        has_ts_change=len(piece.time_signatures) > 1,
+        is_rare_metre=rare,
+        offset_semantics=float(offset_semantics),
+        duration_sec=dur_sec,
+        notes=list(notes),
+        pedals=list(pedals),
+        x=x_arr,
+        targets=targets,
+        beats_sec=list(piece.beats_sec),
+        downbeats_sec=list(piece.downbeats_sec),
+        beat_types=list(piece.beat_types),
+        time_signatures=list(piece.time_signatures),
+    )
+
+
+def load_asap_training_pool(
+    manifest_path: Path,
+    asap_dir: Path,
+    maestro_dir: Path,
+    v040_cache_dir: Optional[Path] = None,
+    degraded_cache_dir: Optional[Path] = None,
+    checkpoint_dir: Optional[Path] = None,
+    *,
+    splits: Sequence[str] = ("train", "internal_dev"),
+) -> Dict[str, List[CachedPieceData]]:
+    """Load pre-encoded 50 Hz tensors for `(n)ASAP` train & internal_dev (clean + cached v0.4.0 + degraded)."""
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    rows_by_id = {r["piece_id"]: r for r in manifest["rows"] if r["split"] in splits}
+
+    anns = load_annotations_json(asap_dir)
+    entries = [
+        e for e in list_asap_entries(asap_dir, maestro_dir, annotations=anns)
+        if e.piece_id in rows_by_id
+    ]
+
+    v040_probe = (
+        AudioTranscriber(checkpoint_dir, cache_dir=v040_cache_dir, pedal_extend_threshold=None, decoder="rust")
+        if (v040_cache_dir is not None and checkpoint_dir is not None)
+        else None
+    )
+    deg_probe = (
+        AudioTranscriber(checkpoint_dir, cache_dir=degraded_cache_dir, pedal_extend_threshold=None, decoder="rust")
+        if (degraded_cache_dir is not None and checkpoint_dir is not None)
+        else None
+    )
+
+    pools: Dict[str, List[CachedPieceData]] = {
+        "train_clean": [],
+        "train_v040": [],
+        "train_degraded": [],
+        "dev_clean": [],
+        "dev_v040": [],
+    }
+
+    for idx, e in enumerate(entries, start=1):
+        row = rows_by_id[e.piece_id]
+        sp = row["split"]
+        piece = load_asap_piece(e, asap_dir, maestro_dir, annotations=anns, load_score_alignment=False)
+
+        clean_item = _pack_piece_for_ram(
+            piece,
+            piece.notes,
+            piece.pedals,
+            split=sp,
+            source_kind="asap_clean",
+            canonical_work_id=row["canonical_work_id"],
+            steadiness=row["steadiness_bucket"],
+            offset_semantics=0.0,
+            precompute_frames=(sp != "train"),
+        )
+        pools["train_clean" if sp == "train" else "dev_clean"].append(clean_item)
+
+        if v040_probe is not None:
+            cpath = v040_probe.cache_path_for(e.piece_id)
+            if cpath is not None and cpath.is_file():
+                tx_notes, tx_peds, _ = load_cached_transcription(cpath)
+                v040_item = _pack_piece_for_ram(
+                    piece,
+                    tx_notes,
+                    tx_peds,
+                    split=sp,
+                    source_kind="asap_v040",
+                    canonical_work_id=row["canonical_work_id"],
+                    steadiness=row["steadiness_bucket"],
+                    offset_semantics=1.0,
+                    precompute_frames=(sp != "train"),
+                )
+                pools["train_v040" if sp == "train" else "dev_v040"].append(v040_item)
+
+        if sp == "train" and deg_probe is not None:
+            dpath = deg_probe.cache_path_for(e.piece_id)
+            if dpath is not None and dpath.is_file():
+                dg_notes, dg_peds, _ = load_cached_transcription(dpath)
+                deg_item = _pack_piece_for_ram(
+                    piece,
+                    dg_notes,
+                    dg_peds,
+                    split=sp,
+                    source_kind="asap_degraded",
+                    canonical_work_id=row["canonical_work_id"],
+                    steadiness=row["steadiness_bucket"],
+                    offset_semantics=1.0,
+                    precompute_frames=False,
+                )
+                pools["train_degraded"].append(deg_item)
+
+        if idx % 200 == 0 or idx == len(entries):
+            print(
+                f"Encoded {idx}/{len(entries)} ASAP pieces "
+                f"(train clean={len(pools['train_clean'])}, v040={len(pools['train_v040'])}, "
+                f"deg={len(pools['train_degraded'])}; dev clean={len(pools['dev_clean'])}, v040={len(pools['dev_v040'])})",
+                flush=True,
+            )
+
+    return pools
+
+
+def load_pdmx_scores(
+    pdmx_clean_dir: Path,
+    *,
+    manifest_path: Optional[Path] = None,
+    max_scores: Optional[int] = None,
+) -> List[Tuple[List[ScoreBar], List[ScoreNote], bool]]:
+    """Load manifest-verified filtered PDMX scores from `.jsonl.gz` shards into lightweight tuples."""
+    from .pdmx_filter import resolve_pdmx_shards
+
+    pdmx_clean_dir = Path(pdmx_clean_dir)
+    if not pdmx_clean_dir.is_dir():
+        return []
+    shard_paths = resolve_pdmx_shards(pdmx_clean_dir, manifest_path=manifest_path)
+    scores: List[Tuple[List[ScoreBar], List[ScoreNote], bool]] = []
+    for sp in shard_paths:
+        with gzip.open(sp, "rt", encoding="utf-8") as f:
+            for line in f:
+                rec = json.loads(line)
+                bars = [ScoreBar(float(b[0]), float(b[1]), int(b[2]), int(b[3])) for b in rec["bars"]]
+                notes = [ScoreNote(float(n[0]), float(n[1]), int(n[2]), int(n[3]), int(n[4])) for n in rec["notes"]]
+                ts_set = {(b.ts_num, b.ts_den) for b in bars}
+                is_rare = (len(ts_set) > 1) or any(t not in ((4, 4), (3, 4), (2, 4)) for t in ts_set)
+                scores.append((bars, notes, is_rare))
+                if max_scores is not None and len(scores) >= max_scores:
+                    return scores
+    return scores
+
+
+def _protected_global_bin_range(
+    local_start_frame: int,
+    *,
+    window_frames: int = M1_WINDOW_FRAMES,
+    global_tokens: int = 192,
+    global_stride: int = M1_GLOBAL_STRIDE,
+) -> Tuple[int, int, int]:
+    """Return `(g_start, loc_lo, loc_hi)` protecting every coarse bin overlapping `[start, start + window_frames)`."""
+    start_f = int(local_start_frame) - (int(local_start_frame) % M1_STRIDE)
+    center_g = (start_f + window_frames // 2) // global_stride
+    g_start = center_g - (global_tokens // 2)
+    prot_g_lo = start_f // global_stride
+    prot_g_hi = ((start_f + window_frames - 1) // global_stride) + 1
+    loc_lo = max(0, prot_g_lo - g_start)
+    loc_hi = min(global_tokens, prot_g_hi - g_start)
+    return g_start, loc_lo, loc_hi
+
+
+def _sample_global_crop_frame_bounds(
+    local_start_frame: int,
+    rng: np.random.Generator,
+    *,
+    window_frames: int = M1_WINDOW_FRAMES,
+    global_tokens: int = 192,
+    global_stride: int = M1_GLOBAL_STRIDE,
+    prob: float = 0.20,
+) -> Optional[Tuple[int, int]]:
+    """Sample pre-encoding `(keep_start_frame, keep_end_frame)` simulating a standalone shorter clip."""
+    if global_tokens <= 0 or rng.random() >= prob:
+        return None
+    start_f = int(local_start_frame) - (int(local_start_frame) % M1_STRIDE)
+    g_start, loc_lo, loc_hi = _protected_global_bin_range(
+        start_f,
+        window_frames=window_frames,
+        global_tokens=global_tokens,
+        global_stride=global_stride,
+    )
+    crop_lo = int(rng.integers(0, loc_lo + 1)) if loc_lo > 0 else 0
+    crop_hi = int(rng.integers(loc_hi, global_tokens + 1)) if loc_hi < global_tokens else global_tokens
+    max_keep_start_f = (start_f // global_stride) * global_stride
+    keep_start_f = max(0, min(max_keep_start_f, (g_start + crop_lo) * global_stride))
+    keep_end_f = max(start_f + window_frames, (g_start + crop_hi) * global_stride)
+    return keep_start_f, keep_end_f
+
+
+def _maybe_crop_global_context(
+    xg: np.ndarray,
+    gm: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    local_start_frame: int = 0,
+    window_frames: int = M1_WINDOW_FRAMES,
+    global_stride: int = M1_GLOBAL_STRIDE,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Randomly crop distant global context while preserving every coarse bin overlapping the local window."""
+    if rng.random() >= 0.20:
+        return xg, gm
+    g_len = len(gm)
+    _, loc_lo, loc_hi = _protected_global_bin_range(
+        local_start_frame,
+        window_frames=window_frames,
+        global_tokens=g_len,
+        global_stride=global_stride,
+    )
+    crop_lo = int(rng.integers(0, loc_lo + 1)) if loc_lo > 0 else 0
+    crop_hi = int(rng.integers(loc_hi, g_len + 1)) if loc_hi < g_len else g_len
+    xg = xg.copy()
+    gm = gm.copy()
+    if crop_lo > 0:
+        xg[:crop_lo] = 0.0
+        gm[:crop_lo] = 0.0
+    if crop_hi < g_len:
+        xg[crop_hi:] = 0.0
+        gm[crop_hi:] = 0.0
+    return xg, gm
+
+
+def _encode_and_slice_model1_window(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    beats_sec: Sequence[float],
+    downbeats_sec: Sequence[float],
+    beat_types: Sequence[str],
+    time_signatures: Sequence[Tuple[float, TimeSignature, int]],
+    *,
+    offset_semantics: float,
+    total_duration_sec: float,
+    local_start_frame: int,
+    rng: np.random.Generator,
+    global_tokens: int = 0,
+    crop_prob: float = 0.20,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """Encode local + optional global Model 1 window, applying standalone-consistent clip cropping BEFORE encoding."""
+    start_f = int(local_start_frame) - (int(local_start_frame) % M1_STRIDE)
+    crop_bounds = (
+        _sample_global_crop_frame_bounds(start_f, rng, global_tokens=global_tokens, prob=crop_prob)
+        if global_tokens > 0
+        else None
+    )
+
+    if crop_bounds is not None:
+        keep_start_f, keep_end_f = crop_bounds
+        keep_t_lo = keep_start_f * FRAME_HOP_SEC
+        keep_t_hi = keep_end_f * FRAME_HOP_SEC
+        keep_len_f = max(16, keep_end_f - keep_start_f)
+        enc_notes = [
+            NoteEvent(
+                n.onset_sec - keep_t_lo,
+                min(n.offset_sec, keep_t_hi) - keep_t_lo,
+                n.pitch,
+                n.velocity,
+                n.note_id,
+            )
+            for n in notes
+            if n.onset_sec < keep_t_hi and n.offset_sec > keep_t_lo
+        ]
+        enc_pedals = [
+            PedalInterval(
+                p.onset_sec - keep_t_lo,
+                min(p.offset_sec, keep_t_hi) - keep_t_lo,
+                p.value,
+            )
+            for p in pedals
+            if p.onset_sec < keep_t_hi and p.offset_sec > keep_t_lo
+        ]
+        enc_beats = [b - keep_t_lo for b in beats_sec]
+        enc_dbs = [d - keep_t_lo for d in downbeats_sec]
+        enc_ts: List[Tuple[float, TimeSignature, int]] = []
+        if time_signatures:
+            sorted_ts = sorted(time_signatures, key=lambda z: z[0])
+            active_ts = sorted_ts[0]
+            for ts_e in sorted_ts:
+                if ts_e[0] <= keep_t_lo + 1e-3:
+                    active_ts = ts_e
+                else:
+                    break
+            enc_ts.append((0.0, active_ts[1], active_ts[2]))
+            for ts_t, ts_o, bpb in sorted_ts:
+                if keep_t_lo + 1e-3 < ts_t <= keep_t_hi + 1.0:
+                    enc_ts.append((ts_t - keep_t_lo, ts_o, bpb))
+        enc_dur = min(keep_t_hi - keep_t_lo, max(0.5, total_duration_sec - keep_t_lo))
+        local_in_clip = start_f - keep_start_f
+    else:
+        keep_len_f = None
+        enc_notes = list(notes)
+        enc_pedals = list(pedals)
+        enc_beats = list(beats_sec)
+        enc_dbs = list(downbeats_sec)
+        enc_ts = list(time_signatures)
+        enc_dur = max(0.5, total_duration_sec)
+        local_in_clip = start_f
+
+    x_full = encode_piece_frames(
+        enc_notes,
+        enc_pedals,
+        offset_semantics=offset_semantics,
+        has_pedal_channel=True,
+        total_duration_sec=enc_dur,
+    )
+    if keep_len_f is not None and x_full.shape[0] > keep_len_f:
+        x_full = x_full[:keep_len_f]
+
+    targets = build_model1_targets(
+        x_full.shape[0],
+        enc_beats,
+        enc_dbs,
+        beat_types,
+        enc_ts,
+        compute_ibi_soft=False,
+    )
+    xw, mw, tw = slice_model1_window(x_full, targets, local_in_clip)
+    if global_tokens > 0:
+        g_full = extract_global_context_frames(x_full)
+        xg, gm = slice_model1_global_window(g_full, local_in_clip, global_tokens=global_tokens)
+        return xw, mw, tw, xg, gm
+    return xw, mw, tw, None, None
+
+
+def _sample_window_from_cached(
+    item: CachedPieceData,
+    rng: np.random.Generator,
+    *,
+    global_tokens: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """Sample a 30.72 s training window (plus optional ~123 s centered global context) with online augmentations."""
+    win_sec = M1_WINDOW_FRAMES * FRAME_HOP_SEC  # 30.72 s
+
+    # 80% time-stretch in [0.78x, 1.30x], 20% exact 1.0x
+    if rng.random() < 0.80:
+        stretch = float(math.exp(rng.uniform(math.log(0.78), math.log(1.30))))
+    else:
+        stretch = 1.0
+
+    # Gentle smooth local rubato warp (+/- 6% sinusoidal) on 45% of samples
+    use_warp = bool(rng.random() < 0.45)
+    warp_amp = float(rng.uniform(0.02, 0.06)) if use_warp else 0.0
+    warp_freq = float(rng.uniform(0.5, 1.5)) * (2.0 * math.pi / win_sec)
+    warp_phase = float(rng.uniform(0.0, 2.0 * math.pi))
+
+    src_span = win_sec / stretch
+    if item.duration_sec <= src_span:
+        t_lo = 0.0
+    else:
+        t_lo = float(rng.uniform(0.0, item.duration_sec - src_span))
+    t_hi = t_lo + src_span
+
+    # Piecewise-smooth local hesitation / fermata / phrase-end ritard warp (35% of samples)
+    hesitations: List[Tuple[float, float, float]] = []  # (center_u, width_u, delay_sec)
+    if rng.random() < 0.35:
+        eff_win_sec = min(win_sec, max(2.0, (item.duration_sec - t_lo) * stretch))
+        n_hes = int(rng.integers(1, 3))
+        for k in range(n_hes):
+            if n_hes == 1:
+                c_lo, c_hi = 0.12 * eff_win_sec, 0.88 * eff_win_sec
+            elif k == 0:
+                c_lo, c_hi = 0.10 * eff_win_sec, 0.46 * eff_win_sec
+            else:
+                c_lo, c_hi = 0.54 * eff_win_sec, 0.90 * eff_win_sec
+            center_u = float(rng.uniform(c_lo, max(c_lo + 0.05, c_hi)))
+            width_u = float(rng.uniform(0.4, 1.8))
+            delay_sec = float(rng.uniform(0.15, 0.75))
+            hesitations.append((center_u, width_u, delay_sec))
+    total_hes_delay = sum(d for _, _, d in hesitations)
+
+    if global_tokens > 0:
+        ctx_pad_frames = max(0, (global_tokens * M1_GLOBAL_STRIDE - M1_WINDOW_FRAMES) // 2)
+        ctx_pad_sec = ctx_pad_frames * FRAME_HOP_SEC
+        lead_out_sec = min(ctx_pad_sec, t_lo * stretch)
+        lead_frames = (int(math.floor(lead_out_sec * FRAME_RATE_HZ)) // M1_STRIDE) * M1_STRIDE
+        lead_sec = lead_frames * FRAME_HOP_SEC
+        tail_sec = ctx_pad_sec
+    else:
+        lead_frames = 0
+        lead_sec = 0.0
+        tail_sec = 0.0
+
+    def map_t(t: float) -> float:
+        u0 = (t - t_lo) * stretch
+        u = u0
+        if use_warp:
+            # Smooth strictly monotonic warp (derivative 1 + warp_amp * cos(...) >= 0.94 > 0)
+            u = u + (warp_amp / warp_freq) * (math.sin(warp_freq * u0 + warp_phase) - math.sin(warp_phase))
+        if hesitations:
+            # Smooth strictly monotonic tanh-ramp local stretches (derivative > 0 everywhere)
+            for c_u, w_u, d_sec in hesitations:
+                u = u + 0.5 * d_sec * (1.0 + math.tanh(2.0 * (u0 - c_u) / w_u))
+        return u + lead_sec
+
+    # Online pitch transposition [-6, +6] semitones, velocity scaling, & tiny onset micro-jitter
+    pitch_shift = int(rng.integers(-6, 7))
+    vel_scale = float(rng.uniform(0.84, 1.16))
+    jitter_std = float(rng.uniform(0.0, 0.005))
+
+    # Realistic human execution imperfection (35% of samples): note dropout (3-8%),
+    # LH/RH hand asynchrony (+/-12-30 ms) or slight chord roll, and 1-2% stray/stumble ghost notes
+    if rng.random() < 0.35:
+        drop_rate = float(rng.uniform(0.03, 0.08))
+        stumble_rate = float(rng.uniform(0.01, 0.02))
+        async_mode = float(rng.random())
+        if async_mode < 0.55:
+            hand_async = float(rng.uniform(0.012, 0.030)) * (1.0 if rng.random() < 0.5 else -1.0)
+            roll_slope = 0.0
+        elif async_mode < 0.85:
+            hand_async = 0.0
+            roll_slope = float(rng.uniform(0.0006, 0.0018)) * (1.0 if rng.random() < 0.5 else -1.0)
+        else:
+            hand_async = float(rng.uniform(0.012, 0.024)) * (1.0 if rng.random() < 0.5 else -1.0)
+            roll_slope = float(rng.uniform(0.0005, 0.0012)) * (1.0 if rng.random() < 0.5 else -1.0)
+    else:
+        drop_rate = 0.0
+        stumble_rate = 0.0
+        hand_async = 0.0
+        roll_slope = 0.0
+
+    src_lo = t_lo - (lead_sec + 2.0 + total_hes_delay) / stretch
+    src_hi = t_hi + (tail_sec + 2.0) / stretch
+    max_out_sec = lead_sec + win_sec + tail_sec
+
+    stumble_offsets = (-2, -1, -1, 1, 1, 2, -12, 12)
+    w_notes: List[NoteEvent] = []
+    for n in item.notes:
+        if not math.isfinite(n.onset_sec):
+            continue
+        off_src = n.offset_sec if math.isfinite(n.offset_sec) else (n.onset_sec + 0.1)
+        if off_src < src_lo or n.onset_sec > src_hi:
+            continue
+        p = n.pitch + pitch_shift
+        if not (21 <= p <= 108):
+            continue
+        if drop_rate > 0.0 and rng.random() < drop_rate:
+            continue
+        async_dt = 0.0
+        if hand_async != 0.0:
+            async_dt += 0.5 * hand_async if p >= 60 else -0.5 * hand_async
+        if roll_slope != 0.0:
+            async_dt += max(-0.045, min(0.045, roll_slope * (p - 60)))
+        on = map_t(n.onset_sec) + async_dt + (float(rng.normal(0.0, jitter_std)) if jitter_std > 0.0 else 0.0)
+        off = map_t(off_src) + async_dt
+        if off <= 0.0 or on >= max_out_sec + 0.5:
+            continue
+        off = max(on + 0.02, off)
+        vel = max(1, min(127, int(round(n.velocity * vel_scale))))
+        w_notes.append(NoteEvent(on, off, p, vel, n.note_id))
+
+        if on >= 0.0 and stumble_rate > 0.0 and rng.random() < stumble_rate:
+            gp = p + stumble_offsets[int(rng.integers(0, len(stumble_offsets)))]
+            if 21 <= gp <= 108:
+                g_on = on + float(rng.uniform(-0.025, 0.035))
+                if 0.0 <= g_on < max_out_sec + 0.5:
+                    g_off = max(g_on + 0.02, g_on + float(rng.uniform(0.03, 0.14)))
+                    g_vel = max(8, min(vel, int(round(vel * float(rng.uniform(0.35, 0.65))))))
+                    w_notes.append(NoteEvent(g_on, g_off, gp, g_vel, f"st_{n.note_id}"))
+
+    w_pedals: List[PedalInterval] = []
+    for ped in item.pedals:
+        if ped.offset_sec < src_lo or ped.onset_sec > src_hi:
+            continue
+        ps = map_t(ped.onset_sec)
+        pe = map_t(ped.offset_sec)
+        if pe > max(0.0, ps) + 0.02 and pe > ps + 0.02 and ps < max_out_sec + 0.5:
+            w_pedals.append(PedalInterval(ps, pe, ped.value))
+
+    # Map beats, downbeats, beat_types keeping 1-beat context before/after local window for clean IBI & phase!
+    beat_src_pad = (5.0 + total_hes_delay) / stretch
+    w_beats: List[float] = []
+    w_btypes: List[str] = []
+    for i, b in enumerate(item.beats_sec):
+        if t_lo - beat_src_pad <= b <= t_hi + beat_src_pad:
+            bt = map_t(b)
+            if lead_sec - 3.0 <= bt <= lead_sec + win_sec + 3.0:
+                w_beats.append(bt)
+                w_btypes.append(item.beat_types[i] if i < len(item.beat_types) else "b")
+
+    w_dbs: List[float] = []
+    for db in item.downbeats_sec:
+        if t_lo - beat_src_pad <= db <= t_hi + beat_src_pad:
+            dbt = map_t(db)
+            if lead_sec - 3.0 <= dbt <= lead_sec + win_sec + 3.0:
+                w_dbs.append(dbt)
+
+    # Preserve active time signature at local window start (lead_sec) plus any mid-window TS changes
+    w_ts: List[Tuple[float, TimeSignature, int]] = []
+    if item.time_signatures:
+        sorted_ts = sorted(item.time_signatures, key=lambda z: z[0])
+        active_ts = sorted_ts[0]
+        for ts_entry in sorted_ts:
+            if map_t(ts_entry[0]) <= lead_sec + 1e-3:
+                active_ts = ts_entry
+            else:
+                break
+        w_ts.append((0.0, active_ts[1], active_ts[2]))
+        for ts_t, ts_o, bpb in sorted_ts:
+            mt = map_t(ts_t)
+            if lead_sec + 1e-3 < mt <= lead_sec + win_sec + 1.0:
+                w_ts.append((max(0.0, mt), ts_o, bpb))
+
+    return _encode_and_slice_model1_window(
+        w_notes,
+        w_pedals,
+        w_beats,
+        w_dbs,
+        w_btypes,
+        w_ts,
+        offset_semantics=item.offset_semantics,
+        total_duration_sec=min(max_out_sec, max(0.5, map_t(item.duration_sec))),
+        local_start_frame=lead_frames,
+        rng=rng,
+        global_tokens=global_tokens,
+    )
+
+
+def _sample_window_from_pdmx(
+    pdmx_scores: Sequence[Tuple[List[ScoreBar], List[ScoreNote], bool]],
+    rng: np.random.Generator,
+    rubato_bank: Optional[Sequence[np.ndarray]] = None,
+    *,
+    global_tokens: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    idx = int(rng.integers(0, len(pdmx_scores)))
+    bars, notes, _ = pdmx_scores[idx]
+    tgt_sec = (global_tokens * M1_GLOBAL_STRIDE * FRAME_HOP_SEC + 2.0) if global_tokens > 0 else (M1_WINDOW_FRAMES * FRAME_HOP_SEC)
+    perf = synthesize_expressive_performance(
+        bars, notes, rng, rubato_bank=rubato_bank, target_window_sec=tgt_sec
+    )
+    max_t = max(
+        float(perf.beats_sec[-1]) if perf.beats_sec else 0.0,
+        max((n.offset_sec for n in perf.notes), default=0.0),
+        max((p.offset_sec for p in perf.pedals), default=0.0),
+    )
+    total_f = max(16, int(math.ceil((max_t + 0.5) * FRAME_RATE_HZ)))
+    start = 0 if total_f <= M1_WINDOW_FRAMES else int(rng.integers(0, total_f - M1_WINDOW_FRAMES + 1))
+    start = start - (start % M1_STRIDE)
+    return _encode_and_slice_model1_window(
+        perf.notes,
+        perf.pedals,
+        perf.beats_sec,
+        perf.downbeats_sec,
+        perf.beat_types,
+        perf.time_signatures,
+        offset_semantics=perf.offset_semantics,
+        total_duration_sec=max_t,
+        local_start_frame=start,
+        rng=rng,
+        global_tokens=global_tokens,
+    )
+
+
+def _group_pool_by_work(items: Sequence[CachedPieceData]) -> List[List[CachedPieceData]]:
+    by_w: Dict[str, List[CachedPieceData]] = {}
+    for it in items:
+        by_w.setdefault(it.canonical_work_id, []).append(it)
+    return list(by_w.values())
+
+
+def sample_training_batch(
+    pools: Dict[str, List[CachedPieceData]],
+    pdmx_scores: Sequence[Tuple[List[ScoreBar], List[ScoreNote], bool]],
+    batch_size: int,
+    rng: np.random.Generator,
+    *,
+    mix_weights: Tuple[float, float, float, float] = (0.45, 0.25, 0.23, 0.07),
+    work_buckets: Optional[Dict[str, List[List[CachedPieceData]]]] = None,
+    rubato_bank: Optional[Sequence[np.ndarray]] = None,
+    global_tokens: int = 0,
+) -> Dict[str, np.ndarray]:
+    """Sample a work-balanced batch of `[B, 1536, 208]` windows (plus optional global context)."""
+    w_pdmx, w_clean, w_v040, w_deg = mix_weights
+    avail = [
+        ("pdmx", w_pdmx if len(pdmx_scores) > 0 else 0.0),
+        ("train_clean", w_clean if len(pools["train_clean"]) > 0 else 0.0),
+        ("train_v040", w_v040 if len(pools["train_v040"]) > 0 else 0.0),
+        ("train_degraded", w_deg if len(pools["train_degraded"]) > 0 else 0.0),
+    ]
+    tot_w = sum(w for _, w in avail)
+    probs = [w / tot_w for _, w in avail]
+    names = [n for n, _ in avail]
+
+    xs, masks, xgs, gms = [], [], [], []
+    t_lists: Dict[str, List[np.ndarray]] = {}
+    for _ in range(batch_size):
+        src = str(rng.choice(names, p=probs))
+        if src == "pdmx":
+            xw, mw, tw, xg, gm = _sample_window_from_pdmx(
+                pdmx_scores, rng, rubato_bank=rubato_bank, global_tokens=global_tokens
+            )
+        else:
+            if work_buckets is not None and src in work_buckets and work_buckets[src]:
+                wb = work_buckets[src]
+                bucket = wb[int(rng.integers(0, len(wb)))]
+                item = bucket[int(rng.integers(0, len(bucket)))]
+            else:
+                pool = pools[src]
+                item = pool[int(rng.integers(0, len(pool)))]
+            xw, mw, tw, xg, gm = _sample_window_from_cached(item, rng, global_tokens=global_tokens)
+        xs.append(xw)
+        masks.append(mw)
+        if xg is not None and gm is not None:
+            xgs.append(xg)
+            gms.append(gm)
+        for k, v in tw.items():
+            t_lists.setdefault(k, []).append(v)
+
+    batch = {
+        "x": np.stack(xs, axis=0).astype(np.float16),
+        "valid_mask": np.stack(masks, axis=0).astype(np.float16),
+    }
+    if xgs:
+        batch["x_global"] = np.stack(xgs, axis=0).astype(np.float16)
+        batch["global_mask"] = np.stack(gms, axis=0).astype(np.float16)
+    for k, lst in t_lists.items():
+        batch[k] = np.stack(lst, axis=0)
+    return batch
+
+
+# Module-level fork context shared copy-on-write with worker processes (populated BEFORE JAX init!)
+_M1_FORK_CTX: Dict[str, object] = {}
+
+
+def _m1_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float, float], int]) -> Dict[str, np.ndarray]:
+    step_idx, seed, batch_size, mix, global_tokens = args_tuple
+    local_rng = np.random.default_rng(seed * 1000003 + step_idx)
+    return sample_training_batch(
+        _M1_FORK_CTX["pools"],  # type: ignore[arg-type]
+        _M1_FORK_CTX["pdmx_scores"],  # type: ignore[arg-type]
+        batch_size,
+        local_rng,
+        mix_weights=mix,
+        work_buckets=_M1_FORK_CTX["work_buckets"],  # type: ignore[arg-type]
+        rubato_bank=_M1_FORK_CTX.get("rubato_bank"),  # type: ignore[arg-type]
+        global_tokens=global_tokens,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Multi-Task Loss Function (with Octave Hard-Negative Contrast!)
+# ---------------------------------------------------------------------------
+def compute_model1_loss(
+    model: SymbolicBeatTrackerNNX,
+    batch: Dict[str, jax.Array],
+    *,
+    deterministic: bool = False,
+    rngs: Optional[nnx.Rngs] = None,
+) -> Tuple[jax.Array, Dict[str, jax.Array]]:
+    x = batch["x"].astype(jnp.bfloat16)
+    valid_mask = batch["valid_mask"].astype(jnp.float32)
+    x_global = batch["x_global"].astype(jnp.bfloat16) if "x_global" in batch else None
+    global_mask = batch["global_mask"].astype(jnp.float32) if "global_mask" in batch else None
+    out = model(x, valid_mask, x_global, global_mask, deterministic=deterministic, rngs=rngs)
+
+    # 1. Balanced 3-way event CE (no_event=0, other_beat=1, downbeat=2)
+    ev_logits = out["event_logits"].astype(jnp.float32)
+    ev_tgt = batch["event"]
+    ev_mask = batch["event_mask"] * valid_mask
+    ce_all = optax.softmax_cross_entropy_with_integer_labels(ev_logits, ev_tgt)
+
+    is_neg = (ev_tgt == EVENT_NO_EVENT).astype(jnp.float32) * ev_mask
+    is_beat = (ev_tgt == EVENT_OTHER_BEAT).astype(jnp.float32) * ev_mask
+    is_db = (ev_tgt == EVENT_DOWNBEAT).astype(jnp.float32) * ev_mask
+
+    loss_neg = jnp.sum(ce_all * is_neg) / jnp.maximum(1.0, jnp.sum(is_neg))
+    loss_beat = jnp.sum(ce_all * is_beat) / jnp.maximum(1.0, jnp.sum(is_beat))
+    loss_db = jnp.sum(ce_all * is_db) / jnp.maximum(1.0, jnp.sum(is_db))
+    loss_event = 0.40 * loss_neg + 0.40 * loss_beat + 0.40 * loss_db
+
+    # 2. 49-bin incoming log-IBI soft CE + explicit ±12-bin (octave) hard-negative penalty
+    ibi_logits = out["ibi_logits"].astype(jnp.float32)
+    ibi_mask = batch["ibi_mask"] * valid_mask
+    if "ibi_soft" in batch:
+        ibi_soft = batch["ibi_soft"]
+    else:
+        ks = jnp.arange(NUM_IBI_BINS, dtype=jnp.float32)[None, None, :]
+        ibi_pos = batch["ibi_pos"][:, :, None]
+        g_logits = -0.5 * ((ks - ibi_pos) / 0.6) ** 2
+        ibi_soft = jax.nn.softmax(g_logits, axis=-1)
+    ibi_log_probs = jax.nn.log_softmax(ibi_logits, axis=-1)
+    ibi_probs = jnp.exp(ibi_log_probs)
+    ibi_ce = -jnp.sum(ibi_soft * ibi_log_probs, axis=-1)
+
+    # Hard-negative octave contrast: penalize probability mass at bin +/- 12 (half/double tempo!)
+    true_bin = batch["ibi_bin"]
+    bin_idx = jnp.arange(NUM_IBI_BINS, dtype=jnp.int32)[None, None, :]
+    oct_neg_mask = (jnp.abs(jnp.abs(bin_idx - true_bin[:, :, None]) - 12) <= 1).astype(jnp.float32)
+    oct_mass = jnp.sum(ibi_probs * oct_neg_mask, axis=-1)
+    oct_pen = -jnp.log(jnp.maximum(1e-4, 1.0 - oct_mass))
+    loss_ibi = jnp.sum((ibi_ce + 0.35 * oct_pen) * ibi_mask) / jnp.maximum(1.0, jnp.sum(ibi_mask))
+
+    # 3. Continuous beat phase (sin, cos) smooth L1
+    ph_pred = out["phase_sc"].astype(jnp.float32)
+    ph_mask = batch["phase_mask"] * valid_mask
+    ph_err = jnp.mean(optax.huber_loss(ph_pred, batch["phase_sc"], delta=0.2), axis=-1)
+    loss_phase = jnp.sum(ph_err * ph_mask) / jnp.maximum(1.0, jnp.sum(ph_mask))
+
+    # 4. Sub-frame offset Huber loss on exact beat center frames
+    sf_pred = out["subframe"].astype(jnp.float32)
+    sf_mask = batch["subframe_mask"] * valid_mask
+    sf_err = optax.huber_loss(sf_pred, batch["subframe"], delta=0.1)
+    loss_subframe = jnp.sum(sf_err * sf_mask) / jnp.maximum(1.0, jnp.sum(sf_mask))
+
+    # 5. Bar-scale pulse grouping (10-way) & written TS (15-way) at 12.5 Hz with label smoothing (0.06)
+    m_mask = batch["metre_mask"]
+    grp_oh = jax.nn.one_hot(batch["grouping"], 10)
+    grp_smooth = grp_oh * 0.94 + (0.06 / 10.0)
+    grp_ce = optax.softmax_cross_entropy(out["grouping_logits"].astype(jnp.float32), grp_smooth)
+    loss_grouping = jnp.sum(grp_ce * m_mask) / jnp.maximum(1.0, jnp.sum(m_mask))
+
+    wts_oh = jax.nn.one_hot(batch["written_ts"], 15)
+    wts_smooth = wts_oh * 0.94 + (0.06 / 15.0)
+    wts_ce = optax.softmax_cross_entropy(out["written_ts_logits"].astype(jnp.float32), wts_smooth)
+    loss_written_ts = jnp.sum(wts_ce * m_mask) / jnp.maximum(1.0, jnp.sum(m_mask))
+
+    # 6. Metre-change boundary BCE (upweight positive change boundaries)
+    chg_logits = out["ts_change_logits"].astype(jnp.float32)
+    chg_tgt = batch["ts_change"]
+    chg_bce = optax.sigmoid_binary_cross_entropy(chg_logits, chg_tgt)
+    chg_w = jnp.where(chg_tgt > 0.1, 3.0, 1.0) * m_mask
+    loss_change = jnp.sum(chg_bce * chg_w) / jnp.maximum(1.0, jnp.sum(chg_w))
+
+    total = (
+        1.00 * loss_event
+        + 0.38 * loss_ibi
+        + 0.28 * loss_grouping
+        + 0.14 * loss_written_ts
+        + 0.18 * loss_phase
+        + 0.08 * loss_change
+        + 0.05 * loss_subframe
+    )
+    metrics = {
+        "total": total,
+        "event": loss_event,
+        "ibi": loss_ibi,
+        "grouping": loss_grouping,
+        "written_ts": loss_written_ts,
+        "phase": loss_phase,
+        "subframe": loss_subframe,
+        "ts_change": loss_change,
+    }
+    return total, metrics
+
+
+@nnx.jit
+def train_step(
+    model: SymbolicBeatTrackerNNX,
+    optimizer: nnx.Optimizer,
+    batch: Dict[str, jax.Array],
+) -> Dict[str, jax.Array]:
+    def loss_fn(m):
+        return compute_model1_loss(m, batch, deterministic=False)
+
+    (_loss, metrics), grads = nnx.value_and_grad(loss_fn, has_aux=True)(model)
+    optimizer.update(model, grads)
+    return metrics
+
+
+@nnx.jit
+def predict_batch_model1(
+    model: SymbolicBeatTrackerNNX,
+    x: jax.Array,
+    valid_mask: jax.Array,
+) -> Dict[str, jax.Array]:
+    return model(x.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+
+
+@nnx.jit
+def predict_batch_model1_global(
+    model: SymbolicBeatTrackerNNX,
+    x: jax.Array,
+    valid_mask: jax.Array,
+    x_global: jax.Array,
+    global_mask: jax.Array,
+) -> Dict[str, jax.Array]:
+    return model(
+        x.astype(jnp.float32),
+        valid_mask.astype(jnp.float32),
+        x_global.astype(jnp.float32),
+        global_mask.astype(jnp.float32),
+        deterministic=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Full-Piece Overlapping Hann-Window Stitching & Calibration
+# ---------------------------------------------------------------------------
+def predict_piece_model1(
+    model: SymbolicBeatTrackerNNX,
+    x_full: np.ndarray,
+    *,
+    window_frames: int = M1_WINDOW_FRAMES,
+    hop_frames: int = M1_HOP_FRAMES,
+    batch_size: int = 8,
+    event_temp: float = 1.0,
+    event_bias: Optional[np.ndarray] = None,
+) -> Dict[str, np.ndarray]:
+    """Run Model 1 over overlapping 30.72 s windows and stitch onto the piece's 50 Hz / 12.5 Hz timeline."""
+    expected_dim = int(model.config.input_dim)
+    if x_full.shape[1] < expected_dim:
+        raise ValueError(f"Model 1 expects {expected_dim} input channels, got {x_full.shape[1]}")
+    if x_full.shape[1] > expected_dim:
+        x_full = x_full[:, :expected_dim]
+    total_f = x_full.shape[0]
+    total_tok = (total_f + M1_STRIDE - 1) // M1_STRIDE
+
+    # Generate stride-aligned window starts covering [0, total_f) completely (including tail frames)
+    starts = list(range(0, max(1, total_f - window_frames + 1), hop_frames))
+    if not starts or starts[-1] + window_frames < total_f:
+        raw_last = max(0, total_f - window_frames)
+        last_s = ((raw_last + M1_STRIDE - 1) // M1_STRIDE) * M1_STRIDE
+        if not starts or last_s != starts[-1]:
+            starts.append(last_s)
+
+    # Hann weights (clamped >= 0.05 so start/end physical frames always receive weight)
+    hann_f = np.maximum(0.05, np.hanning(window_frames).astype(np.float32))
+    hann_t = np.maximum(0.05, np.hanning(window_frames // M1_STRIDE).astype(np.float32))
+
+    acc_ev = np.zeros((total_f, 3), dtype=np.float64)
+    acc_ibi = np.zeros((total_f, NUM_IBI_BINS), dtype=np.float64)
+    acc_ph = np.zeros((total_f, 2), dtype=np.float64)
+    acc_sf = np.zeros((total_f,), dtype=np.float64)
+    w_f = np.zeros((total_f,), dtype=np.float64)
+
+    acc_grp = np.zeros((total_tok, 10), dtype=np.float64)
+    acc_wts = np.zeros((total_tok, 15), dtype=np.float64)
+    acc_chg = np.zeros((total_tok,), dtype=np.float64)
+    w_t = np.zeros((total_tok,), dtype=np.float64)
+
+    x_f32 = np.asarray(x_full, dtype=np.float32)
+    g_tokens = int(getattr(model.config, "global_tokens", 0))
+    g_full = extract_global_context_frames(x_f32) if g_tokens > 0 else None
+    for b_start in range(0, len(starts), batch_size):
+        chunk_starts = starts[b_start : b_start + batch_size]
+        real_n = len(chunk_starts)
+        xs, ms, xgs, gms = [], [], [], []
+        for s in chunk_starts:
+            xw, mw, _ = slice_model1_window(x_f32, None, s, window_frames=window_frames)
+            xs.append(xw)
+            ms.append(mw)
+            if g_full is not None:
+                xg, gm = slice_model1_global_window(
+                    g_full, s, window_frames=window_frames, global_tokens=g_tokens
+                )
+                xgs.append(xg)
+                gms.append(gm)
+        # Pad final chunk to fixed `batch_size` so XLA compiles predict_batch_model1 exactly once!
+        while len(xs) < batch_size:
+            xs.append(xs[-1])
+            ms.append(ms[-1])
+            if g_full is not None:
+                xgs.append(xgs[-1])
+                gms.append(gms[-1])
+        if g_full is not None:
+            out = predict_batch_model1_global(
+                model,
+                jnp.asarray(np.stack(xs)),
+                jnp.asarray(np.stack(ms)),
+                jnp.asarray(np.stack(xgs)),
+                jnp.asarray(np.stack(gms)),
+            )
+        else:
+            out = predict_batch_model1(model, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
+        ev_np = np.asarray(out["event_logits"][:real_n], dtype=np.float32)
+        ibi_np = np.asarray(jax.nn.softmax(out["ibi_logits"][:real_n], axis=-1), dtype=np.float32)
+        ph_np = np.asarray(out["phase_sc"][:real_n], dtype=np.float32)
+        sf_np = np.asarray(out["subframe"][:real_n], dtype=np.float32)
+        grp_np = np.asarray(out["grouping_logits"][:real_n], dtype=np.float32)
+        wts_np = np.asarray(out["written_ts_logits"][:real_n], dtype=np.float32)
+        chg_np = np.asarray(jax.nn.sigmoid(out["ts_change_logits"][:real_n]), dtype=np.float32)
+
+        for i, s in enumerate(chunk_starts):
+            flen = min(window_frames, total_f - s)
+            if flen <= 0:
+                continue
+            wf = hann_f[:flen]
+            # At piece boundaries, give full weight to the unique covering window
+            if s == 0:
+                wf = np.maximum(wf, 0.5)
+            if s + flen >= total_f:
+                wf = np.maximum(wf, 0.5)
+
+            acc_ev[s : s + flen] += ev_np[i, :flen] * wf[:, None]
+            acc_ibi[s : s + flen] += ibi_np[i, :flen] * wf[:, None]
+            acc_ph[s : s + flen] += ph_np[i, :flen] * wf[:, None]
+            acc_sf[s : s + flen] += sf_np[i, :flen] * wf
+            w_f[s : s + flen] += wf
+
+            ts_idx = s // M1_STRIDE
+            tlen = min(window_frames // M1_STRIDE, total_tok - ts_idx)
+            if tlen > 0:
+                wt = hann_t[:tlen]
+                acc_grp[ts_idx : ts_idx + tlen] += grp_np[i, :tlen] * wt[:, None]
+                acc_wts[ts_idx : ts_idx + tlen] += wts_np[i, :tlen] * wt[:, None]
+                acc_chg[ts_idx : ts_idx + tlen] += chg_np[i, :tlen] * wt
+                w_t[ts_idx : ts_idx + tlen] += wt
+
+    w_f = np.maximum(w_f, 1e-6)
+    w_t = np.maximum(w_t, 1e-6)
+
+    ev_logits = (acc_ev / w_f[:, None]).astype(np.float32)
+    if event_temp != 1.0:
+        ev_logits = ev_logits / float(event_temp)
+    if event_bias is not None:
+        ev_logits = ev_logits + np.asarray(event_bias, dtype=np.float32)[None, :]
+    ev_shift = ev_logits - np.max(ev_logits, axis=-1, keepdims=True)
+    ev_exp = np.exp(ev_shift)
+    event_probs = (ev_exp / np.sum(ev_exp, axis=-1, keepdims=True)).astype(np.float32)
+
+    ibi_probs = (acc_ibi / w_f[:, None]).astype(np.float32)
+    ibi_probs = ibi_probs / np.maximum(1e-8, np.sum(ibi_probs, axis=-1, keepdims=True))
+
+    return {
+        "event_logits": ev_logits,
+        "event_probs": event_probs,
+        "ibi_probs": ibi_probs,
+        "phase_sc": (acc_ph / w_f[:, None]).astype(np.float32),
+        "subframe": (acc_sf / w_f).astype(np.float32),
+        "grouping_logits": (acc_grp / w_t[:, None]).astype(np.float32),
+        "written_ts_logits": (acc_wts / w_t[:, None]).astype(np.float32),
+        "ts_change_probs": (acc_chg / w_t).astype(np.float32),
+    }
+
+
+def simple_peak_pick_beats(
+    event_probs: np.ndarray,
+    subframe: np.ndarray,
+    *,
+    beat_thresh: float = 0.35,
+    db_thresh: float = 0.25,
+    min_gap_frames: int = 10,
+) -> Tuple[List[float], List[float]]:
+    """Lightweight peak-picker for fast dev monitoring during Model 1 training (before Rust reconciler)."""
+    p_beat = event_probs[:, 1] + event_probs[:, 2]
+    p_db = event_probs[:, 2]
+    n = len(p_beat)
+    beats: List[float] = []
+    dbs: List[float] = []
+
+    # Local maxima over +/-2 frames
+    cands: List[Tuple[float, int]] = []
+    for t in range(1, n - 1):
+        if p_beat[t] >= beat_thresh and p_beat[t] >= p_beat[t - 1] and p_beat[t] >= p_beat[t + 1]:
+            cands.append((float(p_beat[t]), t))
+    cands.sort(reverse=True)
+
+    selected: List[int] = []
+    for _score, t in cands:
+        if all(abs(t - s) >= min_gap_frames for s in selected):
+            selected.append(t)
+    selected.sort()
+
+    for t in selected:
+        t_sec = (t + float(subframe[t])) * FRAME_HOP_SEC
+        beats.append(t_sec)
+        if p_db[t] >= db_thresh and p_db[t] >= 0.45 * p_beat[t]:
+            dbs.append(t_sec)
+    return beats, dbs
+
+
+def fit_event_calibration(
+    model: SymbolicBeatTrackerNNX,
+    dev_items: Sequence[CachedPieceData],
+    *,
+    max_items: int = 40,
+) -> Tuple[float, List[float]]:
+    """Fit scalar temperature + 3-class bias on `internal_dev` minimizing exact frame NLL."""
+    from scipy.optimize import minimize
+
+    logits_list, targets_list = [], []
+    for item in dev_items[:max_items]:
+        pred = predict_piece_model1(model, item.x)
+        mask = item.targets["event_mask"] > 0.5
+        logits_list.append(pred["event_logits"][mask])
+        targets_list.append(item.targets["event"][mask])
+
+    all_logits = np.concatenate(logits_list, axis=0).astype(np.float64)
+    all_tgt = np.concatenate(targets_list, axis=0).astype(np.int64)
+
+    def nll(params):
+        log_t, b1, b2 = params
+        temp = math.exp(max(-2.0, min(2.0, float(log_t))))
+        adj = all_logits / temp
+        adj[:, 1] += b1
+        adj[:, 2] += b2
+        m = np.max(adj, axis=-1, keepdims=True)
+        lse = m[:, 0] + np.log(np.sum(np.exp(adj - m), axis=-1))
+        return float(np.mean(lse - adj[np.arange(len(all_tgt)), all_tgt]))
+
+    res = minimize(nll, x0=np.array([0.0, 0.0, 0.0]), method="Nelder-Mead", options={"maxiter": 200})
+    temp = float(math.exp(max(-2.0, min(2.0, float(res.x[0])))))
+    bias = [0.0, float(res.x[1]), float(res.x[2])]
+    return temp, bias
+
+
+def evaluate_model1_dev(
+    model: SymbolicBeatTrackerNNX,
+    dev_items: Sequence[CachedPieceData],
+    *,
+    max_items: int = 84,
+    event_temp: float = 1.0,
+    event_bias: Optional[Sequence[float]] = None,
+    reconciler_cfg: Optional["ReconcilerConfig"] = None,
+) -> Dict[str, float]:
+    """Evaluate Model 1 + Rust semi-Markov reconciler on `internal_dev` (work-macro & perf-mean)."""
+    from concurrent.futures import ThreadPoolExecutor
+    import mir_eval
+    from .diagnostics import compute_metre_diagnostics
+    from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
+
+    cfg = reconciler_cfg if reconciler_cfg is not None else ReconcilerConfig()
+    bias_arr = np.asarray(event_bias, dtype=np.float32) if event_bias is not None else None
+    items_slice = list(dev_items[:max_items])
+
+    preds = []
+    for item in items_slice:
+        x_in = item.x if item.x is not None else encode_piece_frames(
+            item.notes, item.pedals, offset_semantics=item.offset_semantics, total_duration_sec=item.duration_sec
+        )
+        preds.append(predict_piece_model1(model, x_in, batch_size=4, event_temp=event_temp, event_bias=bias_arr))
+
+    # PyO3 Rust reconciler releases the GIL -> parallelize across threads for ~10x faster dev eval!
+    def _eval_one(pair):
+        item, pred = pair
+        grid = reconcile_beats_semi_markov(pred, config=cfg, use_rust=True)
+        est_b = np.asarray(grid.beats_sec, dtype=np.float64)
+        est_db = np.asarray(grid.downbeats_sec, dtype=np.float64)
+        ref_b = np.asarray(item.beats_sec, dtype=np.float64)
+        ref_db = np.asarray(item.downbeats_sec, dtype=np.float64)
+        bf1 = float(mir_eval.beat.f_measure(ref_b, est_b)) if len(est_b) >= 2 else 0.0
+        dbf1 = float(mir_eval.beat.f_measure(ref_db, est_db)) if len(est_db) >= 1 and len(ref_db) >= 1 else 0.0
+        cmlt = float(mir_eval.beat.continuity(ref_b, est_b)[1]) if len(est_b) >= 2 else 0.0
+        md = compute_metre_diagnostics(item.beats_sec, item.time_signatures, grid)
+        return item.canonical_work_id, bf1, dbf1, cmlt, md.pulse_grouping_acc
+
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        results = list(ex.map(_eval_one, zip(items_slice, preds)))
+
+    bf1s, dbf1s, cmlts, grp_accs = [], [], [], []
+    by_work: Dict[str, List[Tuple[float, float, float]]] = {}
+    for wid, bf1, dbf1, cmlt, gacc in results:
+        bf1s.append(bf1)
+        dbf1s.append(dbf1)
+        cmlts.append(cmlt)
+        grp_accs.append(gacc)
+        by_work.setdefault(wid, []).append((bf1, dbf1, gacc))
+
+    w_bf1 = float(np.mean([np.mean([v[0] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
+    w_dbf1 = float(np.mean([np.mean([v[1] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
+    w_grp = float(np.mean([np.mean([v[2] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
+    return {
+        "dev_beat_f1": float(np.mean(bf1s)) if bf1s else 0.0,
+        "dev_db_f1": float(np.mean(dbf1s)) if dbf1s else 0.0,
+        "dev_cmlt": float(np.mean(cmlts)) if cmlts else 0.0,
+        "dev_grouping_acc": float(np.mean(grp_accs)) if grp_accs else 0.0,
+        "dev_work_beat_f1": w_bf1,
+        "dev_work_db_f1": w_dbf1,
+        "dev_work_grp": w_grp,
+    }
+
+
+def fit_reconciler_calibration(
+    model: SymbolicBeatTrackerNNX,
+    dev_items: Sequence[CachedPieceData],
+    *,
+    max_items: int = 84,
+) -> Tuple[float, List[float], Dict[str, float]]:
+    """Tune split `(beat_bias, db_bias)` + `ReconcilerConfig` on `internal_dev` with balanced work-level objective."""
+    from concurrent.futures import ThreadPoolExecutor
+    import mir_eval
+    from .diagnostics import compute_metre_diagnostics
+    from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
+
+    cached = []
+    for item in dev_items[:max_items]:
+        x_in = item.x if item.x is not None else encode_piece_frames(
+            item.notes, item.pedals, offset_semantics=item.offset_semantics, total_duration_sec=item.duration_sec
+        )
+        em = predict_piece_model1(model, x_in, batch_size=4)
+        cached.append((item, em))
+
+    best_obj = -1.0
+    best_bias = [0.0, 1.0, 0.2]
+    best_cfg_dict = asdict(ReconcilerConfig())
+
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        for b_bt, b_db in ((0.5, 0.0), (0.8, 0.2), (1.0, 0.2), (1.0, 0.5), (1.0, 1.0)):
+            shifted = []
+            for item, em in cached:
+                lg = em["event_logits"].astype(np.float64).copy()
+                lg[:, 1] += b_bt
+                lg[:, 2] += b_db
+                lg -= np.max(lg, axis=-1, keepdims=True)
+                ex_l = np.exp(lg)
+                em_u = dict(em)
+                em_u["event_probs"] = (ex_l / np.sum(ex_l, axis=-1, keepdims=True)).astype(np.float32)
+                shifted.append((item, em_u))
+
+            for hw in (0.5, 0.75):
+                for gw in (0.8, 1.2):
+                    for pw in (0.8, 1.2):
+                        cfg = ReconcilerConfig(huber_weight=hw, grouping_weight=gw, phase_weight=pw)
+
+                        def _score_one(pair, _cfg=cfg):
+                            it, em_u = pair
+                            grid = reconcile_beats_semi_markov(em_u, config=_cfg, use_rust=True)
+                            eb = np.asarray(grid.beats_sec, dtype=np.float64)
+                            edb = np.asarray(grid.downbeats_sec, dtype=np.float64)
+                            rb = np.asarray(it.beats_sec, dtype=np.float64)
+                            rdb = np.asarray(it.downbeats_sec, dtype=np.float64)
+                            bf1 = float(mir_eval.beat.f_measure(rb, eb)) if len(eb) >= 2 else 0.0
+                            dbf1 = float(mir_eval.beat.f_measure(rdb, edb)) if len(edb) >= 1 and len(rdb) >= 1 else 0.0
+                            _, cmlt, _, _ = mir_eval.beat.continuity(rb, eb) if len(eb) >= 2 else (0.0, 0.0, 0.0, 0.0)
+                            gacc = compute_metre_diagnostics(rb, it.time_signatures, grid).pulse_grouping_acc
+                            return it.canonical_work_id, (0.35 * bf1 + 0.30 * dbf1 + 0.15 * float(cmlt) + 0.20 * gacc)
+
+                        by_w: Dict[str, List[float]] = {}
+                        for wid, sc in ex.map(_score_one, shifted):
+                            by_w.setdefault(wid, []).append(sc)
+                        obj = float(np.mean([np.mean(v) for v in by_w.values()])) if by_w else 0.0
+                        if obj > best_obj:
+                            best_obj = obj
+                            best_bias = [0.0, float(b_bt), float(b_db)]
+                            best_cfg_dict = asdict(cfg)
+
+    return 1.0, best_bias, best_cfg_dict
+
+
+def save_nnx_checkpoint(path: Path, model: nnx.Module, config: Model1Config, extra: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _, params, _ = nnx.split(model, nnx.Param, ...)
+    params_np = jax.tree.map(lambda x: np.asarray(x, dtype=np.float32), nnx.to_pure_dict(params))
+    # Always serialize Core ML / export-safe FP32 static-einsum config alongside FP32 master params
+    export_cfg = Model1Config(
+        window_frames=config.window_frames,
+        input_dim=config.input_dim,
+        skip_dim=config.skip_dim,
+        d_model=config.d_model,
+        num_heads=config.num_heads,
+        num_layers=config.num_layers,
+        ffn_mult=config.ffn_mult,
+        dropout_rate=config.dropout_rate,
+        base_rope_theta=config.base_rope_theta,
+        compute_dtype="float32",
+        global_tokens=config.global_tokens,
+        global_dim=config.global_dim,
+    )
+    payload = {"config": asdict(export_cfg), "params": params_np, "extra": extra}
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("wb") as f:
+        pickle.dump(payload, f)
+    tmp.replace(path)
+
+
+def load_model1_checkpoint(path: Path) -> Tuple[SymbolicBeatTrackerNNX, dict]:
+    with Path(path).open("rb") as f:
+        payload = pickle.load(f)
+    raw_cfg = {k: v for k, v in payload["config"].items() if k in Model1Config.__dataclass_fields__}
+    raw_cfg["compute_dtype"] = "float32"
+    cfg = Model1Config(**raw_cfg)
+    model = SymbolicBeatTrackerNNX(cfg, rngs=nnx.Rngs(0))
+    graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+    loaded = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), payload["params"])
+    nnx.replace_by_pure_dict(params, loaded)
+    model = nnx.merge(graphdef, params, rest)
+    return model, payload.get("extra", {})
+
+
+def train_model1(
+    *,
+    manifest_path: Path,
+    asap_dir: Path,
+    maestro_dir: Path,
+    v040_cache_dir: Optional[Path],
+    degraded_cache_dir: Optional[Path],
+    checkpoint_dir: Optional[Path],
+    pdmx_clean_dir: Optional[Path],
+    output_dir: Path,
+    num_steps: int = 16000,
+    warmup_steps: int = 800,
+    batch_size: int = 64,
+    lr: float = 1.4e-3,
+    eval_every: int = 1000,
+    d_model: int = 192,
+    num_heads: int = 6,
+    num_layers: int = 6,
+    dropout_rate: float = 0.15,
+    pdmx_mix: float = 0.50,
+    global_tokens: int = 0,
+    grad_accum: int = 1,
+    num_workers: int = 12,
+    seed: int = 42,
+) -> Path:
+    import multiprocessing as mp
+    import queue
+    import threading
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Load CPU datasets & fork worker pool BEFORE initializing any JAX GPU context!
+    pools = load_asap_training_pool(
+        manifest_path,
+        asap_dir,
+        maestro_dir,
+        v040_cache_dir=v040_cache_dir,
+        degraded_cache_dir=degraded_cache_dir,
+        checkpoint_dir=checkpoint_dir,
+    )
+    work_buckets = {
+        k: _group_pool_by_work(pools[k])
+        for k in ("train_clean", "train_v040", "train_degraded")
+    }
+    print(
+        f"Work-balanced train buckets: clean={len(work_buckets['train_clean'])} works, "
+        f"v040={len(work_buckets['train_v040'])} works, deg={len(work_buckets['train_degraded'])} works",
+        flush=True,
+    )
+    pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path) if pdmx_clean_dir else []
+    rubato_bank = extract_rubato_bank([it.beats_sec for it in pools["train_clean"]])
+    print(
+        f"Loaded {len(pdmx_scores)} clean PDMX scores + {len(rubato_bank)} real human rubato trajectories from train split.",
+        flush=True,
+    )
+
+    _M1_FORK_CTX["pools"] = pools
+    _M1_FORK_CTX["work_buckets"] = work_buckets
+    _M1_FORK_CTX["pdmx_scores"] = pdmx_scores
+    _M1_FORK_CTX["rubato_bank"] = rubato_bank
+
+    mp_ctx = mp.get_context("fork")
+    proc_pool = mp_ctx.Pool(processes=max(1, num_workers))
+
+    # 2. Now initialize JAX GPU (true BF16 Tensor Cores + pure @jax.jit + on-GPU EMA + Muon!)
+    jax.config.update("jax_default_matmul_precision", "bfloat16")
+    train_cfg = Model1Config(
+        d_model=d_model,
+        num_heads=num_heads,
+        num_layers=num_layers,
+        dropout_rate=dropout_rate,
+        compute_dtype="bfloat16",
+        global_tokens=global_tokens,
+    )
+    eval_cfg = Model1Config(
+        d_model=d_model,
+        num_heads=num_heads,
+        num_layers=num_layers,
+        dropout_rate=dropout_rate,
+        compute_dtype="float32",
+        global_tokens=global_tokens,
+    )
+    model = SymbolicBeatTrackerNNX(train_cfg, rngs=nnx.Rngs(seed))
+    print(
+        f"Initialized SymbolicBeatTrackerNNX (d={d_model}, h={num_heads}, L={num_layers}, g={global_tokens}, drop={dropout_rate}, BF16+Muon): "
+        f"{count_parameters(model):,} trainable params",
+        flush=True,
+    )
+
+    schedule = optax.warmup_cosine_decay_schedule(
+        init_value=1e-5,
+        peak_value=lr,
+        warmup_steps=warmup_steps,
+        decay_steps=max(warmup_steps + 100, num_steps),
+        end_value=lr * 0.03,
+    )
+    tx = build_muon_optimizer(schedule, weight_decay=2e-2, grad_clip_norm=1.0)
+
+    graphdef, params_state, rest_state = nnx.split(model, nnx.Param, ...)
+    opt_state = tx.init(params_state)
+    ema_state = jax.tree.map(lambda x: x.copy(), params_state)
+    ema_decay = jnp.asarray(0.997, dtype=jnp.float32)
+
+    grad_accum = max(1, int(grad_accum))
+    if batch_size % grad_accum != 0:
+        raise ValueError(f"batch_size ({batch_size}) must be divisible by grad_accum ({grad_accum})")
+    micro_bs = batch_size // grad_accum
+
+    @jax.jit(donate_argnums=(0, 1, 2))
+    def pure_train_step(p_state, o_state, e_state, batch, step_key):
+        def _micro_grad(ps, mb, mkey):
+            def loss_fn(p):
+                m = nnx.merge(graphdef, p, rest_state)
+                return compute_model1_loss(m, mb, deterministic=False, rngs=nnx.Rngs(mkey))
+
+            (_loss, met), g = jax.value_and_grad(loss_fn, has_aux=True)(ps)
+            return g, met
+
+        if grad_accum == 1:
+            grads, metrics = _micro_grad(p_state, batch, step_key)
+        else:
+            mb_seq = jax.tree.map(lambda a: a.reshape((grad_accum, micro_bs) + a.shape[1:]), batch)
+            mkeys = jax.random.split(step_key, grad_accum)
+            g_zero = jax.tree.map(jnp.zeros_like, p_state)
+
+            def _accum_body(g_acc, xs):
+                mb, mk = xs
+                g, met = _micro_grad(p_state, mb, mk)
+                return jax.tree.map(lambda a, b: a + b, g_acc, g), met
+
+            g_sum, met_seq = jax.lax.scan(_accum_body, g_zero, (mb_seq, mkeys))
+            grads = jax.tree.map(lambda g: g / float(grad_accum), g_sum)
+            metrics = jax.tree.map(lambda v: jnp.mean(v, axis=0), met_seq)
+
+        updates, new_o = tx.update(grads, o_state, p_state)
+        new_p = optax.apply_updates(p_state, updates)
+        new_e = jax.tree.map(lambda e, p: ema_decay * e + (1.0 - ema_decay) * p, e_state, new_p)
+        return new_p, new_o, new_e, metrics
+
+    # Stage schedule: first 25% warm-up heavy on PDMX (65%), then sustained diverse PDMX + augmented ASAP mix
+    warmup_stage_end = int(0.25 * num_steps) if len(pdmx_scores) > 0 else 0
+    rem = max(0.05, 1.0 - pdmx_mix)
+    main_mix = (pdmx_mix, rem * 0.44, rem * 0.42, rem * 0.14)
+
+    task_args = [
+        (s, seed, batch_size, (0.65, 0.18, 0.13, 0.04) if s <= warmup_stage_end else main_mix, global_tokens)
+        for s in range(1, num_steps + 1)
+    ]
+
+    # Bounded in-flight worker submission (strict backpressure: <= num_workers+4 batches in RAM, even during eval!)
+    from collections import deque
+
+    cpu_q: "queue.Queue[Tuple[Optional[Dict[str, np.ndarray]], Optional[BaseException]]]" = queue.Queue(maxsize=4)
+    max_in_flight = max(4, num_workers + 4)
+
+    def _prefetch_worker() -> None:
+        err: Optional[BaseException] = None
+        try:
+            pending = deque()
+            idx_sub = 0
+            n_tot = len(task_args)
+            while idx_sub < n_tot and len(pending) < max_in_flight:
+                pending.append(proc_pool.apply_async(_m1_fork_worker, (task_args[idx_sub],)))
+                idx_sub += 1
+            while pending:
+                batch_np = pending.popleft().get(timeout=180.0)
+                cpu_q.put((batch_np, None))
+                if idx_sub < n_tot:
+                    pending.append(proc_pool.apply_async(_m1_fork_worker, (task_args[idx_sub],)))
+                    idx_sub += 1
+        except BaseException as exc:
+            err = exc
+        finally:
+            cpu_q.put((None, err))
+
+    pf_thread = threading.Thread(target=_prefetch_worker, daemon=True)
+    pf_thread.start()
+
+    best_score = -1.0
+    best_path = output_dir / "model1_best.pkl"
+    saved_this_run = False
+    history = []
+    t0 = time.perf_counter()
+    base_key = jax.random.PRNGKey(seed)
+
+    # Pre-instantiate one reusable FP32 eval model so eval hits JIT cache cleanly
+    eval_model_tmpl = SymbolicBeatTrackerNNX(eval_cfg, rngs=nnx.Rngs(0))
+    eval_gd, _, eval_rest = nnx.split(eval_model_tmpl, nnx.Param, ...)
+
+    try:
+        for step in range(1, num_steps + 1):
+            batch_np, worker_err = cpu_q.get()
+            if worker_err is not None:
+                raise RuntimeError(f"Model 1 prefetch worker failed at step {step}") from worker_err
+            if batch_np is None:
+                raise RuntimeError(f"Model 1 prefetch stream ended prematurely at step {step}/{num_steps}")
+            batch_jax = jax.device_put(batch_np)
+            step_key = jax.random.fold_in(base_key, step)
+            params_state, opt_state, ema_state, metrics = pure_train_step(
+                params_state, opt_state, ema_state, batch_jax, step_key
+            )
+
+            if step == 1 or step % 200 == 0:
+                m_py = {k: float(v) for k, v in metrics.items()}
+                dt = time.perf_counter() - t0
+                ms_step = (dt / step) * 1000.0
+                print(
+                    f"step {step:5d}/{num_steps} ({dt:6.1f}s, {ms_step:5.1f}ms/st) | "
+                    f"tot={m_py['total']:.4f} ev={m_py['event']:.4f} ibi={m_py['ibi']:.4f} "
+                    f"grp={m_py['grouping']:.4f} wts={m_py['written_ts']:.4f} ph={m_py['phase']:.4f}",
+                    flush=True,
+                )
+
+            if step % eval_every == 0 or step == num_steps:
+                ema_model = nnx.merge(eval_gd, ema_state, eval_rest)
+                dev_v040_m = (
+                    evaluate_model1_dev(ema_model, pools["dev_v040"], max_items=84)
+                    if pools["dev_v040"]
+                    else evaluate_model1_dev(ema_model, pools["dev_clean"], max_items=84)
+                )
+                score = (
+                    0.35 * dev_v040_m["dev_work_beat_f1"]
+                    + 0.30 * dev_v040_m["dev_work_db_f1"]
+                    + 0.15 * dev_v040_m["dev_cmlt"]
+                    + 0.20 * dev_v040_m["dev_work_grp"]
+                )
+                rec = {"step": step, "dev_v040": dev_v040_m, "score": score}
+                history.append(rec)
+                print(
+                    f"  [DEV step {step}] v040 BF1={dev_v040_m['dev_beat_f1']:.3f}(w={dev_v040_m['dev_work_beat_f1']:.3f}) "
+                    f"DBF1={dev_v040_m['dev_db_f1']:.3f}(w={dev_v040_m['dev_work_db_f1']:.3f}) "
+                    f"CMLt={dev_v040_m['dev_cmlt']:.3f} grp={dev_v040_m['dev_grouping_acc']:.3f}(w={dev_v040_m['dev_work_grp']:.3f})",
+                    flush=True,
+                )
+                if score > best_score:
+                    best_score = score
+                    save_nnx_checkpoint(best_path, ema_model, eval_cfg, {"step": step, "dev_v040": dev_v040_m})
+                    saved_this_run = True
+    finally:
+        proc_pool.terminate()
+        proc_pool.join()
+
+    if not saved_this_run or not best_path.is_file():
+        raise RuntimeError(f"Model 1 training did not produce a checkpoint in this run at {best_path}")
+
+    # Tune post-hoc event_bias + ReconcilerConfig directly on internal_dev using best EMA checkpoint
+    from .reconciler import ReconcilerConfig
+
+    best_model, extra = load_model1_checkpoint(best_path)
+    cal_pool = pools["dev_v040"] if pools["dev_v040"] else pools["dev_clean"]
+    temp, bias, rec_cfg_dict = fit_reconciler_calibration(best_model, cal_pool, max_items=84)
+    cal_dev = evaluate_model1_dev(
+        best_model,
+        cal_pool,
+        max_items=84,
+        event_temp=temp,
+        event_bias=bias,
+        reconciler_cfg=ReconcilerConfig(**rec_cfg_dict),
+    )
+    extra["calibration"] = {
+        "event_temp": temp,
+        "event_bias": bias,
+        "reconciler_config": rec_cfg_dict,
+        "dev_calibrated": cal_dev,
+    }
+    save_nnx_checkpoint(best_path, best_model, eval_cfg, extra)
+    (output_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+    print(f"Tuned reconciler on internal_dev: bias={bias}, cfg={rec_cfg_dict}, dev={cal_dev}", flush=True)
+    return best_path
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Train Milestone 2 Flax NNX Model 1 (Beat/Downbeat/IBI/Metre).")
+    p.add_argument("--manifest", type=Path, default=Path("scorer/results/m2/asap_splits_manifest.json"))
+    p.add_argument("--asap-dir", type=Path, default=Path("./datasets/asap-dataset"))
+    p.add_argument("--maestro-dir", type=Path, default=Path("./datasets/maestro-v3.0.0"))
+    p.add_argument("--v040-cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v040")
+    p.add_argument("--degraded-cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v040_degraded")
+    p.add_argument("--checkpoint", type=Path, default=Path("./audio_to_midi_checkpoints"))
+    p.add_argument("--pdmx-dir", type=Path, default=Path("scorer/results/m2/pdmx_clean"))
+    p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/model1_v2_run"))
+    p.add_argument("--steps", type=int, default=16000)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--lr", type=float, default=1.4e-3)
+    p.add_argument("--eval-every", type=int, default=1000)
+    p.add_argument("--d-model", type=int, default=192)
+    p.add_argument("--num-heads", type=int, default=6)
+    p.add_argument("--num-layers", type=int, default=6)
+    p.add_argument("--dropout", type=float, default=0.15)
+    p.add_argument("--pdmx-mix", type=float, default=0.45)
+    p.add_argument("--global-tokens", type=int, default=0)
+    p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--num-workers", type=int, default=12)
+    args = p.parse_args()
+
+    train_model1(
+        manifest_path=args.manifest,
+        asap_dir=args.asap_dir,
+        maestro_dir=args.maestro_dir,
+        v040_cache_dir=args.v040_cache,
+        degraded_cache_dir=args.degraded_cache if args.degraded_cache.is_dir() else None,
+        checkpoint_dir=args.checkpoint,
+        pdmx_clean_dir=args.pdmx_dir if args.pdmx_dir.is_dir() else None,
+        output_dir=args.output_dir,
+        num_steps=args.steps,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        eval_every=args.eval_every,
+        d_model=args.d_model,
+        num_heads=args.num_heads,
+        num_layers=args.num_layers,
+        dropout_rate=args.dropout,
+        pdmx_mix=args.pdmx_mix,
+        global_tokens=args.global_tokens,
+        grad_accum=args.grad_accum,
+        num_workers=args.num_workers,
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,336 @@
+//! PyO3 bindings for `scorer_reconciler`.
+
+use std::borrow::Cow;
+
+use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+use crate::core::{
+    reconcile_dp_core, ReconcileError, ReconcilerConfig, NUM_IBI_BINS, NUM_PULSE_GROUPINGS,
+};
+
+enum Array1Guard<'py> {
+    F32(PyReadonlyArray1<'py, f32>),
+    F64(PyReadonlyArray1<'py, f64>),
+}
+
+enum Array2Guard<'py> {
+    F32(PyReadonlyArray2<'py, f32>),
+    F64(PyReadonlyArray2<'py, f64>),
+}
+
+impl<'py> Array1Guard<'py> {
+    fn extract(obj: &'py Bound<'py, PyAny>, name: &str) -> PyResult<(Self, usize)> {
+        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f32>>() {
+            let len = arr.len();
+            return Ok((Self::F32(arr), len));
+        }
+        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+            let len = arr.len();
+            return Ok((Self::F64(arr), len));
+        }
+        Err(PyValueError::new_err(format!(
+            "{name} must be a 1D float32 or float64 numpy array"
+        )))
+    }
+
+    fn as_f64_cow(&self) -> Cow<'_, [f64]> {
+        match self {
+            Self::F32(arr) => Cow::Owned(arr.as_array().iter().map(|&v| v as f64).collect()),
+            Self::F64(arr) => match arr.as_slice() {
+                Ok(sl) => Cow::Borrowed(sl),
+                Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
+            },
+        }
+    }
+}
+
+impl<'py> Array2Guard<'py> {
+    fn extract(
+        obj: &'py Bound<'py, PyAny>,
+        expected_cols: usize,
+        name: &str,
+    ) -> PyResult<(Self, usize)> {
+        if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f32>>() {
+            let shape = arr.shape();
+            if shape[1] != expected_cols {
+                return Err(PyValueError::new_err(format!(
+                    "{name} expected {expected_cols} columns, got {}",
+                    shape[1]
+                )));
+            }
+            let rows = shape[0];
+            return Ok((Self::F32(arr), rows));
+        }
+        if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
+            let shape = arr.shape();
+            if shape[1] != expected_cols {
+                return Err(PyValueError::new_err(format!(
+                    "{name} expected {expected_cols} columns, got {}",
+                    shape[1]
+                )));
+            }
+            let rows = shape[0];
+            return Ok((Self::F64(arr), rows));
+        }
+        Err(PyValueError::new_err(format!(
+            "{name} must be a 2D float32 or float64 numpy array"
+        )))
+    }
+
+    fn as_f64_cow(&self) -> Cow<'_, [f64]> {
+        match self {
+            Self::F32(arr) => Cow::Owned(arr.as_array().iter().map(|&v| v as f64).collect()),
+            Self::F64(arr) => match arr.as_slice() {
+                Ok(sl) => Cow::Borrowed(sl),
+                Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
+            },
+        }
+    }
+}
+
+#[inline]
+fn f32_cow_1d<'a>(arr: &'a PyReadonlyArray1<'_, f32>) -> Cow<'a, [f32]> {
+    match arr.as_slice() {
+        Ok(sl) => Cow::Borrowed(sl),
+        Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
+    }
+}
+
+#[inline]
+fn f32_cow_2d<'a>(arr: &'a PyReadonlyArray2<'_, f32>) -> Cow<'a, [f32]> {
+    match arr.as_slice() {
+        Ok(sl) => Cow::Borrowed(sl),
+        Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    event_probs,
+    ibi_probs,
+    subframe,
+    grp_logits,
+    chg_probs,
+    locked_db_frames,
+    locked_db_times,
+    locked_beat_frames,
+    locked_beat_times,
+    grouping_locks,
+    tempo_scale_locks,
+    ibi_prior = None,
+    phase_sc = None,
+    max_candidates_per_5min = 2500,
+    beam_width = 24,
+    ibi_weight = 0.65,
+    grouping_weight = 0.80,
+    huber_weight = 0.50,
+    huber_delta_bins = 1.5,
+    fermata_cost = 4.5,
+    metre_change_cost = 60.0,
+    event_logodds_scale = 1.0,
+    downbeat_bonus = 0.0,
+    phase_weight = 1.0,
+    phase_resync_cost = 9.0,
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_dp_rust<'py>(
+    py: Python<'py>,
+    event_probs: &Bound<'py, PyAny>,
+    ibi_probs: &Bound<'py, PyAny>,
+    subframe: &Bound<'py, PyAny>,
+    grp_logits: &Bound<'py, PyAny>,
+    chg_probs: &Bound<'py, PyAny>,
+    locked_db_frames: Vec<usize>,
+    locked_db_times: Vec<f64>,
+    locked_beat_frames: Vec<usize>,
+    locked_beat_times: Vec<f64>,
+    grouping_locks: Vec<(usize, usize, usize)>,
+    tempo_scale_locks: Vec<(usize, usize, f64)>,
+    ibi_prior: Option<&Bound<'py, PyAny>>,
+    phase_sc: Option<&Bound<'py, PyAny>>,
+    max_candidates_per_5min: usize,
+    beam_width: usize,
+    ibi_weight: f64,
+    grouping_weight: f64,
+    huber_weight: f64,
+    huber_delta_bins: f64,
+    fermata_cost: f64,
+    metre_change_cost: f64,
+    event_logodds_scale: f64,
+    downbeat_bonus: f64,
+    phase_weight: f64,
+    phase_resync_cost: f64,
+) -> PyResult<(Vec<f64>, Vec<usize>, Vec<usize>, Vec<f64>, f64, usize)> {
+    let (ev_arr, n_frames) = Array2Guard::extract(event_probs, 3, "event_probs")?;
+    let (ibi_arr, n_ibi_rows) = Array2Guard::extract(ibi_probs, NUM_IBI_BINS, "ibi_probs")?;
+    let (sub_arr, n_sub) = Array1Guard::extract(subframe, "subframe")?;
+    let (grp_arr, n_tok) = Array2Guard::extract(grp_logits, NUM_PULSE_GROUPINGS, "grp_logits")?;
+    let (chg_arr, n_chg) = Array1Guard::extract(chg_probs, "chg_probs")?;
+
+    if n_ibi_rows != n_frames || n_sub != n_frames || n_chg != n_tok {
+        return Err(PyValueError::new_err(
+            "Input array lengths do not match n_frames / n_tok",
+        ));
+    }
+
+    let phase_arr = match phase_sc {
+        Some(obj) => {
+            let (guard, rows) = Array2Guard::extract(obj, 2, "phase_sc")?;
+            if rows != n_frames {
+                return Err(PyValueError::new_err(format!(
+                    "phase_sc must have {n_frames} rows, got {rows}"
+                )));
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+
+    let prior_arr = match ibi_prior {
+        Some(obj) => {
+            let (guard, len) = Array1Guard::extract(obj, "ibi_prior")?;
+            if len != NUM_IBI_BINS {
+                return Err(PyValueError::new_err(format!(
+                    "ibi_prior must have length {NUM_IBI_BINS}, got {len}"
+                )));
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+
+    let cfg = ReconcilerConfig {
+        max_candidates_per_5min,
+        beam_width: beam_width.max(1),
+        ibi_weight,
+        grouping_weight,
+        huber_weight,
+        huber_delta_bins,
+        fermata_cost,
+        metre_change_cost,
+        event_logodds_scale,
+        downbeat_bonus,
+        phase_weight,
+        phase_resync_cost,
+    };
+
+    let result = match (&ev_arr, &ibi_arr, &sub_arr, &grp_arr, &chg_arr, &phase_arr) {
+        (
+            Array2Guard::F32(ev),
+            Array2Guard::F32(ibi),
+            Array1Guard::F32(sub),
+            Array2Guard::F32(grp),
+            Array1Guard::F32(chg),
+            None,
+        ) if prior_arr.is_none() => {
+            let ev_c = f32_cow_2d(ev);
+            let ibi_c = f32_cow_2d(ibi);
+            let sub_c = f32_cow_1d(sub);
+            let grp_c = f32_cow_2d(grp);
+            let chg_c = f32_cow_1d(chg);
+            py.allow_threads(|| {
+                reconcile_dp_core(
+                    ev_c.as_ref(),
+                    ibi_c.as_ref(),
+                    sub_c.as_ref(),
+                    grp_c.as_ref(),
+                    chg_c.as_ref(),
+                    None::<&[f32]>,
+                    n_frames,
+                    n_tok,
+                    &locked_db_frames,
+                    &locked_db_times,
+                    &locked_beat_frames,
+                    &locked_beat_times,
+                    &grouping_locks,
+                    &tempo_scale_locks,
+                    None::<&[f32]>,
+                    &cfg,
+                )
+            })
+        }
+        (
+            Array2Guard::F32(ev),
+            Array2Guard::F32(ibi),
+            Array1Guard::F32(sub),
+            Array2Guard::F32(grp),
+            Array1Guard::F32(chg),
+            Some(Array2Guard::F32(ph)),
+        ) if prior_arr.is_none() => {
+            let ev_c = f32_cow_2d(ev);
+            let ibi_c = f32_cow_2d(ibi);
+            let sub_c = f32_cow_1d(sub);
+            let grp_c = f32_cow_2d(grp);
+            let chg_c = f32_cow_1d(chg);
+            let ph_c = f32_cow_2d(ph);
+            py.allow_threads(|| {
+                reconcile_dp_core(
+                    ev_c.as_ref(),
+                    ibi_c.as_ref(),
+                    sub_c.as_ref(),
+                    grp_c.as_ref(),
+                    chg_c.as_ref(),
+                    Some(ph_c.as_ref()),
+                    n_frames,
+                    n_tok,
+                    &locked_db_frames,
+                    &locked_db_times,
+                    &locked_beat_frames,
+                    &locked_beat_times,
+                    &grouping_locks,
+                    &tempo_scale_locks,
+                    None::<&[f32]>,
+                    &cfg,
+                )
+            })
+        }
+        _ => {
+            let ev_c = ev_arr.as_f64_cow();
+            let ibi_c = ibi_arr.as_f64_cow();
+            let sub_c = sub_arr.as_f64_cow();
+            let grp_c = grp_arr.as_f64_cow();
+            let chg_c = chg_arr.as_f64_cow();
+            let ph_c = phase_arr.as_ref().map(|g| g.as_f64_cow());
+            let ph_slice = ph_c.as_deref();
+            let pr_c = prior_arr.as_ref().map(|g| g.as_f64_cow());
+            let pr_slice = pr_c.as_deref();
+            py.allow_threads(|| {
+                reconcile_dp_core(
+                    ev_c.as_ref(),
+                    ibi_c.as_ref(),
+                    sub_c.as_ref(),
+                    grp_c.as_ref(),
+                    chg_c.as_ref(),
+                    ph_slice,
+                    n_frames,
+                    n_tok,
+                    &locked_db_frames,
+                    &locked_db_times,
+                    &locked_beat_frames,
+                    &locked_beat_times,
+                    &grouping_locks,
+                    &tempo_scale_locks,
+                    pr_slice,
+                    &cfg,
+                )
+            })
+        }
+    };
+
+    match result {
+        Ok(out) => Ok((
+            out.beats_sec,
+            out.downbeat_indices,
+            out.bar_groupings,
+            out.beat_confs,
+            out.dp_score,
+            out.num_candidates,
+        )),
+        Err(ReconcileError::InfeasibleLocks) => Err(PyValueError::new_err(
+            "Infeasible user override locks: no valid beat path satisfies all locks.",
+        )),
+        Err(ReconcileError::InvalidShape(msg)) => Err(PyValueError::new_err(msg)),
+    }
+}

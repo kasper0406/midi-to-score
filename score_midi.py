@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Score a solo-piano MIDI file to MusicXML 3.1 using the factored Flax NNX + Rust pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import time
+from pathlib import Path
+
+from scorer.asap_loader import parse_performance_midi
+from scorer.m2.eval_m2 import score_piece_m2
+from scorer.m2.train_model1 import load_model1_checkpoint
+from scorer.m2.train_model2 import load_model2_checkpoint
+from scorer.musicxml import export_musicxml, validate_musicxml
+
+
+def build_parser() -> argparse.ArgumentParser:
+    root = Path(__file__).resolve().parent
+    p = argparse.ArgumentParser(
+        description="Convert a solo-piano performance MIDI file into engraved MusicXML 3.1."
+    )
+    p.add_argument("midi", type=Path, help="Input solo-piano MIDI file (.mid/.midi).")
+    p.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Output MusicXML path (default: <input_stem>.musicxml next to input).",
+    )
+    p.add_argument(
+        "--model1-ckpt",
+        type=Path,
+        default=root / "checkpoints" / "model1_beat_tracker.pkl",
+        help="Path to Model 1 (SymbolicBeatTrackerNNX) checkpoint .pkl.",
+    )
+    p.add_argument(
+        "--model2-ckpt",
+        type=Path,
+        default=root / "checkpoints" / "model2_note_refiner.pkl",
+        help="Path to Model 2 (NoteRefinerNNX) checkpoint .pkl.",
+    )
+    p.add_argument(
+        "--sustain-extended",
+        action="store_true",
+        help=(
+            "Set when input MIDI note offsets already reflect sustain-pedal sounding duration "
+            "(e.g. default output from audio-to-midi v0.4.0)."
+        ),
+    )
+    p.add_argument("--title", type=str, default=None, help="Optional score title metadata.")
+    p.add_argument("--composer", type=str, default="Unknown", help="Optional composer metadata.")
+    p.add_argument(
+        "--validate",
+        action="store_true",
+        help="Validate the exported MusicXML with partitura + music21 after writing.",
+    )
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    midi_path: Path = args.midi
+    if not midi_path.is_file():
+        raise FileNotFoundError(f"Input MIDI not found: {midi_path}")
+    if not args.model1_ckpt.is_file():
+        raise FileNotFoundError(
+            f"Model 1 checkpoint not found: {args.model1_ckpt}\n"
+            "Download and unpack MidiToScore_v0.0.1.tgz from GitHub Releases first."
+        )
+    if not args.model2_ckpt.is_file():
+        raise FileNotFoundError(
+            f"Model 2 checkpoint not found: {args.model2_ckpt}\n"
+            "Download and unpack MidiToScore_v0.0.1.tgz from GitHub Releases first."
+        )
+
+    out_path = args.output if args.output is not None else midi_path.with_suffix(".musicxml")
+    title = args.title if args.title is not None else midi_path.stem
+
+    notes, pedals = parse_performance_midi(midi_path, use_sustain_extended=args.sustain_extended)
+    model1, m1_extra = load_model1_checkpoint(args.model1_ckpt)
+    model2, _ = load_model2_checkpoint(args.model2_ckpt)
+
+    t0 = time.perf_counter()
+    score_result, grid_v2 = score_piece_m2(
+        notes,
+        pedals,
+        model1=model1,
+        model1_extra=m1_extra,
+        model2=model2,
+        offset_semantics=1.0 if args.sustain_extended else 0.0,
+        title=title,
+        composer=args.composer,
+    )
+    elapsed = time.perf_counter() - t0
+
+    export_musicxml(score_result, out_path)
+    segs = ", ".join(
+        f"{s.time_signature.label} (bars {s.start_bar}-{s.end_bar})" for s in grid_v2.metre_segments
+    )
+    print(
+        f"Scored {len(notes)} notes ({len(pedals)} pedals) -> {out_path} in {elapsed:.2f}s\n"
+        f"  Key: fifths={score_result.key_fifths:+d} ({score_result.key_mode}) | "
+        f"Beats: {len(grid_v2.beats_sec)} | Bars: {len(grid_v2.downbeats_sec)} | "
+        f"Metre: {segs}"
+    )
+
+    if args.validate:
+        val = validate_musicxml(out_path)
+        print(f"  Validation: valid={val['valid']} (partitura_notes={val['partitura_notes']})")
+        if not val["valid"]:
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

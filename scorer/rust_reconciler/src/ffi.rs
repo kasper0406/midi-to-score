@@ -1,0 +1,403 @@
+//! C ABI wrapper for Milestone 3 iOS / Swift integration (`scorer_reconcile_v2`).
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::slice;
+
+use crate::core::{
+    reconcile_dp_core, ReconcileError, ReconcilerConfig, FRAME_RATE_HZ, NUM_IBI_BINS,
+    NUM_PULSE_GROUPINGS,
+};
+
+pub const SCORER_RECONCILE_ABI_VERSION: u32 = 2;
+
+pub const SCORER_STATUS_OK: i32 = 0;
+pub const SCORER_STATUS_INVALID_ARGS: i32 = 1;
+pub const SCORER_STATUS_INFEASIBLE_LOCKS: i32 = 2;
+pub const SCORER_STATUS_PANIC: i32 = -1;
+
+pub const SCORER_LOCK_DOWNBEAT: u32 = 0;
+pub const SCORER_LOCK_BEAT: u32 = 1;
+pub const SCORER_LOCK_GROUPING: u32 = 2;
+pub const SCORER_LOCK_TEMPO_SCALE: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ScorerReconcileConfigV2 {
+    pub max_candidates_per_5min: u32,
+    pub beam_width: u32,
+    pub ibi_weight: f64,
+    pub grouping_weight: f64,
+    pub huber_weight: f64,
+    pub huber_delta_bins: f64,
+    pub fermata_cost: f64,
+    pub metre_change_cost: f64,
+    pub event_logodds_scale: f64,
+    pub downbeat_bonus: f64,
+    pub phase_weight: f64,
+    pub phase_resync_cost: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ScorerLockV2 {
+    pub kind: u32,
+    pub time_sec: f64,
+    /// Negative or NaN indicates open-ended (`end = n_frames`).
+    pub end_time_sec: f64,
+    pub int_value: i32,
+    pub float_value: f64,
+}
+
+#[repr(C)]
+pub struct ScorerReconcileResultV2 {
+    pub status_code: i32,
+    pub beats_sec: *mut f64,
+    pub beat_confs: *mut f64,
+    pub num_beats: usize,
+    pub downbeat_indices: *mut u32,
+    pub bar_groupings: *mut u8,
+    pub num_bars: usize,
+    pub dp_score: f64,
+    pub num_candidates: u32,
+}
+
+#[no_mangle]
+pub extern "C" fn scorer_reconcile_abi_version() -> u32 {
+    SCORER_RECONCILE_ABI_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn scorer_reconcile_default_config_v2() -> ScorerReconcileConfigV2 {
+    let d = ReconcilerConfig::default();
+    ScorerReconcileConfigV2 {
+        max_candidates_per_5min: d.max_candidates_per_5min as u32,
+        beam_width: d.beam_width as u32,
+        ibi_weight: d.ibi_weight,
+        grouping_weight: d.grouping_weight,
+        huber_weight: d.huber_weight,
+        huber_delta_bins: d.huber_delta_bins,
+        fermata_cost: d.fermata_cost,
+        metre_change_cost: d.metre_change_cost,
+        event_logodds_scale: d.event_logodds_scale,
+        downbeat_bonus: d.downbeat_bonus,
+        phase_weight: d.phase_weight,
+        phase_resync_cost: d.phase_resync_cost,
+    }
+}
+
+fn boxed_slice_ptr<T>(mut v: Vec<T>) -> (*mut T, usize) {
+    v.shrink_to_fit();
+    let len = v.len();
+    if len == 0 {
+        return (std::ptr::null_mut(), 0);
+    }
+    let boxed = v.into_boxed_slice();
+    (Box::into_raw(boxed) as *mut T, len)
+}
+
+unsafe fn free_boxed_slice<T>(ptr: *mut T, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        drop(Box::from_raw(slice_ptr));
+    }
+}
+
+fn error_result(status_code: i32) -> *mut ScorerReconcileResultV2 {
+    Box::into_raw(Box::new(ScorerReconcileResultV2 {
+        status_code,
+        beats_sec: std::ptr::null_mut(),
+        beat_confs: std::ptr::null_mut(),
+        num_beats: 0,
+        downbeat_indices: std::ptr::null_mut(),
+        bar_groupings: std::ptr::null_mut(),
+        num_bars: 0,
+        dp_score: 0.0,
+        num_candidates: 0,
+    }))
+}
+
+/// Run the bounded semi-Markov Viterbi beat & metre reconciler over `f32` emissions.
+///
+/// # Safety
+/// - `event_probs_ptr` must point to `n_frames * 3` `f32` elements.
+/// - `ibi_probs_ptr` must point to `n_frames * 49` `f32` elements.
+/// - `subframe_ptr` must point to `n_frames` `f32` elements.
+/// - `grp_logits_ptr` must point to `n_tok * 10` `f32` elements.
+/// - `chg_probs_ptr` must point to `n_tok` `f32` elements.
+/// - `phase_sc_ptr` may be null, or point to `n_frames * 2` `f32` elements (`[sin, cos]`).
+/// - `ibi_prior_ptr` may be null, or point to `49` `f32` elements.
+/// - `locks_ptr` may be null if `num_locks == 0`, else points to `num_locks` `ScorerLockV2`s.
+/// - `cfg_ptr` may be null (uses defaults).
+/// - The returned pointer must be released with `scorer_reconcile_free_v2`.
+#[no_mangle]
+pub unsafe extern "C" fn scorer_reconcile_v2(
+    event_probs_ptr: *const f32,
+    ibi_probs_ptr: *const f32,
+    subframe_ptr: *const f32,
+    grp_logits_ptr: *const f32,
+    chg_probs_ptr: *const f32,
+    phase_sc_ptr: *const f32,
+    n_frames: usize,
+    n_tok: usize,
+    ibi_prior_ptr: *const f32,
+    locks_ptr: *const ScorerLockV2,
+    num_locks: usize,
+    cfg_ptr: *const ScorerReconcileConfigV2,
+) -> *mut ScorerReconcileResultV2 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if n_frames == 0
+            || n_tok == 0
+            || event_probs_ptr.is_null()
+            || ibi_probs_ptr.is_null()
+            || subframe_ptr.is_null()
+            || grp_logits_ptr.is_null()
+            || chg_probs_ptr.is_null()
+        {
+            return error_result(SCORER_STATUS_INVALID_ARGS);
+        }
+        if num_locks > 0 && locks_ptr.is_null() {
+            return error_result(SCORER_STATUS_INVALID_ARGS);
+        }
+
+        let event_probs = slice::from_raw_parts(event_probs_ptr, n_frames * 3);
+        let ibi_probs = slice::from_raw_parts(ibi_probs_ptr, n_frames * NUM_IBI_BINS);
+        let subframe = slice::from_raw_parts(subframe_ptr, n_frames);
+        let grp_logits = slice::from_raw_parts(grp_logits_ptr, n_tok * NUM_PULSE_GROUPINGS);
+        let chg_probs = slice::from_raw_parts(chg_probs_ptr, n_tok);
+        let phase_sc = if phase_sc_ptr.is_null() {
+            None
+        } else {
+            Some(slice::from_raw_parts(phase_sc_ptr, n_frames * 2))
+        };
+        let ibi_prior = if ibi_prior_ptr.is_null() {
+            None
+        } else {
+            Some(slice::from_raw_parts(ibi_prior_ptr, NUM_IBI_BINS))
+        };
+
+        let cfg = if cfg_ptr.is_null() {
+            ReconcilerConfig::default()
+        } else {
+            let c = *cfg_ptr;
+            ReconcilerConfig {
+                max_candidates_per_5min: c.max_candidates_per_5min as usize,
+                beam_width: (c.beam_width as usize).max(1),
+                ibi_weight: c.ibi_weight,
+                grouping_weight: c.grouping_weight,
+                huber_weight: c.huber_weight,
+                huber_delta_bins: c.huber_delta_bins,
+                fermata_cost: c.fermata_cost,
+                metre_change_cost: c.metre_change_cost,
+                event_logodds_scale: c.event_logodds_scale,
+                downbeat_bonus: c.downbeat_bonus,
+                phase_weight: c.phase_weight,
+                phase_resync_cost: c.phase_resync_cost,
+            }
+        };
+
+        let mut locked_db_frames = Vec::new();
+        let mut locked_db_times = Vec::new();
+        let mut locked_beat_frames = Vec::new();
+        let mut locked_beat_times = Vec::new();
+        let mut grouping_locks = Vec::new();
+        let mut tempo_scale_locks = Vec::new();
+
+        if num_locks > 0 {
+            let locks = slice::from_raw_parts(locks_ptr, num_locks);
+            for lk in locks {
+                let f_idx = ((lk.time_sec * FRAME_RATE_HZ).round_ties_even() as isize)
+                    .clamp(0, (n_frames - 1) as isize) as usize;
+                let f_end = if lk.end_time_sec.is_finite() && lk.end_time_sec >= 0.0 {
+                    ((lk.end_time_sec * FRAME_RATE_HZ).round_ties_even() as isize)
+                        .clamp((f_idx + 1) as isize, n_frames as isize) as usize
+                } else {
+                    n_frames
+                };
+                match lk.kind {
+                    SCORER_LOCK_DOWNBEAT => {
+                        locked_db_frames.push(f_idx);
+                        locked_db_times.push(lk.time_sec);
+                    }
+                    SCORER_LOCK_BEAT => {
+                        locked_beat_frames.push(f_idx);
+                        locked_beat_times.push(lk.time_sec);
+                    }
+                    SCORER_LOCK_GROUPING if lk.int_value >= 0 => {
+                        grouping_locks.push((f_idx, f_end, lk.int_value as usize));
+                    }
+                    SCORER_LOCK_TEMPO_SCALE if lk.float_value.is_finite() && lk.float_value > 0.0 => {
+                        tempo_scale_locks.push((f_idx, f_end, lk.float_value));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        match reconcile_dp_core(
+            event_probs,
+            ibi_probs,
+            subframe,
+            grp_logits,
+            chg_probs,
+            phase_sc,
+            n_frames,
+            n_tok,
+            &locked_db_frames,
+            &locked_db_times,
+            &locked_beat_frames,
+            &locked_beat_times,
+            &grouping_locks,
+            &tempo_scale_locks,
+            ibi_prior,
+            &cfg,
+        ) {
+            Ok(out) => {
+                let (beats_ptr, num_beats) = boxed_slice_ptr(out.beats_sec);
+                let (confs_ptr, _) = boxed_slice_ptr(out.beat_confs);
+                let db_u32: Vec<u32> = out.downbeat_indices.into_iter().map(|x| x as u32).collect();
+                let grp_u8: Vec<u8> = out.bar_groupings.into_iter().map(|x| x as u8).collect();
+                let (db_ptr, num_bars) = boxed_slice_ptr(db_u32);
+                let (grp_ptr, _) = boxed_slice_ptr(grp_u8);
+
+                Box::into_raw(Box::new(ScorerReconcileResultV2 {
+                    status_code: SCORER_STATUS_OK,
+                    beats_sec: beats_ptr,
+                    beat_confs: confs_ptr,
+                    num_beats,
+                    downbeat_indices: db_ptr,
+                    bar_groupings: grp_ptr,
+                    num_bars,
+                    dp_score: out.dp_score,
+                    num_candidates: out.num_candidates as u32,
+                }))
+            }
+            Err(ReconcileError::InfeasibleLocks) => error_result(SCORER_STATUS_INFEASIBLE_LOCKS),
+            Err(ReconcileError::InvalidShape(_)) => error_result(SCORER_STATUS_INVALID_ARGS),
+        }
+    }));
+
+    match res {
+        Ok(ptr) => ptr,
+        Err(_) => error_result(SCORER_STATUS_PANIC),
+    }
+}
+
+/// Release a `ScorerReconcileResultV2` allocated by `scorer_reconcile_v2`.
+///
+/// # Safety
+/// `ptr` must be null or a pointer previously returned by `scorer_reconcile_v2` that has not
+/// yet been freed.
+#[no_mangle]
+pub unsafe extern "C" fn scorer_reconcile_free_v2(ptr: *mut ScorerReconcileResultV2) {
+    if ptr.is_null() {
+        return;
+    }
+    let res = Box::from_raw(ptr);
+    free_boxed_slice(res.beats_sec, res.num_beats);
+    free_boxed_slice(res.beat_confs, res.num_beats);
+    free_boxed_slice(res.downbeat_indices, res.num_bars);
+    free_boxed_slice(res.bar_groupings, res.num_bars);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ffi_roundtrip_and_null_guard() {
+        assert_eq!(scorer_reconcile_abi_version(), SCORER_RECONCILE_ABI_VERSION);
+        let cfg = scorer_reconcile_default_config_v2();
+        assert_eq!(cfg.beam_width, 24);
+
+        let err_ptr = unsafe {
+            scorer_reconcile_v2(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &cfg,
+            )
+        };
+        assert!(!err_ptr.is_null());
+        unsafe {
+            assert_eq!((*err_ptr).status_code, SCORER_STATUS_INVALID_ARGS);
+            scorer_reconcile_free_v2(err_ptr);
+        }
+
+        let n_f = 600usize;
+        let n_tok = 150usize;
+        let mut ev = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev[f * 3] = 0.985;
+            ev[f * 3 + 1] = 0.01;
+            ev[f * 3 + 2] = 0.005;
+        }
+        for b in 0..22 {
+            let f = 20 + b * 25;
+            if b % 4 == 0 {
+                ev[f * 3] = 0.05;
+                ev[f * 3 + 1] = 0.10;
+                ev[f * 3 + 2] = 0.85;
+            } else {
+                ev[f * 3] = 0.08;
+                ev[f * 3 + 1] = 0.85;
+                ev[f * 3 + 2] = 0.07;
+            }
+        }
+        let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
+        let pos = 24.0 + 12.0 * (0.5_f64 / 0.625).log2();
+        let mut soft = [0.0_f32; NUM_IBI_BINS];
+        let mut sum = 0.0_f64;
+        for k in 0..NUM_IBI_BINS {
+            let d = (k as f64 - pos) / 0.8;
+            let v = (-0.5 * d * d).exp();
+            soft[k] = v as f32;
+            sum += v;
+        }
+        for v in &mut soft {
+            *v /= sum as f32;
+        }
+        for b in 0..22 {
+            let f = 20 + b * 25;
+            ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft);
+        }
+        let sub = vec![0.0_f32; n_f];
+        let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for t in 0..n_tok {
+            grp[t * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg = vec![0.01_f32; n_tok];
+        let phase_sc = vec![0.0_f32; n_f * 2];
+
+        let out_ptr = unsafe {
+            scorer_reconcile_v2(
+                ev.as_ptr(),
+                ibi.as_ptr(),
+                sub.as_ptr(),
+                grp.as_ptr(),
+                chg.as_ptr(),
+                phase_sc.as_ptr(),
+                n_f,
+                n_tok,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &cfg,
+            )
+        };
+        assert!(!out_ptr.is_null());
+        unsafe {
+            assert_eq!((*out_ptr).status_code, SCORER_STATUS_OK);
+            assert!((*out_ptr).num_beats >= 20);
+            assert!((*out_ptr).num_bars >= 5);
+            scorer_reconcile_free_v2(out_ptr);
+        }
+    }
+}
