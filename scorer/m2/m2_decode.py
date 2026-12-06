@@ -224,6 +224,7 @@ def decode_onsets_structured(
     max_step_sec: float = 0.025,
     grace_detach_prob: float = 0.65,
     mode_switch_pen: float = 0.35,
+    allow_negative_lead: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[int, str]]:
     """Decode quantized onsets with simultaneous-attack chord pooling and binary/ternary beat DP.
 
@@ -379,12 +380,14 @@ def decode_onsets_structured(
     is_grace = np.zeros(n, dtype=bool)
     onset_classes = np.zeros(n, dtype=np.int32)
 
-    for ci, grp in enumerate(clusters):
+    cluster_best_oc = np.zeros(n_c, dtype=np.int32)
+    cluster_raw_q = np.empty(n_c, dtype=np.float64)
+    cluster_is_fb = np.zeros(n_c, dtype=bool)
+
+    for ci in range(n_c):
         if cluster_is_grace[ci]:
-            for ni in grp:
-                onset_beats[ni] = max(0.0, float(b_pos[ni]))
-                is_grace[ni] = True
-                onset_classes[ni] = ONSET_CLASS_GRACE
+            cluster_best_oc[ci] = ONSET_CLASS_GRACE
+            cluster_raw_q[ci] = float(cluster_med_bp[ci])
             continue
 
         b_idx = int(math.floor(cluster_med_bp[ci]))
@@ -394,13 +397,68 @@ def decode_onsets_structured(
         # Disallow grace in non-grace clusters
         sc[ONSET_CLASS_GRACE] = -1e9
         best_oc = int(np.argmax(sc))
-        near_b = float(cluster_near_b[ci])
+        cluster_best_oc[ci] = best_oc
 
         if best_oc < _N_OFFSET_CLASSES:
-            q_on_b = max(0.0, near_b + float(ONSET_OFFSET_BEATS[best_oc]))
+            cluster_raw_q[ci] = float(cluster_near_b[ci]) + float(ONSET_OFFSET_BEATS[best_oc])
         else:
-            q_on_b = max(0.0, round(cluster_med_bp[ci] * 4.0) / 4.0)
+            cluster_is_fb[ci] = True
+            cluster_raw_q[ci] = float(cluster_med_bp[ci])
 
+    # Resolve fallback clusters using local non-fallback beat shift + beat's decoded ternary/binary grid
+    # so a ±1 beat Model 2 phase correction never causes fallback notes to jump out of chronological order.
+    if np.any(cluster_is_fb):
+        for ci in range(n_c):
+            if not cluster_is_fb[ci]:
+                continue
+            bp_i = float(cluster_med_bp[ci])
+            deltas: List[float] = []
+            lo_k = max(0, ci - 6)
+            hi_k = min(n_c, ci + 7)
+            for k in range(lo_k, hi_k):
+                if k == ci or cluster_is_grace[k] or cluster_is_fb[k]:
+                    continue
+                if abs(float(cluster_med_bp[k]) - bp_i) <= 4.0:
+                    deltas.append(float(cluster_raw_q[k]) - float(cluster_med_bp[k]))
+            if deltas:
+                med_delta = float(np.median(deltas))
+                shift_int = float(round(med_delta)) if abs(med_delta) >= 0.45 else 0.0
+            else:
+                shift_int = 0.0
+            b_idx = int(math.floor(bp_i))
+            mode = beat_modes.get(b_idx, "binary")
+            sub_div = 3.0 if mode == "ternary" else 4.0
+            cand_q = round((bp_i + shift_int) * sub_div) / sub_div
+
+            # Bound fallback onset by nearest reliable chronological neighbors so phase changes never reverse order
+            prev_q: Optional[float] = None
+            for k in range(ci - 1, -1, -1):
+                if not cluster_is_grace[k] and not cluster_is_fb[k]:
+                    prev_q = float(cluster_raw_q[k])
+                    break
+            next_q: Optional[float] = None
+            for k in range(ci + 1, n_c):
+                if not cluster_is_grace[k] and not cluster_is_fb[k]:
+                    next_q = float(cluster_raw_q[k])
+                    break
+            if prev_q is not None and next_q is not None and prev_q <= next_q:
+                cand_q = min(max(cand_q, prev_q), next_q)
+            elif prev_q is not None and cand_q < prev_q:
+                cand_q = prev_q
+            elif next_q is not None and cand_q > next_q:
+                cand_q = next_q
+            cluster_raw_q[ci] = cand_q
+
+    for ci, grp in enumerate(clusters):
+        if cluster_is_grace[ci]:
+            for ni in grp:
+                onset_beats[ni] = float(b_pos[ni]) if allow_negative_lead else max(0.0, float(b_pos[ni]))
+                is_grace[ni] = True
+                onset_classes[ni] = ONSET_CLASS_GRACE
+            continue
+
+        q_on_b = float(cluster_raw_q[ci]) if allow_negative_lead else max(0.0, float(cluster_raw_q[ci]))
+        best_oc = int(cluster_best_oc[ci])
         for ni in grp:
             onset_beats[ni] = q_on_b
             is_grace[ni] = False

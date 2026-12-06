@@ -780,9 +780,63 @@ def predict_piece_model2(
     scale_probs = (scale_probs / np.maximum(1e-12, np.sum(scale_probs))).astype(np.float32)
 
     # Structured Pass-1 decoding: chord-clustered onsets + beat subdivision DP + Viterbi physical staff
+    has_beat_or_db_lock = any(lk.kind in ("beat", "downbeat") for lk in grid.locks)
     onset_beats, is_grace_p1, onset_classes, beat_modes = decode_onsets_structured(
-        ordered, b_pos, stitched_onset, grid
+        ordered, b_pos, stitched_onset, grid, allow_negative_lead=(not has_beat_or_db_lock)
     )
+    eff_grid = grid
+    non_grace_on = onset_beats[~is_grace_p1]
+    if (
+        (not has_beat_or_db_lock)
+        and non_grace_on.size > 0
+        and float(np.min(non_grace_on)) < -1e-4
+        and len(grid.beats_sec) >= 2
+    ):
+        lead_shift = min(4, int(math.ceil(-float(np.min(non_grace_on)) - 1e-4)))
+        if lead_shift > 0:
+            open_ibis = np.diff(np.asarray(grid.beats_sec[: min(8, len(grid.beats_sec))], dtype=np.float64))
+            valid_ibis = open_ibis[np.isfinite(open_ibis) & (open_ibis > 1e-3)]
+            ibi0 = (
+                float(np.clip(float(np.median(valid_ibis)), 0.15, 3.0))
+                if valid_ibis.size > 0
+                else float(np.clip(60.0 / max(float(grid.tempo_bpm_median), 20.0), 0.15, 3.0))
+            )
+            b0 = float(grid.beats_sec[0])
+            prep_beats = [b0 - ibi0 * (lead_shift - k) for k in range(lead_shift)]
+            new_dbs = [int(di) + lead_shift for di in grid.downbeat_indices]
+            bpb0 = max(1, int(grid.segment_at_beat(0).beats_per_bar))
+            extra_bars = 0
+            if new_dbs:
+                while new_dbs[0] >= bpb0:
+                    new_dbs.insert(0, new_dbs[0] - bpb0)
+                    extra_bars += 1
+            new_segs = list(grid.metre_segments)
+            if extra_bars > 0 and new_segs:
+                from dataclasses import replace as _dc_replace
+
+                new_segs = [
+                    _dc_replace(seg, start_bar=0, end_bar=seg.end_bar + extra_bars)
+                    if idx_s == 0
+                    else _dc_replace(seg, start_bar=seg.start_bar + extra_bars, end_bar=seg.end_bar + extra_bars)
+                    for idx_s, seg in enumerate(new_segs)
+                ]
+            new_confs = ([0.5] * lead_shift + list(grid.beat_confidences)) if grid.beat_confidences else []
+            eff_grid = BeatGridV2(
+                beats_sec=prep_beats + list(grid.beats_sec),
+                downbeat_indices=new_dbs,
+                metre_segments=new_segs,
+                pickup_beats=new_dbs[0] if new_dbs else 0,
+                tempo_bpm_median=grid.tempo_bpm_median,
+                beat_confidences=new_confs,
+                locks=list(grid.locks),
+                debug=dict(grid.debug),
+            )
+            onset_beats = np.maximum(0.0, onset_beats + float(lead_shift))
+            beat_modes = {int(k) + lead_shift: v for k, v in beat_modes.items()}
+        else:
+            onset_beats = np.maximum(0.0, onset_beats)
+    else:
+        onset_beats = np.maximum(0.0, onset_beats)
     staff_ids = decode_staves_viterbi(ordered, onset_beats, stitched_staff)
 
     # Estimate global key signature once (used both for Pass-2 pitch-spelling context & ScoreResult)
@@ -791,7 +845,7 @@ def predict_piece_model2(
     # Deterministic whole-piece Pass-2 extra features (zero window-boundary truncation!)
     extra_full = build_pass2_extra_features(
         ordered,
-        grid,
+        eff_grid,
         onset_beats,
         staff_ids,
         key_fifths=kf,
@@ -858,16 +912,16 @@ def predict_piece_model2(
 
     # Structured Pass-2 decoding: duration fusion + beam voices + key-aware ps13 (or opt-in neural spelling)
     dur_quarters, is_grace_final, _dur_classes = decode_durations_structured(
-        ordered, grid, onset_beats, staff_ids, stitched_dur, stitched_dur_log, is_grace_p1
+        ordered, eff_grid, onset_beats, staff_ids, stitched_dur, stitched_dur_log, is_grace_p1
     )
 
     qnotes: List[QuantizedNote] = []
     for i, nt in enumerate(ordered):
         q_on_b = float(onset_beats[i])
         q_dur_q = float(dur_quarters[i])
-        meas, b_in_m, q_seg = grid.beat_to_bar_and_beat(q_on_b)
+        meas, b_in_m, q_seg = eff_grid.beat_to_bar_and_beat(q_on_b)
         qpb = max(0.0625, float(q_seg.quarters_per_beat))
-        q_on_q = grid.beat_to_quarter(q_on_b)
+        q_on_q = eff_grid.beat_to_quarter(q_on_b)
         q_dur_b = q_dur_q / qpb
         b_mode = beat_modes.get(int(math.floor(q_on_b)), "binary")
         subdiv = 3 if b_mode == "ternary" else 4
@@ -923,12 +977,12 @@ def predict_piece_model2(
     for qn, (st_ch, al, oc) in zip(qnotes, spellings):
         qn.step, qn.alter, qn.octave = st_ch, al, oc
 
-    legacy_grid = grid.to_legacy_beat_grid()
-    pedal_lines = simplify_pedals(pedals, grid)
-    tempo_segments = estimate_tempo_segments(grid)
+    legacy_grid = eff_grid.to_legacy_beat_grid()
+    pedal_lines = simplify_pedals(pedals, eff_grid)
+    tempo_segments = estimate_tempo_segments(eff_grid)
     metre_qpb_segments = [
         (int(seg.start_bar), int(seg.end_bar), float(seg.quarters_per_beat))
-        for seg in grid.metre_segments
+        for seg in eff_grid.metre_segments
     ]
     res = ScoreResult(
         beat_grid=legacy_grid,
@@ -942,10 +996,10 @@ def predict_piece_model2(
             "model2_decoded": True,
             "model2_two_pass": True,
             "scale_probs": [float(x) for x in scale_probs],
-            "num_segments": len(grid.metre_segments),
-            "metre_segments": grid.measure_time_signatures(),
+            "num_segments": len(eff_grid.metre_segments),
+            "metre_segments": eff_grid.measure_time_signatures(),
             "metre_qpb_segments": metre_qpb_segments,
-            "pickup_quarters": float(grid.beat_to_quarter(float(grid.pickup_beats))),
+            "pickup_quarters": float(eff_grid.beat_to_quarter(float(eff_grid.pickup_beats))),
             "key_segments": key_segments,
             "tempo_segments": tempo_segments,
         },
@@ -961,6 +1015,7 @@ def predict_piece_model2(
                 else 0.0
             ),
             "num_notes": n_total,
+            "effective_grid": eff_grid,
         }
         return res, diag
     return res
@@ -977,8 +1032,9 @@ def decode_piece_with_model2(
     composer: str = "",
     batch_size: int = 16,
     use_neural_spelling: bool = False,
-) -> ScoreResult:
-    """Clean alias returning `ScoreResult` from Two-Pass Model 2 inference."""
+    return_effective_grid: bool = False,
+) -> ScoreResult | Tuple[ScoreResult, BeatGridV2]:
+    """Clean alias returning `ScoreResult` (or `(ScoreResult, eff_grid)`) from Two-Pass Model 2 inference."""
     out = predict_piece_model2(
         model2,
         notes,
@@ -988,9 +1044,15 @@ def decode_piece_with_model2(
         title=title,
         composer=composer,
         batch_size=batch_size,
-        return_diagnostics=False,
+        return_diagnostics=return_effective_grid,
         use_neural_spelling=use_neural_spelling,
     )
+    if return_effective_grid:
+        assert isinstance(out, tuple)
+        res, diag = out
+        eff = diag.get("effective_grid", grid)
+        assert isinstance(eff, BeatGridV2)
+        return res, eff
     assert isinstance(out, ScoreResult)
     return out
 

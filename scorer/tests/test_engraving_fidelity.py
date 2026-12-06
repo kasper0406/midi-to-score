@@ -135,17 +135,23 @@ def _extract_music21_timed_notes(xml_path: Path) -> List[Tuple[int, float, float
 
 
 def _voice_duration_sums_by_measure(root: ET.Element) -> Dict[int, Dict[str, int]]:
-    """Sum `<duration>` per `(measure_number, voice)` across all timed notes/rests (grace notes add 0)."""
+    """Sum `<duration>` per `(measure_number, voice)` across timed notes/rests and `<forward>` elements."""
     sums: Dict[int, Dict[str, int]] = {}
     for m_el in root.findall("./part/measure"):
         m_num = int(m_el.attrib["number"])
         v_sums: Dict[str, int] = {}
-        for n_el in m_el.findall("note"):
-            if n_el.find("chord") is not None or n_el.find("grace") is not None:
-                continue
-            v_txt = n_el.findtext("voice", "1")
-            dur = int(n_el.findtext("duration", "0"))
-            v_sums[v_txt] = v_sums.get(v_txt, 0) + dur
+        for ch in m_el:
+            if ch.tag == "note":
+                if ch.find("chord") is not None or ch.find("grace") is not None:
+                    continue
+                v_txt = ch.findtext("voice", "1")
+                dur = int(ch.findtext("duration", "0"))
+                v_sums[v_txt] = v_sums.get(v_txt, 0) + dur
+            elif ch.tag == "forward":
+                v_txt = ch.findtext("voice")
+                if v_txt is not None:
+                    dur = int(ch.findtext("duration", "0"))
+                    v_sums[v_txt] = v_sums.get(v_txt, 0) + dur
         sums[m_num] = v_sums
     return sums
 
@@ -649,3 +655,416 @@ def test_export_trained_checkpoints_writes_clean_runtime_config_json(tmp_path: P
     assert "model2_pass1" in loaded["models"]
     assert "model2_pass2" in loaded["models"]
     assert "beat_metre_transformer" in loaded["models"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Opening attack preservation (Fix 1)
+# ---------------------------------------------------------------------------
+def test_opening_beat_prepend_preserves_early_attacks_and_avoids_collapse():
+    """Notes preceding beats_sec[0] beyond tolerance trigger backward beat extrapolation and do not collapse to 0.0."""
+    from scorer.m2.beatgrid_v2 import UserOverrideLock
+    from scorer.m2.m2_decode import decode_onsets_structured, extract_note_grid_inputs
+    from scorer.m2.reconciler import prepend_opening_beats_for_notes
+    from scorer.m2.vocab import NUM_ONSET_CLASSES, ONSET_CLASS_FALLBACK, ONSET_OFFSET_BEATS
+    from scorer.types import NoteEvent
+
+    # Grid starts at t=1.10s with IBI=1.0s (4/4), while opening attacks are at 0.35s and 1.10s
+    grid = BeatGridV2(
+        beats_sec=[1.10, 2.10, 3.10, 4.10, 5.10],
+        downbeat_indices=[0, 4],
+        metre_segments=[MetreSegment(0, 2, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        pickup_beats=0,
+        tempo_bpm_median=60.0,
+        beat_confidences=[0.9] * 5,
+    )
+    notes = [
+        NoteEvent(0.35, 1.05, 65, 70, "n0"),  # F4 (0.75s before beats_sec[0])
+        NoteEvent(0.36, 1.05, 68, 70, "n1"),  # Ab4
+        NoteEvent(1.10, 2.00, 77, 80, "n2"),  # F5 (on original beat 0)
+        NoteEvent(1.11, 2.00, 80, 80, "n3"),  # Ab5
+        NoteEvent(2.10, 3.00, 73, 78, "n4"),  # Db5 (on original beat 1)
+    ]
+
+    # 1. Prepending inserts beat at 0.10s, shifting downbeat to index 1 (pickup_beats=1)
+    fixed = prepend_opening_beats_for_notes(grid, notes)
+    assert len(fixed.beats_sec) == 6
+    assert fixed.beats_sec[0] == pytest.approx(0.10, abs=1e-6)
+    assert fixed.beats_sec[1] == pytest.approx(1.10, abs=1e-6)
+    assert fixed.downbeat_indices == [1, 5]
+    assert fixed.pickup_beats == 1
+
+    b_pos, *_ = extract_note_grid_inputs(notes, [], fixed)
+    assert b_pos[0] == pytest.approx(0.25, abs=1e-3)
+    assert b_pos[2] == pytest.approx(1.00, abs=1e-3)
+    assert b_pos[4] == pytest.approx(2.00, abs=1e-3)
+    assert b_pos[2] - b_pos[0] >= 0.5  # Strictly separated, NOT collapsed!
+
+    # 2. Small early anticipation (50 ms < 0.15 * 1.0s) must be a clean no-op
+    tiny_early = [NoteEvent(1.05, 1.50, 60, 80, "e0")]
+    noop = prepend_opening_beats_for_notes(grid, tiny_early)
+    assert noop.beats_sec == grid.beats_sec
+    assert noop.downbeat_indices == grid.downbeat_indices
+
+    # 3. User beat/downbeat lock at beats_sec[0] must be respected (no prepend)
+    locked = prepend_opening_beats_for_notes(
+        grid, notes, locks=[UserOverrideLock(kind="downbeat", time_sec=1.10)]
+    )
+    assert locked.beats_sec == grid.beats_sec
+
+    # 4. Fallback cluster with local -1 beat shift in ternary mode preserves monotonic order
+    g_68 = BeatGridV2(
+        beats_sec=[0.0, 1.0, 2.0, 3.0, 4.0],
+        downbeat_indices=[0, 2, 4],
+        metre_segments=[MetreSegment(0, 3, PULSE_GROUPING_TO_ID["2-cmp"], WRITTEN_TS_TO_ID["6/8"], 1.5)],
+        pickup_beats=0,
+        tempo_bpm_median=60.0,
+    )
+    # Chronological ternary eighth attacks at b_pos = 1.67, 2.00, 2.33, 2.67, 3.00
+    tri_notes = [
+        NoteEvent(1.67, 1.95, 75, 80, "t0"),
+        NoteEvent(2.00, 2.30, 75, 80, "t1"),
+        NoteEvent(2.33, 2.60, 75, 80, "t2"),
+        NoteEvent(2.67, 2.95, 87, 80, "t3"),
+        NoteEvent(3.00, 3.30, 87, 80, "t4"),
+    ]
+    bp_tri, *_ = extract_note_grid_inputs(tri_notes, [], g_68)
+    idx_m1 = ONSET_OFFSET_BEATS.index(-1.0)
+    idx_m23 = next(k for k, v in enumerate(ONSET_OFFSET_BEATS) if abs(v - (-2.0 / 3.0)) < 1e-3)
+    logits = np.full((len(tri_notes), NUM_ONSET_CLASSES), -6.0, dtype=np.float64)
+    logits[0, ONSET_CLASS_FALLBACK] = 6.0  # b_pos=1.67, shifted -1 -> 0.667
+    logits[1, idx_m1] = 6.0                # b_pos=2.00 -> 1.000
+    logits[2, idx_m23] = 6.0               # b_pos=2.33 -> 1.333
+    logits[3, ONSET_CLASS_FALLBACK] = 6.0  # b_pos=2.67, shifted -1 -> 1.667
+    logits[4, idx_m1] = 6.0                # b_pos=3.00 -> 2.000
+    on_b, _, _, _ = decode_onsets_structured(tri_notes, bp_tri, logits, g_68)
+    assert list(np.round(on_b, 3)) == [0.667, 1.0, 1.333, 1.667, 2.0]
+
+
+# ---------------------------------------------------------------------------
+# 6. Eliminate visible rest spam: secondary <forward> & unchopped pedal rests (Fix 2)
+# ---------------------------------------------------------------------------
+def test_secondary_voice_uses_forward_and_pedals_do_not_chop_rests(tmp_path: Path):
+    """Secondary voices emit <forward> instead of visible <rest/>; pedals never fragment staff-2 rests."""
+    from scorer.types import PedalLine
+
+    grid = _simple_grid(num_bars=2)
+    notes = [
+        # Measure 1: RH voice 1 whole note C5, RH voice 2 quarter note E4 on beat 3 only
+        _qn("rh_v1", 72, 0.0, 4.0, measure=1, bib=0.0, step="C", octave=5, staff=1, voice=1),
+        _qn("rh_v2", 64, 2.0, 1.0, measure=1, bib=2.0, step="E", octave=4, staff=1, voice=2),
+        # Measure 2: RH voice 1 whole note D5, LH completely silent while pedal toggles mid-bar!
+        _qn("rh_m2", 74, 4.0, 4.0, measure=2, bib=0.0, step="D", octave=5, staff=1, voice=1),
+    ]
+    # Pedal starts at beat 1.5 of measure 1, stops at beat 2.5 of measure 1;
+    # second pedal starts at beat 0.75 of measure 2, stops at beat 3.25 of measure 2 (all inside silent LH bars!)
+    pedals = [
+        PedalLine(onset_beat=1.5, offset_beat=2.5, onset_quarter=1.5, offset_quarter=2.5),
+        PedalLine(onset_beat=4.75, offset_beat=7.25, onset_quarter=4.75, offset_quarter=7.25),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=pedals)
+    xml_path = tmp_path / "forward_and_pedal_rests.musicxml"
+    export_musicxml(res, xml_path)
+
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+    assert val["attributes_dtd_valid"] is True
+    assert val["notes_dtd_valid"] is True
+    assert val["pedal_starts"] == val["pedal_stops"] == 2
+
+    root = ET.parse(str(xml_path)).getroot()
+    # Secondary voice (voice="2") must emit ZERO visible <rest/> and use <forward>
+    v2_rests = [
+        n for n in root.findall(".//measure/note")
+        if n.find("rest") is not None and n.findtext("voice") == "2"
+    ]
+    v2_forwards = [fw for fw in root.findall(".//measure/forward") if fw.findtext("voice") == "2"]
+    assert v2_rests == []
+    assert len(v2_forwards) == 2  # leading 48 divs + trailing 24 divs
+
+    # Primary staff-2 voice (voice="5") in BOTH silent measures must be 1 unchopped whole rest each!
+    for m_num in (1, 2):
+        m_el = root.find(f"./part/measure[@number='{m_num}']")
+        assert m_el is not None
+        lh_rests = [
+            n for n in m_el.findall("note")
+            if n.find("rest") is not None and n.findtext("voice") == "5"
+        ]
+        assert len(lh_rests) == 1
+        assert int(lh_rests[0].findtext("duration")) == 96
+        assert lh_rests[0].findtext("type") == "whole"
+
+    # Both partitura & music21 round-trip all 3 notes at exact onsets/durations
+    expected = [(64, 2.0, 1.0), (72, 0.0, 4.0), (74, 4.0, 4.0)]
+    assert _extract_partitura_notes(xml_path) == expected
+    assert _extract_music21_timed_notes(xml_path) == expected
+
+
+# ---------------------------------------------------------------------------
+# 7. Multi-level beaming (beam 1/2/3 + hooks) & explicit <tuplet> brackets (Fix 3)
+# ---------------------------------------------------------------------------
+def test_multilevel_beams_hooks_and_explicit_tuplet_brackets(tmp_path: Path):
+    """Verify beam levels 1/2/3, forward/backward hooks, and paired <tuplet type='start/stop'/> merging with <tied>."""
+    grid = _simple_grid(num_bars=2)
+    notes = [
+        # Measure 1 beat 1 (0..1q): four 16th notes -> beam 1 & beam 2 (begin, continue, continue, end)
+        _qn("s0", 60, 0.00, 0.25, measure=1, bib=0.00, step="C", octave=4),
+        _qn("s1", 62, 0.25, 0.25, measure=1, bib=0.25, step="D", octave=4),
+        _qn("s2", 64, 0.50, 0.25, measure=1, bib=0.50, step="E", octave=4),
+        _qn("s3", 65, 0.75, 0.25, measure=1, bib=0.75, step="F", octave=4),
+        # Measure 1 beat 2 (1..2q): dotted-8th (0.75q) + 16th (0.25q) -> beam 2 = backward hook on 16th
+        _qn("d0", 67, 1.00, 0.75, measure=1, bib=1.00, step="G", octave=4),
+        _qn("d1", 69, 1.75, 0.25, measure=1, bib=1.75, step="A", octave=4),
+        # Measure 1 beat 3 (2..3q): 16th (0.25q) + dotted-8th (0.75q) -> beam 2 = forward hook on 16th
+        _qn("f0", 71, 2.00, 0.25, measure=1, bib=2.00, step="B", octave=4),
+        _qn("f1", 72, 2.25, 0.75, measure=1, bib=2.25, step="C", octave=5),
+        # Measure 1 beat 4 (3..4q): eighth triplet (3 x 1/3q), with 3rd note tied across barline into M2!
+        _qn("t0", 71, 3.0, 1.0 / 3.0, measure=1, bib=3.0, step="B", octave=4),
+        _qn("t1", 69, 3.0 + 1.0 / 3.0, 1.0 / 3.0, measure=1, bib=3.0 + 1.0 / 3.0, step="A", octave=4),
+        _qn("t2", 67, 3.0 + 2.0 / 3.0, 1.0 / 3.0 + 1.0, measure=1, bib=3.0 + 2.0 / 3.0, step="G", octave=4),
+        # Measure 2 beat 2 (5..5.5q): four 32nd notes -> beam levels 1, 2, 3!
+        _qn("z0", 60, 5.000, 0.125, measure=2, bib=1.000, step="C", octave=4),
+        _qn("z1", 62, 5.125, 0.125, measure=2, bib=1.125, step="D", octave=4),
+        _qn("z2", 64, 5.250, 0.125, measure=2, bib=1.250, step="E", octave=4),
+        _qn("z3", 65, 5.375, 0.125, measure=2, bib=1.375, step="F", octave=4),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    xml_path = tmp_path / "beams_and_tuplets.musicxml"
+    export_musicxml(res, xml_path)
+
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+    assert val["attributes_dtd_valid"] is True
+    assert val["notes_dtd_valid"] is True
+    assert val["tie_starts"] == val["tie_stops"] == 1
+
+    root = ET.parse(str(xml_path)).getroot()
+    m1 = root.find("./part/measure[@number='1']")
+    assert m1 is not None
+    m1_rh = [n for n in m1.findall("note") if n.findtext("staff") == "1" and n.find("pitch") is not None]
+    assert len(m1_rh) == 11
+
+    def _beams_of(n_el: ET.Element) -> Dict[int, str]:
+        return {int(b.attrib["number"]): (b.text or "") for b in n_el.findall("beam")}
+
+    # Beat 1: four 16ths
+    assert [_beams_of(n) for n in m1_rh[0:4]] == [
+        {1: "begin", 2: "begin"},
+        {1: "continue", 2: "continue"},
+        {1: "continue", 2: "continue"},
+        {1: "end", 2: "end"},
+    ]
+    # Beat 2: dotted-8th + 16th (backward hook)
+    assert [_beams_of(n) for n in m1_rh[4:6]] == [
+        {1: "begin"},
+        {1: "end", 2: "backward hook"},
+    ]
+    # Beat 3: 16th + dotted-8th (forward hook)
+    assert [_beams_of(n) for n in m1_rh[6:8]] == [
+        {1: "begin", 2: "forward hook"},
+        {1: "end"},
+    ]
+    # Beat 4: triplet with explicit <tuplet type="start"/> and <tuplet type="stop"/> + merged <tied type="start"/>
+    assert m1_rh[8].find("notations/tuplet[@type='start']") is not None
+    assert m1_rh[9].find("notations/tuplet") is None
+    assert m1_rh[10].find("notations/tuplet[@type='stop']") is not None
+    assert m1_rh[10].find("notations/tied[@type='start']") is not None
+    assert len(m1_rh[10].findall("notations")) == 1  # single merged <notations> element!
+
+    # Measure 2: 32nd-note group has beam 1, 2, AND 3
+    m2 = root.find("./part/measure[@number='2']")
+    assert m2 is not None
+    m2_32nds = [n for n in m2.findall("note") if n.findtext("type") == "32nd"]
+    assert len(m2_32nds) == 4
+    assert [_beams_of(n) for n in m2_32nds] == [
+        {1: "begin", 2: "begin", 3: "begin"},
+        {1: "continue", 2: "continue", 3: "continue"},
+        {1: "continue", 2: "continue", 3: "continue"},
+        {1: "end", 2: "end", 3: "end"},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 8. Normalized post-snap pedal state (Fix 4)
+# ---------------------------------------------------------------------------
+def test_post_snap_pedal_normalization_no_duplicate_starts(tmp_path: Path):
+    """Overlapping/touching post-snap pedals merge cleanly with zero duplicate same-offset <pedal type='start'/>."""
+    from scorer.quantize import simplify_pedals
+    from scorer.types import PedalInterval, PedalLine
+
+    # 4/4 at 60 BPM (ibi = 1.0s): two raw pedals separated by > 0.12s merge_gap_sec that both snap to onset_beat=0.0,
+    # plus a tiny micro-blip (< 0.25 beats) and a touching interval!
+    grid = _simple_grid(num_bars=2, bpm=60.0)
+    raw_pedals = [
+        PedalInterval(0.02, 0.35, 1.0),  # snaps to [0.0, 0.5]
+        PedalInterval(0.55, 1.95, 1.0),  # snaps to [0.5, 2.0] (touching!)
+        PedalInterval(0.10, 0.90, 1.0),  # snaps to [0.0, 1.0] (duplicate start at 0.0!)
+        PedalInterval(3.00, 3.15, 1.0),  # micro-blip 0.15 beats < 0.25 -> dropped!
+        PedalInterval(4.05, 5.95, 1.0),  # snaps to [4.0, 6.0] (disjoint 2nd pedal)
+    ]
+    plines = simplify_pedals(raw_pedals, grid)
+    assert len(plines) == 2
+    assert plines[0].onset_beat == pytest.approx(0.0)
+    assert plines[0].offset_beat == pytest.approx(2.0)
+    assert plines[1].onset_beat == pytest.approx(4.0)
+    assert plines[1].offset_beat == pytest.approx(6.0)
+
+    # Also verify build_musicxml_tree deduplicates even if manually passed overlapping PedalLines!
+    manual_overlapping = [
+        PedalLine(0.0, 1.0, 0.0, 1.0),
+        PedalLine(0.0, 2.0, 0.0, 2.0),
+        PedalLine(2.0, 3.0, 2.0, 3.0),
+        PedalLine(5.0, 7.0, 5.0, 7.0),
+    ]
+    notes = [_qn("n0", 60, 0.0, 4.0, measure=1, bib=0.0), _qn("n1", 62, 4.0, 4.0, measure=2, bib=0.0)]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=manual_overlapping)
+    xml_path = tmp_path / "normalized_pedals.musicxml"
+    export_musicxml(res, xml_path)
+
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+    assert val["pedal_starts"] == val["pedal_stops"] == 2
+
+    root = ET.parse(str(xml_path)).getroot()
+    # Trace exact chronological (measure, div, type) across the score
+    events: List[Tuple[int, int, str]] = []
+    for m in root.findall("./part/measure"):
+        mnum = int(m.attrib["number"])
+        cur = 0
+        for ch in m:
+            if ch.tag == "backup":
+                cur -= int(ch.findtext("duration", "0"))
+            elif ch.tag == "forward":
+                cur += int(ch.findtext("duration", "0"))
+            elif ch.tag == "note":
+                if ch.find("chord") is None and ch.find("grace") is None:
+                    cur += int(ch.findtext("duration", "0"))
+            elif ch.tag == "direction":
+                ped = ch.find("direction-type/pedal")
+                if ped is not None:
+                    off = int(ch.findtext("offset", "0"))
+                    events.append((mnum, cur + off, ped.attrib["type"]))
+    # Strictly alternating start < stop < start < stop with zero duplicate offsets!
+    assert [e[2] for e in events] == ["start", "stop", "start", "stop"]
+    assert len({(e[0], e[1]) for e in events}) == len(events)
+
+    # Every displaced pedal <offset> MUST set sound="yes" so playback respects the offset
+    displaced_offsets = [
+        ch.find("offset")
+        for m in root.findall("./part/measure")
+        for ch in m.findall("direction")
+        if ch.find("direction-type/pedal") is not None and ch.find("offset") is not None
+    ]
+    assert len(displaced_offsets) > 0
+    assert all(off.attrib.get("sound") == "yes" for off in displaced_offsets)
+
+
+def test_incomplete_tuplet_does_not_emit_misleading_bracket(tmp_path: Path) -> None:
+    """Two triplet eighths followed by an ordinary 16th+rest must NOT emit a premature <tuplet start/stop> bracket."""
+    grid = _simple_grid(num_bars=1, bpm=120.0)
+    notes = [
+        _qn("t0", 64, 0.0, 1.0 / 3.0, measure=1, bib=0.0),
+        _qn("t1", 64, 1.0 / 3.0, 1.0 / 3.0, measure=1, bib=1.0 / 3.0),
+        # Third attack written as ordinary 16th (0.25q) instead of triplet eighth!
+        _qn("s2", 64, 2.0 / 3.0, 0.25, measure=1, bib=2.0 / 3.0),
+        _qn("q1", 67, 1.0, 3.0, measure=1, bib=1.0),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    xml_path = tmp_path / "incomplete_tuplet.musicxml"
+    export_musicxml(res, xml_path)
+
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+    assert val["notes_dtd_valid"] is True
+
+    root = ET.parse(str(xml_path)).getroot()
+    assert len(root.findall(".//notations/tuplet")) == 0
+
+
+def test_fallback_snapping_preserves_order_at_mixed_phase_shift() -> None:
+    """Fallback onset snapping must stay monotonically bounded between reliable neighbors during a phase shift."""
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.m2.m2_decode import decode_onsets_structured
+    from scorer.m2.vocab import NUM_ONSET_CLASSES, ONSET_CLASS_FALLBACK, ONSET_OFFSET_BEATS
+    from scorer.types import NoteEvent
+
+    grid = BeatGridV2(
+        beats_sec=[float(i) * 0.5 for i in range(8)],
+        downbeat_indices=[0, 4],
+        metre_segments=[MetreSegment(0, 2, 2, 0, 1.0)],
+        pickup_beats=0,
+        tempo_bpm_median=120.0,
+        beat_confidences=[1.0] * 8,
+    )
+    b_pos = np.array([1.0, 1.25, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+    notes = [NoteEvent(float(bp) * 0.5, float(bp) * 0.5 + 0.2, 60 + i, 80) for i, bp in enumerate(b_pos)]
+
+    logits = np.full((len(notes), NUM_ONSET_CLASSES), -6.0, dtype=np.float32)
+    idx_zero = int(np.argmin(np.abs(np.asarray(ONSET_OFFSET_BEATS) - 0.0)))
+    idx_m1 = int(np.argmin(np.abs(np.asarray(ONSET_OFFSET_BEATS) - (-1.0))))
+    logits[0, idx_zero] = 6.0         # stays at 1.0
+    logits[1, ONSET_CLASS_FALLBACK] = 6.0  # fallback between 1.0 and shifted 1.0
+    for k in range(2, len(notes)):
+        logits[k, idx_m1] = 6.0       # shifted by -1.0 -> [1.0, 2.0, 3.0, 4.0]
+
+    q_on, _ig, _oc, _bm = decode_onsets_structured(notes, b_pos, logits, grid, allow_negative_lead=True)
+    assert float(q_on[0]) == pytest.approx(1.0)
+    assert float(q_on[1]) >= float(q_on[0]) - 1e-6
+    assert float(q_on[1]) <= float(q_on[2]) + 1e-6
+
+
+def test_negative_lead_returns_synced_effective_grid_and_respects_locks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When Model 2 prepends a negative-lead beat, decode_piece_with_model2 returns the exact effective grid (and respects locks)."""
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment, UserOverrideLock
+    from scorer.m2.model2_nnx import Model2Config, TwoPassNoteRefinerNNX
+    from scorer.m2.train_model2 import decode_piece_with_model2
+    from scorer.m2 import train_model2 as tm2
+    from scorer.types import NoteEvent
+    from flax import nnx
+
+    model2 = TwoPassNoteRefinerNNX(
+        Model2Config(d_model=32, num_heads=2, pass1_layers=1, pass2_layers=1, ffn_mult=2, voice_dim=16),
+        rngs=nnx.Rngs(0),
+    )
+    notes = [
+        NoteEvent(0.5, 0.7, 60, 80),
+        NoteEvent(1.0, 1.2, 62, 80),
+        NoteEvent(1.5, 1.7, 64, 80),
+        NoteEvent(2.0, 2.2, 65, 80),
+    ]
+    base_grid = BeatGridV2(
+        beats_sec=[0.5, 1.0, 1.5, 2.0, 2.5, 3.0],
+        downbeat_indices=[1, 5],
+        metre_segments=[MetreSegment(0, 2, 2, 0, 1.0)],
+        pickup_beats=1,
+        tempo_bpm_median=120.0,
+        beat_confidences=[1.0] * 6,
+    )
+
+    def _fake_decode_onsets(ordered, b_pos, stitched_onset, grid, *, allow_negative_lead=False):
+        raw = np.array([-0.5, 0.5, 1.5, 2.5], dtype=np.float64)
+        if not allow_negative_lead:
+            raw = np.maximum(0.0, raw)
+        return raw, np.zeros(len(ordered), dtype=bool), np.zeros(len(ordered), dtype=np.int32), {0: "binary"}
+
+    monkeypatch.setattr(tm2, "decode_onsets_structured", _fake_decode_onsets)
+
+    # 1. Without locks: negative lead prepends 1 beat and returned eff_grid matches res.beat_grid identically!
+    res, eff_grid = decode_piece_with_model2(model2, notes, [], base_grid, return_effective_grid=True)
+    assert len(eff_grid.beats_sec) == len(base_grid.beats_sec) + 1
+    assert list(res.beat_grid.beats_sec) == pytest.approx(list(eff_grid.beats_sec))
+    assert list(res.beat_grid.downbeat_indices) == list(eff_grid.downbeat_indices)
+    assert eff_grid.pickup_beats == eff_grid.downbeat_indices[0]
+
+    # 2. With an explicit beat lock: negative-lead prepend is skipped and grid stays locked!
+    locked_grid = BeatGridV2(
+        beats_sec=list(base_grid.beats_sec),
+        downbeat_indices=list(base_grid.downbeat_indices),
+        metre_segments=list(base_grid.metre_segments),
+        pickup_beats=base_grid.pickup_beats,
+        tempo_bpm_median=base_grid.tempo_bpm_median,
+        beat_confidences=list(base_grid.beat_confidences),
+        locks=[UserOverrideLock(kind="downbeat", time_sec=1.0)],
+    )
+    res_l, eff_l = decode_piece_with_model2(model2, notes, [], locked_grid, return_effective_grid=True)
+    assert len(eff_l.beats_sec) == len(locked_grid.beats_sec)
+    assert list(res_l.beat_grid.beats_sec) == pytest.approx(list(locked_grid.beats_sec))

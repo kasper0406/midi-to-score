@@ -210,8 +210,36 @@ def _validate_attributes_dtd_order(root: ET.Element) -> bool:
     return True
 
 
+_NOTE_CHILD_DTD_RANK: Dict[str, int] = {
+    "grace": 0,
+    "cue": 0,
+    "chord": 1,
+    "pitch": 2,
+    "unpitched": 2,
+    "rest": 2,
+    "duration": 3,
+    "tie": 4,
+    "instrument": 5,
+    "footnote": 6,
+    "level": 7,
+    "voice": 8,
+    "type": 9,
+    "dot": 10,
+    "accidental": 11,
+    "time-modification": 12,
+    "stem": 13,
+    "notehead": 14,
+    "notehead-text": 15,
+    "staff": 16,
+    "beam": 17,
+    "notations": 18,
+    "lyric": 19,
+    "play": 20,
+}
+
+
 def _validate_notes_dtd_order(root: ET.Element) -> bool:
-    """Check MusicXML 3.1 DTD invariants for `<note>` elements (especially `<grace>` notes)."""
+    """Check MusicXML 3.1 DTD invariants & child element ordering for `<note>` elements."""
     for note_el in root.findall(".//measure/note"):
         children = list(note_el)
         if not children:
@@ -228,6 +256,12 @@ def _validate_notes_dtd_order(root: ET.Element) -> bool:
         else:
             if not has_duration:
                 return False
+        prev_rank = -1
+        for tag in tags:
+            rank = _NOTE_CHILD_DTD_RANK.get(tag)
+            if rank is None or rank < prev_rank:
+                return False
+            prev_rank = rank
     return True
 
 
@@ -537,6 +571,138 @@ _DIV_TO_SYMBOL: Dict[int, Tuple[str, int, Optional[Tuple[int, int]]]] = {
 
 _DECOMPOSE_ORDER: Tuple[int, ...] = (96, 72, 48, 36, 24, 18, 12, 9, 8, 6, 4, 3, 2, 1)
 
+_TYPE_TO_BEAM_DEPTH: Dict[str, int] = {
+    "eighth": 1,
+    "16th": 2,
+    "32nd": 3,
+    "64th": 4,
+}
+
+
+def _beam_depth_for_div(dur_div: int) -> int:
+    sym_type = _DIV_TO_SYMBOL.get(int(dur_div), ("quarter", 0, None))[0]
+    return _TYPE_TO_BEAM_DEPTH.get(sym_type, 0)
+
+
+def _compute_beam_levels(
+    chord_records: Sequence[Tuple[int, int, List["_MeasureNoteSeg"]]],
+    beat_divs: int,
+) -> List[List[Tuple[int, str]]]:
+    """Compute MusicXML 3.1 multi-level `<beam number="k">` states (levels 1..4 + hooks) per chord record."""
+    n = len(chord_records)
+    beams: List[List[Tuple[int, str]]] = [[] for _ in range(n)]
+    if n < 2:
+        return beams
+
+    depths = [_beam_depth_for_div(dur_d) for _, dur_d, _ in chord_records]
+    sub_unit = max(1, int(beat_divs) // 2)
+    i = 0
+    while i < n:
+        if depths[i] == 0:
+            i += 1
+            continue
+        beat_i = chord_records[i][0] // beat_divs
+        j = i
+        while (
+            j + 1 < n
+            and depths[j + 1] > 0
+            and (chord_records[j + 1][0] // beat_divs) == beat_i
+            and chord_records[j + 1][0] == chord_records[j][0] + chord_records[j][1]
+        ):
+            j += 1
+        if j > i:
+            for idx in range(i, j + 1):
+                d_cur = depths[idx]
+                d_prev = depths[idx - 1] if idx > i else 0
+                d_next = depths[idx + 1] if idx < j else 0
+                note_beams: List[Tuple[int, str]] = []
+                for k in range(1, d_cur + 1):
+                    if d_prev >= k and d_next >= k:
+                        state = "continue"
+                    elif d_prev < k and d_next >= k:
+                        state = "begin"
+                    elif d_prev >= k and d_next < k:
+                        state = "end"
+                    else:
+                        if idx == i:
+                            state = "forward hook"
+                        elif idx == j:
+                            state = "backward hook"
+                        elif (chord_records[idx][0] % sub_unit) == 0:
+                            state = "forward hook"
+                        else:
+                            state = "backward hook"
+                    note_beams.append((k, state))
+                beams[idx] = note_beams
+        i = j + 1
+    return beams
+
+
+def _compute_tuplet_brackets(
+    chord_records: Sequence[Tuple[int, int, List["_MeasureNoteSeg"]]],
+) -> Tuple[List[bool], List[bool]]:
+    """Compute paired `(tuplet_start, tuplet_stop)` flags for contiguous `<time-modification>` groups."""
+    n = len(chord_records)
+    t_start = [False] * n
+    t_stop = [False] * n
+    if n < 2:
+        return t_start, t_stop
+
+    tmods = [_DIV_TO_SYMBOL.get(int(dur_d), ("quarter", 0, None))[2] for _, dur_d, _ in chord_records]
+    i = 0
+    while i < n:
+        tm_i = tmods[i]
+        if tm_i is None:
+            i += 1
+            continue
+        on_i, dur_i, _ = chord_records[i]
+        if dur_i == 16:
+            if (
+                i + 1 < n
+                and tmods[i + 1] == tm_i
+                and chord_records[i + 1][1] == 8
+                and chord_records[i + 1][0] == on_i + 16
+                and (on_i % 24) == 0
+            ):
+                span = 24
+            else:
+                span = 48
+        elif dur_i == 8:
+            span = 24
+        elif dur_i == 4:
+            beat24 = on_i // 24
+            has_8_in_beat = any(
+                tmods[k] == tm_i and chord_records[k][1] == 8 and (chord_records[k][0] // 24) == beat24
+                for k in range(max(0, i - 3), min(n, i + 6))
+            )
+            span = 24 if has_8_in_beat else 12
+        elif dur_i == 2:
+            span = 6
+        else:
+            span = 3
+
+        span_start = (on_i // span) * span
+        span_end = span_start + span
+        if on_i + dur_i > span_end:
+            span_end = on_i + span
+
+        j = i
+        while j + 1 < n and tmods[j + 1] == tm_i:
+            nxt_on, nxt_dur, _ = chord_records[j + 1]
+            if nxt_on + nxt_dur > span_end:
+                break
+            gap = nxt_on - (chord_records[j][0] + chord_records[j][1])
+            if gap > 0 and _DIV_TO_SYMBOL.get(int(gap), ("quarter", 0, None))[2] != tm_i:
+                break
+            j += 1
+
+        covered_end = chord_records[j][0] + chord_records[j][1]
+        if j > i and on_i == span_start and covered_end == span_end:
+            t_start[i] = True
+            t_stop[j] = True
+        i = j + 1
+    return t_start, t_stop
+
 
 def _decompose_divs(total_divs: int) -> List[int]:
     """Decompose any positive integer duration (in divisions=24) into legal note/rest values."""
@@ -629,9 +795,10 @@ def _append_grace_note_element(
     if accidental is not None:
         ET.SubElement(note_el, "accidental").text = accidental
     ET.SubElement(note_el, "staff").text = str(int(staff))
-    if beam_state is not None and sym_type in ("eighth", "16th", "32nd", "64th"):
-        b_el = ET.SubElement(note_el, "beam", number="1")
-        b_el.text = beam_state
+    if beam_state is not None and sym_type in _TYPE_TO_BEAM_DEPTH:
+        for b_num in range(1, _TYPE_TO_BEAM_DEPTH[sym_type] + 1):
+            b_el = ET.SubElement(note_el, "beam", number=str(b_num))
+            b_el.text = beam_state
 
 
 def _cluster_grace_notes(grace_notes: Sequence[_MeasureGraceNote]) -> List[List[_MeasureGraceNote]]:
@@ -700,7 +867,9 @@ def _append_note_element(
     tie_start: bool = False,
     tie_stop: bool = False,
     accidental: Optional[str] = None,
-    beam_state: Optional[str] = None,
+    beam_states: Optional[Sequence[Tuple[int, str]]] = None,
+    tuplet_start: bool = False,
+    tuplet_stop: bool = False,
 ) -> None:
     note_el = ET.SubElement(parent, "note")
     if is_chord:
@@ -733,16 +902,23 @@ def _append_note_element(
         ET.SubElement(tm, "normal-notes").text = str(time_mod[1])
 
     ET.SubElement(note_el, "staff").text = str(int(staff))
-    if beam_state is not None and sym_type in ("eighth", "16th", "32nd", "64th"):
-        b_el = ET.SubElement(note_el, "beam", number="1")
-        b_el.text = beam_state
+    if not is_rest and beam_states and sym_type in _TYPE_TO_BEAM_DEPTH:
+        max_depth = _TYPE_TO_BEAM_DEPTH[sym_type]
+        for b_num, b_state in beam_states:
+            if 1 <= b_num <= max_depth:
+                b_el = ET.SubElement(note_el, "beam", number=str(int(b_num)))
+                b_el.text = b_state
 
-    if tie_start or tie_stop:
+    if tie_start or tie_stop or tuplet_start or tuplet_stop:
         notations = ET.SubElement(note_el, "notations")
         if tie_stop:
             ET.SubElement(notations, "tied", type="stop")
         if tie_start:
             ET.SubElement(notations, "tied", type="start")
+        if tuplet_start:
+            ET.SubElement(notations, "tuplet", type="start")
+        if tuplet_stop:
+            ET.SubElement(notations, "tuplet", type="stop")
 
 
 def _emit_pedal_direction(parent: ET.Element, ptype: str, offset_div: int = 0) -> None:
@@ -750,8 +926,39 @@ def _emit_pedal_direction(parent: ET.Element, ptype: str, offset_div: int = 0) -
     dt_el = ET.SubElement(d_el, "direction-type")
     ET.SubElement(dt_el, "pedal", type=ptype, line="yes")
     if offset_div != 0:
-        ET.SubElement(d_el, "offset").text = str(int(offset_div))
+        ET.SubElement(d_el, "offset", sound="yes").text = str(int(offset_div))
     ET.SubElement(d_el, "staff").text = "2"
+
+
+def _emit_forward(parent: ET.Element, gap_divs: int, staff: int, xml_voice: int) -> None:
+    """Advance measure cursor silently in a secondary voice without emitting visible rests."""
+    if gap_divs <= 0:
+        return
+    fw = ET.SubElement(parent, "forward")
+    ET.SubElement(fw, "duration").text = str(int(gap_divs))
+    ET.SubElement(fw, "voice").text = str(int(xml_voice))
+    ET.SubElement(fw, "staff").text = str(int(staff))
+
+
+def _decompose_rest_span(start_div: int, end_div: int, beat_divs: int) -> List[Tuple[int, int]]:
+    """Decompose `[start_div, end_div)` into clean, beat-respecting `(onset_div, dur_div)` rest spans."""
+    out: List[Tuple[int, int]] = []
+    pos = int(start_div)
+    rem = int(end_div) - pos
+    while rem > 0:
+        into_beat = pos % beat_divs
+        if into_beat != 0:
+            to_beat = min(rem, beat_divs - into_beat)
+            for d in _decompose_divs(to_beat):
+                out.append((pos, d))
+                pos += d
+                rem -= d
+        else:
+            for d in _decompose_divs(rem):
+                out.append((pos, d))
+                pos += d
+                rem -= d
+    return out
 
 
 def _emit_rests(
@@ -763,21 +970,8 @@ def _emit_rests(
     beat_divs: int,
 ) -> None:
     """Fill a silent gap with clean, beat-respecting rests."""
-    rem = int(gap_divs)
-    pos = int(cursor_div)
-    while rem > 0:
-        into_beat = pos % beat_divs
-        if into_beat != 0:
-            to_beat = min(rem, beat_divs - into_beat)
-            for d in _decompose_divs(to_beat):
-                _append_note_element(parent, is_rest=True, dur_div=d, staff=staff, xml_voice=xml_voice)
-                pos += d
-                rem -= d
-        else:
-            for d in _decompose_divs(rem):
-                _append_note_element(parent, is_rest=True, dur_div=d, staff=staff, xml_voice=xml_voice)
-                pos += d
-                rem -= d
+    for _r_start, d in _decompose_rest_span(cursor_div, cursor_div + int(gap_divs), beat_divs):
+        _append_note_element(parent, is_rest=True, dur_div=d, staff=staff, xml_voice=xml_voice)
 
 
 def _emit_rests_with_pedals(
@@ -789,26 +983,35 @@ def _emit_rests_with_pedals(
     beat_divs: int,
     p_events: Sequence[Tuple[int, str]],
     p_ptr: int,
+    *,
+    use_forward: bool = False,
 ) -> int:
-    """Emit rests covering [start_div, end_div), splitting cleanly at any pedal events inside."""
+    """Emit silent time over `[start_div, end_div)`.
+
+    - Secondary voices (`use_forward=True`) emit `<forward>` instead of visible rests.
+    - Primary voices emit clean, unfragmented beat-aligned rests, anchoring any interior pedal
+      `<direction>` events via MusicXML `<offset>` so pedal changes NEVER chop rests.
+    """
     cur = int(start_div)
     target = int(end_div)
+    if use_forward:
+        _emit_forward(parent, target - cur, staff, xml_voice)
+        return p_ptr
+
     while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
         _emit_pedal_direction(parent, p_events[p_ptr][1])
         p_ptr += 1
 
-    while cur < target:
-        if p_ptr < len(p_events) and p_events[p_ptr][0] < target:
-            next_p = max(cur, p_events[p_ptr][0])
-            if next_p > cur:
-                _emit_rests(parent, next_p - cur, staff, xml_voice, cur, beat_divs)
-                cur = next_p
-            while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
-                _emit_pedal_direction(parent, p_events[p_ptr][1])
-                p_ptr += 1
-        else:
-            _emit_rests(parent, target - cur, staff, xml_voice, cur, beat_divs)
-            cur = target
+    for r_start, r_dur in _decompose_rest_span(cur, target, beat_divs):
+        r_end = r_start + r_dur
+        while p_ptr < len(p_events) and p_events[p_ptr][0] <= r_start:
+            _emit_pedal_direction(parent, p_events[p_ptr][1])
+            p_ptr += 1
+        while p_ptr < len(p_events) and r_start < p_events[p_ptr][0] < r_end:
+            ev_div, ptype = p_events[p_ptr]
+            _emit_pedal_direction(parent, ptype, offset_div=ev_div - r_start)
+            p_ptr += 1
+        _append_note_element(parent, is_rest=True, dur_div=r_dur, staff=staff, xml_voice=xml_voice)
     return p_ptr
 
 
@@ -1839,13 +2042,24 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
     # Pre-pass: assign explicit MusicXML <accidental> values using each measure's active key signature
     _assign_measure_accidentals(records_by_msv, layout, key_by_measure, grace_by_msv=grace_by_msv)
 
-    # Index pedal start/stop pairs clamped strictly within [0, total_piece_divs] so every start has a stop
-    pedal_events_by_measure: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
+    # Normalize pedal intervals at exact integer division resolution: strictly disjoint & alternating
+    raw_pedal_divs: List[Tuple[int, int]] = []
     for pl in result.pedal_lines:
         on_d = max(0, min(total_piece_divs, int(round(pl.onset_quarter * DIVISIONS_PER_QUARTER))))
         off_d = max(0, min(total_piece_divs, int(round(pl.offset_quarter * DIVISIONS_PER_QUARTER))))
         if off_d <= on_d:
             continue
+        raw_pedal_divs.append((on_d, off_d))
+    raw_pedal_divs.sort()
+    merged_pedal_divs: List[Tuple[int, int]] = []
+    for on_d, off_d in raw_pedal_divs:
+        if merged_pedal_divs and on_d <= merged_pedal_divs[-1][1]:
+            merged_pedal_divs[-1] = (merged_pedal_divs[-1][0], max(merged_pedal_divs[-1][1], off_d))
+        else:
+            merged_pedal_divs.append((on_d, off_d))
+
+    pedal_events_by_measure: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
+    for on_d, off_d in merged_pedal_divs:
         m_on, rel_on = layout.div_to_measure_rel(on_d)
         m_off, rel_off = layout.div_to_measure_rel(off_d)
         pedal_events_by_measure[m_on].append((rel_on, "start"))
@@ -1995,29 +2209,10 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
                 p_events = []
             p_ptr = 0
 
-            # Compute beat-level beaming for consecutive beamable notes (dur <= 12 = eighth)
-            beams: List[Optional[str]] = [None] * len(chord_records)
-            i = 0
-            while i < len(chord_records):
-                on_i, dur_i, _ = chord_records[i]
-                if dur_i > 12:
-                    i += 1
-                    continue
-                beat_i = on_i // beat_divs
-                j = i
-                while (
-                    j + 1 < len(chord_records)
-                    and chord_records[j + 1][1] <= 12
-                    and (chord_records[j + 1][0] // beat_divs) == beat_i
-                    and chord_records[j + 1][0] == chord_records[j][0] + chord_records[j][1]
-                ):
-                    j += 1
-                if j > i:
-                    beams[i] = "begin"
-                    for k in range(i + 1, j):
-                        beams[k] = "continue"
-                    beams[j] = "end"
-                i = j + 1
+            # Compute multi-level beat beaming (beam 1..4 + hooks) and explicit tuplet brackets
+            beams = _compute_beam_levels(chord_records, beat_divs)
+            tuplet_starts, tuplet_stops = _compute_tuplet_brackets(chord_records)
+            is_secondary_voice = voice > 1
 
             cur = 0
             for idx_r, (on_d, dur_d, uniq_chord) in enumerate(chord_records):
@@ -2025,7 +2220,15 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
                     g_on = grace_onsets[g_ptr]
                     if g_on > cur:
                         p_ptr = _emit_rests_with_pedals(
-                            m_el, cur, g_on, staff, xml_voice, beat_divs, p_events, p_ptr
+                            m_el,
+                            cur,
+                            g_on,
+                            staff,
+                            xml_voice,
+                            beat_divs,
+                            p_events,
+                            p_ptr,
+                            use_forward=is_secondary_voice,
                         )
                         cur = g_on
                     while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
@@ -2036,7 +2239,15 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
 
                 if on_d > cur:
                     p_ptr = _emit_rests_with_pedals(
-                        m_el, cur, on_d, staff, xml_voice, beat_divs, p_events, p_ptr
+                        m_el,
+                        cur,
+                        on_d,
+                        staff,
+                        xml_voice,
+                        beat_divs,
+                        p_events,
+                        p_ptr,
+                        use_forward=is_secondary_voice,
                     )
                     cur = on_d
                 while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
@@ -2067,7 +2278,9 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
                         tie_start=seg.tie_start,
                         tie_stop=seg.tie_stop,
                         accidental=seg.accidental,
-                        beam_state=beams[idx_r] if c_idx == 0 else None,
+                        beam_states=beams[idx_r] if c_idx == 0 else None,
+                        tuplet_start=tuplet_starts[idx_r] if c_idx == 0 else False,
+                        tuplet_stop=tuplet_stops[idx_r] if c_idx == 0 else False,
                     )
                 cur += dur_d
 
@@ -2075,7 +2288,15 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
                 g_on = min(m_len, grace_onsets[g_ptr])
                 if g_on > cur:
                     p_ptr = _emit_rests_with_pedals(
-                        m_el, cur, g_on, staff, xml_voice, beat_divs, p_events, p_ptr
+                        m_el,
+                        cur,
+                        g_on,
+                        staff,
+                        xml_voice,
+                        beat_divs,
+                        p_events,
+                        p_ptr,
+                        use_forward=is_secondary_voice,
                     )
                     cur = g_on
                 while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
@@ -2086,7 +2307,15 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
 
             if cur < m_len:
                 p_ptr = _emit_rests_with_pedals(
-                    m_el, cur, m_len, staff, xml_voice, beat_divs, p_events, p_ptr
+                    m_el,
+                    cur,
+                    m_len,
+                    staff,
+                    xml_voice,
+                    beat_divs,
+                    p_events,
+                    p_ptr,
+                    use_forward=is_secondary_voice,
                 )
                 cur = m_len
 

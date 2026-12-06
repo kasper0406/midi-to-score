@@ -67,6 +67,7 @@ from .diagnostics import (
 from .features import encode_piece_frames
 from .reconciler import (
     ReconcilerConfig,
+    prepend_opening_beats_for_notes,
     reconcile_beats_semi_markov,
     reconcile_beats_topk,
     score_beatgrid_under_emissions,
@@ -192,6 +193,10 @@ def score_piece_m2(
     else:
         cand_grids = [reconcile_beats_semi_markov(emissions, locks=work_locks, config=reconciler_cfg)]
 
+    # Backward-extrapolate opening beat(s) when real opening attacks precede beats_sec[0]
+    # BEFORE BeatMetre and Model 2 so pickups/sparse intros never collapse onto beat 0.0.
+    cand_grids = [prepend_opening_beats_for_notes(g, work_notes, locks=work_locks) for g in cand_grids]
+
     has_metre_or_phase_lock = any(
         lk.kind in ("downbeat", "beat", "grouping", "written_ts") for lk in work_locks
     )
@@ -270,7 +275,7 @@ def score_piece_m2(
         )
 
     if model2 is not None:
-        res = decode_piece_with_model2(
+        res, grid_v2 = decode_piece_with_model2(
             model2,
             work_notes,
             work_pedals,
@@ -278,6 +283,7 @@ def score_piece_m2(
             offset_semantics=offset_semantics,
             title=title,
             composer=composer,
+            return_effective_grid=True,
         )
     else:
         # Model 1 + Reconciler paired with M1 rule-based downstream stages (clean ablation!)

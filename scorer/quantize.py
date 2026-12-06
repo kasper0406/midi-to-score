@@ -170,17 +170,34 @@ def simplify_pedals(
 
     qpb = beat_grid.time_signature.quarters_per_beat
     has_b2q = callable(getattr(beat_grid, "beat_to_quarter", None))
-    lines: List[PedalLine] = []
+    snapped: List[Tuple[float, float]] = []
     for on_s, off_s in merged:
         if off_s - on_s < min_duration_sec:
             continue
-        on_b = round(beat_grid.sec_to_beat(on_s) * 2.0) / 2.0
-        off_b = round(beat_grid.sec_to_beat(off_s) * 2.0) / 2.0
-        on_b = max(0.0, on_b)
-        if off_b <= on_b:
-            off_b = on_b + 0.5
+        raw_on_b = beat_grid.sec_to_beat(on_s)
+        raw_off_b = beat_grid.sec_to_beat(off_s)
+        if raw_off_b - raw_on_b < 0.25:
+            continue
+        on_b = max(0.0, round(raw_on_b * 2.0) / 2.0)
+        off_b = round(raw_off_b * 2.0) / 2.0
+        if off_b - on_b < 0.25:
+            continue
+        snapped.append((float(on_b), float(off_b)))
+
+    snapped.sort(key=lambda x: (x[0], x[1]))
+    norm_beats: List[Tuple[float, float]] = []
+    for on_b, off_b in snapped:
+        if norm_beats and on_b <= norm_beats[-1][1] + 1e-6:
+            norm_beats[-1] = (norm_beats[-1][0], max(norm_beats[-1][1], off_b))
+        else:
+            norm_beats.append((on_b, off_b))
+
+    lines: List[PedalLine] = []
+    for on_b, off_b in norm_beats:
         on_q = float(beat_grid.beat_to_quarter(on_b)) if has_b2q else float(on_b * qpb)
         off_q = float(beat_grid.beat_to_quarter(off_b)) if has_b2q else float(off_b * qpb)
+        if off_q <= on_q + 1e-6:
+            continue
         lines.append(
             PedalLine(
                 onset_beat=float(on_b),

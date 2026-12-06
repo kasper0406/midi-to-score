@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..types import NoteEvent
 from .beatgrid_v2 import BeatGridV2, MetreSegment, UserOverrideLock
 from .vocab import (
     FRAME_HOP_SEC,
@@ -1651,3 +1652,92 @@ def reconcile_beats_topk(
                 selected.append(cand)
 
     return selected[:k]
+
+
+def prepend_opening_beats_for_notes(
+    grid: BeatGridV2,
+    notes: Sequence[NoteEvent],
+    *,
+    locks: Sequence[UserOverrideLock] = (),
+    trigger_tol_beats: float = 0.25,
+    min_trigger_sec: float = 0.15,
+    stop_tol_beats: float = 0.08,
+    max_prepend: int = 8,
+) -> BeatGridV2:
+    """Backward-extrapolate opening beat(s) when real opening attacks precede `grid.beats_sec[0]`.
+
+    The semi-Markov beat tracker can anchor `beats_sec[0]` on the first high-confidence beat
+    (skipping an unaccompanied pickup or sparse opening attack 0.3–1.5 s earlier). Without
+    opening beat coverage, earlier notes receive `b_pos < 0` and collapse onto beat `0.0`.
+    """
+    if not notes or len(grid.beats_sec) < 2:
+        return grid
+
+    finite_onsets = [float(n.onset_sec) for n in notes if math.isfinite(n.onset_sec)]
+    if not finite_onsets:
+        return grid
+    t_first = min(finite_onsets)
+    b0 = float(grid.beats_sec[0])
+
+    # Respect explicit user beat/downbeat locks at or before the opening beat
+    for lk in locks:
+        if lk.kind in ("beat", "downbeat") and float(lk.time_sec) <= b0 + 0.05:
+            return grid
+
+    open_ibis = np.diff(np.asarray(grid.beats_sec[: min(8, len(grid.beats_sec))], dtype=np.float64))
+    valid_ibis = open_ibis[np.isfinite(open_ibis) & (open_ibis > 1e-3)]
+    if valid_ibis.size > 0:
+        ibi0 = float(np.clip(float(np.median(valid_ibis)), 0.15, 3.0))
+    else:
+        ibi0 = float(np.clip(60.0 / max(float(grid.tempo_bpm_median), 20.0), 0.15, 3.0))
+
+    trigger_gap = max(float(min_trigger_sec), float(trigger_tol_beats) * ibi0)
+    if t_first > b0 - trigger_gap:
+        return grid
+
+    prep: List[float] = []
+    cur = b0
+    stop_thresh = t_first + float(stop_tol_beats) * ibi0
+    while cur > stop_thresh and len(prep) < int(max_prepend):
+        cur -= ibi0
+        prep.append(cur)
+    if not prep:
+        return grid
+    prep.reverse()
+
+    n_add = len(prep)
+    new_beats = prep + list(grid.beats_sec)
+    new_dbs = [int(di) + n_add for di in grid.downbeat_indices]
+    seg0 = grid.segment_at_beat(0)
+    bpb0 = max(1, int(seg0.beats_per_bar))
+    extra_bars = 0
+    if new_dbs:
+        while new_dbs[0] >= bpb0:
+            new_dbs.insert(0, new_dbs[0] - bpb0)
+            extra_bars += 1
+
+    new_segs = list(grid.metre_segments)
+    if extra_bars > 0 and new_segs:
+        shifted: List[MetreSegment] = []
+        for idx_s, seg in enumerate(new_segs):
+            if idx_s == 0:
+                shifted.append(replace(seg, start_bar=0, end_bar=seg.end_bar + extra_bars))
+            else:
+                shifted.append(
+                    replace(seg, start_bar=seg.start_bar + extra_bars, end_bar=seg.end_bar + extra_bars)
+                )
+        new_segs = shifted
+
+    new_confs = ([0.5] * n_add + list(grid.beat_confidences)) if grid.beat_confidences else []
+    new_debug = dict(grid.debug)
+    new_debug["prepended_opening_beats"] = float(n_add)
+    return BeatGridV2(
+        beats_sec=new_beats,
+        downbeat_indices=new_dbs,
+        metre_segments=new_segs,
+        pickup_beats=new_dbs[0] if new_dbs else 0,
+        tempo_bpm_median=grid.tempo_bpm_median,
+        beat_confidences=new_confs,
+        locks=list(grid.locks),
+        debug=new_debug,
+    )
