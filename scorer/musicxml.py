@@ -210,6 +210,27 @@ def _validate_attributes_dtd_order(root: ET.Element) -> bool:
     return True
 
 
+def _validate_notes_dtd_order(root: ET.Element) -> bool:
+    """Check MusicXML 3.1 DTD invariants for `<note>` elements (especially `<grace>` notes)."""
+    for note_el in root.findall(".//measure/note"):
+        children = list(note_el)
+        if not children:
+            return False
+        tags = [c.tag for c in children]
+        has_grace = "grace" in tags
+        has_duration = "duration" in tags
+        if has_grace:
+            # Per MusicXML 3.1 DTD: <grace> MUST come first and MUST NOT have <duration> or <rest>
+            if tags[0] != "grace" or has_duration or "rest" in tags:
+                return False
+            if "chord" in tags and tags[1] != "chord":
+                return False
+        else:
+            if not has_duration:
+                return False
+    return True
+
+
 def _key_sig_alters(fifths: int) -> Dict[str, int]:
     """Return active key-signature chromatic alteration per diatonic step for `fifths in -7..+7`."""
     alters = {s: 0 for s in ("C", "D", "E", "F", "G", "A", "B")}
@@ -548,9 +569,121 @@ class _MeasureNoteSeg:
     accidental: Optional[str] = None
 
 
+@dataclass
+class _MeasureGraceNote:
+    measure: int
+    onset_div: int  # relative to start of measure, in [0, m_len]
+    global_onset_div: int
+    onset_sec: float
+    pitch: int
+    step: str
+    alter: int
+    octave: int
+    staff: int
+    voice: int
+    order_idx: int
+    accidental: Optional[str] = None
+
+
 def _xml_voice_number(staff: int, voice: int) -> int:
-    """Map (staff in {1, 2}, voice in {1, 2}) -> MusicXML voice ID {1, 2, 5, 6}."""
-    return (1 if voice == 1 else 2) if staff == 1 else (5 if voice == 1 else 6)
+    """Map (staff in {1, 2}, voice >= 1) -> non-colliding MusicXML voice ID.
+
+    Standard grand-staff piano lanes: staff 1 -> 1..4, staff 2 -> 5..8.
+    Overflow lanes (voice >= 5): staff 1 -> 9, 11, ...; staff 2 -> 10, 12, ...
+    """
+    v = max(1, int(voice))
+    if v <= 4:
+        return v if staff == 1 else 4 + v
+    return 8 + 2 * (v - 5) + (1 if staff == 1 else 2)
+
+
+def _append_grace_note_element(
+    parent: ET.Element,
+    *,
+    staff: int,
+    xml_voice: int,
+    step: str,
+    alter: int,
+    octave: int,
+    sym_type: str = "eighth",
+    slash: bool = True,
+    is_chord: bool = False,
+    accidental: Optional[str] = None,
+    beam_state: Optional[str] = None,
+) -> None:
+    """Emit a MusicXML 3.1 DTD-compliant `<note>` with `<grace/>` and NO `<duration>`."""
+    note_el = ET.SubElement(parent, "note")
+    if slash:
+        ET.SubElement(note_el, "grace", slash="yes")
+    else:
+        ET.SubElement(note_el, "grace")
+    if is_chord:
+        ET.SubElement(note_el, "chord")
+    pitch_el = ET.SubElement(note_el, "pitch")
+    ET.SubElement(pitch_el, "step").text = step
+    if alter != 0:
+        ET.SubElement(pitch_el, "alter").text = str(int(alter))
+    ET.SubElement(pitch_el, "octave").text = str(int(octave))
+    ET.SubElement(note_el, "voice").text = str(int(xml_voice))
+    ET.SubElement(note_el, "type").text = sym_type
+    if accidental is not None:
+        ET.SubElement(note_el, "accidental").text = accidental
+    ET.SubElement(note_el, "staff").text = str(int(staff))
+    if beam_state is not None and sym_type in ("eighth", "16th", "32nd", "64th"):
+        b_el = ET.SubElement(note_el, "beam", number="1")
+        b_el.text = beam_state
+
+
+def _cluster_grace_notes(grace_notes: Sequence[_MeasureGraceNote]) -> List[List[_MeasureGraceNote]]:
+    """Group grace notes at one metrical onset into chronological clusters (simultaneous grace chords vs runs)."""
+    ordered = sorted(grace_notes, key=lambda g: (g.onset_sec, g.order_idx, g.pitch))
+    clusters: List[List[_MeasureGraceNote]] = []
+    for g in ordered:
+        if clusters:
+            cur = clusters[-1]
+            if abs(g.onset_sec - cur[0].onset_sec) <= 0.030 and all(x.pitch != g.pitch for x in cur):
+                cur.append(g)
+                continue
+        clusters.append([g])
+    for cl in clusters:
+        cl.sort(key=lambda g: g.pitch)
+    return clusters
+
+
+def _emit_grace_at_onset(
+    parent: ET.Element,
+    grace_notes: Sequence[_MeasureGraceNote],
+    staff: int,
+    xml_voice: int,
+) -> None:
+    """Emit all grace notes (single acciaccatura, grace chord, or beamed grace run) without advancing cursor."""
+    clusters = _cluster_grace_notes(grace_notes)
+    n_ev = len(clusters)
+    sym_type = "eighth" if n_ev == 1 else "16th"
+    slash = n_ev == 1
+    for ev_idx, cl in enumerate(clusters):
+        if n_ev == 1:
+            beam_st = None
+        elif ev_idx == 0:
+            beam_st = "begin"
+        elif ev_idx == n_ev - 1:
+            beam_st = "end"
+        else:
+            beam_st = "continue"
+        for c_idx, g in enumerate(cl):
+            _append_grace_note_element(
+                parent,
+                staff=staff,
+                xml_voice=xml_voice,
+                step=g.step,
+                alter=g.alter,
+                octave=g.octave,
+                sym_type=sym_type,
+                slash=slash,
+                is_chord=(c_idx > 0),
+                accidental=g.accidental,
+                beam_state=beam_st if c_idx == 0 else None,
+            )
 
 
 def _append_note_element(
@@ -724,8 +857,20 @@ def _time_sig_for_bar(
 
 
 def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
-    """Build exact contiguous per-measure `[start_div, end_div)` boundaries and per-measure time signatures."""
-    raw_segs = result.metadata.get("metre_segments") if isinstance(result.metadata, dict) else None
+    """Build exact contiguous per-measure `[start_div, end_div)` boundaries and per-measure time signatures.
+
+    Preserves explicit bar boundaries (including pickups and mid-piece partial/irregular bars)
+    from `metadata['bar_start_quarters']`, `BeatGridV2`, or `beat_grid.downbeat_indices`.
+    """
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+    grid = result.beat_grid
+    grid_v2_obj = meta.get("beat_grid_v2")
+    if grid_v2_obj is None and hasattr(grid, "beat_to_quarter") and hasattr(grid, "metre_segments"):
+        grid_v2_obj = grid
+
+    raw_segs = meta.get("metre_segments")
+    if not raw_segs and grid_v2_obj is not None and hasattr(grid_v2_obj, "measure_time_signatures"):
+        raw_segs = grid_v2_obj.measure_time_signatures()
     metre_segments: Optional[List[Tuple[int, int, TimeSignature]]] = None
     if raw_segs:
         metre_segments = []
@@ -735,13 +880,42 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
                 seg_ts = TimeSignature.parse(seg_ts)
             metre_segments.append((int(s_b), int(e_b), seg_ts))
 
-    ts0 = _time_sig_for_bar(0, result.beat_grid.time_signature, metre_segments)
-    pickup_beats = result.beat_grid.pickup_beats
-    meta_pickup_q = result.metadata.get("pickup_quarters") if isinstance(result.metadata, dict) else None
+    raw_qpb_segs = meta.get("metre_qpb_segments")
+    if not raw_qpb_segs and grid_v2_obj is not None and getattr(grid_v2_obj, "metre_segments", None):
+        raw_qpb_segs = [
+            (int(seg.start_bar), int(seg.end_bar), max(0.0625, float(seg.quarters_per_beat)))
+            for seg in getattr(grid_v2_obj, "metre_segments")
+        ]
+    qpb_segments: Optional[List[Tuple[int, int, float]]] = None
+    if raw_qpb_segs:
+        qpb_segments = [
+            (int(s_b), int(e_b), max(0.0625, float(q)))
+            for s_b, e_b, q in raw_qpb_segs
+        ]
+
+    ts0 = _time_sig_for_bar(0, grid.time_signature, metre_segments)
+    qpb0 = _lookup_bar_qpb(0, ts0.quarters_per_beat, qpb_segments)
+    pickup_beats = int(getattr(grid, "pickup_beats", 0))
+    meta_pickup_q = meta.get("pickup_quarters")
+    raw_bar_starts = meta.get("bar_start_quarters")
+
     if meta_pickup_q is not None:
         pickup_divs = int(round(float(meta_pickup_q) * DIVISIONS_PER_QUARTER))
+    elif grid_v2_obj is not None and int(getattr(grid_v2_obj, "pickup_beats", 0)) > 0:
+        pickup_divs = int(
+            round(float(grid_v2_obj.beat_to_quarter(float(grid_v2_obj.pickup_beats))) * DIVISIONS_PER_QUARTER)
+        )
+    elif pickup_beats > 0:
+        pickup_divs = int(round(pickup_beats * qpb0 * DIVISIONS_PER_QUARTER))
+    elif (
+        isinstance(raw_bar_starts, Sequence)
+        and not isinstance(raw_bar_starts, (str, bytes))
+        and len(raw_bar_starts) > 0
+        and float(raw_bar_starts[0]) > 1e-4
+    ):
+        pickup_divs = int(round(float(raw_bar_starts[0]) * DIVISIONS_PER_QUARTER))
     else:
-        pickup_divs = int(round(pickup_beats * ts0.quarters_per_beat * DIVISIONS_PER_QUARTER))
+        pickup_divs = 0
 
     has_pickup = bool(pickup_divs > 0 and (result.notes or result.pedal_lines))
     eff_pickup_divs = pickup_divs if has_pickup else 0
@@ -749,60 +923,290 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
     max_end_div = 0
     for nt in result.notes:
         on_d = max(0, int(round(nt.onset_quarter * DIVISIONS_PER_QUARTER)))
-        dur_d = max(1, int(round(nt.duration_quarter * DIVISIONS_PER_QUARTER)))
-        max_end_div = max(max_end_div, on_d + dur_d)
+        if getattr(nt, "is_grace", False):
+            # Grace notes do not consume time; +1 ensures a grace note placed on a bar downbeat
+            # materializes that target bar without ever adding an extra bar mid-measure.
+            max_end_div = max(max_end_div, on_d + 1)
+        else:
+            dur_d = max(1, int(round(nt.duration_quarter * DIVISIONS_PER_QUARTER)))
+            max_end_div = max(max_end_div, on_d + dur_d)
 
-    starts: Dict[int, int] = {}
-    ends: Dict[int, int] = {}
-    time_sigs: Dict[int, TimeSignature] = {}
+    def _build_with_lens(explicit_lens: Optional[Dict[int, int]]) -> _MeasureLayout:
+        starts: Dict[int, int] = {}
+        ends: Dict[int, int] = {}
+        time_sigs: Dict[int, TimeSignature] = {}
 
-    cur = 0
-    if eff_pickup_divs > 0:
-        starts[0] = 0
-        ends[0] = eff_pickup_divs
-        time_sigs[0] = ts0
-        cur = eff_pickup_divs
-        first_m = 0
-    else:
-        first_m = 1
+        cur = 0
+        if eff_pickup_divs > 0:
+            starts[0] = 0
+            ends[0] = eff_pickup_divs
+            time_sigs[0] = ts0
+            cur = eff_pickup_divs
+            first_m = 0
+        else:
+            first_m = 1
 
-    m = 1
-    while True:
-        ts_m = _time_sig_for_bar(m - 1, result.beat_grid.time_signature, metre_segments)
-        m_len = max(1, int(round(ts_m.quarters_per_bar * DIVISIONS_PER_QUARTER)))
-        starts[m] = cur
-        ends[m] = cur + m_len
-        time_sigs[m] = ts_m
-        cur += m_len
-        if cur >= max_end_div:
-            break
-        m += 1
+        m = 1
+        while True:
+            ts_m = _time_sig_for_bar(m - 1, grid.time_signature, metre_segments)
+            nom_len = max(1, int(round(ts_m.quarters_per_bar * DIVISIONS_PER_QUARTER)))
+            m_len = explicit_lens[m] if (explicit_lens is not None and m in explicit_lens) else nom_len
+            starts[m] = cur
+            ends[m] = cur + m_len
+            time_sigs[m] = ts_m
+            cur += m_len
+            if cur >= max_end_div:
+                break
+            m += 1
 
-    return _MeasureLayout(
-        first_measure=first_m,
-        last_measure=m,
-        starts=starts,
-        ends=ends,
-        time_sigs=time_sigs,
-        total_divs=cur,
+        return _MeasureLayout(
+            first_measure=first_m,
+            last_measure=m,
+            starts=starts,
+            ends=ends,
+            time_sigs=time_sigs,
+            total_divs=cur,
+        )
+
+    # Priority 1: Explicit bar_start_quarters in metadata
+    if (
+        isinstance(raw_bar_starts, Sequence)
+        and not isinstance(raw_bar_starts, (str, bytes))
+        and len(raw_bar_starts) >= 2
+    ):
+        start_divs = [max(0, int(round(float(q) * DIVISIONS_PER_QUARTER))) for q in raw_bar_starts]
+        bar_lens: Dict[int, int] = {}
+        for m_idx in range(1, len(start_divs)):
+            diff = start_divs[m_idx] - start_divs[m_idx - 1]
+            if diff > 0:
+                bar_lens[m_idx] = diff
+        if bar_lens:
+            return _build_with_lens(bar_lens)
+
+    # Priority 2: Authoritative BeatGridV2 (direct on result.beat_grid or in metadata)
+    if grid_v2_obj is not None:
+        n_b = len(getattr(grid_v2_obj, "beats_sec", ()))
+        valid_dbs = sorted({int(i) for i in getattr(grid_v2_obj, "downbeat_indices", ()) if 0 <= int(i) < n_b})
+        if len(valid_dbs) >= 2:
+            bar_lens = {}
+            for m_idx in range(1, len(valid_dbs)):
+                q_s = float(grid_v2_obj.beat_to_quarter(float(valid_dbs[m_idx - 1])))
+                q_e = float(grid_v2_obj.beat_to_quarter(float(valid_dbs[m_idx])))
+                diff = int(round(q_e * DIVISIONS_PER_QUARTER)) - int(round(q_s * DIVISIONS_PER_QUARTER))
+                if diff > 0:
+                    bar_lens[m_idx] = diff
+            if bar_lens:
+                return _build_with_lens(bar_lens)
+
+    # Priority 3: Explicit downbeat_indices on legacy BeatGrid (including BeatGridV2.to_legacy_beat_grid())
+    n_b_leg = len(getattr(grid, "beats_sec", ()))
+    raw_dbs = getattr(grid, "downbeat_indices", ())
+    valid_dbs_leg = sorted({int(i) for i in raw_dbs if 0 <= int(i) < n_b_leg})
+    if len(valid_dbs_leg) >= 2:
+        cand_lens: Dict[int, int] = {}
+        for m_idx in range(1, len(valid_dbs_leg)):
+            bar_0 = m_idx - 1
+            db_beats = valid_dbs_leg[m_idx] - valid_dbs_leg[m_idx - 1]
+            if db_beats <= 0:
+                continue
+            ts_m = _time_sig_for_bar(bar_0, grid.time_signature, metre_segments)
+            qpb_m = _lookup_bar_qpb(bar_0, ts_m.quarters_per_beat, qpb_segments)
+            cand_lens[m_idx] = max(1, int(round(db_beats * qpb_m * DIVISIONS_PER_QUARTER)))
+        if cand_lens:
+            explicit_layout = _build_with_lens(cand_lens)
+            nominal_layout = _build_with_lens(None)
+            if explicit_layout == nominal_layout:
+                return explicit_layout
+
+            has_mixed_metre = bool(
+                metre_segments and len({(s[2].numerator, s[2].denominator) for s in metre_segments}) > 1
+            )
+            if not has_mixed_metre:
+                return explicit_layout
+
+            # In mixed-metre pieces with a legacy BeatGrid, verify downbeat_indices isn't a stale
+            # uniform single-metre dummy grid (by checking alignment with quantized note measures).
+            exp_matches = 0
+            nom_matches = 0
+            for nt in result.notes:
+                if nt.measure < 0:
+                    continue
+                on_d = max(0, int(round(nt.onset_quarter * DIVISIONS_PER_QUARTER)))
+                if explicit_layout.div_to_measure_rel(on_d)[0] == nt.measure:
+                    exp_matches += 1
+                if nominal_layout.div_to_measure_rel(on_d)[0] == nt.measure:
+                    nom_matches += 1
+            if nom_matches > exp_matches:
+                return nominal_layout
+            if exp_matches > nom_matches:
+                return explicit_layout
+
+            db_steps = {valid_dbs_leg[k] - valid_dbs_leg[k - 1] for k in range(1, len(valid_dbs_leg))}
+            seg_bpbs = {s[2].beats_per_bar for s in (metre_segments or ())}
+            if db_steps == {grid.time_signature.beats_per_bar} and len(seg_bpbs) > 1:
+                return nominal_layout
+            return explicit_layout
+
+    return _build_with_lens(None)
+
+
+def _resolve_same_onset_voice_lanes(notes: Sequence[QuantizedNote]) -> List[int]:
+    """Assign non-colliding voice lanes when notes in the same `(staff, voice)` share an onset with unequal durations.
+
+    - Notes at the same `(staff, voice, onset_div)` with the SAME quantized duration remain together
+      in one voice so they export as a standard `<chord/>`.
+    - Notes at the same `(staff, voice, onset_div)` with DIFFERENT quantized durations split cleanly
+      into unoccupied voice lanes on the same staff (preferring standard piano lanes 1..4 per staff,
+      then non-colliding overflow lanes if all 4 are simultaneously occupied).
+    - Does NOT mutate `notes` and does NOT touch single-duration onsets (preserving different-onset
+      clamping behavior).
+    """
+    n = len(notes)
+    eff_voices = [max(1, int(nt.voice)) for nt in notes]
+    if n < 2:
+        return eff_voices
+
+    on_divs = [max(0, int(round(nt.onset_quarter * DIVISIONS_PER_QUARTER))) for nt in notes]
+    dur_divs = [max(1, int(round(nt.duration_quarter * DIVISIONS_PER_QUARTER))) for nt in notes]
+
+    buckets: Dict[Tuple[int, int, int], List[int]] = defaultdict(list)
+    voice_onsets: Dict[Tuple[int, int], set[int]] = defaultdict(set)
+    for idx, nt in enumerate(notes):
+        if getattr(nt, "is_grace", False):
+            continue
+        sv = (int(nt.staff), eff_voices[idx])
+        buckets[(sv[0], sv[1], on_divs[idx])].append(idx)
+        voice_onsets[sv].add(on_divs[idx])
+
+    conflict_keys = [
+        key for key, idxs in buckets.items()
+        if len({dur_divs[i] for i in idxs}) > 1
+    ]
+    if not conflict_keys:
+        return eff_voices
+
+    sorted_onsets: Dict[Tuple[int, int], List[int]] = {
+        sv: sorted(ons) for sv, ons in voice_onsets.items()
+    }
+    # Map (staff, voice) -> dict of {note_idx: (start_div, end_div)}
+    occupied: Dict[Tuple[int, int], Dict[int, Tuple[int, int]]] = defaultdict(dict)
+    for idx, nt in enumerate(notes):
+        if getattr(nt, "is_grace", False):
+            continue
+        occupied[(int(nt.staff), eff_voices[idx])][idx] = (on_divs[idx], on_divs[idx] + dur_divs[idx])
+
+    def _lane_free(staff: int, lane: int, s_d: int, e_d: int) -> bool:
+        for os_d, oe_d in occupied.get((staff, lane), {}).values():
+            if os_d < e_d and oe_d > s_d:
+                return False
+        return True
+
+    for staff, orig_v, on_d in sorted(conflict_keys):
+        idxs = buckets[(staff, orig_v, on_d)]
+        dur_groups: Dict[int, List[int]] = defaultdict(list)
+        for i in idxs:
+            dur_groups[dur_divs[i]].append(i)
+        if len(dur_groups) <= 1:
+            continue
+
+        # Find next distinct onset strictly after on_d in orig_v
+        ons_list = sorted_onsets.get((staff, orig_v), [])
+        next_on = 10**12
+        for candidate_on in ons_list:
+            if candidate_on > on_d:
+                next_on = candidate_on
+                break
+
+        fitting = [d for d in dur_groups if on_d + d <= next_on]
+        if fitting:
+            keep_dur = max(fitting)
+        else:
+            keep_dur = min(dur_groups.keys())
+
+        # Move every other duration group (keeping same-duration notes grouped together as a chord)
+        # to the lowest-numbered free voice lane on the same staff.
+        for d in sorted(dur_groups.keys(), reverse=True):
+            if d == keep_dur:
+                continue
+            grp_idxs = dur_groups[d]
+            grp_end = on_d + d
+
+            chosen_lane: Optional[int] = None
+            preferred = [v for v in (1, 2, 3, 4) if v != orig_v]
+            for cand_v in preferred:
+                if _lane_free(staff, cand_v, on_d, grp_end):
+                    chosen_lane = cand_v
+                    break
+            if chosen_lane is None:
+                cand_v = 5
+                while not _lane_free(staff, cand_v, on_d, grp_end):
+                    cand_v += 1
+                chosen_lane = cand_v
+
+            for i in grp_idxs:
+                occupied[(staff, orig_v)].pop(i, None)
+                eff_voices[i] = chosen_lane
+                occupied[(staff, chosen_lane)][i] = (on_d, grp_end)
+
+    return eff_voices
+
+
+def _extract_grace_notes(
+    result: ScoreResult,
+    layout: _MeasureLayout,
+) -> Dict[Tuple[int, int, int], Dict[int, List[_MeasureGraceNote]]]:
+    """Extract `is_grace=True` notes indexed by `(measure, staff, voice) -> onset_div -> list`."""
+    grace_by_msv: Dict[Tuple[int, int, int], Dict[int, List[_MeasureGraceNote]]] = defaultdict(
+        lambda: defaultdict(list)
     )
+    for order_idx, nt in enumerate(result.notes):
+        if not getattr(nt, "is_grace", False):
+            continue
+        step, alter, octave = _resolve_note_spelling(nt.pitch, nt.step, nt.alter, nt.octave)
+        on_d = max(0, int(round(nt.onset_quarter * DIVISIONS_PER_QUARTER)))
+        m, rel_on = layout.div_to_measure_rel(on_d)
+        staff = int(nt.staff)
+        voice = max(1, int(nt.voice))
+        grace_by_msv[(m, staff, voice)][rel_on].append(
+            _MeasureGraceNote(
+                measure=m,
+                onset_div=rel_on,
+                global_onset_div=on_d,
+                onset_sec=float(nt.onset_sec),
+                pitch=int(nt.pitch),
+                step=step,
+                alter=alter,
+                octave=octave,
+                staff=staff,
+                voice=voice,
+                order_idx=order_idx,
+            )
+        )
+    return grace_by_msv
 
 
 def _split_notes_into_measures(
     result: ScoreResult,
+    layout: Optional[_MeasureLayout] = None,
 ) -> Tuple[Dict[int, List[_MeasureNoteSeg]], _MeasureLayout]:
-    """Split all quantized notes into measure-aligned segments, tagging each note with a tie_group_id."""
-    layout = _build_measure_layout(result)
+    """Split all non-grace quantized notes into measure-aligned segments, tagging each note with a tie_group_id."""
+    if layout is None:
+        layout = _build_measure_layout(result)
     segs_by_measure: Dict[int, List[_MeasureNoteSeg]] = defaultdict(list)
 
     if not result.notes:
         return segs_by_measure, layout
 
+    eff_voices = _resolve_same_onset_voice_lanes(result.notes)
+
     for group_id, nt in enumerate(result.notes):
+        if getattr(nt, "is_grace", False):
+            continue
         step, alter, octave = _resolve_note_spelling(nt.pitch, nt.step, nt.alter, nt.octave)
         on_d = max(0, int(round(nt.onset_quarter * DIVISIONS_PER_QUARTER)))
         dur_d = max(1, int(round(nt.duration_quarter * DIVISIONS_PER_QUARTER)))
         end_d = on_d + dur_d
+        v_lane = eff_voices[group_id]
 
         cur_d = on_d
         while cur_d < end_d:
@@ -827,7 +1231,7 @@ def _split_notes_into_measures(
                         alter=alter,
                         octave=octave,
                         staff=nt.staff,
-                        voice=nt.voice,
+                        voice=v_lane,
                         tie_group_id=group_id,
                     )
                 )
@@ -965,38 +1369,59 @@ def _assign_measure_accidentals(
     records_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]],
     layout: _MeasureLayout,
     key_by_measure: Dict[int, Tuple[int, str]],
+    grace_by_msv: Optional[Dict[Tuple[int, int, int], Dict[int, List[_MeasureGraceNote]]]] = None,
 ) -> None:
-    """Populate `seg.accidental` in chronological onset-batched order per `(measure, staff)`.
+    """Populate `accidental` in chronological onset-batched order per `(measure, staff)`.
 
     Uses each measure's active key-signature `fifths` (NOT piece-global `result.key_fifths`).
-    Tied continuations (`tie_stop=True`) omit printed accidentals and do not alter attack state,
-    and simultaneous same-step/octave conflicts (e.g., F natural + F sharp across voices) are
-    both marked explicitly and leave that staff/octave position ambiguous until the next attack.
+    Handles arbitrary voice lanes per staff and grace notes (ordered just before principal attacks
+    at the same onset). Tied continuations (`tie_stop=True`) omit printed accidentals and do not
+    alter attack state; simultaneous same-step/octave conflicts are both marked explicitly and
+    leave that staff/octave position ambiguous until the next attack.
     """
+    voices_by_ms: Dict[Tuple[int, int], set[int]] = defaultdict(set)
+    for m_k, st_k, v_k in records_by_msv.keys():
+        voices_by_ms[(m_k, st_k)].add(v_k)
+    if grace_by_msv:
+        for m_k, st_k, v_k in grace_by_msv.keys():
+            voices_by_ms[(m_k, st_k)].add(v_k)
+
     for m in range(layout.first_measure, layout.last_measure + 1):
         kf_m = key_by_measure[m][0]
         ks_alters = _key_sig_alters(kf_m)
 
         for staff in (1, 2):
-            by_onset: Dict[int, List[_MeasureNoteSeg]] = defaultdict(list)
-            for voice in (1, 2):
+            # Batch key: (onset_div, phase, sub_order) where phase 0 = grace clusters, phase 1 = timed notes
+            by_batch: Dict[Tuple[int, int, int], List[object]] = defaultdict(list)
+            for voice in sorted(voices_by_ms.get((m, staff), ())):
                 for _on_d, _dur_d, uniq_chord in records_by_msv.get((m, staff, voice), []):
                     for seg in uniq_chord:
-                        by_onset[seg.onset_div].append(seg)
+                        by_batch[(seg.onset_div, 1, 0)].append(seg)
+                if grace_by_msv and (m, staff, voice) in grace_by_msv:
+                    for g_on, g_list in grace_by_msv[(m, staff, voice)].items():
+                        for cl_idx, cl in enumerate(_cluster_grace_notes(g_list)):
+                            for g in cl:
+                                by_batch[(g_on, 0, cl_idx)].append(g)
 
             # None value in active_alter means ambiguous after simultaneous cross-relation
             active_alter: Dict[Tuple[str, int], Optional[int]] = {}
-            for onset_div in sorted(by_onset.keys()):
+            for batch_key in sorted(by_batch.keys()):
                 snapshot = dict(active_alter)
-                fresh_by_pos: Dict[Tuple[str, int], List[_MeasureNoteSeg]] = defaultdict(list)
-                for seg in by_onset[onset_div]:
-                    seg.accidental = None
-                    if not seg.tie_stop:
-                        fresh_by_pos[(seg.step, seg.octave)].append(seg)
+                fresh_by_pos: Dict[Tuple[str, int], List[object]] = defaultdict(list)
+                for item in by_batch[batch_key]:
+                    item.accidental = None  # type: ignore[attr-defined]
+                    if not getattr(item, "tie_stop", False):
+                        fresh_by_pos[(item.step, item.octave)].append(item)  # type: ignore[attr-defined]
 
                 for (step, octave), group in fresh_by_pos.items():
-                    group.sort(key=lambda s: (s.voice, s.pitch, s.tie_group_id))
-                    distinct_alters = sorted({s.alter for s in group})
+                    group.sort(
+                        key=lambda s: (
+                            int(getattr(s, "voice", 1)),
+                            int(getattr(s, "pitch", 0)),
+                            int(getattr(s, "tie_group_id", getattr(s, "order_idx", 0))),
+                        )
+                    )
+                    distinct_alters = sorted({int(getattr(s, "alter", 0)) for s in group})
                     if len(distinct_alters) == 1:
                         a = distinct_alters[0]
                         expected = (
@@ -1005,14 +1430,15 @@ def _assign_measure_accidentals(
                             else ks_alters.get(step, 0)
                         )
                         if expected is None or a != expected:
-                            group[0].accidental = _ALTER_TO_ACCIDENTAL.get(a)
+                            group[0].accidental = _ALTER_TO_ACCIDENTAL.get(a)  # type: ignore[attr-defined]
                         active_alter[(step, octave)] = a
                     else:
                         seen_alt: set[int] = set()
                         for s in group:
-                            if s.alter not in seen_alt:
-                                s.accidental = _ALTER_TO_ACCIDENTAL.get(s.alter)
-                                seen_alt.add(s.alter)
+                            s_alt = int(getattr(s, "alter", 0))
+                            if s_alt not in seen_alt:
+                                s.accidental = _ALTER_TO_ACCIDENTAL.get(s_alt)  # type: ignore[attr-defined]
+                                seen_alt.add(s_alt)
                         active_alter[(step, octave)] = None
 
 
@@ -1130,12 +1556,15 @@ def estimate_clef_segments(
             2: [(0.0, 0.0)] * n_bars,
         }
         m1_len = float(max(1, layout.length(1)))
+        voices_by_ms: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for m_k, st_k, v_k in records_by_msv.keys():
+            voices_by_ms[(m_k, st_k)].append(v_k)
         for m in range(layout.first_measure, layout.last_measure + 1):
             bar_0 = max(0, m - 1)
             denom = m1_len if m == 0 else float(max(1, layout.length(m)))
             for staff in (1, 2):
                 ivs: List[Tuple[int, int, int, int]] = []
-                for voice in (1, 2):
+                for voice in sorted(set(voices_by_ms.get((m, staff), ()))):
                     for on_d, dur_d, uniq_chord in records_by_msv.get((m, staff, voice), []):
                         end_d = on_d + dur_d
                         for seg in uniq_chord:
@@ -1336,8 +1765,10 @@ def estimate_clef_segments(
 
 def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.ElementTree:
     """Build a valid MusicXML 3.1 ElementTree for a two-staff piano ScoreResult."""
-    segs_by_measure, layout = _split_notes_into_measures(result)
+    layout = _build_measure_layout(result)
+    segs_by_measure, layout = _split_notes_into_measures(result, layout=layout)
     records_by_msv = _build_reconciled_chord_records(segs_by_measure, layout)
+    grace_by_msv = _extract_grace_notes(result, layout)
     first_m, last_m = layout.first_measure, layout.last_measure
     total_piece_divs = layout.total_divs
 
@@ -1360,6 +1791,11 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
         ]
 
     raw_qpb_segs = meta.get("metre_qpb_segments")
+    if not raw_qpb_segs and hasattr(result.beat_grid, "metre_segments") and getattr(result.beat_grid, "metre_segments"):
+        raw_qpb_segs = [
+            (int(seg.start_bar), int(seg.end_bar), max(0.0625, float(seg.quarters_per_beat)))
+            for seg in getattr(result.beat_grid, "metre_segments")
+        ]
     qpb_segments: Optional[List[Tuple[int, int, float]]] = None
     if raw_qpb_segs:
         qpb_segments = [
@@ -1401,7 +1837,7 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
         )
 
     # Pre-pass: assign explicit MusicXML <accidental> values using each measure's active key signature
-    _assign_measure_accidentals(records_by_msv, layout, key_by_measure)
+    _assign_measure_accidentals(records_by_msv, layout, key_by_measure, grace_by_msv=grace_by_msv)
 
     # Index pedal start/stop pairs clamped strictly within [0, total_piece_divs] so every start has a stop
     pedal_events_by_measure: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
@@ -1512,12 +1948,31 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
         prev_tempo_sig = tempo_sig
         prev_clefs = (c1_m, c2_m)
 
-        sv_order: List[Tuple[int, int]] = [(1, 1)]
-        if records_by_msv.get((m, 1, 2)):
-            sv_order.append((1, 2))
-        sv_order.append((2, 1))
-        if records_by_msv.get((m, 2, 2)):
-            sv_order.append((2, 2))
+        extra_s1 = sorted(
+            {
+                v
+                for (mk, st, v), recs in records_by_msv.items()
+                if mk == m and st == 1 and v > 1 and recs
+            }
+            | {
+                v
+                for (mk, st, v), gmap in grace_by_msv.items()
+                if mk == m and st == 1 and v > 1 and gmap
+            }
+        )
+        extra_s2 = sorted(
+            {
+                v
+                for (mk, st, v), recs in records_by_msv.items()
+                if mk == m and st == 2 and v > 1 and recs
+            }
+            | {
+                v
+                for (mk, st, v), gmap in grace_by_msv.items()
+                if mk == m and st == 2 and v > 1 and gmap
+            }
+        )
+        sv_order: List[Tuple[int, int]] = [(1, 1)] + [(1, v) for v in extra_s1] + [(2, 1)] + [(2, v) for v in extra_s2]
 
         for sv_idx, (staff, voice) in enumerate(sv_order):
             if sv_idx > 0:
@@ -1526,6 +1981,9 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
 
             xml_voice = _xml_voice_number(staff, voice)
             chord_records = records_by_msv.get((m, staff, voice), [])
+            grace_by_on = grace_by_msv.get((m, staff, voice), {})
+            grace_onsets = sorted(grace_by_on.keys())
+            g_ptr = 0
 
             # Sort stop before start at identical offsets so re-pedals close cleanly before reopening
             if staff == 2 and voice == 1 and pedal_events_by_measure.get(m):
@@ -1563,6 +2021,19 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
 
             cur = 0
             for idx_r, (on_d, dur_d, uniq_chord) in enumerate(chord_records):
+                while g_ptr < len(grace_onsets) and grace_onsets[g_ptr] < on_d:
+                    g_on = grace_onsets[g_ptr]
+                    if g_on > cur:
+                        p_ptr = _emit_rests_with_pedals(
+                            m_el, cur, g_on, staff, xml_voice, beat_divs, p_events, p_ptr
+                        )
+                        cur = g_on
+                    while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
+                        _emit_pedal_direction(m_el, p_events[p_ptr][1])
+                        p_ptr += 1
+                    _emit_grace_at_onset(m_el, grace_by_on[g_on], staff, xml_voice)
+                    g_ptr += 1
+
                 if on_d > cur:
                     p_ptr = _emit_rests_with_pedals(
                         m_el, cur, on_d, staff, xml_voice, beat_divs, p_events, p_ptr
@@ -1571,6 +2042,10 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
                 while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
                     _emit_pedal_direction(m_el, p_events[p_ptr][1])
                     p_ptr += 1
+
+                while g_ptr < len(grace_onsets) and grace_onsets[g_ptr] <= on_d:
+                    _emit_grace_at_onset(m_el, grace_by_on[grace_onsets[g_ptr]], staff, xml_voice)
+                    g_ptr += 1
 
                 # Emit pedal events falling strictly inside this sounding chord using positive MusicXML <offset>
                 while p_ptr < len(p_events) and cur < p_events[p_ptr][0] < cur + dur_d:
@@ -1595,6 +2070,19 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
                         beam_state=beams[idx_r] if c_idx == 0 else None,
                     )
                 cur += dur_d
+
+            while g_ptr < len(grace_onsets):
+                g_on = min(m_len, grace_onsets[g_ptr])
+                if g_on > cur:
+                    p_ptr = _emit_rests_with_pedals(
+                        m_el, cur, g_on, staff, xml_voice, beat_divs, p_events, p_ptr
+                    )
+                    cur = g_on
+                while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
+                    _emit_pedal_direction(m_el, p_events[p_ptr][1])
+                    p_ptr += 1
+                _emit_grace_at_onset(m_el, grace_by_on[grace_onsets[g_ptr]], staff, xml_voice)
+                g_ptr += 1
 
             if cur < m_len:
                 p_ptr = _emit_rests_with_pedals(
@@ -1641,6 +2129,7 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
     measures = root.findall(".//measure")
     max_attrs_per_measure = max((len(m.findall("attributes")) for m in measures), default=0)
     attributes_dtd_valid = _validate_attributes_dtd_order(root)
+    notes_dtd_valid = _validate_notes_dtd_order(root)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -1654,6 +2143,7 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
         and (pedal_starts == pedal_stops)
         and (max_attrs_per_measure <= 1)
         and attributes_dtd_valid
+        and notes_dtd_valid
     )
     return {
         "path": str(path),
@@ -1665,5 +2155,6 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
         "pedal_stops": pedal_stops,
         "max_attributes_per_measure": int(max_attrs_per_measure),
         "attributes_dtd_valid": bool(attributes_dtd_valid),
+        "notes_dtd_valid": bool(notes_dtd_valid),
         "valid": bool(valid),
     }

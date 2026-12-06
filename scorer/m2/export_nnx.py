@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
+import json
+import math
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 import jax
 import jax.export
@@ -11,20 +15,171 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from .beat_metre_nnx import BeatMetreConfig, BeatMetreTransformerNNX
+from .beat_metre_nnx import BeatMetreConfig, BeatMetreTransformerNNX, refine_grid_with_beat_metre
 from .model1_nnx import Model1Config, SymbolicBeatTrackerNNX, count_parameters
 from .model2_nnx import Model2Config, TwoPassNoteRefinerNNX
+from .reconciler import ReconcilerConfig
 from .vocab import (
     BM_FEATURE_DIM,
     BM_MAX_BEATS,
+    FRAME_HOP_SEC,
+    FRAME_RATE_HZ,
     M1_GLOBAL_DIM,
     M1_GLOBAL_TOKENS,
     M1_INPUT_DIM,
+    M1_STRIDE,
     M1_WINDOW_FRAMES,
     M2_PASS1_DIM,
     M2_PASS2_DIM,
     M2_WINDOW_NOTES,
 )
+
+RUNTIME_CONFIG_SCHEMA_VERSION = "1.0"
+RUNTIME_CONFIG_MODEL_VERSION = "v0.2.0"
+
+
+def _to_jsonable(obj: Any) -> Any:
+    """Recursively convert numpy/JAX arrays, scalars, Paths, and dataclasses to strict JSON types."""
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float in runtime_config.json: {obj!r}")
+        return float(obj)
+    if isinstance(obj, np.generic):
+        return _to_jsonable(obj.item())
+    if isinstance(obj, (np.ndarray, jax.Array)):
+        return _to_jsonable(np.asarray(obj).tolist())
+    if isinstance(obj, Path):
+        return str(obj)
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return _to_jsonable(asdict(obj))
+    if isinstance(obj, Mapping):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(v) for v in obj]
+    raise TypeError(f"Unsupported type for runtime_config.json serialization: {type(obj).__name__}")
+
+
+def _extract_beat_metre_refiner_defaults(bm_extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Read authoritative BeatMetre refiner defaults from `refine_grid_with_beat_metre` + optional overrides."""
+    sig = inspect.signature(refine_grid_with_beat_metre)
+    keys = (
+        "metre_change_cost",
+        "written_ts_change_cost",
+        "min_dwell_bars",
+        "boundary_bonus",
+        "strong_boundary_thresh",
+        "written_ts_min_dwell_bars",
+        "grouping_weight",
+        "downbeat_weight",
+        "bm_wts_weight",
+    )
+    cfg: Dict[str, Any] = {}
+    for k in keys:
+        param = sig.parameters.get(k)
+        if param is not None and param.default is not inspect.Parameter.empty:
+            cfg[k] = _to_jsonable(param.default)
+    if isinstance(bm_extra, Mapping):
+        override = bm_extra.get("refiner_config")
+        if isinstance(override, Mapping):
+            for k, v in override.items():
+                if k in cfg:
+                    cfg[k] = _to_jsonable(v)
+    return cfg
+
+
+def build_ios_runtime_config(
+    m1: SymbolicBeatTrackerNNX,
+    m1_extra: Optional[Mapping[str, Any]],
+    m2: TwoPassNoteRefinerNNX,
+    *,
+    m2_extra: Optional[Mapping[str, Any]] = None,
+    bm: Optional[BeatMetreTransformerNNX] = None,
+    bm_extra: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build JSON-serializable iOS/Core ML runtime configuration (calibration, reconciler, refiner, shapes)."""
+    extra = m1_extra if isinstance(m1_extra, Mapping) else {}
+    cal = extra.get("calibration") if isinstance(extra.get("calibration"), Mapping) else {}
+
+    # 1. Event calibration (temperature + 3-class logit bias)
+    raw_event_calib = extra.get("event_calib")
+    if not isinstance(raw_event_calib, Mapping):
+        raw_event_calib = cal.get("event_calib") if isinstance(cal.get("event_calib"), Mapping) else None
+    event_calib: Dict[str, Any] = _to_jsonable(raw_event_calib) if isinstance(raw_event_calib, Mapping) else {}
+    if "event_temp" not in event_calib:
+        raw_temp = cal.get("event_temp", extra.get("event_temp", 1.0))
+        event_calib["event_temp"] = _to_jsonable(float(raw_temp) if raw_temp is not None else 1.0)
+    if "event_bias" not in event_calib:
+        raw_bias = cal.get("event_bias", extra.get("event_bias", [0.0, 0.0, 0.0]))
+        event_calib["event_bias"] = (
+            _to_jsonable(raw_bias) if raw_bias is not None else [0.0, 0.0, 0.0]
+        )
+
+    # 2. Prior logit offsets (if present in checkpoint extra or calibration, else empty dict)
+    raw_prior = extra.get("prior_logit_offsets")
+    if raw_prior is None:
+        raw_prior = cal.get("prior_logit_offsets")
+    prior_logit_offsets = _to_jsonable(raw_prior) if raw_prior is not None else {}
+
+    # 3. ReconcilerConfig defaults overlaid with calibrated checkpoint config
+    rec_cfg: Dict[str, Any] = _to_jsonable(asdict(ReconcilerConfig()))
+    raw_rec = cal.get("reconciler_config")
+    if not isinstance(raw_rec, Mapping):
+        raw_rec = extra.get("reconciler_config") if isinstance(extra.get("reconciler_config"), Mapping) else None
+    if isinstance(raw_rec, Mapping):
+        for k, v in raw_rec.items():
+            rec_cfg[str(k)] = _to_jsonable(v)
+
+    # 4. BeatMetre refiner defaults
+    bm_refiner_cfg = _extract_beat_metre_refiner_defaults(bm_extra)
+
+    d_in = int(m1.config.input_dim)
+    g_tok = int(getattr(m1.config, "global_tokens", 0))
+    g_dim = int(getattr(m1.config, "global_dim", M1_GLOBAL_DIM))
+    models_meta: Dict[str, Any] = {
+        "model1_beat_tracker": {
+            "mlir_file": "model1_beat_tracker.mlir",
+            "x_shape": [1, int(M1_WINDOW_FRAMES), d_in],
+            "mask_shape": [1, int(M1_WINDOW_FRAMES)],
+            "x_global_shape": [1, g_tok, g_dim] if g_tok > 0 else None,
+            "global_mask_shape": [1, g_tok] if g_tok > 0 else None,
+            "frame_rate_hz": float(FRAME_RATE_HZ),
+            "frame_hop_sec": float(FRAME_HOP_SEC),
+            "stride": int(M1_STRIDE),
+            "checkpoint_step": _to_jsonable(extra.get("step")),
+        },
+        "model2_pass1": {
+            "mlir_file": "model2_pass1.mlir",
+            "x_shape": [1, int(M2_WINDOW_NOTES), int(M2_PASS1_DIM)],
+            "mask_shape": [1, int(M2_WINDOW_NOTES)],
+        },
+        "model2_pass2": {
+            "mlir_file": "model2_pass2.mlir",
+            "x_shape": [1, int(M2_WINDOW_NOTES), int(M2_PASS2_DIM)],
+            "mask_shape": [1, int(M2_WINDOW_NOTES)],
+            "checkpoint_step": _to_jsonable(m2_extra.get("step")) if isinstance(m2_extra, Mapping) else None,
+        },
+    }
+    if bm is not None:
+        models_meta["beat_metre_transformer"] = {
+            "mlir_file": "beat_metre_transformer.mlir",
+            "x_shape": [1, int(bm.config.max_beats), int(bm.config.feature_dim)],
+            "mask_shape": [1, int(bm.config.max_beats)],
+            "checkpoint_step": _to_jsonable(bm_extra.get("step")) if isinstance(bm_extra, Mapping) else None,
+        }
+
+    return {
+        "schema_version": RUNTIME_CONFIG_SCHEMA_VERSION,
+        "model_version": RUNTIME_CONFIG_MODEL_VERSION,
+        "model1": {
+            "event_calib": event_calib,
+            "prior_logit_offsets": prior_logit_offsets,
+            "reconciler_config": rec_cfg,
+        },
+        "beat_metre_refiner": bm_refiner_cfg,
+        "models": models_meta,
+    }
 
 
 def _cast_floating_state(state, dtype):
@@ -260,14 +415,17 @@ def export_trained_checkpoints(
     *,
     beat_metre_ckpt: Optional[Path] = None,
 ) -> dict:
-    """Export trained v0.1.0 checkpoints to StableHLO CPU MLIR & verify FP16 parity."""
+    """Export trained checkpoints to StableHLO CPU MLIR, write `runtime_config.json`, & verify FP16 parity."""
     from .beat_metre_nnx import load_beat_metre_checkpoint
     from .train_model1 import load_model1_checkpoint
     from .train_model2 import load_model2_checkpoint
 
-    m1, _ = load_model1_checkpoint(model1_ckpt)
-    m2, _ = load_model2_checkpoint(model2_ckpt)
-    bm = load_beat_metre_checkpoint(beat_metre_ckpt)[0] if beat_metre_ckpt is not None else None
+    m1, m1_extra = load_model1_checkpoint(model1_ckpt)
+    m2, m2_extra = load_model2_checkpoint(model2_ckpt)
+    if beat_metre_ckpt is not None:
+        bm, bm_extra = load_beat_metre_checkpoint(beat_metre_ckpt)
+    else:
+        bm, bm_extra = None, None
 
     d_in = int(m1.config.input_dim)
     g_tok = int(getattr(m1.config, "global_tokens", 0))
@@ -314,6 +472,17 @@ def export_trained_checkpoints(
     (save_mlir_dir / "model2_pass1.mlir").write_text(mlir2_p1, encoding="utf-8")
     (save_mlir_dir / "model2_pass2.mlir").write_text(mlir2_p2, encoding="utf-8")
 
+    runtime_cfg = build_ios_runtime_config(
+        m1,
+        m1_extra,
+        m2,
+        m2_extra=m2_extra,
+        bm=bm,
+        bm_extra=bm_extra,
+    )
+    runtime_cfg_path = save_mlir_dir / "runtime_config.json"
+    runtime_cfg_path.write_text(json.dumps(runtime_cfg, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
     result = {
         "model1_ckpt": str(model1_ckpt),
         "model1_params": count_parameters(m1),
@@ -326,6 +495,7 @@ def export_trained_checkpoints(
         "model2_pass2_params": count_parameters(m2.pass2),
         "model2_pass2_audit": audit_stablehlo_mlir(mlir2_p2),
         "model2_pass2_fp16_max_abs_err": parity2_p2,
+        "runtime_config_path": str(runtime_cfg_path),
     }
     if bm is not None:
         bm_dim = int(bm.config.feature_dim)
