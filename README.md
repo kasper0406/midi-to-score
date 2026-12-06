@@ -1,36 +1,37 @@
 # Midi-to-Score
 
-**Midi-to-Score** is an **8.11M-parameter** (`~16.2 MB` FP16) factored neural symbolic piano sheet-music scorer in [JAX](https://github.com/jax-ml/jax) & [Flax NNX](https://flax.readthedocs.io/), paired with a shared **Rust semi-Markov Viterbi reconciler** (`scorer/rust_reconciler`, PyO3 + C ABI v3). Given solo-piano MIDI notes and sustain pedals — either clean MIDI or real-world audio transcriptions from [audio-to-midi](https://github.com/kasper0406/audio-to-midi) (`v0.4.0`) — it jointly infers expressive beats, downbeats, multi-metre time signatures, quantized note onsets/durations (undoing sustain-pedal extension), grand-staff LH/RH assignment, within-staff voices, mid-piece **key-signature changes**, **section tempo changes**, **per-staff clef changes** (`G2 ↔ F4`), **pickup measures**, and audio-sync-preserving **silence trimming**, exporting MusicXML 3.1 validated against the MusicXML 3.1 DTD.
+**Midi-to-Score** is an **8.11M-parameter** (`~16.2 MB` FP16) factored neural symbolic piano sheet-music scorer in [JAX](https://github.com/jax-ml/jax) & [Flax NNX](https://flax.readthedocs.io/), paired with a shared **Rust semi-Markov Viterbi reconciler** (`scorer/rust_reconciler`, PyO3 + C ABI v4). Given solo-piano MIDI notes and sustain pedals — either clean MIDI or real-world audio transcriptions from [audio-to-midi](https://github.com/kasper0406/audio-to-midi) (`v0.4.0`) — it jointly infers expressive beats, downbeats, multi-metre time signatures, quantized note onsets/durations (undoing sustain-pedal extension), grand-staff LH/RH assignment, within-staff voices, mid-piece **key-signature changes**, **section tempo changes**, **per-staff clef changes** (`G2 ↔ F4`), **pickup measures**, and audio-sync-preserving **silence trimming**, exporting MusicXML 3.1 validated against the MusicXML 3.1 DTD.
 
-All four neural graphs export to clean, static-shape **StableHLO MLIR** (`0` `while`, `0` dynamic `gather`, `0` `scatter`, `0` `custom_call`) ready for on-device **Core ML / Apple Neural Engine** conversion, while the Rust reconciler solves a full 5-minute piece in **`10.6 ms`** and supports interactive user overrides (downbeat locks, bar grouping, tempo scaling, fermatas) for iOS/iPadOS sheet editing.
+All four neural graphs export to clean, static-shape **StableHLO MLIR** (`0` `while`, `0` dynamic `gather`, `0` `scatter`, `0` `custom_call`) ready for on-device **Core ML / Apple Neural Engine** conversion, while the Rust reconciler solves a full 5-minute piece in **`16.2 ms`** and supports interactive user overrides (downbeat locks, bar grouping, tempo scaling, fermatas) for iOS/iPadOS sheet editing.
 
-> **Scope & Status (`v0.1.0`):** Trained for solo piano (including expressive rubato, sustain-extended `audio-to-midi` outputs, and imperfect/learner playing).
+> **Scope & Status (`v0.2.0`):** Trained for solo piano (including expressive rubato, sustain-extended `audio-to-midi` outputs, and imperfect/learner playing).
 
 ---
 
-## Benchmarks (`v0.1.0` — 120 Blind Held-Out `(n)ASAP` Pieces)
+## Benchmarks (`v0.2.0` — 120 Blind Held-Out `(n)ASAP` Pieces)
 
-Evaluated on **120 held-out `(n)ASAP` MAESTRO `validation + test` performances** (`60` unseen canonical works; `N = 120` beat/metre/key, `N = 81` robust-aligned note metrics), comparing **clean MIDI** and frozen **`audio-to-midi v0.4.0`** audio transcriptions:
+Evaluated on **120 held-out `(n)ASAP` MAESTRO `validation + test` performances** (`60` unseen canonical works; `N = 120` beat/metre/key, `N = 81` robust-aligned note metrics), on frozen **`audio-to-midi v0.4.0`** audio transcriptions and **clean MIDI**:
 
-| Metric | Rule Baseline (M1, `v040`) | `v0.0.1` (`v040`) | **`v0.1.0` (`v040`)** | **`v0.1.0` (`clean`)** | Oracle BeatGrid (`v040`, M2 upper bound) |
-|---|---:|---:|---:|---:|---:|
-| **Beat F1** (±70 ms, `mir_eval`) | 45.1% | 78.8% | **82.2%** (+3.4) | **82.6%** | 100.0% |
-| — *Metronomic / Rubato Beat F1* | 55.4% / 34.3% | 87.2% / 69.8% | **89.7% / 74.6%** | **90.2% / 73.8%** | 100.0% |
-| **Beat CMLt / AMLt** | 17.5% / 36.1% | 59.6% / 67.0% | **67.5% / 70.0%** | **67.8% / 70.3%** | 100.0% |
-| **Downbeat F1** (±70 ms) | 22.8% | 61.0% | **65.2%** (+4.2) | **64.4%** | 100.0% |
-| **Time Signature Exact / BPB** | 33.3% / 37.5% | 53.3% / 62.5% | **60.8% / 70.0%** | **61.7% / 67.5%** | 100.0% |
-| **Per-Beat Pulse Grouping / Written-TS** | — | 54.8% / 47.2% | **58.9% / 54.5%** | **59.5% / 57.1%** | 100.0% |
-| **Beat `1×` Occupancy / `0.5×` Lock** | — | 67.4% / 11.2% | **75.0% / 3.8%** | **75.7% / 5.4%** | 100.0% / 0.0% |
-| **Bar-Preserving Strict Placement** | — | 15.8% | **21.2%** (+5.4) | **21.0%** | — |
-| **Key Signature Exact / ±1 Fifth** | 86.7% / 90.8% | 86.7% / 90.8% | **86.7% / 92.5%** | **87.5% / 90.0%** | 91.4% / 93.8% |
-| **Onset Sub-beat / IOI Acc** | 35.2% / 85.1% | 54.9% / 88.6% | **55.0% / 90.6%** | **56.3% / 91.0%** | **88.6% / 96.8%** |
-| **Duration Acc (Strict)** | 48.6% | 55.6% | **63.2%** (+7.6) | **64.7%** (+6.4) | **87.9%** (`85.1%` under pedal) |
-| **Duration Acc (Scale-inv)** | 64.1% | 77.2% | **79.1%** (+1.9) | **78.9%** | **87.9%** |
-| **Staff / Voice Consistency** | 90.0% / 72.6% | 93.2% / 80.5% | **93.3% / 80.5%** | **93.2% / 80.6%** | **93.3% / 81.0%** |
-| **MUSTER-proxy MeanER** (↓ better) | 15.2% | 10.6% | **9.96%** (-0.6) | **9.84%** | **7.36%** |
-| **Mean Runtime / Piece** | 0.18 s (CPU) | 0.19 s | **0.39 s** (GPU+Rust) | 0.39 s | — |
+| Metric | **`v040_audio`** | **`clean_midi`** | Oracle BeatGrid (`v040`, M2 upper bound) |
+|---|---:|---:|---:|
+| **Beat F1** (±70 ms, `mir_eval`) | **83.2%** | **83.6%** | 100.0% |
+| — *Metronomic / Moderate / Rubato Beat F1* | **90.3% / 81.2% / 76.3%** | **90.3% / 83.2% / 75.7%** | 100.0% |
+| **Beat CMLt / AMLt** | **68.2% / 70.7%** | **68.7% / 71.4%** | 100.0% |
+| **Downbeat F1** (±70 ms) | **66.3%** | **65.5%** | 100.0% |
+| **Time Signature Exact / BPB** | **63.3% / 70.0%** | **64.2% / 69.2%** | 100.0% |
+| **Per-Beat Pulse Grouping / Written-TS** | **62.2% / 58.0%** | **60.2% / 58.0%** | 100.0% |
+| **Beat `1×` Occupancy / `0.5×` Lock** | **75.5% / 4.1%** | **76.6% / 5.6%** | 100.0% / 0.0% |
+| **Bar-Preserving Strict Placement** | **24.9%** | **25.3%** | — |
+| **Key Signature Exact / ±1 Fifth** | **87.5% / 91.7%** | **89.2% / 91.7%** | 92.6% / 95.1% |
+| **Onset Sub-beat / IOI Acc** | **60.2% / 91.2%** | **61.1% / 91.5%** | **88.6% / 96.8%** |
+| **Duration Acc (Strict)** | **65.4%** (`64.2%` pedal) | **65.3%** (`63.6%` pedal) | **87.9%** (`85.1%` pedal) |
+| **Duration Acc (Scale-inv)** | **80.0%** | **79.8%** | **87.9%** |
+| **Staff / Voice Consistency** | **93.3% / 85.8%** | **93.3% / 86.0%** | **93.3% / 86.1%** |
+| **Pitch Spelling Accuracy** | **93.5%** | **93.5%** | **93.4%** |
+| **MUSTER-proxy MeanER** (↓ better) | **8.81%** | **8.69%** | **6.53%** |
+| **Mean Runtime / Piece** (steady-state GPU+Rust) | **0.34 s** | **0.34 s** | — |
 
-On 7 unseen real-world piano recordings (concert recordings, film/pop, Liszt *La Campanella*, Chopin *Nocturne Op. 9 No. 2*, and an amateur iPhone recording of *Clair de Lune*): **7/7 valid DTD-checked MusicXML 3.1**, `0.24–0.66 s/piece` steady-state.
+On 7 unseen real-world piano recordings (concert recordings, film/pop, Liszt *La Campanella*, Chopin *Nocturne Op. 9 No. 2*, and an amateur iPhone recording of *Clair de Lune*): **7/7 valid DTD-checked MusicXML 3.1**, `0.20–0.72 s/piece` steady-state.
 
 ---
 
@@ -39,32 +40,32 @@ On 7 unseen real-world piano recordings (concert recordings, film/pop, Liszt *La
 ```mermaid
 flowchart LR
     A["Solo Piano MIDI<br/>Silence Trim (0.35 s pre-roll)<br/>Preserves Pickups + Audio Sync"] --> B["Model 1 v6: Beat Tracker (4.26M)<br/>25 Hz Local (30.7 s, 272-ch Periodicity)<br/>+ 1.56 Hz Pos-Aware Global (122.9 s, 64-ch)"]
-    B --> C["Rust Semi-Markov Reconciler<br/>(PyO3 + C ABI v3, 10.6 ms / 5 min)<br/>0.5x Phase Rejection + Global Bar-Phase"]
-    C --> D["BeatMetreTransformer (0.69M)<br/>Whole-Piece 1024-Beat Global<br/>Downbeat · Grouping · Written TS"]
-    D --> E["Two-Pass Note Refiner (3.17M)<br/>Pass 1 (1.35M): Onset · Staff · Scale<br/>→ Per-Staff Features →<br/>Pass 2 (1.82M): Dur · Voice · Spelling"]
+    B --> C["Rust Semi-Markov Reconciler<br/>(PyO3 + C ABI v4, 16.2 ms / 5 min)<br/>Rubato ±5 Bins + Subbeat Scoring"]
+    C --> D["BeatMetreTransformer v2 (0.69M)<br/>Whole-Piece 1024-Beat Global<br/>Dwell & Boundary-Gated Metre DP"]
+    D --> E["Two-Pass Note Refiner (3.17M)<br/>Pass 1 (1.35M): Onset · Staff · Scale<br/>→ Per-Staff OOF Features →<br/>Pass 2 (1.82M): Dur · Beam-6 Voice · PS13"]
     E --> F["Deterministic Engraving Layer<br/>Mid-Piece Key / Tempo / Clef DP<br/>→ Validated MusicXML 3.1"]
 ```
 
 - **Model 1 v6 — `SymbolicBeatTrackerNNX` (`4,255,957` params):** `25 Hz` (`768` tokens) local RoPE Transformer over `272` channels (piano roll + 49-lag comb periodicity + sub-harmonic ratios + bass/mid/treble register-separated IOI salience + tempo-adaptive chroma self-similarity) fused with a centered `122.88 s` (`192 × 64` max+mean) position-aware global phrase branch, trained with prior-calibrated Focal BCE, auxiliary `subbeat_logits`, and 40% global dropout.
-- **Shared Rust Semi-Markov Reconciler (`scorer/rust_reconciler/`):** Candidate-thinned DP (`block_size=4`, `beam_width=32`) with `0.5×` subdivision-rejecting phase scoring, global bar-phase Viterbi alignment, Top-K diverse hypothesis extraction, and full `UserOverrideLock` support (`scorer_reconcile_v3` C ABI).
-- **Global Metre & Phase — `BeatMetreTransformerNNX` (`688,928` params):** 4-layer beat-synchronous RoPE Transformer over up to `1024` beats (`48` per-beat rhythmic/harmonic/chroma self-similarity features) refining whole-piece downbeat phase, pulse grouping, and note-density-aware written time signature (`18` classes).
+- **Shared Rust Semi-Markov Reconciler (`scorer/rust_reconciler/`):** Candidate-thinned DP (`block_size=4`, `beam_width=32`) with confidence-gated `±5`-bin rubato transitions, `subbeat_probs` interior scoring, `0.5×` subdivision-rejecting phase scoring, global bar-phase Viterbi alignment, Top-K diverse hypothesis extraction, and full `UserOverrideLock` support (`scorer_reconcile_v4` C ABI).
+- **Global Metre & Phase — `BeatMetreTransformerNNX` (`688,928` params):** 4-layer beat-synchronous RoPE Transformer over up to `1024` beats (`48` per-beat rhythmic/harmonic/chroma self-similarity features), trained on real Model 1 predicted grids and emissions, driving a dwell-constrained (`min_dwell_bars=6`) & Model 1 `ts_change_probs` boundary-gated whole-piece downbeat, pulse-grouping, and written time-signature (`18` classes) Viterbi refiner.
 - **Two-Pass Model 2 — `TwoPassNoteRefinerNNX` (`3,170,085` params):**
   - **Pass 1 (`1.35M`):** `512`-note windows `[1, 512, 64]` → quantized onset (`29` classes, incl. `±1/12`), LH/RH staff, and `0.5×/1×/2×` written-scale check, decoded via chord-clustered beat-subdivision DP & physical hand-span Viterbi.
-  - **Pass 2 (`1.82M`):** `512`-note per-staff-conditioned windows `[1, 512, 84]` → written duration (`25` classes + `duration_log_q`), persistent-lane voice affinity (`34` classes), and neural diatonic pitch spelling (`7` steps).
+  - **Pass 2 (`1.82M`):** `512`-note per-staff-conditioned windows `[1, 512, 84]` fine-tuned with out-of-fold Pass-1 predictions → written duration (`25` classes + `duration_log_q`), persistent-lane voice affinity (`34` classes) decoded with a per-staff `beam=6` held-note Viterbi decoder, and optional neural diatonic pitch spelling (`7` steps; boundary-clipped key-aware `ps13` spelling used by default).
 - **Deterministic Engraving & Audio-Sync Features:**
-  - **Mid-piece key-signature changes** (`estimate_key_segments`): 24-key dwell-constrained Viterbi ignoring brief tonicizations and relative major/minor redundancy, with boundary-isolated spelling and per-measure accidental state tracking.
+  - **Mid-piece key-signature changes** (`estimate_key_segments`): 24-key dwell-constrained Viterbi ignoring brief tonicizations and relative major/minor redundancy, with boundary-isolated `ps13` spelling and per-measure accidental state tracking.
   - **Mid-piece section tempo changes** (`estimate_tempo_segments`): vectorized delayed-PELT segmentation in log quarter-BPM ignoring rubato/fermatas, emitting pulse-accurate metronome glyphs and unrounded `<sound tempo>`.
   - **Mid-piece per-staff clef changes** (`estimate_clef_segments`): duration-normalized ledger-line Viterbi (`G2 ↔ F4`) with rest-gap hysteresis and MusicXML 3.1 DTD-validated `<attributes>` merging.
   - **Silence trimming & pickup preservation** (`scorer/silence.py`): strips leading/trailing recording silence (retaining a `0.35 s` clean pre-roll so anacrusis/pickup measures stay intact) and restores exact wall-clock audio timestamps on output.
 
 ---
 
-## Pre-trained Models (`v0.1.0`)
+## Pre-trained Models (`v0.2.0`)
 
-Download `MidiToScore_v0.1.0.tgz` from [GitHub Releases](https://github.com/kasper0406/midi-to-score/releases) and unpack it in the repo root:
+Download `MidiToScore_v0.2.0.tgz` from [GitHub Releases](https://github.com/kasper0406/midi-to-score/releases) and unpack it in the repo root:
 
 ```bash
-tar -xzf MidiToScore_v0.1.0.tgz
+tar -xzf MidiToScore_v0.2.0.tgz
 ```
 
 This creates:
@@ -131,7 +132,7 @@ JAX_PLATFORMS=cpu python -m scorer.m2.export_nnx \
 
 ### Rust Reconciler C ABI (Swift / iOS)
 
-`scorer/rust_reconciler/src/ffi.rs` exports `scorer_reconcile_v3` (C ABI v3) via `extern "C"` for building an iOS static library / `xcframework` (`aarch64-apple-ios`) with zero Python runtime dependency. Run Rust unit tests with:
+`scorer/rust_reconciler/src/ffi.rs` exports `scorer_reconcile_v4` (C ABI v4) via `extern "C"` for building an iOS static library / `xcframework` (`aarch64-apple-ios`) with zero Python runtime dependency. Run Rust unit tests with:
 
 ```bash
 cd scorer/rust_reconciler && cargo test --no-default-features
@@ -148,4 +149,4 @@ JAX_PLATFORMS=cpu python -m pytest -v scorer/tests/ scorer/m2/tests/
 ## License & Dataset Provenance
 
 - **Code:** Licensed under the [MIT License](LICENSE).
-- **`v0.1.0` Prototype Weights:** Trained on a blend of work-disjoint [(n)ASAP](https://github.com/fosfrancesco/asap-dataset) (CC BY-NC-SA 4.0) and anti-leakage-filtered [PDMX](https://zenodo.org/records/14984509) (CC BY 4.0). Because `(n)ASAP` is non-commercial, the `v0.1.0` prototype weights are intended for research & prototyping only; commercial distribution should retrain on PDMX-only + synthetic rubato.
+- **`v0.2.0` Prototype Weights:** Trained on a blend of work-disjoint [(n)ASAP](https://github.com/fosfrancesco/asap-dataset) (CC BY-NC-SA 4.0) and anti-leakage-filtered [PDMX](https://zenodo.org/records/14984509) (CC BY 4.0). Because `(n)ASAP` is non-commercial, the `v0.2.0` prototype weights are intended for research & prototyping only; commercial distribution should retrain on PDMX-only + synthetic rubato.

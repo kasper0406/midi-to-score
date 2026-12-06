@@ -35,6 +35,16 @@ impl<'py> Array1Guard<'py> {
         )))
     }
 
+    fn as_f32_cow(&self) -> Option<Cow<'_, [f32]>> {
+        match self {
+            Self::F32(arr) => Some(match arr.as_slice() {
+                Ok(sl) => Cow::Borrowed(sl),
+                Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
+            }),
+            Self::F64(_) => None,
+        }
+    }
+
     fn as_f64_cow(&self) -> Cow<'_, [f64]> {
         match self {
             Self::F32(arr) => Cow::Owned(arr.as_array().iter().map(|&v| v as f64).collect()),
@@ -79,6 +89,16 @@ impl<'py> Array2Guard<'py> {
         )))
     }
 
+    fn as_f32_cow(&self) -> Option<Cow<'_, [f32]>> {
+        match self {
+            Self::F32(arr) => Some(match arr.as_slice() {
+                Ok(sl) => Cow::Borrowed(sl),
+                Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
+            }),
+            Self::F64(_) => None,
+        }
+    }
+
     fn as_f64_cow(&self) -> Cow<'_, [f64]> {
         match self {
             Self::F32(arr) => Cow::Owned(arr.as_array().iter().map(|&v| v as f64).collect()),
@@ -87,22 +107,6 @@ impl<'py> Array2Guard<'py> {
                 Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
             },
         }
-    }
-}
-
-#[inline]
-fn f32_cow_1d<'a>(arr: &'a PyReadonlyArray1<'_, f32>) -> Cow<'a, [f32]> {
-    match arr.as_slice() {
-        Ok(sl) => Cow::Borrowed(sl),
-        Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
-    }
-}
-
-#[inline]
-fn f32_cow_2d<'a>(arr: &'a PyReadonlyArray2<'_, f32>) -> Cow<'a, [f32]> {
-    match arr.as_slice() {
-        Ok(sl) => Cow::Borrowed(sl),
-        Err(_) => Cow::Owned(arr.as_array().iter().copied().collect()),
     }
 }
 
@@ -122,6 +126,7 @@ fn run_reconcile_py<'py>(
     tempo_scale_locks: Vec<(usize, usize, f64)>,
     ibi_prior: Option<&Bound<'py, PyAny>>,
     phase_sc: Option<&Bound<'py, PyAny>>,
+    subbeat_probs: Option<&Bound<'py, PyAny>>,
     cfg: ReconcilerConfig,
 ) -> PyResult<(Vec<f64>, Vec<usize>, Vec<usize>, Vec<f64>, f64, usize)> {
     let (ev_arr, n_frames) = Array2Guard::extract(event_probs, 3, "event_probs")?;
@@ -149,6 +154,19 @@ fn run_reconcile_py<'py>(
         None => None,
     };
 
+    let subbeat_arr = match subbeat_probs {
+        Some(obj) => {
+            let (guard, len) = Array1Guard::extract(obj, "subbeat_probs")?;
+            if len != n_frames {
+                return Err(PyValueError::new_err(format!(
+                    "subbeat_probs must have length {n_frames}, got {len}"
+                )));
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+
     let prior_arr = match ibi_prior {
         Some(obj) => {
             let (guard, len) = Array1Guard::extract(obj, "ibi_prior")?;
@@ -162,107 +180,75 @@ fn run_reconcile_py<'py>(
         None => None,
     };
 
-    let result = match (&ev_arr, &ibi_arr, &sub_arr, &grp_arr, &chg_arr, &phase_arr) {
-        (
-            Array2Guard::F32(ev),
-            Array2Guard::F32(ibi),
-            Array1Guard::F32(sub),
-            Array2Guard::F32(grp),
-            Array1Guard::F32(chg),
-            None,
-        ) if prior_arr.is_none() => {
-            let ev_c = f32_cow_2d(ev);
-            let ibi_c = f32_cow_2d(ibi);
-            let sub_c = f32_cow_1d(sub);
-            let grp_c = f32_cow_2d(grp);
-            let chg_c = f32_cow_1d(chg);
-            py.allow_threads(|| {
-                reconcile_dp_core(
-                    ev_c.as_ref(),
-                    ibi_c.as_ref(),
-                    sub_c.as_ref(),
-                    grp_c.as_ref(),
-                    chg_c.as_ref(),
-                    None::<&[f32]>,
-                    n_frames,
-                    n_tok,
-                    &locked_db_frames,
-                    &locked_db_times,
-                    &locked_beat_frames,
-                    &locked_beat_times,
-                    &grouping_locks,
-                    &tempo_scale_locks,
-                    None::<&[f32]>,
-                    &cfg,
-                )
-            })
-        }
-        (
-            Array2Guard::F32(ev),
-            Array2Guard::F32(ibi),
-            Array1Guard::F32(sub),
-            Array2Guard::F32(grp),
-            Array1Guard::F32(chg),
-            Some(Array2Guard::F32(ph)),
-        ) if prior_arr.is_none() => {
-            let ev_c = f32_cow_2d(ev);
-            let ibi_c = f32_cow_2d(ibi);
-            let sub_c = f32_cow_1d(sub);
-            let grp_c = f32_cow_2d(grp);
-            let chg_c = f32_cow_1d(chg);
-            let ph_c = f32_cow_2d(ph);
-            py.allow_threads(|| {
-                reconcile_dp_core(
-                    ev_c.as_ref(),
-                    ibi_c.as_ref(),
-                    sub_c.as_ref(),
-                    grp_c.as_ref(),
-                    chg_c.as_ref(),
-                    Some(ph_c.as_ref()),
-                    n_frames,
-                    n_tok,
-                    &locked_db_frames,
-                    &locked_db_times,
-                    &locked_beat_frames,
-                    &locked_beat_times,
-                    &grouping_locks,
-                    &tempo_scale_locks,
-                    None::<&[f32]>,
-                    &cfg,
-                )
-            })
-        }
-        _ => {
-            let ev_c = ev_arr.as_f64_cow();
-            let ibi_c = ibi_arr.as_f64_cow();
-            let sub_c = sub_arr.as_f64_cow();
-            let grp_c = grp_arr.as_f64_cow();
-            let chg_c = chg_arr.as_f64_cow();
-            let ph_c = phase_arr.as_ref().map(|g| g.as_f64_cow());
-            let ph_slice = ph_c.as_deref();
-            let pr_c = prior_arr.as_ref().map(|g| g.as_f64_cow());
-            let pr_slice = pr_c.as_deref();
-            py.allow_threads(|| {
-                reconcile_dp_core(
-                    ev_c.as_ref(),
-                    ibi_c.as_ref(),
-                    sub_c.as_ref(),
-                    grp_c.as_ref(),
-                    chg_c.as_ref(),
-                    ph_slice,
-                    n_frames,
-                    n_tok,
-                    &locked_db_frames,
-                    &locked_db_times,
-                    &locked_beat_frames,
-                    &locked_beat_times,
-                    &grouping_locks,
-                    &tempo_scale_locks,
-                    pr_slice,
-                    &cfg,
-                )
-            })
-        }
+    let all_f32 = matches!(ev_arr, Array2Guard::F32(_))
+        && matches!(ibi_arr, Array2Guard::F32(_))
+        && matches!(sub_arr, Array1Guard::F32(_))
+        && matches!(grp_arr, Array2Guard::F32(_))
+        && matches!(chg_arr, Array1Guard::F32(_))
+        && matches!(phase_arr, None | Some(Array2Guard::F32(_)))
+        && matches!(subbeat_arr, None | Some(Array1Guard::F32(_)))
+        && matches!(prior_arr, None | Some(Array1Guard::F32(_)));
+
+    let result = if all_f32 {
+        let ev_c = ev_arr.as_f32_cow().unwrap();
+        let ibi_c = ibi_arr.as_f32_cow().unwrap();
+        let sub_c = sub_arr.as_f32_cow().unwrap();
+        let grp_c = grp_arr.as_f32_cow().unwrap();
+        let chg_c = chg_arr.as_f32_cow().unwrap();
+        let ph_c = phase_arr.as_ref().map(|g| g.as_f32_cow().unwrap());
+        let sb_c = subbeat_arr.as_ref().map(|g| g.as_f32_cow().unwrap());
+        let pr_c = prior_arr.as_ref().map(|g| g.as_f32_cow().unwrap());
+        py.allow_threads(|| {
+            reconcile_dp_core(
+                ev_c.as_ref(),
+                ibi_c.as_ref(),
+                sub_c.as_ref(),
+                grp_c.as_ref(),
+                chg_c.as_ref(),
+                ph_c.as_deref(),
+                sb_c.as_deref(),
+                n_frames,
+                n_tok,
+                &locked_db_frames,
+                &locked_db_times,
+                &locked_beat_frames,
+                &locked_beat_times,
+                &grouping_locks,
+                &tempo_scale_locks,
+                pr_c.as_deref(),
+                &cfg,
+            )
+        })
+    } else {
+        let ev_c = ev_arr.as_f64_cow();
+        let ibi_c = ibi_arr.as_f64_cow();
+        let sub_c = sub_arr.as_f64_cow();
+        let grp_c = grp_arr.as_f64_cow();
+        let chg_c = chg_arr.as_f64_cow();
+        let ph_c = phase_arr.as_ref().map(|g| g.as_f64_cow());
+        let sb_c = subbeat_arr.as_ref().map(|g| g.as_f64_cow());
+        let pr_c = prior_arr.as_ref().map(|g| g.as_f64_cow());
+        py.allow_threads(|| {
+            reconcile_dp_core(
+                ev_c.as_ref(),
+                ibi_c.as_ref(),
+                sub_c.as_ref(),
+                grp_c.as_ref(),
+                chg_c.as_ref(),
+                ph_c.as_deref(),
+                sb_c.as_deref(),
+                n_frames,
+                n_tok,
+                &locked_db_frames,
+                &locked_db_times,
+                &locked_beat_frames,
+                &locked_beat_times,
+                &grouping_locks,
+                &tempo_scale_locks,
+                pr_c.as_deref(),
+                &cfg,
+            )
+        })
     };
 
     match result {
@@ -296,6 +282,7 @@ fn run_reconcile_py<'py>(
     tempo_scale_locks,
     ibi_prior = None,
     phase_sc = None,
+    subbeat_probs = None,
     max_candidates_per_5min = 2500,
     candidate_block_size = 4,
     beam_width = 32,
@@ -312,6 +299,9 @@ fn run_reconcile_py<'py>(
     tempo_band_min_bin = 0,
     tempo_band_max_bin = 48,
     global_phase_align = true,
+    max_ibi_delta_bins = 5,
+    rubato_extra_cost = 1.0,
+    subbeat_weight = 0.35,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_beats_v2<'py>(
@@ -329,6 +319,7 @@ pub fn reconcile_beats_v2<'py>(
     tempo_scale_locks: Vec<(usize, usize, f64)>,
     ibi_prior: Option<&Bound<'py, PyAny>>,
     phase_sc: Option<&Bound<'py, PyAny>>,
+    subbeat_probs: Option<&Bound<'py, PyAny>>,
     max_candidates_per_5min: usize,
     candidate_block_size: usize,
     beam_width: usize,
@@ -345,6 +336,9 @@ pub fn reconcile_beats_v2<'py>(
     tempo_band_min_bin: usize,
     tempo_band_max_bin: usize,
     global_phase_align: bool,
+    max_ibi_delta_bins: usize,
+    rubato_extra_cost: f64,
+    subbeat_weight: f64,
 ) -> PyResult<(Vec<f64>, Vec<usize>, Vec<usize>, Vec<f64>, f64, usize)> {
     let cfg = ReconcilerConfig {
         max_candidates_per_5min,
@@ -363,6 +357,9 @@ pub fn reconcile_beats_v2<'py>(
         tempo_band_min_bin,
         tempo_band_max_bin,
         global_phase_align,
+        max_ibi_delta_bins: max_ibi_delta_bins.clamp(1, NUM_IBI_BINS - 1),
+        rubato_extra_cost,
+        subbeat_weight,
     };
     run_reconcile_py(
         py,
@@ -379,6 +376,7 @@ pub fn reconcile_beats_v2<'py>(
         tempo_scale_locks,
         ibi_prior,
         phase_sc,
+        subbeat_probs,
         cfg,
     )
 }
@@ -398,6 +396,7 @@ pub fn reconcile_beats_v2<'py>(
     tempo_scale_locks,
     ibi_prior = None,
     phase_sc = None,
+    subbeat_probs = None,
     max_candidates_per_5min = 2500,
     candidate_block_size = 4,
     beam_width = 32,
@@ -414,6 +413,9 @@ pub fn reconcile_beats_v2<'py>(
     tempo_band_min_bin = 0,
     tempo_band_max_bin = 48,
     global_phase_align = true,
+    max_ibi_delta_bins = 5,
+    rubato_extra_cost = 1.0,
+    subbeat_weight = 0.35,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_dp_rust<'py>(
@@ -431,6 +433,7 @@ pub fn reconcile_dp_rust<'py>(
     tempo_scale_locks: Vec<(usize, usize, f64)>,
     ibi_prior: Option<&Bound<'py, PyAny>>,
     phase_sc: Option<&Bound<'py, PyAny>>,
+    subbeat_probs: Option<&Bound<'py, PyAny>>,
     max_candidates_per_5min: usize,
     candidate_block_size: usize,
     beam_width: usize,
@@ -447,6 +450,9 @@ pub fn reconcile_dp_rust<'py>(
     tempo_band_min_bin: usize,
     tempo_band_max_bin: usize,
     global_phase_align: bool,
+    max_ibi_delta_bins: usize,
+    rubato_extra_cost: f64,
+    subbeat_weight: f64,
 ) -> PyResult<(Vec<f64>, Vec<usize>, Vec<usize>, Vec<f64>, f64, usize)> {
     reconcile_beats_v2(
         py,
@@ -463,6 +469,7 @@ pub fn reconcile_dp_rust<'py>(
         tempo_scale_locks,
         ibi_prior,
         phase_sc,
+        subbeat_probs,
         max_candidates_per_5min,
         candidate_block_size,
         beam_width,
@@ -479,5 +486,8 @@ pub fn reconcile_dp_rust<'py>(
         tempo_band_min_bin,
         tempo_band_max_bin,
         global_phase_align,
+        max_ibi_delta_bins,
+        rubato_extra_cost,
+        subbeat_weight,
     )
 }

@@ -29,6 +29,9 @@ pub const IBI_BINS_PER_OCTAVE: f64 = 12.0;
 pub const NUM_PULSE_GROUPINGS: usize = 10;
 pub const DP_GROUPINGS: [usize; 7] = [0, 1, 2, 3, 4, 5, 7];
 pub const PULSE_GROUPING_BEATS_PER_BAR: [usize; 10] = [2, 3, 4, 2, 3, 4, 1, 5, 8, 4];
+pub const PULSE_GROUPING_IS_COMPOUND: [bool; 10] = [
+    false, false, false, true, true, true, false, false, true, false,
+];
 
 pub const MIN_IBI_FRAMES: i32 = 8;
 pub const MAX_IBI_FRAMES: i32 = 125;
@@ -79,6 +82,9 @@ pub struct ReconcilerConfig {
     pub tempo_band_min_bin: usize,
     pub tempo_band_max_bin: usize,
     pub global_phase_align: bool,
+    pub max_ibi_delta_bins: usize,
+    pub rubato_extra_cost: f64,
+    pub subbeat_weight: f64,
 }
 
 impl Default for ReconcilerConfig {
@@ -100,6 +106,9 @@ impl Default for ReconcilerConfig {
             tempo_band_min_bin: 0,
             tempo_band_max_bin: NUM_IBI_BINS - 1,
             global_phase_align: true,
+            max_ibi_delta_bins: 5,
+            rubato_extra_cost: 1.0,
+            subbeat_weight: 0.35,
         }
     }
 }
@@ -199,6 +208,8 @@ struct DestItem {
     cj: usize,
     d: i32,
     ph_term: f64,
+    sb_sim_term: f64,
+    sb_cmp_term: f64,
 }
 
 impl Default for DestItem {
@@ -208,6 +219,8 @@ impl Default for DestItem {
             cj: 0,
             d: 0,
             ph_term: 0.0,
+            sb_sim_term: 0.0,
+            sb_cmp_term: 0.0,
         }
     }
 }
@@ -473,6 +486,7 @@ fn align_global_bar_phase(
 /// - `grp_logits`: `n_tok * 10`
 /// - `chg_probs`: `n_tok`
 /// - `phase_sc`: optional `n_frames * 2` (`[sin(2*pi*phi), cos(2*pi*phi)]`)
+/// - `subbeat_probs`: optional `n_frames` (values in `[0, 1]`)
 /// - `ibi_prior`: optional `49`
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_dp_core<T: FloatElem>(
@@ -482,6 +496,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
     grp_logits: &[T],
     chg_probs: &[T],
     phase_sc: Option<&[T]>,
+    subbeat_probs: Option<&[T]>,
     n_frames: usize,
     n_tok: usize,
     locked_db_frames: &[usize],
@@ -511,6 +526,11 @@ pub fn reconcile_dp_core<T: FloatElem>(
     if let Some(ph) = phase_sc {
         if ph.len() != n_frames * 2 {
             return Err(ReconcileError::InvalidShape("phase_sc shape mismatch"));
+        }
+    }
+    if let Some(sb) = subbeat_probs {
+        if sb.len() != n_frames {
+            return Err(ReconcileError::InvalidShape("subbeat_probs shape mismatch"));
         }
     }
     if locked_db_frames.len() != locked_db_times.len() {
@@ -843,13 +863,33 @@ pub fn reconcile_dp_core<T: FloatElem>(
         cand_tempo_scale.push(t_sc);
     }
 
-    // Precompute Huber smoothness penalty table for delta in 0..=3
-    let smooth_lut = [
-        cfg.huber_weight * huber(0.0, cfg.huber_delta_bins),
-        cfg.huber_weight * huber(1.0, cfg.huber_delta_bins),
-        cfg.huber_weight * huber(2.0, cfg.huber_delta_bins),
-        cfg.huber_weight * huber(3.0, cfg.huber_delta_bins),
-    ];
+    let max_delta = cfg.max_ibi_delta_bins.clamp(1, NUM_IBI_BINS - 1);
+    let use_subbeat = subbeat_probs.is_some() && cfg.subbeat_weight > 0.0;
+
+    // Precompute Huber smoothness penalty table for delta in 0..NUM_IBI_BINS
+    let mut smooth_lut = [0.0_f64; NUM_IBI_BINS];
+    for dk in 0..NUM_IBI_BINS {
+        smooth_lut[dk] = cfg.huber_weight * huber(dk as f64, cfg.huber_delta_bins);
+    }
+
+    // Precompute per-candidate sub-beat endpoint penalty & confidence-gated rubato extra scale
+    let mut cand_sb_end_pen = vec![0.0_f64; num_c];
+    if let Some(sb) = subbeat_probs {
+        if cfg.subbeat_weight > 0.0 {
+            for (ci, &f) in cand_frames.iter().enumerate() {
+                let sb_v = sb[f].to_f64().clamp(0.0, 1.0);
+                let p_b = cand_p_ev[ci].clamp(0.0, 1.0);
+                cand_sb_end_pen[ci] = 0.5 * cfg.subbeat_weight * (sb_v - p_b).max(0.0);
+            }
+        }
+    }
+    let mut cand_rubato_scale = vec![0.0_f64; num_c];
+    if cfg.rubato_extra_cost > 0.0 && max_delta > 3 {
+        for ci in 0..num_c {
+            let p_b = cand_p_ev[ci].clamp(0.0, 1.0);
+            cand_rubato_scale[ci] = cfg.rubato_extra_cost * (1.0 - p_b);
+        }
+    }
 
     // 5. Nominal opening tempo bins from first 30 s IBI mass (respecting tempo-band constraints)
     let init_window = n_frames.min((30.0 * FRAME_RATE_HZ) as usize);
@@ -945,7 +985,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
                     continue;
                 }
                 let ev_sc = if phi == 0 { lo_db[ci] } else { lo_beat[ci] };
-                let base_sc = ev_sc + g_score - time_pen;
+                let base_sc = ev_sc + g_score - time_pen - cand_sb_end_pen[ci];
                 for &k in &seed_bins {
                     let st = encode_state(k, m, phi, 0);
                     slot.push(TempEntry {
@@ -1237,14 +1277,11 @@ pub fn reconcile_dp_core<T: FloatElem>(
             });
         }
 
-        let norm_kp_mask = (k_mask
-            | (k_mask << 1)
-            | (k_mask << 2)
-            | (k_mask << 3)
-            | (k_mask >> 1)
-            | (k_mask >> 2)
-            | (k_mask >> 3))
-            & ALL_49_MASK;
+        let mut norm_kp_mask = k_mask;
+        for shift in 1..=max_delta {
+            norm_kp_mask |= (k_mask << shift) | (k_mask >> shift);
+        }
+        norm_kp_mask &= ALL_49_MASK;
         let gather_kp_mask = norm_kp_mask | ferm_kp_mask;
 
         let f_s = cand_frames[ci];
@@ -1307,7 +1344,23 @@ pub fn reconcile_dp_core<T: FloatElem>(
                         } else {
                             0.0
                         };
-                        let rank_sc = cand_ev_max[cj] + ibi_sc + ph_term;
+                        let (sb_sim_term, sb_cmp_term) = if use_subbeat {
+                            let sb = subbeat_probs.unwrap();
+                            let du = d as usize;
+                            let sb_mid_sim = sb[f_s + du / 2].to_f64().clamp(0.0, 1.0);
+                            let sb_mid_cmp = 0.5
+                                * (sb[f_s + du / 3].to_f64().clamp(0.0, 1.0)
+                                    + sb[f_s + (2 * du) / 3].to_f64().clamp(0.0, 1.0));
+                            let end_pen = cand_sb_end_pen[cj];
+                            (
+                                cfg.subbeat_weight * sb_mid_sim - end_pen,
+                                cfg.subbeat_weight * sb_mid_cmp - end_pen,
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let rank_sc =
+                            cand_ev_max[cj] + ibi_sc + ph_term + sb_sim_term.max(sb_cmp_term);
                         touched_mask |= 1u64 << kp;
                         dest_bins[kp].push(
                             DestItem {
@@ -1315,6 +1368,8 @@ pub fn reconcile_dp_core<T: FloatElem>(
                                 cj,
                                 d,
                                 ph_term,
+                                sb_sim_term,
+                                sb_cmp_term,
                             },
                             mandatory_in_range,
                         );
@@ -1326,6 +1381,8 @@ pub fn reconcile_dp_core<T: FloatElem>(
                             cj,
                             d,
                             ph_term: 0.0,
+                            sb_sim_term: 0.0,
+                            sb_cmp_term: 0.0,
                         },
                         mandatory_in_range,
                     );
@@ -1343,16 +1400,18 @@ pub fn reconcile_dp_core<T: FloatElem>(
 
             let mut norm_nodes = [0usize; 64];
             let mut norm_sc = [0.0_f64; 64];
+            let mut norm_dk = [0usize; 64];
             let mut n_norm = 0usize;
             for (bi, item) in beam_items.iter().enumerate() {
                 let dk = item.k.abs_diff(kp);
-                if dk <= 3 && n_norm < 64 {
+                if dk <= max_delta && n_norm < 64 {
                     norm_nodes[n_norm] = bi;
                     norm_sc[n_norm] = item.score - smooth_lut[dk];
+                    norm_dk[n_norm] = dk;
                     n_norm += 1;
                 }
             }
-            if n_norm == 0 {
+            if n_norm == 0 && beam_items.len() <= 64 {
                 continue;
             }
 
@@ -1367,6 +1426,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 let locked_db_t = cand_is_locked_db[cj_idx];
                 let locked_grp_t = cand_locked_grp[cj_idx];
                 let chg_pen_base = cand_chg_pen_base[cj_idx];
+                let rub_scale = cand_rubato_scale[cj_idx];
                 let dst_slot = &mut ring[cj_idx & RING_MASK];
 
                 let mut best_db_sc = [f64::NEG_INFINITY; NUM_PULSE_GROUPINGS];
@@ -1397,7 +1457,18 @@ pub fn reconcile_dp_core<T: FloatElem>(
 
                 for idx_n in 0..n_norm {
                     let item = &beam_items[norm_nodes[idx_n]];
-                    let base_sc = norm_sc[idx_n] + ibi_plus_ph;
+                    let dk = norm_dk[idx_n];
+                    let rub_pen = if dk > 3 {
+                        rub_scale * ((dk - 3) as f64)
+                    } else {
+                        0.0
+                    };
+                    let sb_term = if PULSE_GROUPING_IS_COMPOUND[item.m] {
+                        dest.sb_cmp_term
+                    } else {
+                        dest.sb_sim_term
+                    };
+                    let base_sc = (norm_sc[idx_n] - rub_pen) + ibi_plus_ph + sb_term;
                     if item.next_phi == 0 {
                         let base_db = base_sc + ev_db;
                         for &m_next in cand_ms {
@@ -1441,10 +1512,20 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 if beam_items.len() > 64 {
                     for item in beam_items.iter().skip(64) {
                         let dk = item.k.abs_diff(kp);
-                        if dk > 3 {
+                        if dk > max_delta {
                             continue;
                         }
-                        let base_sc = item.score - smooth_lut[dk] + ibi_plus_ph;
+                        let rub_pen = if dk > 3 {
+                            rub_scale * ((dk - 3) as f64)
+                        } else {
+                            0.0
+                        };
+                        let sb_term = if PULSE_GROUPING_IS_COMPOUND[item.m] {
+                            dest.sb_cmp_term
+                        } else {
+                            dest.sb_sim_term
+                        };
+                        let base_sc = ((item.score - smooth_lut[dk]) - rub_pen) + ibi_plus_ph + sb_term;
                         if item.next_phi == 0 {
                             let base_db = base_sc + ev_db;
                             for &m_next in cand_ms {
@@ -1755,6 +1836,7 @@ mod tests {
                 &grp,
                 &chg,
                 None,
+                None,
                 n_f,
                 n_tok,
                 &[],
@@ -1819,6 +1901,7 @@ mod tests {
             &sub,
             &grp,
             &chg,
+            None,
             None,
             n_f,
             n_tok,
@@ -1903,6 +1986,7 @@ mod tests {
             &grp,
             &chg,
             None,
+            None,
             n_f,
             n_tok,
             &[],
@@ -1928,6 +2012,7 @@ mod tests {
             &grp,
             &chg,
             Some(&phase_sc),
+            None,
             n_f,
             n_tok,
             &[],
@@ -2003,6 +2088,7 @@ mod tests {
             &grp,
             &chg,
             None,
+            None,
             n_f,
             n_tok,
             &[],
@@ -2018,5 +2104,187 @@ mod tests {
 
         assert_eq!(res.downbeat_indices[0], 2);
         assert!(res.downbeat_indices.iter().all(|&i| i % 4 == 2));
+    }
+
+    #[test]
+    fn test_confidence_gated_rubato_step_5_bins() {
+        // Sudden rubato accelerando: 0.64s (bin ~24) -> 0.48s (bin ~19, -5 bins, ~-25% jump!)
+        // Cannot be bridged by fermata (which only extends longer) and exceeds ±3 bin cap.
+        let mut beat_times = Vec::new();
+        let mut t = 0.4_f64;
+        for b in 0..24 {
+            beat_times.push(t);
+            t += if b < 11 { 0.64 } else { 0.48 };
+        }
+        let n_f = ((beat_times.last().unwrap() + 1.0) * FRAME_RATE_HZ).round() as usize;
+        let n_tok = (n_f + 1) / 2;
+
+        let mut ev = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev[f * 3] = 0.985;
+            ev[f * 3 + 1] = 0.010;
+            ev[f * 3 + 2] = 0.005;
+        }
+        let sub = vec![0.0_f32; n_f];
+        let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
+        let soft_slow = make_soft_ibi(0.64, 0.8);
+        let soft_fast = make_soft_ibi(0.48, 0.8);
+
+        for (k, &bt) in beat_times.iter().enumerate() {
+            let f = (bt * FRAME_RATE_HZ).round() as usize;
+            if f < n_f {
+                if k % 4 == 0 {
+                    ev[f * 3] = 0.04;
+                    ev[f * 3 + 1] = 0.08;
+                    ev[f * 3 + 2] = 0.88;
+                } else {
+                    ev[f * 3] = 0.05;
+                    ev[f * 3 + 1] = 0.88;
+                    ev[f * 3 + 2] = 0.07;
+                }
+                let s = if k <= 11 { &soft_slow } else { &soft_fast };
+                ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(s);
+            }
+        }
+        let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for tok in 0..n_tok {
+            grp[tok * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg = vec![0.01_f32; n_tok];
+
+        let cfg5 = ReconcilerConfig::default(); // max_ibi_delta_bins = 5
+        let res5 = reconcile_dp_core(
+            &ev, &ibi, &sub, &grp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &cfg5,
+        )
+        .unwrap();
+
+        let mut cfg3 = ReconcilerConfig::default();
+        cfg3.max_ibi_delta_bins = 3;
+        let res3 = reconcile_dp_core(
+            &ev, &ibi, &sub, &grp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &cfg3,
+        )
+        .unwrap();
+
+        // Count true beats recalled within ±30ms
+        let hits = |est: &[f64]| -> usize {
+            beat_times
+                .iter()
+                .filter(|&&r| est.iter().any(|&e| (e - r).abs() <= 0.03))
+                .count()
+        };
+        let h5 = hits(&res5.beats_sec);
+        let h3 = hits(&res3.beats_sec);
+        assert_eq!(h5, beat_times.len(), "max_ibi_delta_bins=5 must recover all 24 rubato beats");
+        assert!(h5 > h3, "max_ibi_delta_bins=5 ({h5}) should beat capped ±3 ({h3}) on 5-bin rubato jump");
+    }
+
+    #[test]
+    fn test_subbeat_probs_reinforces_1x_and_compound_subdivision() {
+        // Simple 4/4 with bimodal 1x/0.5x emissions (no phase_sc!) where subbeat_probs peaks ONLY at 1x midpoints.
+        let true_ibi = 0.60_f64;
+        let num_beats = 20usize;
+        let n_f = ((0.4 + (num_beats + 2) as f64 * true_ibi) * FRAME_RATE_HZ).round() as usize;
+        let n_tok = (n_f + 1) / 2;
+
+        let mut ev = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev[f * 3] = 0.985;
+            ev[f * 3 + 1] = 0.010;
+            ev[f * 3 + 2] = 0.005;
+        }
+        let soft_1x = make_soft_ibi(true_ibi, 0.7);
+        let soft_half = make_soft_ibi(true_ibi * 0.5, 0.7);
+        let mut bimodal = [0.0_f32; NUM_IBI_BINS];
+        for k in 0..NUM_IBI_BINS {
+            bimodal[k] = 0.5 * soft_1x[k] + 0.5 * soft_half[k];
+        }
+        let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
+        for f in 0..n_f {
+            ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&bimodal);
+        }
+
+        let mut subbeat = vec![0.02_f32; n_f];
+        for k in 0..(num_beats * 2) {
+            let t = 0.4 + k as f64 * (true_ibi * 0.5);
+            let f = (t * FRAME_RATE_HZ).round() as usize;
+            if f < n_f {
+                if k % 2 == 0 {
+                    if (k / 2) % 4 == 0 {
+                        ev[f * 3] = 0.15;
+                        ev[f * 3 + 1] = 0.25;
+                        ev[f * 3 + 2] = 0.60;
+                    } else {
+                        ev[f * 3] = 0.20;
+                        ev[f * 3 + 1] = 0.70;
+                        ev[f * 3 + 2] = 0.10;
+                    }
+                    subbeat[f] = 0.05;
+                } else {
+                    // Half-beat subdivision: moderate beat prob (weak enough to be ambiguous), very strong subbeat prob!
+                    ev[f * 3] = 0.72;
+                    ev[f * 3 + 1] = 0.24;
+                    ev[f * 3 + 2] = 0.04;
+                    for df in -1isize..=1 {
+                        let ff = (f as isize + df).clamp(0, (n_f - 1) as isize) as usize;
+                        subbeat[ff] = 0.95;
+                    }
+                }
+            }
+        }
+        let sub = vec![0.0_f32; n_f];
+        let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for tok in 0..n_tok {
+            grp[tok * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg = vec![0.01_f32; n_tok];
+
+        let res_no_sb = reconcile_dp_core(
+            &ev, &ibi, &sub, &grp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &ReconcilerConfig::default(),
+        )
+        .unwrap();
+        let res_sb = reconcile_dp_core(
+            &ev, &ibi, &sub, &grp, &chg, None, Some(&subbeat), n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &ReconcilerConfig::default(),
+        )
+        .unwrap();
+
+        assert!(
+            res_no_sb.beats_sec.len() >= 34,
+            "control without subbeat_probs should lock 0.5x, got {}",
+            res_no_sb.beats_sec.len()
+        );
+        assert!(
+            res_sb.beats_sec.len() <= 23 && res_sb.beats_sec.len() >= 18,
+            "subbeat_probs should recover 1x (~20 beats), got {}",
+            res_sb.beats_sec.len()
+        );
+
+        // Compound 6/8 check: verify compound thirds (u + d/3, u + 2d/3) increase dp_score over neutral
+        let mut grp_cmp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for tok in 0..n_tok {
+            grp_cmp[tok * NUM_PULSE_GROUPINGS + 3] = 3.0; // 2-cmp (6/8)
+        }
+        let mut sb_cmp = vec![0.02_f32; n_f];
+        for k in 0..(num_beats - 1) {
+            let t0 = 0.4 + k as f64 * true_ibi;
+            let f13 = ((t0 + true_ibi / 3.0) * FRAME_RATE_HZ).round() as usize;
+            let f23 = ((t0 + 2.0 * true_ibi / 3.0) * FRAME_RATE_HZ).round() as usize;
+            if f13 < n_f { sb_cmp[f13] = 0.92; }
+            if f23 < n_f { sb_cmp[f23] = 0.92; }
+        }
+        let res_cmp_0 = reconcile_dp_core(
+            &ev, &ibi, &sub, &grp_cmp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &ReconcilerConfig::default(),
+        )
+        .unwrap();
+        let res_cmp_sb = reconcile_dp_core(
+            &ev, &ibi, &sub, &grp_cmp, &chg, None, Some(&sb_cmp), n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &ReconcilerConfig::default(),
+        )
+        .unwrap();
+        assert!(res_cmp_sb.dp_score > res_cmp_0.dp_score);
     }
 }

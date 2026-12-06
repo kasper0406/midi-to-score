@@ -78,12 +78,12 @@ def main() -> None:
     if not args.model1_ckpt.is_file():
         raise FileNotFoundError(
             f"Model 1 checkpoint not found: {args.model1_ckpt}\n"
-            "Download and unpack MidiToScore_v0.0.1.tgz from GitHub Releases first."
+            "Download and unpack MidiToScore_v0.2.0.tgz from GitHub Releases first."
         )
     if not args.model2_ckpt.is_file():
         raise FileNotFoundError(
             f"Model 2 checkpoint not found: {args.model2_ckpt}\n"
-            "Download and unpack MidiToScore_v0.0.1.tgz from GitHub Releases first."
+            "Download and unpack MidiToScore_v0.2.0.tgz from GitHub Releases first."
         )
 
     out_path = args.output if args.output is not None else midi_path.with_suffix(".musicxml")

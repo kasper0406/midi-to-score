@@ -5,16 +5,23 @@ to 2 representative 512-note windows (beginning + middle, batched into a single 
 using `make_model2_scorer_fn` for <25 ms latency) and selects the grid maximizing:
 
     total_score =
-        dp_weight * dp_score_per_beat
+        dp_weight * dp_score_norm
       + beat_metre_weight * beat_metre_score
       - onset_nll_weight * mean_onset_nll
       - fallback_weight * fallback_rate
       - extreme_subdiv_weight * extreme_subdiv_rate
       - scale_mismatch_weight * (-log p_scale(1x))
+
+Also provides:
+  - `beat_sequence_key(beats_sec)`: collision-free blake2b cache key over the quantized full beat sequence.
+  - `compute_beat_metre_candidate_score(grid, bm_preds)`: actual-metre & 1x-octave BeatMetre scorer.
+  - `select_best_written_scale_sibling(...)`: zero-DP-cost `K=1` same-beat written-scale selector
+    (`2/2` vs `2/4`, `3/8` vs `3/4`, `12/16` vs `12/8`) using a single batched Model 2 Pass-1 call.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -30,6 +37,8 @@ from .vocab import (
     ONSET_CLASS_FALLBACK,
     ONSET_OFFSET_BEATS,
     PULSE_GROUPING_NAMES,
+    WRITTEN_TS_NAMES,
+    compatible_written_ts_ids,
     nearest_onset_class,
 )
 
@@ -54,14 +63,15 @@ _EXTREME_DUR_INDICES: Tuple[int, ...] = tuple(
 
 @dataclass(frozen=True)
 class RerankConfig:
-    """Weights and windowing settings for closed-loop Model 2 hypothesis reranking."""
+    """Calibrated weights and windowing settings for closed-loop Model 2 hypothesis reranking."""
 
-    dp_weight: float = 0.25
+    dp_weight: float = 1.00
     beat_metre_weight: float = 1.00
-    onset_nll_weight: float = 1.50
-    fallback_weight: float = 4.00
-    extreme_subdiv_weight: float = 2.50
-    scale_mismatch_weight: float = 1.25
+    onset_nll_weight: float = 0.35
+    fallback_weight: float = 2.00
+    extreme_subdiv_weight: float = 1.00
+    scale_mismatch_weight: float = 1.50
+    written_ts_prior_weight: float = 0.35
     max_windows: int = 2
     window_notes: int = M2_WINDOW_NOTES
     normalize_dp_scores: bool = True
@@ -91,6 +101,73 @@ class CandidateRerankDiagnostic:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def beat_sequence_key(beats_sec: Sequence[float]) -> bytes:
+    """Collision-free cache key hashing the full 0.1 ms-quantized beat timestamp sequence.
+
+    Replaces lossy `(len, first, last)` cache keys so two grids sharing endpoints and beat count
+    but differing on any interior beat never collide.
+    """
+    arr = np.asarray(beats_sec, dtype=np.float64).reshape(-1)
+    h = hashlib.blake2b(digest_size=16)
+    h.update(int(arr.size).to_bytes(8, "little", signed=False))
+    if arr.size > 0:
+        q = np.round(arr, 4)
+        q = np.where(q == 0.0, 0.0, q)
+        h.update(np.ascontiguousarray(q, dtype="<f8").tobytes())
+    return h.digest()
+
+
+def compute_beat_metre_candidate_score(
+    grid: BeatGridV2,
+    bm_preds: Optional[Dict[str, np.ndarray]],
+) -> float:
+    """Score a candidate `BeatGridV2`'s ACTUAL grouping, written TS, and 1x-octave fit under BeatMetre.
+
+    Unlike taking `max(grouping_probs)` (which ignores which grouping the candidate actually holds),
+    this evaluates the candidate's own per-beat `pulse_grouping_id` and `written_ts_id` alongside
+    the BeatMetre 1x-octave posterior (`octave_probs[:, 1]`).
+    """
+    if bm_preds is None:
+        return 0.0
+    n_beats = len(grid.beats_sec)
+    score = 0.0
+
+    oct_p = bm_preds.get("octave_probs")
+    if oct_p is not None and len(oct_p) > 0:
+        oct_arr = np.asarray(oct_p, dtype=np.float64)
+        if oct_arr.ndim == 2 and oct_arr.shape[1] >= 2:
+            p1x = np.clip(oct_arr[:, 1], 1e-4, 1.0)
+            score += float(np.mean(np.log(p1x)))
+
+    grp_p = bm_preds.get("grouping_probs")
+    if grp_p is not None and len(grp_p) > 0 and n_beats > 0:
+        grp_arr = np.asarray(grp_p, dtype=np.float64)
+        if grp_arr.ndim == 2 and grp_arr.shape[1] > 0:
+            n_eval = min(n_beats, len(grp_arr))
+            n_g = grp_arr.shape[1]
+            g_ids = np.array(
+                [min(n_g - 1, max(0, int(grid.segment_at_beat(b).pulse_grouping_id))) for b in range(n_eval)],
+                dtype=np.int64,
+            )
+            p_actual_g = np.clip(grp_arr[np.arange(n_eval), g_ids], 1e-4, 1.0)
+            score += 0.50 * float(np.mean(np.log(p_actual_g)))
+
+    wts_p = bm_preds.get("written_ts_probs")
+    if wts_p is not None and len(wts_p) > 0 and n_beats > 0:
+        wts_arr = np.asarray(wts_p, dtype=np.float64)
+        if wts_arr.ndim == 2 and wts_arr.shape[1] > 0:
+            n_eval = min(n_beats, len(wts_arr))
+            n_w = wts_arr.shape[1]
+            w_ids = np.array(
+                [min(n_w - 1, max(0, int(grid.segment_at_beat(b).written_ts_id))) for b in range(n_eval)],
+                dtype=np.int64,
+            )
+            p_actual_w = np.clip(wts_arr[np.arange(n_eval), w_ids], 1e-4, 1.0)
+            score += 0.35 * float(np.mean(np.log(p_actual_w)))
+
+    return float(score)
 
 
 def select_representative_note_windows(
@@ -394,6 +471,244 @@ def make_model2_scorer_fn(
     )
 
 
+def _evaluate_model2_candidates(
+    windows: Sequence[Tuple[Sequence[NoteEvent], Sequence[PedalInterval]]],
+    candidate_grids: Sequence[BeatGridV2],
+    model2_scorer_fn: Model2ScorerFn,
+) -> List[Model2ScoreTuple]:
+    """Run batched or per-window Model 2 scoring across all candidate grids."""
+    if hasattr(model2_scorer_fn, "score_batch") and callable(getattr(model2_scorer_fn, "score_batch")):
+        return list(model2_scorer_fn.score_batch(windows, candidate_grids))  # type: ignore[attr-defined]
+
+    m2_scores: List[Model2ScoreTuple] = []
+    for grid in candidate_grids:
+        w_nll = 0.0
+        w_fb = 0.0
+        w_ext = 0.0
+        w_scale = np.zeros((3,), dtype=np.float64)
+        scale_weight_sum = 0.0
+        weight_sum = 0.0
+        for w_notes, w_pedals in windows:
+            w_cnt = float(max(1, len(w_notes)))
+            nll, fb, ext, sp_raw = model2_scorer_fn(w_notes, w_pedals, grid)
+            sp = _parse_scale_probs(sp_raw)
+            w_nll += w_cnt * float(nll)
+            w_fb += w_cnt * float(fb)
+            w_ext += w_cnt * float(ext)
+            if sp is not None:
+                w_scale += w_cnt * np.asarray(sp, dtype=np.float64)
+                scale_weight_sum += w_cnt
+            weight_sum += w_cnt
+        inv_w = 1.0 / max(1.0, weight_sum)
+        sp_agg: Optional[Tuple[float, float, float]] = (
+            (
+                float(w_scale[0] / scale_weight_sum),
+                float(w_scale[1] / scale_weight_sum),
+                float(w_scale[2] / scale_weight_sum),
+            )
+            if scale_weight_sum > 0.0
+            else None
+        )
+        m2_scores.append((w_nll * inv_w, w_fb * inv_w, w_ext * inv_w, sp_agg))
+    return m2_scores
+
+
+def _resolve_comparable_dp_norms(
+    candidate_grids: Sequence[BeatGridV2],
+    dp_scores: Optional[Sequence[float]],
+    *,
+    normalize_dp_scores: bool,
+) -> List[float]:
+    """Compute length-normalized, directly comparable DP scores across all candidates.
+
+    When `comparable_dp_score` (the unconstrained total objective from
+    `score_beatgrid_under_emissions`) is present on every candidate, divides by a shared
+    piece-level reference beat count (`ref_beats = len(primary.beats_sec)`) so `2x`-slower
+    candidates cannot artificially inflate their per-beat score by dividing by half as many beats.
+    Falls back cleanly to `comparable_dp_score_per_beat` -> `dp_score_per_beat` -> `dp_score`.
+    """
+    n_cands = len(candidate_grids)
+    ref_beats = float(len(candidate_grids[0].beats_sec)) if candidate_grids and candidate_grids[0].beats_sec else float(
+        max(1, max((len(g.beats_sec) for g in candidate_grids), default=1))
+    )
+
+    if dp_scores is not None:
+        if not normalize_dp_scores:
+            return [float(s) for s in dp_scores]
+        return [float(dp_scores[ci]) / ref_beats for ci in range(n_cands)]
+
+    all_have_comp_tot = all("comparable_dp_score" in g.debug for g in candidate_grids)
+    if all_have_comp_tot:
+        if not normalize_dp_scores:
+            return [float(g.debug["comparable_dp_score"]) for g in candidate_grids]
+        return [float(g.debug["comparable_dp_score"]) / ref_beats for g in candidate_grids]
+
+    out: List[float] = []
+    for g in candidate_grids:
+        n_b = max(1, len(g.beats_sec))
+        if normalize_dp_scores:
+            if "comparable_dp_score_per_beat" in g.debug:
+                out.append(float(g.debug["comparable_dp_score_per_beat"]))
+            elif "dp_score_per_beat" in g.debug:
+                out.append(float(g.debug["dp_score_per_beat"]))
+            else:
+                out.append(float(g.debug.get("dp_score", 0.0)) / float(n_b))
+        else:
+            out.append(float(g.debug.get("comparable_dp_score", g.debug.get("dp_score", 0.0))))
+    return out
+
+
+def select_best_written_scale_sibling(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    grid: BeatGridV2,
+    model2_scorer_fn: Model2ScorerFn,
+    emissions: Optional[Dict[str, np.ndarray]] = None,
+    *,
+    config: RerankConfig = RerankConfig(),
+    min_margin: float = 0.05,
+) -> Tuple[BeatGridV2, List[CandidateRerankDiagnostic]]:
+    """Select the best compatible same-beat written-scale sibling (`2/2` vs `2/4`, `3/8` vs `3/4`, `12/16` vs `12/8`).
+
+    Runs zero extra DP calls (`K=1` friendly!) and evaluates all compatible written-TS denominators
+    in ONE batched Model 2 Pass-1 forward call (`<5 ms`), keeping `beats_sec` and `downbeat_indices`
+    strictly identical while using Model 2's `scale_logits` (`0.5x/1x/2x`), duration parsimony, and
+    optional Model 1 `written_ts_logits` prior to resolve written-scale errors.
+    """
+    if (
+        not grid.beats_sec
+        or not grid.metre_segments
+        or any(lk.kind == "written_ts" for lk in grid.locks)
+    ):
+        return grid, []
+
+    dom_seg = max(grid.metre_segments, key=lambda s: max(1, s.end_bar - s.start_bar))
+    primary_grp = int(dom_seg.pulse_grouping_id)
+    primary_wts = int(dom_seg.written_ts_id)
+
+    mean_wts_lp: Optional[np.ndarray] = None
+    n_wts_classes = len(WRITTEN_TS_NAMES)
+    if emissions is not None and emissions.get("written_ts_logits") is not None:
+        wts = np.asarray(emissions["written_ts_logits"], dtype=np.float64)
+        if wts.ndim == 2 and len(wts) > 0:
+            wts_shift = wts - np.max(wts, axis=-1, keepdims=True)
+            wts_lp = wts_shift - np.log(np.sum(np.exp(wts_shift), axis=-1, keepdims=True))
+            mean_wts_lp = np.mean(wts_lp, axis=0)
+            n_wts_classes = int(mean_wts_lp.shape[-1])
+
+    compat = tuple(w for w in compatible_written_ts_ids(primary_grp) if w < n_wts_classes)
+    alt_wts = [w for w in compat if w != primary_wts]
+    if not alt_wts:
+        return grid, []
+
+    siblings: List[BeatGridV2] = [grid]
+    sib_wts_ids: List[int] = [primary_wts]
+    for alt_w in alt_wts:
+        sib = grid
+        for seg in grid.metre_segments:
+            if seg.pulse_grouping_id == primary_grp and seg.written_ts_id != alt_w:
+                sib = sib.rescale_segment_denominator(seg.start_bar, seg.end_bar, alt_w)
+        sib.debug["hypothesis_kind"] = f"written_ts_{WRITTEN_TS_NAMES[alt_w]}"  # type: ignore[assignment]
+        siblings.append(sib)
+        sib_wts_ids.append(alt_w)
+
+    windows = select_representative_note_windows(
+        notes,
+        pedals,
+        window_notes=config.window_notes,
+        max_windows=config.max_windows,
+    )
+    m2_scores = _evaluate_model2_candidates(windows, siblings, model2_scorer_fn)
+
+    grp_label = (
+        PULSE_GROUPING_NAMES[primary_grp]
+        if 0 <= primary_grp < len(PULSE_GROUPING_NAMES)
+        else "unknown"
+    )
+    n_beats = len(grid.beats_sec)
+    n_bars = len(grid.downbeat_indices)
+
+    scored: List[Tuple[float, int, CandidateRerankDiagnostic]] = []
+    primary_total = 0.0
+    for ci, (sib, w_id) in enumerate(zip(siblings, sib_wts_ids)):
+        mean_nll, fb_rate, ext_rate, sp_raw = m2_scores[ci]
+        sp = _parse_scale_probs(sp_raw)
+        scale_pen = _scale_mismatch_penalty(sp)
+        wts_prior = (
+            float(mean_wts_lp[w_id])
+            if (mean_wts_lp is not None and 0 <= w_id < len(mean_wts_lp))
+            else 0.0
+        )
+        parsimony_pen = (
+            config.fallback_weight * float(fb_rate)
+            + config.extreme_subdiv_weight * float(ext_rate)
+            + config.scale_mismatch_weight * scale_pen
+        )
+        total_sc = (
+            config.written_ts_prior_weight * wts_prior
+            - config.onset_nll_weight * float(mean_nll)
+            - parsimony_pen
+        )
+        if ci == 0:
+            primary_total = total_sc
+
+        hyp_kind = (
+            str(sib.debug.get("hypothesis_kind", "primary"))
+            if ci == 0
+            else f"written_ts_{WRITTEN_TS_NAMES[w_id]}"
+        )
+        diag = CandidateRerankDiagnostic(
+            rank=0,
+            candidate_index=ci,
+            hypothesis_kind=hyp_kind,
+            time_signature=sib.time_signature.label,
+            pulse_grouping=grp_label,
+            tempo_bpm_median=float(sib.tempo_bpm_median),
+            num_beats=n_beats,
+            num_bars=n_bars,
+            dp_score_norm=wts_prior,
+            beat_metre_score=0.0,
+            mean_onset_nll=float(mean_nll),
+            fallback_rate=float(fb_rate),
+            extreme_subdiv_rate=float(ext_rate),
+            scale_probs=sp,
+            scale_mismatch_penalty=scale_pen,
+            parsimony_penalty=parsimony_pen,
+            total_score=total_sc,
+        )
+        scored.append((total_sc, ci, diag))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    ranked_diags: List[CandidateRerankDiagnostic] = []
+    for rank_idx, (_tot, _ci, diag) in enumerate(scored, start=1):
+        ranked_diags.append(
+            CandidateRerankDiagnostic(
+                rank=rank_idx,
+                candidate_index=diag.candidate_index,
+                hypothesis_kind=diag.hypothesis_kind,
+                time_signature=diag.time_signature,
+                pulse_grouping=diag.pulse_grouping,
+                tempo_bpm_median=diag.tempo_bpm_median,
+                num_beats=diag.num_beats,
+                num_bars=diag.num_bars,
+                dp_score_norm=diag.dp_score_norm,
+                beat_metre_score=diag.beat_metre_score,
+                mean_onset_nll=diag.mean_onset_nll,
+                fallback_rate=diag.fallback_rate,
+                extreme_subdiv_rate=diag.extreme_subdiv_rate,
+                scale_probs=diag.scale_probs,
+                scale_mismatch_penalty=diag.scale_mismatch_penalty,
+                parsimony_penalty=diag.parsimony_penalty,
+                total_score=diag.total_score,
+            )
+        )
+
+    best_idx = ranked_diags[0].candidate_index
+    if best_idx != 0 and (ranked_diags[0].total_score - primary_total) <= float(min_margin):
+        return grid, ranked_diags
+    return siblings[best_idx], ranked_diags
+
+
 def rerank_beatgrids_with_model2(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
@@ -402,9 +717,10 @@ def rerank_beatgrids_with_model2(
     *,
     dp_scores: Optional[Sequence[float]] = None,
     beat_metre_scores: Optional[Sequence[float]] = None,
+    beat_metre_preds: Optional[Sequence[Optional[Dict[str, np.ndarray]]]] = None,
     config: RerankConfig = RerankConfig(),
 ) -> Tuple[BeatGridV2, List[CandidateRerankDiagnostic]]:
-    """Rerank top-K `BeatGridV2` hypotheses using DP, optional beat-metre, and Model 2 consistency.
+    """Rerank top-K `BeatGridV2` hypotheses using comparable DP, BeatMetre, and Model 2 consistency.
 
     Args:
         notes: Piece performance notes.
@@ -415,10 +731,14 @@ def rerank_beatgrids_with_model2(
             (as created by `make_model2_scorer_fn`), all candidates and windows are evaluated in a
             single batched forward call for `<25 ms` latency.
         dp_scores: Optional DP log-scores aligned with `candidate_grids` (defaults to each grid's
-            `debug["dp_score"]`, normalized per beat when `config.normalize_dp_scores=True`).
+            `debug["comparable_dp_score"]` / `debug["comparable_dp_score_per_beat"]` /
+            `debug["dp_score_per_beat"]` / `debug["dp_score"]`).
         beat_metre_scores: Optional Beat-Synchronous Metre/Octave log-scores aligned with
             `candidate_grids`.
-        config: Reranking weights & window configuration.
+        beat_metre_preds: Optional BeatMetre prediction dicts aligned with `candidate_grids`; when
+            supplied and `beat_metre_scores` is None, scores each candidate's ACTUAL grouping,
+            written TS, and 1x-octave posterior via `compute_beat_metre_candidate_score`.
+        config: Calibrated reranking weights & window configuration.
 
     Returns:
         `(best_grid, ranked_diagnostics)` with transparent per-candidate score components sorted
@@ -433,6 +753,10 @@ def rerank_beatgrids_with_model2(
         raise ValueError(
             f"beat_metre_scores length ({len(beat_metre_scores)}) != candidate_grids length ({n_cands})"
         )
+    if beat_metre_preds is not None and len(beat_metre_preds) != n_cands:
+        raise ValueError(
+            f"beat_metre_preds length ({len(beat_metre_preds)}) != candidate_grids length ({n_cands})"
+        )
 
     windows = select_representative_note_windows(
         notes,
@@ -441,58 +765,25 @@ def rerank_beatgrids_with_model2(
         max_windows=config.max_windows,
     )
 
-    # Evaluate Model 2 consistency across all candidates (batched single forward call when supported)
-    if hasattr(model2_scorer_fn, "score_batch") and callable(getattr(model2_scorer_fn, "score_batch")):
-        m2_scores: List[Model2ScoreTuple] = list(model2_scorer_fn.score_batch(windows, candidate_grids))  # type: ignore[attr-defined]
-    else:
-        m2_scores = []
-        for grid in candidate_grids:
-            w_nll = 0.0
-            w_fb = 0.0
-            w_ext = 0.0
-            w_scale = np.zeros((3,), dtype=np.float64)
-            scale_weight_sum = 0.0
-            weight_sum = 0.0
-            for w_notes, w_pedals in windows:
-                w_cnt = float(max(1, len(w_notes)))
-                nll, fb, ext, sp_raw = model2_scorer_fn(w_notes, w_pedals, grid)
-                sp = _parse_scale_probs(sp_raw)
-                w_nll += w_cnt * float(nll)
-                w_fb += w_cnt * float(fb)
-                w_ext += w_cnt * float(ext)
-                if sp is not None:
-                    w_scale += w_cnt * np.asarray(sp, dtype=np.float64)
-                    scale_weight_sum += w_cnt
-                weight_sum += w_cnt
-            inv_w = 1.0 / max(1.0, weight_sum)
-            sp_agg: Optional[Tuple[float, float, float]] = (
-                (
-                    float(w_scale[0] / scale_weight_sum),
-                    float(w_scale[1] / scale_weight_sum),
-                    float(w_scale[2] / scale_weight_sum),
-                )
-                if scale_weight_sum > 0.0
-                else None
-            )
-            m2_scores.append((w_nll * inv_w, w_fb * inv_w, w_ext * inv_w, sp_agg))
+    m2_scores = _evaluate_model2_candidates(windows, candidate_grids, model2_scorer_fn)
+    dp_norms = _resolve_comparable_dp_norms(
+        candidate_grids,
+        dp_scores,
+        normalize_dp_scores=config.normalize_dp_scores,
+    )
 
     scored: List[Tuple[float, int, CandidateRerankDiagnostic]] = []
     for ci, grid in enumerate(candidate_grids):
         n_beats = len(grid.beats_sec)
         n_bars = len(grid.downbeat_indices)
-        if dp_scores is not None:
-            raw_dp = float(dp_scores[ci])
-            dp_norm = raw_dp / float(max(1, n_beats)) if config.normalize_dp_scores else raw_dp
-        else:
-            if config.normalize_dp_scores:
-                if "dp_score_per_beat" in grid.debug:
-                    dp_norm = float(grid.debug["dp_score_per_beat"])
-                else:
-                    dp_norm = float(grid.debug.get("dp_score", 0.0)) / float(max(1, n_beats))
-            else:
-                dp_norm = float(grid.debug.get("dp_score", 0.0))
+        dp_norm = dp_norms[ci]
 
-        bm_sc = float(beat_metre_scores[ci]) if beat_metre_scores is not None else 0.0
+        if beat_metre_scores is not None:
+            bm_sc = float(beat_metre_scores[ci])
+        elif beat_metre_preds is not None:
+            bm_sc = compute_beat_metre_candidate_score(grid, beat_metre_preds[ci])
+        else:
+            bm_sc = 0.0
 
         mean_nll, fb_rate, ext_rate, sp_raw = m2_scores[ci]
         sp = _parse_scale_probs(sp_raw)
