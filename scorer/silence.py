@@ -175,6 +175,24 @@ def restore_score_timestamps(result: ScoreResult, trim_offset_sec: float) -> Sco
         ]
 
     meta = dict(result.metadata) if isinstance(result.metadata, dict) else {}
+    raw_repeat_map = meta.get("repeat_map")
+    if isinstance(raw_repeat_map, dict) and isinstance(raw_repeat_map.get("playthrough_timeline"), list):
+        new_rm = dict(raw_repeat_map)
+        new_timeline = []
+        for seg in raw_repeat_map["playthrough_timeline"]:
+            if isinstance(seg, dict):
+                new_seg = dict(seg)
+                s_val = new_seg.get("start_sec")
+                if isinstance(s_val, (int, float)) and not isinstance(s_val, bool) and math.isfinite(s_val):
+                    new_seg["start_sec"] = float(s_val + d)
+                e_val = new_seg.get("end_sec")
+                if isinstance(e_val, (int, float)) and not isinstance(e_val, bool) and math.isfinite(e_val):
+                    new_seg["end_sec"] = float(e_val + d)
+                new_timeline.append(new_seg)
+            else:
+                new_timeline.append(seg)
+        new_rm["playthrough_timeline"] = new_timeline
+        meta["repeat_map"] = new_rm
     meta["trim_offset_sec"] = d
 
     return ScoreResult(

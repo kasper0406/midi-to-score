@@ -438,6 +438,7 @@ def select_and_export_examples(
     output_dir: Path,
     *,
     num_examples: int = 5,
+    detect_repeats: bool = False,
 ) -> List[dict]:
     """Select representative good/typical/bad pieces and export validated MusicXML files."""
     examples_dir = Path(output_dir) / "examples"
@@ -500,7 +501,7 @@ def select_and_export_examples(
             if res is None:
                 continue
             out_path = examples_dir / f"{safe_name}__{src}.musicxml"
-            export_musicxml(res, out_path)
+            export_musicxml(res, out_path, detect_repeats=detect_repeats)
             val = validate_musicxml(out_path)
             src_rec = next((r for r in records if r.piece_id == rec.piece_id and r.input_source == src), None)
             entry_info["files"][src] = {
@@ -532,6 +533,7 @@ def run_evaluation(
     batch_size: int = 4,
     transcribe_workers: int = 1,
     export_examples_count: int = 5,
+    detect_repeats: bool = False,
     verbose: bool = True,
 ) -> dict:
     """Run the full Milestone 1 evaluation harness on clean MIDI and (optionally) v0.4.0 audio."""
@@ -654,6 +656,7 @@ def run_evaluation(
             records,
             output_dir,
             num_examples=export_examples_count,
+            detect_repeats=detect_repeats,
         )
         if export_examples_count > 0
         else []

@@ -7,12 +7,15 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from .quantize import DIVISIONS_PER_QUARTER
 from .types import QuantizedNote, ScoreResult, TimeSignature
+
+if TYPE_CHECKING:
+    from .repeats import RepeatConfig
 
 _SHARP_ORDER: Tuple[str, ...] = ("F", "C", "G", "D", "A", "E", "B")
 _FLAT_ORDER: Tuple[str, ...] = ("B", "E", "A", "D", "G", "C", "F")
@@ -262,6 +265,110 @@ def _validate_notes_dtd_order(root: ET.Element) -> bool:
             if rank is None or rank < prev_rank:
                 return False
             prev_rank = rank
+    return True
+
+
+_LEGAL_BAR_STYLES: frozenset[str] = frozenset(
+    {
+        "regular",
+        "dotted",
+        "dashed",
+        "heavy",
+        "light-light",
+        "light-heavy",
+        "heavy-light",
+        "heavy-heavy",
+        "tick",
+        "short",
+        "none",
+    }
+)
+
+# MusicXML 3.1 DTD sequence for <!ELEMENT barline ...>: (rank, max_count)
+_BARLINE_CHILD_DTD_ORDER: Dict[str, Tuple[int, int]] = {
+    "bar-style": (0, 1),
+    "footnote": (1, 1),
+    "level": (2, 1),
+    "wavy-line": (3, 1),
+    "segno": (4, 1),
+    "coda": (5, 1),
+    "fermata": (6, 2),
+    "ending": (7, 1),
+    "repeat": (8, 1),
+}
+
+
+def _emit_barline(
+    parent: ET.Element,
+    location: str,
+    *,
+    bar_style: Optional[str] = None,
+    ending: Optional[Tuple[str, str]] = None,
+    repeat_dir: Optional[str] = None,
+) -> None:
+    """Emit a MusicXML 3.1 DTD-compliant `<barline>` element (`bar-style` -> `ending` -> `repeat`)."""
+    bl = ET.SubElement(parent, "barline", location=location)
+    if bar_style is not None:
+        ET.SubElement(bl, "bar-style").text = bar_style
+    if ending is not None:
+        ET.SubElement(bl, "ending", number=str(ending[0]), type=str(ending[1]))
+    if repeat_dir is not None:
+        ET.SubElement(bl, "repeat", direction=str(repeat_dir))
+
+
+def _validate_barlines_dtd_order(root: ET.Element) -> bool:
+    """Check MusicXML 3.1 DTD invariants for `<barline>` position, child order, styles, and endings."""
+    for part in root.findall(".//part"):
+        open_ending: Optional[str] = None
+        for m_el in part.findall("measure"):
+            children = list(m_el)
+            n_ch = len(children)
+            for idx, child in enumerate(children):
+                if child.tag != "barline":
+                    continue
+                loc = (child.get("location") or "right").strip()
+                if loc not in ("left", "right", "middle"):
+                    return False
+                if loc == "left" and idx != 0:
+                    return False
+                if loc == "right" and idx != n_ch - 1:
+                    return False
+
+                last_rank = -1
+                counts: Dict[str, int] = defaultdict(int)
+                for sub in child:
+                    spec = _BARLINE_CHILD_DTD_ORDER.get(sub.tag)
+                    if spec is None:
+                        return False
+                    rank, max_cnt = spec
+                    if rank < last_rank:
+                        return False
+                    counts[sub.tag] += 1
+                    if counts[sub.tag] > max_cnt:
+                        return False
+                    if sub.tag == "bar-style":
+                        if (sub.text or "").strip() not in _LEGAL_BAR_STYLES:
+                            return False
+                    elif sub.tag == "ending":
+                        num = (sub.get("number") or "").strip()
+                        etype = (sub.get("type") or "").strip()
+                        if not num or etype not in ("start", "stop", "discontinue"):
+                            return False
+                        if etype == "start":
+                            if open_ending is not None:
+                                return False
+                            open_ending = num
+                        else:
+                            if open_ending != num:
+                                return False
+                            open_ending = None
+                    elif sub.tag == "repeat":
+                        rdir = (sub.get("direction") or "").strip()
+                        if rdir not in ("forward", "backward"):
+                            return False
+                    last_rank = rank
+        if open_ending is not None:
+            return False
     return True
 
 
@@ -1966,16 +2073,78 @@ def estimate_clef_segments(
     return result_segs
 
 
-def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.ElementTree:
+def _split_intervals_at_boundaries(
+    intervals: Sequence[Tuple[int, int]],
+    boundaries: Sequence[int],
+) -> List[Tuple[int, int]]:
+    """Split disjoint `(start, end)` intervals at every sorted interior boundary point."""
+    if not intervals or not boundaries:
+        return list(intervals)
+    out: List[Tuple[int, int]] = []
+    for s, e in intervals:
+        cur = s
+        for b in boundaries:
+            if b <= cur:
+                continue
+            if b >= e:
+                break
+            out.append((cur, b))
+            cur = b
+        if cur < e:
+            out.append((cur, e))
+    return out
+
+
+def build_musicxml_tree(
+    result: ScoreResult,
+    auto_clefs: bool = True,
+    detect_repeats: bool = False,
+    repeat_config: Optional[RepeatConfig] = None,
+) -> ET.ElementTree:
     """Build a valid MusicXML 3.1 ElementTree for a two-staff piano ScoreResult."""
-    layout = _build_measure_layout(result)
-    segs_by_measure, layout = _split_notes_into_measures(result, layout=layout)
-    records_by_msv = _build_reconciled_chord_records(segs_by_measure, layout)
-    grace_by_msv = _extract_grace_notes(result, layout)
-    first_m, last_m = layout.first_measure, layout.last_measure
-    total_piece_divs = layout.total_divs
+    unfolded_layout = _build_measure_layout(result)
+    segs_by_measure, unfolded_layout = _split_notes_into_measures(result, layout=unfolded_layout)
+    unfolded_records_by_msv = _build_reconciled_chord_records(segs_by_measure, unfolded_layout)
+    unfolded_grace_by_msv = _extract_grace_notes(result, unfolded_layout)
+    unfolded_first_m, unfolded_last_m = unfolded_layout.first_measure, unfolded_layout.last_measure
+    total_piece_divs = unfolded_layout.total_divs
 
     meta = result.metadata if isinstance(result.metadata, dict) else {}
+
+    existing_rm = meta.get("repeat_map")
+    active_repeat_map: Optional[Mapping[str, object]] = None
+    if detect_repeats:
+        if (
+            repeat_config is None
+            and isinstance(existing_rm, Mapping)
+            and existing_rm.get("folded")
+            and isinstance(existing_rm.get("repeats"), Sequence)
+        ):
+            active_repeat_map = existing_rm
+        else:
+            from .repeats import RepeatConfig as _RepeatConfig, detect_repeat_sections
+
+            cfg = repeat_config if repeat_config is not None else _RepeatConfig()
+            computed_rm = detect_repeat_sections(result, config=cfg)
+            if isinstance(result.metadata, dict) and (
+                "repeat_map" not in result.metadata or repeat_config is not None
+            ):
+                result.metadata["repeat_map"] = computed_rm
+            active_repeat_map = computed_rm
+    elif (
+        isinstance(existing_rm, Mapping)
+        and existing_rm.get("folded")
+        and isinstance(existing_rm.get("repeats"), Sequence)
+    ):
+        active_repeat_map = existing_rm
+
+    raw_repeats = active_repeat_map.get("repeats") if active_repeat_map is not None else None
+    is_folded = bool(
+        active_repeat_map is not None
+        and active_repeat_map.get("folded")
+        and isinstance(raw_repeats, Sequence)
+        and len(raw_repeats) > 0
+    )
 
     raw_key_segs = meta.get("key_segments")
     key_segments: Optional[List[Tuple[int, int, int, str]]] = None
@@ -2006,41 +2175,7 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
             for s_b, e_b, q in raw_qpb_segs
         ]
 
-    explicit_clef_segs = _parse_clef_segments_metadata(meta.get("clef_segments"), last_m)
-    auto_clef_segs: Optional[Dict[int, List[Tuple[int, int, str]]]] = None
-    if auto_clefs and len(explicit_clef_segs) < 2:
-        auto_clef_segs = estimate_clef_segments(
-            result.notes,
-            layout=layout,
-            records_by_msv=records_by_msv,
-        )
-
-    resolved_clef_segs: Dict[int, List[Tuple[int, int, str]]] = {}
-    for staff in (1, 2):
-        if staff in explicit_clef_segs:
-            resolved_clef_segs[staff] = explicit_clef_segs[staff]
-        elif auto_clef_segs is not None:
-            resolved_clef_segs[staff] = auto_clef_segs[staff]
-        else:
-            resolved_clef_segs[staff] = [(0, last_m, _DEFAULT_STAFF_CLEF[staff])]
-
-    key_by_measure: Dict[int, Tuple[int, str]] = {}
-    tempo_by_measure: Dict[int, float] = {}
-    qpb_by_measure: Dict[int, float] = {}
-    clef_by_measure: Dict[int, Tuple[str, str]] = {}
-    for m in range(first_m, last_m + 1):
-        bar_0 = max(0, m - 1)
-        ts_m = layout.time_sigs[m]
-        key_by_measure[m] = _key_for_bar(bar_0, result.key_fifths, result.key_mode, key_segments)
-        tempo_by_measure[m] = _tempo_for_bar(bar_0, result.beat_grid.tempo_bpm_median, tempo_segments)
-        qpb_by_measure[m] = _lookup_bar_qpb(bar_0, ts_m.quarters_per_beat, qpb_segments)
-        clef_by_measure[m] = (
-            _clef_for_bar(bar_0, _DEFAULT_STAFF_CLEF[1], resolved_clef_segs[1]),
-            _clef_for_bar(bar_0, _DEFAULT_STAFF_CLEF[2], resolved_clef_segs[2]),
-        )
-
-    # Pre-pass: assign explicit MusicXML <accidental> values using each measure's active key signature
-    _assign_measure_accidentals(records_by_msv, layout, key_by_measure, grace_by_msv=grace_by_msv)
+    explicit_clef_segs = _parse_clef_segments_metadata(meta.get("clef_segments"), unfolded_last_m)
 
     # Normalize pedal intervals at exact integer division resolution: strictly disjoint & alternating
     raw_pedal_divs: List[Tuple[int, int]] = []
@@ -2058,12 +2193,263 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
         else:
             merged_pedal_divs.append((on_d, off_d))
 
-    pedal_events_by_measure: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
-    for on_d, off_d in merged_pedal_divs:
-        m_on, rel_on = layout.div_to_measure_rel(on_d)
-        m_off, rel_off = layout.div_to_measure_rel(off_d)
-        pedal_events_by_measure[m_on].append((rel_on, "start"))
-        pedal_events_by_measure[m_off].append((rel_off, "stop"))
+    left_barlines: Dict[int, Tuple[Optional[str], Optional[Tuple[str, str]], Optional[str]]] = {}
+    right_barlines: Dict[int, Tuple[Optional[str], Optional[Tuple[str, str]], Optional[str]]] = {}
+    repeat_clef_reset_src: Dict[int, int] = {}
+
+    if not is_folded:
+        layout = unfolded_layout
+        records_by_msv = unfolded_records_by_msv
+        grace_by_msv = unfolded_grace_by_msv
+        first_m, last_m = unfolded_first_m, unfolded_last_m
+
+        auto_clef_segs: Optional[Dict[int, List[Tuple[int, int, str]]]] = None
+        if auto_clefs and len(explicit_clef_segs) < 2:
+            auto_clef_segs = estimate_clef_segments(
+                result.notes,
+                layout=layout,
+                records_by_msv=records_by_msv,
+            )
+
+        resolved_clef_segs: Dict[int, List[Tuple[int, int, str]]] = {}
+        for staff in (1, 2):
+            if staff in explicit_clef_segs:
+                resolved_clef_segs[staff] = explicit_clef_segs[staff]
+            elif auto_clef_segs is not None:
+                resolved_clef_segs[staff] = auto_clef_segs[staff]
+            else:
+                resolved_clef_segs[staff] = [(0, last_m, _DEFAULT_STAFF_CLEF[staff])]
+
+        key_by_measure: Dict[int, Tuple[int, str]] = {}
+        tempo_by_measure: Dict[int, float] = {}
+        qpb_by_measure: Dict[int, float] = {}
+        clef_by_measure: Dict[int, Tuple[str, str]] = {}
+        for m in range(first_m, last_m + 1):
+            bar_0 = max(0, m - 1)
+            ts_m = layout.time_sigs[m]
+            key_by_measure[m] = _key_for_bar(bar_0, result.key_fifths, result.key_mode, key_segments)
+            tempo_by_measure[m] = _tempo_for_bar(bar_0, result.beat_grid.tempo_bpm_median, tempo_segments)
+            qpb_by_measure[m] = _lookup_bar_qpb(bar_0, ts_m.quarters_per_beat, qpb_segments)
+            clef_by_measure[m] = (
+                _clef_for_bar(bar_0, _DEFAULT_STAFF_CLEF[1], resolved_clef_segs[1]),
+                _clef_for_bar(bar_0, _DEFAULT_STAFF_CLEF[2], resolved_clef_segs[2]),
+            )
+
+        _assign_measure_accidentals(records_by_msv, layout, key_by_measure, grace_by_msv=grace_by_msv)
+
+        pedal_events_by_measure: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
+        for on_d, off_d in merged_pedal_divs:
+            m_on, rel_on = layout.div_to_measure_rel(on_d)
+            m_off, rel_off = layout.div_to_measure_rel(off_d)
+            pedal_events_by_measure[m_on].append((rel_on, "start"))
+            pedal_events_by_measure[m_off].append((rel_off, "stop"))
+    else:
+        assert isinstance(raw_repeats, Sequence)
+        sorted_reps = sorted(raw_repeats, key=lambda r: int(r["unfolded_pass1"][0]))
+        rep_by_start: Dict[int, Mapping[str, object]] = {
+            int(r["unfolded_pass1"][0]): r for r in sorted_reps
+        }
+
+        kept_pairs: List[Tuple[int, int]] = []  # (visual_m, unfolded_m)
+        unfolded_to_kept_visual: Dict[int, int] = {}
+        dropped_unfolded: set[int] = set()
+        boundary_divs_set: set[int] = set()
+        repeat_visual_specs: List[Tuple[Tuple[int, int], Optional[Tuple[int, int]], Optional[Tuple[int, int]]]] = []
+
+        if unfolded_first_m == 0:
+            kept_pairs.append((0, 0))
+            unfolded_to_kept_visual[0] = 0
+
+        next_vis = 1
+        u_m = 1
+        while u_m <= unfolded_last_m:
+            rep = rep_by_start.get(u_m)
+            if rep is None:
+                kept_pairs.append((next_vis, u_m))
+                unfolded_to_kept_visual[u_m] = next_vis
+                next_vis += 1
+                u_m += 1
+                continue
+
+            p1_s, p1_e = int(rep["unfolded_pass1"][0]), int(rep["unfolded_pass1"][1])
+            p2_s, p2_e = int(rep["unfolded_pass2"][0]), int(rep["unfolded_pass2"][1])
+            raw_v1 = rep.get("volta1_unfolded")
+            raw_v2 = rep.get("volta2_unfolded")
+            v1_rng = (int(raw_v1[0]), int(raw_v1[1])) if raw_v1 is not None else None
+            v2_rng = (int(raw_v2[0]), int(raw_v2[1])) if raw_v2 is not None else None
+            kept_pass = int(rep.get("kept_pass", 1))
+
+            body_src = (p1_s, p1_e) if kept_pass == 1 else (p2_s, p2_e)
+            drop_src = (p2_s, p2_e) if kept_pass == 1 else (p1_s, p1_e)
+            for dm in range(drop_src[0], drop_src[1] + 1):
+                dropped_unfolded.add(dm)
+
+            # Collect all repeat & volta boundaries in unfolded global divisions for pedal clipping
+            boundary_divs_set.add(unfolded_layout.starts[p1_s])
+            boundary_divs_set.add(unfolded_layout.ends[p1_e])
+            boundary_divs_set.add(unfolded_layout.starts[p2_s])
+            boundary_divs_set.add(unfolded_layout.ends[p2_e])
+            if v1_rng is not None:
+                boundary_divs_set.add(unfolded_layout.starts[v1_rng[0]])
+                boundary_divs_set.add(unfolded_layout.ends[v1_rng[1]])
+            if v2_rng is not None:
+                boundary_divs_set.add(unfolded_layout.starts[v2_rng[0]])
+                boundary_divs_set.add(unfolded_layout.ends[v2_rng[1]])
+
+            vis_body_s = next_vis
+            for um_k in range(body_src[0], body_src[1] + 1):
+                kept_pairs.append((next_vis, um_k))
+                unfolded_to_kept_visual[um_k] = next_vis
+                next_vis += 1
+            vis_body_e = next_vis - 1
+
+            vis_v1: Optional[Tuple[int, int]] = None
+            if v1_rng is not None:
+                vis_v1_s = next_vis
+                for um_k in range(v1_rng[0], v1_rng[1] + 1):
+                    kept_pairs.append((next_vis, um_k))
+                    unfolded_to_kept_visual[um_k] = next_vis
+                    next_vis += 1
+                vis_v1 = (vis_v1_s, next_vis - 1)
+
+            vis_v2: Optional[Tuple[int, int]] = None
+            if v2_rng is not None:
+                vis_v2_s = next_vis
+                for um_k in range(v2_rng[0], v2_rng[1] + 1):
+                    kept_pairs.append((next_vis, um_k))
+                    unfolded_to_kept_visual[um_k] = next_vis
+                    next_vis += 1
+                vis_v2 = (vis_v2_s, next_vis - 1)
+
+            repeat_visual_specs.append(((vis_body_s, vis_body_e), vis_v1, vis_v2))
+            span_last = v2_rng[1] if v2_rng is not None else p2_e
+            u_m = span_last + 1
+
+        # Build compact visual _MeasureLayout
+        v_starts: Dict[int, int] = {}
+        v_ends: Dict[int, int] = {}
+        v_time_sigs: Dict[int, TimeSignature] = {}
+        v_cur = 0
+        for v_m, um_k in kept_pairs:
+            m_len = unfolded_layout.length(um_k)
+            v_starts[v_m] = v_cur
+            v_ends[v_m] = v_cur + m_len
+            v_time_sigs[v_m] = unfolded_layout.time_sigs[um_k]
+            v_cur += m_len
+
+        first_m = kept_pairs[0][0]
+        last_m = kept_pairs[-1][0]
+        layout = _MeasureLayout(
+            first_measure=first_m,
+            last_measure=last_m,
+            starts=v_starts,
+            ends=v_ends,
+            time_sigs=v_time_sigs,
+            total_divs=v_cur,
+        )
+
+        # Register MusicXML 3.1 repeat & volta barline specifications
+        for vis_body, vis_v1, vis_v2 in repeat_visual_specs:
+            left_barlines[vis_body[0]] = ("heavy-light", None, "forward")
+            if vis_v1 is None:
+                right_barlines[vis_body[1]] = ("light-heavy", None, "backward")
+                repeat_clef_reset_src[vis_body[0]] = vis_body[1]
+            else:
+                left_barlines[vis_v1[0]] = (None, ("1", "start"), None)
+                right_barlines[vis_v1[1]] = ("light-heavy", ("1", "stop"), "backward")
+                repeat_clef_reset_src[vis_body[0]] = vis_v1[1]
+                if vis_v2 is not None:
+                    left_barlines[vis_v2[0]] = (None, ("2", "start"), None)
+                    if vis_v2[1] == last_m:
+                        right_barlines[vis_v2[1]] = ("light-heavy", ("2", "stop"), None)
+                    else:
+                        right_barlines[vis_v2[1]] = (None, ("2", "discontinue"), None)
+                    repeat_clef_reset_src[vis_v2[0]] = vis_body[1]
+
+        # Remap chord records & grace notes to kept visual measures; defensively clear any tie
+        # crossing a non-contiguous/dropped measure seam so ties remain strictly balanced.
+        records_by_msv = {}
+        grace_by_msv = {}
+        prev_u_for_v: Dict[int, Optional[int]] = {}
+        next_u_for_v: Dict[int, Optional[int]] = {}
+        for idx_p, (v_m, um_k) in enumerate(kept_pairs):
+            prev_u_for_v[v_m] = kept_pairs[idx_p - 1][1] if idx_p > 0 else None
+            next_u_for_v[v_m] = kept_pairs[idx_p + 1][1] if (idx_p + 1 < len(kept_pairs)) else None
+
+        for (um_k, st_k, vo_k), recs in unfolded_records_by_msv.items():
+            v_m = unfolded_to_kept_visual.get(um_k)
+            if v_m is None:
+                continue
+            m_len = layout.length(v_m)
+            seam_before = prev_u_for_v[v_m] is None or prev_u_for_v[v_m] != um_k - 1
+            seam_after = next_u_for_v[v_m] is None or next_u_for_v[v_m] != um_k + 1
+            if seam_before or seam_after:
+                for on_d, dur_d, uniq_chord in recs:
+                    if seam_before and on_d == 0:
+                        for seg in uniq_chord:
+                            seg.tie_stop = False
+                    if seam_after and on_d + dur_d == m_len:
+                        for seg in uniq_chord:
+                            seg.tie_start = False
+            records_by_msv[(v_m, st_k, vo_k)] = recs
+
+        for (um_k, st_k, vo_k), gmap in unfolded_grace_by_msv.items():
+            v_m = unfolded_to_kept_visual.get(um_k)
+            if v_m is not None:
+                grace_by_msv[(v_m, st_k, vo_k)] = gmap
+
+        # Estimate clefs on the kept/folded visual measures
+        auto_clef_segs = None
+        if auto_clefs and len(explicit_clef_segs) < 2:
+            auto_clef_segs = estimate_clef_segments(
+                result.notes,
+                layout=layout,
+                records_by_msv=records_by_msv,
+            )
+
+        key_by_measure = {}
+        tempo_by_measure = {}
+        qpb_by_measure = {}
+        clef_by_measure = {}
+        for v_m, um_k in kept_pairs:
+            u_bar_0 = max(0, um_k - 1)
+            v_bar_0 = max(0, v_m - 1)
+            ts_m = layout.time_sigs[v_m]
+            key_by_measure[v_m] = _key_for_bar(u_bar_0, result.key_fifths, result.key_mode, key_segments)
+            tempo_by_measure[v_m] = _tempo_for_bar(u_bar_0, result.beat_grid.tempo_bpm_median, tempo_segments)
+            qpb_by_measure[v_m] = _lookup_bar_qpb(u_bar_0, ts_m.quarters_per_beat, qpb_segments)
+            c_pair: List[str] = []
+            for staff in (1, 2):
+                if staff in explicit_clef_segs:
+                    c_pair.append(_clef_for_bar(u_bar_0, _DEFAULT_STAFF_CLEF[staff], explicit_clef_segs[staff]))
+                elif auto_clef_segs is not None:
+                    c_pair.append(_clef_for_bar(v_bar_0, _DEFAULT_STAFF_CLEF[staff], auto_clef_segs[staff]))
+                else:
+                    c_pair.append(_DEFAULT_STAFF_CLEF[staff])
+            clef_by_measure[v_m] = (c_pair[0], c_pair[1])
+
+        _assign_measure_accidentals(records_by_msv, layout, key_by_measure, grace_by_msv=grace_by_msv)
+
+        # Clip/split sustain pedal intervals at every repeat & volta boundary so dropping duplicate
+        # bars NEVER orphans a <pedal type="start"/> or breaks pedal_starts == pedal_stops.
+        sorted_boundaries = sorted(b for b in boundary_divs_set if 0 < b < total_piece_divs)
+        clipped_pedals = _split_intervals_at_boundaries(merged_pedal_divs, sorted_boundaries)
+        pedal_events_by_measure = defaultdict(list)
+        for s_on, s_off in clipped_pedals:
+            if s_off <= s_on:
+                continue
+            um_on, rel_on = unfolded_layout.div_to_measure_rel(s_on)
+            if um_on in dropped_unfolded:
+                continue
+            um_off, rel_off_m1 = unfolded_layout.div_to_measure_rel(s_off - 1)
+            if um_off in dropped_unfolded:
+                continue
+            v_on = unfolded_to_kept_visual.get(um_on)
+            v_off = unfolded_to_kept_visual.get(um_off)
+            if v_on is None or v_off is None:
+                continue
+            pedal_events_by_measure[v_on].append((rel_on, "start"))
+            pedal_events_by_measure[v_off].append((rel_off_m1 + 1, "stop"))
 
     root = ET.Element("score-partwise", version="3.1")
     work = ET.SubElement(root, "work")
@@ -2104,6 +2490,11 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
             m_attrs["implicit"] = "yes"
         m_el = ET.SubElement(part, "measure", m_attrs)
 
+        # Left barline MUST be emitted FIRST inside <measure> (before <attributes>, <direction>, <note>)
+        if m in left_barlines:
+            l_style, l_ending, l_repeat = left_barlines[m]
+            _emit_barline(m_el, "left", bar_style=l_style, ending=l_ending, repeat_dir=l_repeat)
+
         if m == first_m:
             attrs = ET.SubElement(m_el, "attributes")
             ET.SubElement(attrs, "divisions").text = str(DIVISIONS_PER_QUARTER)
@@ -2130,9 +2521,15 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
                 (ts_m.numerator, ts_m.denominator) != (prev_ts.numerator, prev_ts.denominator)
             )
             changed_clefs: List[Tuple[int, str]] = []
-            if prev_clefs is not None and c1_m != prev_clefs[0]:
+            reset_src = repeat_clef_reset_src.get(m)
+            reset_clefs = clef_by_measure.get(reset_src) if reset_src is not None else None
+            if (prev_clefs is not None and c1_m != prev_clefs[0]) or (
+                reset_clefs is not None and c1_m != reset_clefs[0]
+            ):
                 changed_clefs.append((1, c1_m))
-            if prev_clefs is not None and c2_m != prev_clefs[1]:
+            if (prev_clefs is not None and c2_m != prev_clefs[1]) or (
+                reset_clefs is not None and c2_m != reset_clefs[1]
+            ):
                 changed_clefs.append((2, c2_m))
 
             if key_changed or ts_changed or changed_clefs:
@@ -2323,15 +2720,31 @@ def build_musicxml_tree(result: ScoreResult, auto_clefs: bool = True) -> ET.Elem
                 _emit_pedal_direction(m_el, p_events[p_ptr][1])
                 p_ptr += 1
 
+        # Right barline MUST be emitted LAST inside <measure>
+        if m in right_barlines:
+            r_style, r_ending, r_repeat = right_barlines[m]
+            _emit_barline(m_el, "right", bar_style=r_style, ending=r_ending, repeat_dir=r_repeat)
+
     ET.indent(root, space="  ")
     return ET.ElementTree(root)
 
 
-def export_musicxml(result: ScoreResult, output_path: Path, auto_clefs: bool = True) -> Path:
+def export_musicxml(
+    result: ScoreResult,
+    output_path: Path,
+    auto_clefs: bool = True,
+    detect_repeats: bool = False,
+    repeat_config: Optional[RepeatConfig] = None,
+) -> Path:
     """Write a ScoreResult to a MusicXML file with proper XML declaration and DOCTYPE."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    tree = build_musicxml_tree(result, auto_clefs=auto_clefs)
+    tree = build_musicxml_tree(
+        result,
+        auto_clefs=auto_clefs,
+        detect_repeats=detect_repeats,
+        repeat_config=repeat_config,
+    )
     xml_body = ET.tostring(tree.getroot(), encoding="unicode")
     header = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -2359,6 +2772,7 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
     max_attrs_per_measure = max((len(m.findall("attributes")) for m in measures), default=0)
     attributes_dtd_valid = _validate_attributes_dtd_order(root)
     notes_dtd_valid = _validate_notes_dtd_order(root)
+    barlines_dtd_valid = _validate_barlines_dtd_order(root)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -2373,6 +2787,7 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
         and (max_attrs_per_measure <= 1)
         and attributes_dtd_valid
         and notes_dtd_valid
+        and barlines_dtd_valid
     )
     return {
         "path": str(path),
@@ -2385,5 +2800,6 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
         "max_attributes_per_measure": int(max_attrs_per_measure),
         "attributes_dtd_valid": bool(attributes_dtd_valid),
         "notes_dtd_valid": bool(notes_dtd_valid),
+        "barlines_dtd_valid": bool(barlines_dtd_valid),
         "valid": bool(valid),
     }
