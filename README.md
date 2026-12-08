@@ -1,6 +1,6 @@
 # Midi-to-Score
 
-**Midi-to-Score** is an **8.11M-parameter** (`~16.2 MB` FP16) factored neural symbolic piano sheet-music scorer in [JAX](https://github.com/jax-ml/jax) & [Flax NNX](https://flax.readthedocs.io/), paired with a shared **Rust semi-Markov Viterbi reconciler** (`scorer/rust_reconciler`, PyO3 + C ABI v4). Given solo-piano MIDI notes and sustain pedals — either clean MIDI or real-world audio transcriptions from [audio-to-midi](https://github.com/kasper0406/audio-to-midi) (`v0.4.0`) — it jointly infers expressive beats, downbeats, multi-metre time signatures, quantized note onsets/durations (undoing sustain-pedal extension), grand-staff LH/RH assignment, within-staff voices, mid-piece **key-signature changes**, **section tempo changes**, **per-staff clef changes** (`G2 ↔ F4`), **pickup measures**, and audio-sync-preserving **silence trimming**, exporting MusicXML 3.1 validated against the MusicXML 3.1 DTD.
+**Midi-to-Score** is an **8.11M-parameter** (`~16.2 MB` FP16) factored neural symbolic piano sheet-music scorer in [JAX](https://github.com/jax-ml/jax) & [Flax NNX](https://flax.readthedocs.io/), paired with a shared **Rust semi-Markov Viterbi reconciler** (`scorer/rust_reconciler`, PyO3 + C ABI v4). Given solo-piano MIDI notes and sustain pedals — either clean MIDI or real-world audio transcriptions from [audio-to-midi](https://github.com/kasper0406/audio-to-midi) (`v0.5.0` `--finger-release` or acoustic `v0.4.0` / `v0.5.0`) — it jointly infers expressive beats, downbeats, multi-metre time signatures, quantized note onsets/durations (undoing sustain-pedal extension), grand-staff LH/RH assignment, within-staff voices, mid-piece **key-signature changes**, **section tempo changes**, **per-staff clef changes** (`G2 ↔ F4`), **pickup measures**, and audio-sync-preserving **silence trimming**, exporting MusicXML 3.1 validated against the MusicXML 3.1 DTD.
 
 All four neural graphs export to clean, static-shape **StableHLO MLIR** (`0` `while`, `0` dynamic `gather`, `0` `scatter`, `0` `custom_call`) ready for on-device **Core ML / Apple Neural Engine** conversion, while the Rust reconciler solves a full 5-minute piece in **`16.2 ms`** and supports interactive user overrides (downbeat locks, bar grouping, tempo scaling, fermatas) for iOS/iPadOS sheet editing.
 
@@ -96,10 +96,10 @@ cd scorer/rust_reconciler && maturin develop --release
 ### Score a MIDI File to MusicXML 3.1
 
 ```bash
-# Standard MIDI file (key-held note offsets)
+# Standard MIDI or audio-to-midi v0.5.0 `--finger-release --emit-pedal-cc` (key-held note offsets)
 python score_midi.py input.mid --output output.musicxml --validate
 
-# MIDI produced by audio-to-midi v0.4.0 (sustain-extended sounding offsets)
+# MIDI produced by audio-to-midi acoustic mode (sustain-extended sounding offsets)
 python score_midi.py transcribed.mid --sustain-extended --output output.musicxml
 
 # Optional: fold exact repeated sections (|: ... :| and 1st/2nd volta endings)
