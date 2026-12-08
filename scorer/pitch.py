@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -181,6 +182,7 @@ def estimate_key_segments(
     switch_penalty: float = 3.2,
     rel_mode_penalty: float = 0.25,
     global_prior_weight: float = 0.03,
+    silence_break_sec: float = 4.5,
 ) -> List[Tuple[int, int, int, str]]:
     """Detect deterministic mid-piece key-signature segments via dwell-constrained Viterbi DP.
 
@@ -190,6 +192,11 @@ def estimate_key_segments(
     Relative major/minor keys and enharmonic ±6 signatures share the same signature class
     `fifths % 12`, so switching between e.g. C major and A minor (or F# major and Eb minor)
     never resets dwell or emits a redundant `<key>` change.
+
+    When consecutive active bars are separated by at least one completely empty bar AND a
+    real-time silence gap `>= silence_break_sec`, key segmentation resets cleanly across
+    the silence boundary so appended outros or separate movements never leak backward into
+    the preceding cadence.
     """
     init_kf = max(-7, min(7, int(initial_key[0]))) if initial_key is not None else 0
     init_km = str(initial_key[1]) if initial_key is not None else "major"
@@ -200,6 +207,55 @@ def estimate_key_segments(
 
     max_bar = max(max(0, int(nt.measure) - 1) for nt in notes)
     n_bars = max(max_bar + 1, int(num_bars) if num_bars is not None else 1)
+
+    # Detect multi-second piece boundaries (at least 1 completely silent bar AND >= silence_break_sec gap)
+    if float(silence_break_sec) > 0.0 and n_bars >= 3:
+        bar_min_on: Dict[int, float] = {}
+        bar_max_off: Dict[int, float] = {}
+        for nt in notes:
+            b = max(0, min(n_bars - 1, int(nt.measure) - 1))
+            on_s = float(getattr(nt, "onset_sec", 0.0))
+            off_s = float(getattr(nt, "offset_sec", on_s))
+            if b not in bar_min_on or on_s < bar_min_on[b]:
+                bar_min_on[b] = on_s
+            if b not in bar_max_off or off_s > bar_max_off[b]:
+                bar_max_off[b] = off_s
+        active_bars = sorted(bar_min_on.keys())
+        split_bars: List[int] = []
+        for idx_b in range(1, len(active_bars)):
+            b_prev = active_bars[idx_b - 1]
+            b_cur = active_bars[idx_b]
+            if b_cur > b_prev + 1 and (bar_min_on[b_cur] - bar_max_off[b_prev]) >= float(silence_break_sec):
+                split_bars.append(b_cur)
+        if split_bars:
+            bounds = [0] + split_bars + [n_bars]
+            combined: List[Tuple[int, int, int, str]] = []
+            for sec_idx in range(len(bounds) - 1):
+                s_b, e_b = bounds[sec_idx], bounds[sec_idx + 1]
+                sec_notes: List[QuantizedNote] = []
+                for nt in notes:
+                    b = max(0, min(n_bars - 1, int(nt.measure) - 1))
+                    if s_b <= b < e_b:
+                        sec_notes.append(_dc_replace(nt, measure=(b - s_b) + 1))
+                sec_init = initial_key if sec_idx == 0 else None
+                sec_segs = estimate_key_segments(
+                    sec_notes,
+                    initial_key=sec_init,
+                    num_bars=(e_b - s_b),
+                    min_segment_bars=min_segment_bars,
+                    switch_penalty=switch_penalty,
+                    rel_mode_penalty=rel_mode_penalty,
+                    global_prior_weight=global_prior_weight if sec_idx == 0 else 0.0,
+                    silence_break_sec=0.0,
+                )
+                for a_b, z_b, kf_s, km_s in sec_segs:
+                    abs_a, abs_z = s_b + a_b, s_b + z_b
+                    if combined and (combined[-1][2] % 12) == (kf_s % 12):
+                        prev_a, _prev_z, prev_kf, prev_km = combined[-1]
+                        combined[-1] = (prev_a, abs_z, prev_kf, prev_km)
+                    else:
+                        combined.append((abs_a, abs_z, kf_s, km_s))
+            return combined
 
     # Accumulate per-bar duration_quarter / velocity / bass-weighted pitch-class histograms
     bar_pc = np.zeros((n_bars, 12), dtype=np.float64)

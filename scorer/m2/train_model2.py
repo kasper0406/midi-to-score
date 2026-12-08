@@ -912,7 +912,15 @@ def predict_piece_model2(
 
     # Structured Pass-2 decoding: duration fusion + beam voices + key-aware ps13 (or opt-in neural spelling)
     dur_quarters, is_grace_final, _dur_classes = decode_durations_structured(
-        ordered, eff_grid, onset_beats, staff_ids, stitched_dur, stitched_dur_log, is_grace_p1
+        ordered,
+        eff_grid,
+        onset_beats,
+        staff_ids,
+        stitched_dur,
+        stitched_dur_log,
+        is_grace_p1,
+        pedals=pedals,
+        offset_semantics=offset_semantics,
     )
 
     qnotes: List[QuantizedNote] = []
