@@ -1319,9 +1319,9 @@ def _precompute_m1_grids_worker(
         xf = encode_piece_frames(
             nts, pds, offset_semantics=sem, include_cluster_periodicity=use_cluster_per
         )
-        if xf.shape[1] != int(m1_model.config.input_dim):
+        if xf.shape[1] < int(m1_model.config.input_dim):
             raise ValueError(
-                f"Model 1 input_dim mismatch in Model 2 precompute: encoded {xf.shape[1]} vs "
+                f"Model 1 input_dim mismatch in Model 2 precompute: encoded {xf.shape[1]} < "
                 f"checkpoint {m1_model.config.input_dim} (piece={pid})"
             )
         em = predict_piece_model1(m1_model, xf, batch_size=4, event_temp=ev_t, event_bias=ev_b)
@@ -1925,10 +1925,43 @@ def train_model2(
     dev_audio = dev_v050 if dev_v050 else dev_v040
     dev_audio_tag = "v050" if dev_v050 else "v040"
 
+    train_ext_by_work: Dict[str, List[_M2CachedPiece]] = defaultdict(list)
+    if external_dir is not None and Path(external_dir).is_dir():
+        from .external_corpus import iter_external_asap_pieces
+        from .splits import canonical_work_id as _canon_wid
+
+        for ep in iter_external_asap_pieces(
+            Path(external_dir),
+            manifest_path=manifest_path,
+            license_filter=external_license,
+            max_perfs_per_work=external_max_perfs_per_work,
+            load_score_alignment=True,
+        ):
+            if not ep.score_notes or not ep.perf_to_score_id or len(ep.beats_sec) < 8:
+                continue
+            oracle_e = build_oracle_beatgrid_v2(ep)
+            ord_e = sorted(ep.notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
+            refs_e = [ep.score_notes.get(ep.perf_to_score_id.get(n.note_id, "")) for n in ord_e]
+            if sum(1 for r in refs_e if r is not None) < 16:
+                continue
+            rp_e, _ = compute_piece_ref_pulses(ord_e, refs_e, oracle_e)
+            ekf, ekm = estimate_key_signature(ord_e)
+            e_item = _M2CachedPiece(
+                ep.piece_id, "train", ord_e, ep.pedals, refs_e, rp_e, oracle_e, None, 0.0, ekf, ekm, f"ext_{ep.corpus_source}"
+            )
+            train_ext_by_work[_canon_wid(ep.composer, ep.title)].append(e_item)
+        print(
+            f"Loaded {sum(len(v) for v in train_ext_by_work.values())} verified external pieces across "
+            f"{len(train_ext_by_work)} works for Model 2 (license={external_license}).",
+            flush=True,
+        )
+    train_ext_buckets = list(train_ext_by_work.values())
+    train_ext_flat = [it for bkt in train_ext_buckets for it in bkt]
+
     # Precompute real Model 1 + Rust predicted grids in isolated `spawn` child BEFORE `fork`
     if model1_ckpt is not None and Path(model1_ckpt).is_file():
         t_p0 = time.perf_counter()
-        all_m1_items = train_clean + train_v050 + train_v040 + dev_audio
+        all_m1_items = train_clean + train_v050 + train_v040 + train_ext_flat + dev_audio
         payload_items = [(it.piece_id, it.source_kind, it.offset_semantics, it.notes, it.pedals) for it in all_m1_items]
         spawn_ctx = mp.get_context("spawn")
         with spawn_ctx.Pool(processes=1) as sp_pool:
@@ -1952,7 +1985,7 @@ def train_model2(
         if not eff_oof_path.is_file():
             raise FileNotFoundError(f"OOF Pass-1 checkpoint not found: {eff_oof_path}")
         t_o0 = time.perf_counter()
-        oof_items = train_clean + train_v050 + train_v040
+        oof_items = train_clean + train_v050 + train_v040 + train_ext_flat
         oof_payload: List[Tuple[str, str, float, str, List[NoteEvent], List[PedalInterval], BeatGridV2]] = []
         for it in oof_items:
             oof_payload.append((it.piece_id, it.source_kind, it.offset_semantics, "oracle", it.notes, it.pedals, it.oracle_grid))
@@ -2002,38 +2035,6 @@ def train_model2(
         if (not pred_cohort or len(pred_cohort) == len(dev_v040_cohort))
         else _prebuild_static_m2_dev(pred_cohort, max_n=len(pred_cohort), use_pred_grid=False)
     )
-
-    train_ext_by_work: Dict[str, List[_M2CachedPiece]] = defaultdict(list)
-    if external_dir is not None and Path(external_dir).is_dir():
-        from .external_corpus import iter_external_asap_pieces
-        from .splits import canonical_work_id as _canon_wid
-
-        for ep in iter_external_asap_pieces(
-            Path(external_dir),
-            manifest_path=manifest_path,
-            license_filter=external_license,
-            max_perfs_per_work=external_max_perfs_per_work,
-            load_score_alignment=True,
-        ):
-            if not ep.score_notes or not ep.perf_to_score_id or len(ep.beats_sec) < 8:
-                continue
-            oracle_e = build_oracle_beatgrid_v2(ep)
-            ord_e = sorted(ep.notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
-            refs_e = [ep.score_notes.get(ep.perf_to_score_id.get(n.note_id, "")) for n in ord_e]
-            if sum(1 for r in refs_e if r is not None) < 16:
-                continue
-            rp_e, _ = compute_piece_ref_pulses(ord_e, refs_e, oracle_e)
-            ekf, ekm = estimate_key_signature(ord_e)
-            e_item = _M2CachedPiece(
-                ep.piece_id, "train", ord_e, ep.pedals, refs_e, rp_e, oracle_e, None, 0.0, ekf, ekm, f"ext_{ep.corpus_source}"
-            )
-            train_ext_by_work[_canon_wid(ep.composer, ep.title)].append(e_item)
-        print(
-            f"Loaded {sum(len(v) for v in train_ext_by_work.values())} verified external pieces across "
-            f"{len(train_ext_by_work)} works for Model 2 (license={external_license}).",
-            flush=True,
-        )
-    train_ext_buckets = list(train_ext_by_work.values())
 
     # Resolve init_ckpt config BEFORE forking CPU workers so target shapes match `full_window_voice_pointer`
     init_payload = None

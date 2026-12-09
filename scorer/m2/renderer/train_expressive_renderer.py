@@ -188,19 +188,25 @@ def build_aligned_record_from_asap(
         note_is_grace=is_grace,
     )
 
-    # Beat-level IBI & pedal targets
+    # Beat-level IBI & pedal targets (mask out `"bR"` interpolated/unreliable beats from timing losses!)
+    if piece.beat_types and len(piece.beat_types) == n_b:
+        rel_b = np.asarray([0.0 if bt == "bR" else 1.0 for bt in piece.beat_types], dtype=np.float32)
+    else:
+        rel_b = np.ones((n_b,), dtype=np.float32)
+
     ibis = np.clip(np.diff(beats_sec), 0.10, 4.0)
-    base_log_ibi = float(math.log(max(0.10, float(np.median(ibis)))))
+    rel_ibis = ibis[(rel_b[:-1] > 0.5) & (rel_b[1:] > 0.5)]
+    base_log_ibi = float(math.log(max(0.10, float(np.median(rel_ibis if len(rel_ibis) >= 2 else ibis)))))
     target_ibi_rel = np.zeros((n_b,), dtype=np.float32)
     ibi_valid_mask = np.zeros((n_b,), dtype=np.float32)
     target_ibi_rel[: n_b - 1] = np.clip(np.log(ibis) - base_log_ibi, -1.8, 1.8).astype(np.float32)
-    ibi_valid_mask[: n_b - 1] = 1.0
+    ibi_valid_mask[: n_b - 1] = (rel_b[:-1] * rel_b[1:]).astype(np.float32)
 
     target_dibi = np.zeros((n_b,), dtype=np.float32)
     dibi_valid_mask = np.zeros((n_b,), dtype=np.float32)
     if len(ibis) >= 2:
         target_dibi[1 : n_b - 1] = np.clip(np.diff(np.log(ibis)), -1.5, 1.5).astype(np.float32)
-        dibi_valid_mask[1 : n_b - 1] = 1.0
+        dibi_valid_mask[1 : n_b - 1] = (ibi_valid_mask[: n_b - 2] * ibi_valid_mask[1 : n_b - 1]).astype(np.float32)
 
     has_pedal = len(piece.pedals) > 0
     target_pedal = _extract_beat_pedal_targets(beats_sec, piece.pedals).astype(np.float32)
@@ -381,6 +387,7 @@ def load_extra_aligned_shards(
     *,
     protected_works: set,
     manifest_path: Optional[Path] = None,
+    external_license: str = "all",
     max_perfs_per_work: int = 4,
     max_records: Optional[int] = None,
 ) -> List[AlignedPerformanceRecord]:
@@ -396,7 +403,7 @@ def load_extra_aligned_shards(
         for ep in iter_external_asap_pieces(
             extra_dir,
             manifest_path=manifest_path,
-            license_filter="all",
+            license_filter=external_license,
             max_perfs_per_work=max_perfs_per_work,
             load_score_alignment=True,
         ):
@@ -451,6 +458,7 @@ def load_asap_renderer_pools(
     maestro_dir: Optional[Path] = None,
     *,
     extra_aligned_dir: Optional[Path] = None,
+    external_license: str = "all",
     require_robust: bool = True,
     max_pieces: Optional[int] = None,
 ) -> Tuple[List[AlignedPerformanceRecord], List[AlignedPerformanceRecord]]:
@@ -502,6 +510,7 @@ def load_asap_renderer_pools(
             extra_aligned_dir,
             protected_works=protected_works,
             manifest_path=manifest_path,
+            external_license=external_license,
         )
         train_recs.extend(ext_recs)
         print(f"Added {len(ext_recs)} external aligned training records from {extra_aligned_dir}", flush=True)
@@ -722,6 +731,7 @@ def train_expressive_renderer(
     maestro_dir: Optional[Path],
     output_dir: Path,
     extra_aligned_dir: Optional[Path] = None,
+    external_license: str = "all",
     num_steps: int = 10000,
     warmup_steps: int = 500,
     batch_size: int = 32,
@@ -750,6 +760,7 @@ def train_expressive_renderer(
         asap_dir=asap_dir,
         maestro_dir=maestro_dir,
         extra_aligned_dir=extra_aligned_dir,
+        external_license=external_license,
     )
     if not train_pool:
         raise RuntimeError("No aligned training pieces loaded for ExpressiveRendererNNX")
@@ -865,6 +876,7 @@ def main() -> None:
     p.add_argument("--asap-dir", type=Path, default=Path("./datasets/asap-dataset"))
     p.add_argument("--maestro-dir", type=Path, default=Path("./datasets/maestro-v3.0.0"))
     p.add_argument("--extra-aligned-dir", type=Path, default=None, help="Optional Bet A external aligned `.jsonl.gz` shard dir.")
+    p.add_argument("--external-license", type=str, default="all", choices=("all", "cc_by", "nc"), help="License filter for Bet A compiled corpus.")
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/expressive_renderer_v1_run"))
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--warmup-steps", type=int, default=500)
@@ -889,6 +901,7 @@ def main() -> None:
         asap_dir=args.asap_dir,
         maestro_dir=args.maestro_dir if args.maestro_dir.is_dir() else None,
         extra_aligned_dir=args.extra_aligned_dir,
+        external_license=args.external_license,
         output_dir=args.output_dir,
         num_steps=args.steps,
         warmup_steps=args.warmup_steps,

@@ -212,6 +212,7 @@ def extract_beat_sync_features(
     m1_preds: Optional[Dict[str, np.ndarray]] = None,
     *,
     feature_dim: int = BM_FEATURE_DIM,
+    start_beat_index: int = 0,
 ) -> np.ndarray:
     """Extract `[N_beats, feature_dim]` (`48` v3 or `96` v4) beat-synchronous symbolic & Model-1 summary features.
 
@@ -499,15 +500,17 @@ def extract_beat_sync_features(
         # 64..65: Extended chroma cosine similarity at lags 12, 16
         feats[:, 64:66] = _bidirectional_lag_cosine(chroma, (12, 16))
 
-        # 70..73: Pre-beat rest / gap / pickup flags & opening decay
+        # 70..73: Pre-beat rest / gap / pickup flags & opening decay (respecting piece-level start_beat_index!)
         gap_ratio = pre_gap_sec / np.maximum(0.08, ibis)
         feats[:, 70] = (gap_ratio >= 0.45).astype(np.float32)
         feats[:, 71] = np.clip(gap_ratio / 2.0, 0.0, 1.0).astype(np.float32)
-        for i in range(min(4, n_b - 1)):
-            # Opening pickup candidate: lighter texture/velocity than immediately following beat
-            if feats[i, 9] < feats[i + 1, 9] - 0.08 or (feats[i, 5] < 0.05 and feats[i + 1, 5] > 0.20):
-                feats[i, 72] = 1.0
-        feats[:, 73] = np.exp(-np.arange(n_b, dtype=np.float64) / 4.0).astype(np.float32)
+        s_off = max(0, int(start_beat_index))
+        if s_off < 4:
+            for i in range(min(4 - s_off, n_b - 1)):
+                # Opening pickup candidate: lighter texture/velocity than immediately following beat
+                if feats[i, 9] < feats[i + 1, 9] - 0.08 or (feats[i, 5] < 0.05 and feats[i + 1, 5] > 0.20):
+                    feats[i, 72] = 1.0
+        feats[:, 73] = np.exp(-(np.arange(n_b, dtype=np.float64) + float(s_off)) / 4.0).astype(np.float32)
 
         # 74..81: Quantized IOI entropy x absolute log(IBI) percentiles & density interaction
         log_ibi_abs = np.clip(np.log2(ibis / 0.625) / 2.5, -1.2, 1.2)
@@ -2017,7 +2020,9 @@ def _build_augmented_bm_example(
         aug_peds = list(pedals)
         b_jit = b_use
 
-    feats = extract_beat_sync_features(aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim)
+    feats = extract_beat_sync_features(
+        aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
+    )
 
     if m1_preds is not None:
         # Use REAL Model 1 emissions indexed at aligned pre-stretch timestamps `b_use`
@@ -2175,7 +2180,9 @@ def _build_real_grid_bm_example(
     jitter = rng.normal(0.0, 0.004, size=len(b_scaled))
     b_jit = np.maximum.accumulate(b_scaled + jitter)
 
-    feats = extract_beat_sync_features(aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim)
+    feats = extract_beat_sync_features(
+        aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
+    )
     if m1_preds is not None and rng.random() >= m1_dropout:
         _fill_m1_summary_features(feats, b_use, m1_preds)
 
@@ -2790,7 +2797,12 @@ def train_beat_metre(
                     it["notes"], it["pedals"], est_dbl, m1_preds=m1_p, feature_dim=int(feature_dim)
                 )
                 _, _, _, _, pg_dbl_oct_t, pg_dbl_oct_m = _align_predicted_grid_targets(
-                    est_dbl, it["beats_sec"], it["downbeats_sec"], it["time_signatures"], tol_sec=0.070
+                    est_dbl,
+                    it["beats_sec"],
+                    it["downbeats_sec"],
+                    it["time_signatures"],
+                    ref_beat_types=it.get("beat_types"),
+                    tol_sec=0.070,
                 )
             else:
                 f_pg_dbl = None
@@ -2798,14 +2810,24 @@ def train_beat_metre(
                 pg_dbl_oct_m = None
             if f_pg_half is not None:
                 _, _, _, _, pg_half_oct_t, pg_half_oct_m = _align_predicted_grid_targets(
-                    est_b[::2], it["beats_sec"], it["downbeats_sec"], it["time_signatures"], tol_sec=0.070
+                    est_b[::2],
+                    it["beats_sec"],
+                    it["downbeats_sec"],
+                    it["time_signatures"],
+                    ref_beat_types=it.get("beat_types"),
+                    tol_sec=0.070,
                 )
             else:
                 pg_half_oct_t = None
                 pg_half_oct_m = None
 
             _, _, _, _, pg_oct_t, pg_oct_m = _align_predicted_grid_targets(
-                est_b, it["beats_sec"], it["downbeats_sec"], it["time_signatures"], tol_sec=0.070
+                est_b,
+                it["beats_sec"],
+                it["downbeats_sec"],
+                it["time_signatures"],
+                ref_beat_types=it.get("beat_types"),
+                tol_sec=0.070,
             )
             ref_db_arr = np.asarray(it["downbeats_sec"], dtype=np.float64)
             est_db_arr = np.asarray(pg.downbeats_sec, dtype=np.float64)
