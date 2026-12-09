@@ -256,6 +256,10 @@ def export_nnx_to_stablehlo(
 
         exported = jax.export.export(forward_fn, platforms=(platform,))(x_spec, m_spec)
     mlir_text = exported.mlir_module()
+    # Strip build-machine absolute directory prefixes from MLIR `#loc` debug entries
+    import re
+
+    mlir_text = re.sub(r'loc\("(/[^"]+/)([^"/]+)"', r'loc("\2"', mlir_text)
     return exported, mlir_text
 
 
