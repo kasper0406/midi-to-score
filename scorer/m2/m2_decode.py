@@ -119,6 +119,22 @@ def _softmax_np(x: np.ndarray, axis: int = -1) -> np.ndarray:
     return np.exp(_log_softmax_np(x, axis=axis))
 
 
+# Explicit epsilon & sequential summation constants for bit-exact Python/Swift/Rust voice parity
+_VOICE_TIE_EPS: float = 1e-12
+
+
+def _seq_mean_f64(values: Sequence[float]) -> float:
+    """Compute arithmetic mean via explicit left-to-right float64 accumulation.
+
+    Avoids Python 3.12+ compensated `sum()` Neumaier summation so Swift/Rust/C ports
+    produce bit-identical voice-lane duration and pitch means on 3+ note chords.
+    """
+    acc = 0.0
+    for v in values:
+        acc += float(v)
+    return acc / float(len(values))
+
+
 # ---------------------------------------------------------------------------
 # Vectorized Grid Coordinate Extraction (shared by decoder & trainer)
 # ---------------------------------------------------------------------------
@@ -704,7 +720,7 @@ def compute_duration_candidates(
     # Same-pitch next onset in quarters and seconds (never extend past own re-strike)
     same_pitch_gap_q = np.full(n, 16.0, dtype=np.float64)
     next_same_pitch_sec = np.full(n, np.inf, dtype=np.float64)
-    time_order = np.argsort(ob_key, kind="mergesort")
+    time_order = np.argsort(ob_key, kind="stable")
     last_pitch_q: Dict[int, float] = {}
     last_pitch_sec: Dict[int, float] = {}
     pos = n - 1
@@ -801,7 +817,8 @@ def compute_duration_candidates(
                 sc[over] -= 4.0 + 2.0 * (dur_vocab[over] - sp_cap)
 
         base_scores[i] = sc
-        order = np.argsort(sc)[::-1][:k_use]
+        # Sort negated scores with stable sort so descending top-K breaks exact ties by smaller class ID.
+        order = np.argsort(-sc, kind="stable")[:k_use]
         top_k_classes[i] = order.astype(np.int32)
         top_k_durs[i] = dur_vocab[order]
         top_k_scores[i] = sc[order]
@@ -837,7 +854,7 @@ def _compute_next_group_gaps(
         s_idx = np.flatnonzero((group_keys == g_val) & active)
         if s_idx.size == 0:
             continue
-        s_ord = s_idx[np.argsort(ob_key[s_idx], kind="mergesort")]
+        s_ord = s_idx[np.argsort(ob_key[s_idx], kind="stable")]
         s_keys = ob_key[s_ord]
         splits = np.flatnonzero(np.diff(s_keys) != 0) + 1
         starts = np.concatenate(([0], splits))
@@ -1168,12 +1185,17 @@ def assign_voices_structured(
     if voice_lookback_logp is not None:
         v_arr = np.asarray(voice_lookback_logp, dtype=np.float32)
         lb = int(v_arr.shape[1])
-        valid_e = v_arr > -1e5
-        v_prob = np.where(valid_e, np.exp(np.minimum(0.0, v_arr)), -1.0)
         if lb <= 64:
+            valid_e = v_arr > -1e5
+            v_prob = np.where(valid_e, np.exp(np.minimum(0.0, v_arr)), -1.0)
             vp_rows = v_prob.astype(np.float64).tolist()
         else:
-            vp_arr = v_prob.astype(np.float32)
+            vp_arr = np.full((n, lb), -1.0, dtype=np.float32)
+            for r0 in range(0, n, 1024):
+                r1 = min(n, r0 + 1024)
+                vc = v_arr[r0:r1]
+                valid_c = vc > -1e5
+                vp_arr[r0:r1] = np.where(valid_c, np.exp(np.minimum(0.0, vc)), np.float32(-1.0))
 
     pitches = [int(qn.pitch) for qn in qnotes]
     on_qs = [float(qn.onset_quarter) for qn in qnotes]
@@ -1600,9 +1622,9 @@ def assign_voices_structured(
                             rx = max(g_durs[r] for r in gx) / min(g_durs[r] for r in gx)
                             if rx >= 1.8:
                                 intra_bonus -= 0.35 * _log(rx)
-                            means.append(sum(g_durs[r] for r in gx) / len(gx))
+                            means.append(_seq_mean_f64([g_durs[r] for r in gx]))
                         else:
-                            means.append(g_durs[gx[0]])
+                            means.append(float(g_durs[gx[0]]))
                     # Duration separation bonus between distinct voice lanes
                     max_m = max(means)
                     min_m = min(means)
@@ -1637,9 +1659,9 @@ def assign_voices_structured(
                 p1_pts = tuple(g_pitches[r] for r in g1) if g1 else ()
                 p2_pts = tuple(g_pitches[r] for r in g2) if g2 else ()
                 p3_pts = tuple(g_pitches[r] for r in g3) if g3 else ()
-                p1_mean = (sum(p1_pts) / len(p1_pts)) if g1 else 0.0
-                p2_mean = (sum(p2_pts) / len(p2_pts)) if g2 else 0.0
-                p3_mean = (sum(p3_pts) / len(p3_pts)) if g3 else 0.0
+                p1_mean = _seq_mean_f64(p1_pts) if g1 else 0.0
+                p2_mean = _seq_mean_f64(p2_pts) if g2 else 0.0
+                p3_mean = _seq_mean_f64(p3_pts) if g3 else 0.0
 
                 # Pairwise voice crossing penalties (group sorted high->low)
                 if g1 and g2 and p2_pts[0] > p1_pts[-1]:
@@ -1722,14 +1744,14 @@ def assign_voices_structured(
                     g1, g2, g3, g1_meta, g2_meta, g3_meta, intra_bonus,
                     p1_mean, p2_mean, p3_mean, p1_pts, p2_pts, p3_pts,
                 ) in enumerate(cand_info):
-                    # Symmetry breaking on unopened lanes
+                    # Symmetry breaking on unopened lanes (tie-break epsilon keeps Python/Swift/Rust identical)
                     if not a1 and not a2 and not a3:
                         if not g1:
                             continue
-                        if g2 and p2_mean > p1_mean:
+                        if g2 and p2_mean > p1_mean + _VOICE_TIE_EPS:
                             continue
                         if g3:
-                            if not g2 or p3_mean > p2_mean or not chord_has_3_durs:
+                            if not g2 or p3_mean > p2_mean + _VOICE_TIE_EPS or not chord_has_3_durs:
                                 continue
                     elif g3 and not a3:
                         # Open lane 3 when lanes 1 & 2 are both held, OR 1 lane is held + 2 distinct-duration
@@ -1818,18 +1840,18 @@ def assign_voices_structured(
                                     sc += l_first3[r] + pj3[r]
 
                     if a1 and a2:
-                        if g1 and not g2 and p1_mean < ema2 - 2.0:
+                        if g1 and not g2 and p1_mean < ema2 - 2.0 - _VOICE_TIE_EPS:
                             sc -= 0.15
-                        elif g2 and not g1 and p2_mean > ema1 + 2.0:
+                        elif g2 and not g1 and p2_mean > ema1 + 2.0 + _VOICE_TIE_EPS:
                             sc -= 0.15
                     if a3:
-                        if g1 and not g3 and p1_mean < ema3 - 2.0:
+                        if g1 and not g3 and p1_mean < ema3 - 2.0 - _VOICE_TIE_EPS:
                             sc -= 0.15
-                        if g2 and not g3 and p2_mean < ema3 - 2.0:
+                        if g2 and not g3 and p2_mean < ema3 - 2.0 - _VOICE_TIE_EPS:
                             sc -= 0.15
-                        if g3 and not g2 and a2 and p3_mean > ema2 + 2.0:
+                        if g3 and not g2 and a2 and p3_mean > ema2 + 2.0 + _VOICE_TIE_EPS:
                             sc -= 0.15
-                        if g3 and not g1 and a1 and p3_mean > ema1 + 2.0:
+                        if g3 and not g1 and a1 and p3_mean > ema1 + 2.0 + _VOICE_TIE_EPS:
                             sc -= 0.15
 
                     next_cands.append((sc, st_idx, ci, still1, still2, still3))

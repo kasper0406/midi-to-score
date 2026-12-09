@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -237,3 +237,181 @@ def work_level_bootstrap_ci(
 
     lo, hi = np.percentile(boot_means, [2.5, 97.5])
     return point_mean, float(lo), float(hi)
+
+
+TEMPO_OCTAVE_LABELS: Tuple[str, ...] = ("correct", "half", "double", "third", "triple", "other")
+
+
+def classify_tempo_octave(ref_bpm: float, est_bpm: float) -> str:
+    """Classify `est_bpm / ref_bpm` into discrete tempo-octave buckets (`correct/half/double/third/triple/other`)."""
+    r_ref = float(ref_bpm)
+    r_est = float(est_bpm)
+    if not (math.isfinite(r_ref) and math.isfinite(r_est) and r_ref > 1e-6 and r_est > 1e-6):
+        return "other"
+    ratio = r_est / r_ref
+    if 0.85 <= ratio <= 1.18:
+        return "correct"
+    if 0.42 <= ratio <= 0.59:
+        return "half"
+    if 1.70 <= ratio <= 2.35:
+        return "double"
+    if 0.28 <= ratio <= 0.395:
+        return "third"
+    if 2.55 <= ratio <= 3.54:
+        return "triple"
+    return "other"
+
+
+def classify_piece_tempo_octave(
+    ref_beats: Sequence[float],
+    est_beats: Sequence[float],
+) -> Tuple[str, Optional[float]]:
+    """Classify whole-piece beat-rate accuracy `(label, est_bpm_over_ref_bpm)` from beat timestamps."""
+    if len(ref_beats) < 2 or len(est_beats) < 2:
+        return "other", None
+    ref_ibis = np.diff(np.asarray(ref_beats, dtype=np.float64))
+    est_ibis = np.diff(np.asarray(est_beats, dtype=np.float64))
+    ref_good = ref_ibis[np.isfinite(ref_ibis) & (ref_ibis > 1e-3)]
+    est_good = est_ibis[np.isfinite(est_ibis) & (est_ibis > 1e-3)]
+    if ref_good.size == 0 or est_good.size == 0:
+        return "other", None
+    med_ref_ibi = float(np.median(ref_good))
+    med_est_ibi = float(np.median(est_good))
+    ref_bpm = 60.0 / max(1e-6, med_ref_ibi)
+    est_bpm = 60.0 / max(1e-6, med_est_ibi)
+    ratio = est_bpm / ref_bpm
+    return classify_tempo_octave(ref_bpm, est_bpm), float(ratio)
+
+
+def summarize_tempo_octave_breakdown(labels: Sequence[str]) -> Dict[str, object]:
+    """Aggregate piece-level tempo-octave classifications into exact counts and fractions."""
+    counts: Dict[str, int] = {k: 0 for k in TEMPO_OCTAVE_LABELS}
+    for lbl in labels:
+        counts[lbl if lbl in counts else "other"] += 1
+    total = len(labels)
+    fractions = {k: (counts[k] / total if total > 0 else 0.0) for k in TEMPO_OCTAVE_LABELS}
+    return {"total": total, "counts": counts, "fractions": fractions}
+
+
+def build_beat_level_confidence(
+    grid: BeatGridV2,
+    octave_probs: np.ndarray,
+    *,
+    measure_map: Optional[Sequence[Mapping[str, object]]] = None,
+) -> Dict[str, object]:
+    """Summarize BeatMetre `[N_beats, 3]` `[p_half, p_1x, p_double]` probabilities overall, per section, and per bar."""
+    probs = np.asarray(octave_probs, dtype=np.float64)
+    n_b = len(grid.beats_sec)
+    if probs.ndim != 2 or probs.shape[1] < 3 or len(probs) == 0 or n_b == 0:
+        return {
+            "overall": {
+                "p_half": 0.0,
+                "p_1x": 1.0,
+                "p_double": 0.0,
+                "predicted_class": "1x",
+                "suggested_beat_scale": 1.0,
+            },
+            "sections": [],
+            "bars": [],
+        }
+
+    n_use = min(n_b, len(probs))
+    probs = probs[:n_use, :3]
+
+    def _summarize_slice(arr: np.ndarray) -> Dict[str, object]:
+        mean_p = np.mean(arr, axis=0)
+        tot = float(np.sum(mean_p))
+        if tot > 0.0 and math.isfinite(tot):
+            mean_p = mean_p / tot
+        else:
+            mean_p = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        p_h = float(mean_p[0])
+        p_1 = float(mean_p[1])
+        p_d = float(mean_p[2])
+        if p_1 >= p_h and p_1 >= p_d:
+            cls_name, scale = "1x", 1.0
+        elif p_h >= p_d:
+            cls_name, scale = "0.5x", 2.0
+        else:
+            cls_name, scale = "2x", 0.5
+        return {
+            "p_half": round(p_h, 4),
+            "p_1x": round(p_1, 4),
+            "p_double": round(p_d, 4),
+            "predicted_class": cls_name,
+            "suggested_beat_scale": float(scale),
+        }
+
+    # Group beat indices over half-open exported measure intervals when available
+    # so closing terminal downbeats at `end_beat` never create a phantom extra bar.
+    by_measure: Dict[int, List[int]] = {}
+    by_seg: Dict[int, List[int]] = {}
+    seg_measures: Dict[int, List[int]] = {}
+    used_beats: List[int] = []
+
+    if measure_map:
+        m_rows = sorted(
+            measure_map,
+            key=lambda r: (float(r["start_beat"]), int(r["measure"])),
+        )
+        m_ptr = 0
+        for bi in range(n_use):
+            bf = float(bi)
+            while m_ptr < len(m_rows) and bf >= float(m_rows[m_ptr]["end_beat"]) - 1e-6:
+                m_ptr += 1
+            if m_ptr >= len(m_rows):
+                continue
+            row_m = m_rows[m_ptr]
+            if bf < float(row_m["start_beat"]) - 1e-6:
+                continue
+            meas = int(row_m["measure"])
+            si = int(grid._beat_seg[bi]) if hasattr(grid, "_beat_seg") and bi < len(grid._beat_seg) else 0
+            by_measure.setdefault(meas, []).append(bi)
+            by_seg.setdefault(si, []).append(bi)
+            seg_measures.setdefault(si, []).append(meas)
+            used_beats.append(bi)
+    else:
+        db_set = {int(i) for i in getattr(grid, "downbeat_indices", ()) if 0 <= int(i) < n_b}
+        for bi in range(n_use):
+            if n_b >= 2 and bi == n_b - 1 and bi in db_set:
+                continue
+            meas = int(grid._beat_bar[bi]) if hasattr(grid, "_beat_bar") and bi < len(grid._beat_bar) else 1
+            si = int(grid._beat_seg[bi]) if hasattr(grid, "_beat_seg") and bi < len(grid._beat_seg) else 0
+            by_measure.setdefault(meas, []).append(bi)
+            by_seg.setdefault(si, []).append(bi)
+            seg_measures.setdefault(si, []).append(meas)
+            used_beats.append(bi)
+
+    overall = _summarize_slice(probs[used_beats] if used_beats else probs)
+
+    bars: List[Dict[str, object]] = []
+    for meas in sorted(by_measure.keys()):
+        b_info = _summarize_slice(probs[by_measure[meas]])
+        bars.append({"measure": int(meas), **b_info})
+
+    sections: List[Dict[str, object]] = []
+    n_segs = len(grid.metre_segments)
+    for si in sorted(by_seg.keys()):
+        seg = grid.metre_segments[si] if si < n_segs else grid.segment_at_beat(by_seg[si][0])
+        s_info = _summarize_slice(probs[by_seg[si]])
+        ms_list = seg_measures[si]
+        ambiguous = bool(
+            float(s_info["p_1x"]) < 0.65 or max(float(s_info["p_half"]), float(s_info["p_double"])) > 0.30
+        )
+        sections.append(
+            {
+                "start_measure": int(min(ms_list)),
+                "end_measure": int(max(ms_list)),
+                "start_bar_0based": int(seg.start_bar),
+                "end_bar_0based": int(seg.end_bar),
+                "time_signature": seg.time_signature.label,
+                "ambiguous": ambiguous,
+                **s_info,
+            }
+        )
+
+    return {
+        "overall": overall,
+        "sections": sections,
+        "bars": bars,
+    }

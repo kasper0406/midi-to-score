@@ -117,7 +117,12 @@ def score_piece(
         qn.step = step
         qn.alter = alter
         qn.octave = octave
-    fix_simultaneous_augmented_unisons(qnotes, default_fifths=open_kf, key_segments=key_segments)
+    fix_simultaneous_augmented_unisons(
+        qnotes,
+        default_fifths=open_kf,
+        default_mode=open_km,
+        key_segments=key_segments,
+    )
 
     # Stage 6: Pedal lines & section tempo map
     pedal_lines = simplify_pedals(work_pedals, beat_grid)

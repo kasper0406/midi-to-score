@@ -290,7 +290,7 @@ def extract_beat_sync_features(
             1.0,
             127.0,
         ) / 127.0
-        order = np.argsort(on_arr, kind="mergesort")
+        order = np.argsort(on_arr, kind="stable")
         on_s = on_arr[order]
         off_s = off_arr[order]
         dur_s = np.maximum(0.02, off_s - on_s)
@@ -526,20 +526,26 @@ def extract_beat_sync_features(
         win_tot = np.maximum(1.0, np.sum(win_h, axis=1, keepdims=True))
         wp = win_h / win_tot
         loc_ent = -np.sum(np.where(wp > 1e-9, wp * np.log(np.maximum(1e-9, wp)), 0.0), axis=1) * inv_log8
+        # Canonicalize IEEE-754 -0.0 -> +0.0 after np.clip (np.clip preserves -0.0 in NumPy).
+        loc_ent = np.where(loc_ent == 0.0, 0.0, np.clip(loc_ent, 0.0, 1.0))
 
         piece_h = np.sum(ioi_hist, axis=0)
         piece_p = piece_h / max(1.0, float(np.sum(piece_h)))
         piece_ent = float(-np.sum(np.where(piece_p > 1e-9, piece_p * np.log(np.maximum(1e-9, piece_p)), 0.0)) * inv_log8)
+        piece_ent = 0.0 if piece_ent == 0.0 else float(np.clip(piece_ent, 0.0, 1.0))
         mean_d_on = float(np.mean(distinct_on_cnt))
 
-        feats[:, 74] = np.clip(loc_ent, 0.0, 1.0).astype(np.float32)
-        feats[:, 75] = float(np.clip(piece_ent, 0.0, 1.0))
-        feats[:, 76] = float(p10)
-        feats[:, 77] = float(p50)
-        feats[:, 78] = float(p90)
-        feats[:, 79] = np.clip(loc_ent * p50, -1.5, 1.5).astype(np.float32)
-        feats[:, 80] = float(np.clip(piece_ent * p50, -1.5, 1.5))
-        feats[:, 81] = float(np.clip(math.log2(med_ibi / 0.625) * (mean_d_on - 2.0) / 4.0, -1.5, 1.5))
+        feats[:, 74] = loc_ent.astype(np.float32)
+        feats[:, 75] = piece_ent
+        feats[:, 76] = 0.0 if float(p10) == 0.0 else float(p10)
+        feats[:, 77] = 0.0 if float(p50) == 0.0 else float(p50)
+        feats[:, 78] = 0.0 if float(p90) == 0.0 else float(p90)
+        loc_ent_p50 = np.clip(loc_ent * p50, -1.5, 1.5)
+        feats[:, 79] = np.where(loc_ent_p50 == 0.0, 0.0, loc_ent_p50).astype(np.float32)
+        piece_ent_p50 = float(np.clip(piece_ent * p50, -1.5, 1.5))
+        feats[:, 80] = 0.0 if piece_ent_p50 == 0.0 else piece_ent_p50
+        raw_81 = float(np.clip(math.log2(med_ibi / 0.625) * (mean_d_on - 2.0) / 4.0, -1.5, 1.5))
+        feats[:, 81] = 0.0 if raw_81 == 0.0 else raw_81
 
         # 82..89: Multi-beat neighbor salience contrasts, harmonic novelty, syncopation & melody delta
         def _nb_contrast(arr_1d: np.ndarray) -> np.ndarray:
@@ -577,6 +583,8 @@ def extract_beat_sync_features(
     if m1_preds is not None:
         _fill_m1_summary_features(feats, b_arr, m1_preds)
 
+    if np.any(feats == 0.0):
+        feats[feats == 0.0] = 0.0
     return feats
 
 

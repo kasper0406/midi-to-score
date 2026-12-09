@@ -765,9 +765,87 @@ def _compute_beam_levels(
     return beams
 
 
-def _compute_tuplet_brackets(
-    chord_records: Sequence[Tuple[int, int, List["_MeasureNoteSeg"]]],
+def _tuplet_span_for_record(
+    chord_records: Sequence[Tuple[int, int, object]],
+    idx: int,
     phase_offset: int = 0,
+) -> Optional[Tuple[int, int, Tuple[int, int]]]:
+    """Return `(span_start, span_end, time_mod)` for a tuplet record at `idx`, else `None`."""
+    on_i, dur_i, _ = chord_records[idx]
+    tm_i = _DIV_TO_SYMBOL.get(int(dur_i), ("quarter", 0, None))[2]
+    if tm_i is None:
+        return None
+    n = len(chord_records)
+    ph = int(phase_offset)
+    abs_on_i = on_i + ph
+    if dur_i == 16:
+        if (
+            idx + 1 < n
+            and _DIV_TO_SYMBOL.get(int(chord_records[idx + 1][1]), ("quarter", 0, None))[2] == tm_i
+            and chord_records[idx + 1][1] == 8
+            and chord_records[idx + 1][0] == on_i + 16
+            and (abs_on_i % 24) == 0
+        ):
+            span = 24
+        else:
+            span = 48
+    elif dur_i == 8:
+        span = 24
+    elif dur_i == 4:
+        beat24 = abs_on_i // 24
+        has_8_in_beat = any(
+            _DIV_TO_SYMBOL.get(int(chord_records[k][1]), ("quarter", 0, None))[2] == tm_i
+            and chord_records[k][1] == 8
+            and ((chord_records[k][0] + ph) // 24) == beat24
+            for k in range(max(0, idx - 3), min(n, idx + 6))
+        )
+        span = 24 if has_8_in_beat else 12
+    elif dur_i == 2:
+        span = 6
+    else:
+        span = 3
+
+    abs_start = abs_on_i if (dur_i == 16 and span == 48 and (abs_on_i % 24) == 0) else (abs_on_i // span) * span
+    abs_end = abs_start + span
+    if abs_on_i + dur_i > abs_end:
+        abs_end = abs_on_i + span
+    return abs_start - ph, abs_end - ph, tm_i
+
+
+def _collect_tuplet_spans(
+    chord_records: Sequence[Tuple[int, int, object]],
+    *,
+    phase_offset: int = 0,
+    m_len: int,
+) -> List[Tuple[int, int]]:
+    """Return sorted merged `(start_div, end_div)` triplet spans active in `chord_records`."""
+    raw: List[Tuple[int, int]] = []
+    for i in range(len(chord_records)):
+        sp = _tuplet_span_for_record(chord_records, i, phase_offset=phase_offset)
+        if sp is None:
+            continue
+        sa = max(0, min(m_len, sp[0]))
+        sb = max(0, min(m_len, sp[1]))
+        if sb > sa:
+            raw.append((sa, sb))
+    if not raw:
+        return []
+    raw.sort()
+    merged: List[Tuple[int, int]] = [raw[0]]
+    for sa, sb in raw[1:]:
+        # Keep adjacent beat-level tuplets separate (sa == end) so cross-tuplet gaps stay beat-split.
+        if sa < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], sb))
+        else:
+            merged.append((sa, sb))
+    return merged
+
+
+def _compute_tuplet_brackets(
+    chord_records: Sequence[Tuple[int, int, object]],
+    phase_offset: int = 0,
+    *,
+    is_rest_flags: Optional[Sequence[bool]] = None,
 ) -> Tuple[List[bool], List[bool]]:
     """Compute paired `(tuplet_start, tuplet_stop)` flags for contiguous `<time-modification>` groups."""
     n = len(chord_records)
@@ -776,49 +854,15 @@ def _compute_tuplet_brackets(
     if n < 2:
         return t_start, t_stop
 
-    ph = int(phase_offset)
     tmods = [_DIV_TO_SYMBOL.get(int(dur_d), ("quarter", 0, None))[2] for _, dur_d, _ in chord_records]
     i = 0
     while i < n:
-        tm_i = tmods[i]
-        if tm_i is None:
+        sp = _tuplet_span_for_record(chord_records, i, phase_offset=phase_offset)
+        if sp is None:
             i += 1
             continue
-        on_i, dur_i, _ = chord_records[i]
-        abs_on_i = on_i + ph
-        if dur_i == 16:
-            if (
-                i + 1 < n
-                and tmods[i + 1] == tm_i
-                and chord_records[i + 1][1] == 8
-                and chord_records[i + 1][0] == on_i + 16
-                and (abs_on_i % 24) == 0
-            ):
-                span = 24
-            else:
-                span = 48
-        elif dur_i == 8:
-            span = 24
-        elif dur_i == 4:
-            beat24 = abs_on_i // 24
-            has_8_in_beat = any(
-                tmods[k] == tm_i
-                and chord_records[k][1] == 8
-                and ((chord_records[k][0] + ph) // 24) == beat24
-                for k in range(max(0, i - 3), min(n, i + 6))
-            )
-            span = 24 if has_8_in_beat else 12
-        elif dur_i == 2:
-            span = 6
-        else:
-            span = 3
-
-        abs_start = abs_on_i if (dur_i == 16 and span == 48 and (abs_on_i % 24) == 0) else (abs_on_i // span) * span
-        abs_end = abs_start + span
-        if abs_on_i + dur_i > abs_end:
-            abs_end = abs_on_i + span
-        span_start = abs_start - ph
-        span_end = abs_end - ph
+        span_start, span_end, tm_i = sp
+        on_i = chord_records[i][0]
 
         j = i
         while j + 1 < n and tmods[j + 1] == tm_i:
@@ -831,7 +875,12 @@ def _compute_tuplet_brackets(
             j += 1
 
         covered_end = chord_records[j][0] + chord_records[j][1]
-        if j > i and on_i == span_start and covered_end == span_end:
+        has_real_note = (
+            True
+            if is_rest_flags is None
+            else any(not bool(is_rest_flags[k]) for k in range(i, j + 1))
+        )
+        if j > i and has_real_note and on_i == span_start and covered_end == span_end:
             t_start[i] = True
             t_stop[j] = True
         i = j + 1
@@ -1165,8 +1214,10 @@ def _append_note_element(
     tuplet_start: bool = False,
     tuplet_stop: bool = False,
     staccato: bool = False,
+    print_object: bool = True,
 ) -> None:
-    note_el = ET.SubElement(parent, "note")
+    note_attrs = {"print-object": "no"} if not print_object else {}
+    note_el = ET.SubElement(parent, "note", note_attrs)
     if is_chord:
         ET.SubElement(note_el, "chord")
     if is_rest:
@@ -1437,7 +1488,11 @@ def _sync_time_sig_for_measure_length(m_len: int, nominal_ts: TimeSignature) -> 
     return nominal_ts
 
 
-def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
+def _build_measure_layout(
+    result: ScoreResult,
+    *,
+    grid_v2: Optional[object] = None,
+) -> _MeasureLayout:
     """Build exact contiguous per-measure `[start_div, end_div)` boundaries and per-measure time signatures.
 
     Preserves explicit bar boundaries (including pickups and mid-piece partial/irregular bars)
@@ -1447,7 +1502,7 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
     """
     meta = result.metadata if isinstance(result.metadata, dict) else {}
     grid = result.beat_grid
-    grid_v2_obj = meta.get("beat_grid_v2")
+    grid_v2_obj = grid_v2 if grid_v2 is not None else meta.get("beat_grid_v2")
     if grid_v2_obj is None and hasattr(grid, "beat_to_quarter") and hasattr(grid, "metre_segments"):
         grid_v2_obj = grid
 
@@ -1683,6 +1738,25 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
             if cur >= max_end_div:
                 break
             m += 1
+
+        # OSMD 3.0.0 never draws a local <time> change on bar 1 right after an implicit pickup
+        # carrying its own <time>. Keep bar 0 and bar 1 time signatures consistent cleanly.
+        if first_m == 0 and 1 in time_sigs:
+            t0_sig = (time_sigs[0].numerator, time_sigs[0].denominator)
+            t1_sig = (time_sigs[1].numerator, time_sigs[1].denominator)
+            if t1_sig != t0_sig:
+                t2_sig = (
+                    (time_sigs[2].numerator, time_sigs[2].denominator)
+                    if 2 in time_sigs
+                    else t0_sig
+                )
+                ts0_nom_len = max(1, int(round(time_sigs[0].quarters_per_bar * DIVISIONS_PER_QUARTER)))
+                len1 = ends[1] - starts[1]
+                if t2_sig == t0_sig and len1 < ts0_nom_len:
+                    time_sigs[1] = time_sigs[0]
+                    beat_divs_map[1] = max(1, int(round(tempo_qpb_map[1] * DIVISIONS_PER_QUARTER)))
+                else:
+                    time_sigs[0] = time_sigs[1]
 
         return _MeasureLayout(
             first_measure=first_m,
@@ -2676,9 +2750,11 @@ def _tidy_micro_rests(
     layout: _MeasureLayout,
     *,
     blocked_cross_bar_measures: Optional[Mapping[int, bool] | set[int]] = None,
+    pedal_divs: Optional[Sequence[Tuple[int, int]]] = None,
 ) -> None:
     """Absorb tiny post-release gaps into readable durations/staccatos and snap micro-offset grace notes."""
     blocked_cross = set(blocked_cross_bar_measures) if blocked_cross_bar_measures else set()
+    merged_pedals = list(pedal_divs) if pedal_divs else []
     # Phase 1: snap grace notes sitting 1..3 ticks before next chord onset / beat / barline
     for m in range(layout.first_measure, layout.last_measure + 1):
         m_start = layout.starts[m]
@@ -2864,11 +2940,21 @@ def _tidy_micro_rests(
                 new_recs.extend(ch)
                 continue
 
+            chosen_total = chosen_end - c_on
+            gap_g_start = m_start + c_end
+            gap_g_end = m_start + chosen_end
+            gap_under_pedal = bool(
+                merged_pedals
+                and any(ps <= gap_g_start and gap_g_end <= pe for ps, pe in merged_pedals)
+            )
             is_staccato = (
-                not has_barline_tie_in
+                not is_secondary
+                and not has_barline_tie_in
                 and not has_barline_tie_out
                 and len(chosen_parts) == 1
-                and float(orig_total) < 0.55 * float(chosen_end - c_on)
+                and chosen_total >= 12
+                and not gap_under_pedal
+                and float(orig_total) < 0.55 * float(chosen_total)
             )
             tmpl_segs = ch[0][2]
             for p_idx, (p_on, p_dur) in enumerate(chosen_parts):
@@ -2890,6 +2976,38 @@ def _tidy_micro_rests(
         records_by_msv[(m, staff, voice)] = new_recs
 
 
+def _relocate_grace_notes_inside_held_notes(
+    records_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]],
+    grace_by_msv: Dict[Tuple[int, int, int], Dict[int, List[_MeasureGraceNote]]],
+    layout: _MeasureLayout,
+) -> None:
+    """Move grace notes lying strictly inside a same-voice held note to a free voice lane so onset is exact."""
+    def _spans_onset(recs: Sequence[Tuple[int, int, List[_MeasureNoteSeg]]], g_on: int) -> bool:
+        return any(on_d < g_on < on_d + dur_d for on_d, dur_d, _ in recs)
+
+    for (m, staff, voice) in sorted(list(grace_by_msv.keys())):
+        if not (layout.first_measure <= m <= layout.last_measure):
+            continue
+        gmap = grace_by_msv.get((m, staff, voice))
+        if not gmap:
+            continue
+        own_recs = records_by_msv.get((m, staff, voice), [])
+        if not own_recs:
+            continue
+        for g_on in sorted(list(gmap.keys())):
+            if not _spans_onset(own_recs, g_on):
+                continue
+            cand_v = 1
+            while cand_v == voice or _spans_onset(records_by_msv.get((m, staff, cand_v), ()), g_on):
+                cand_v += 1
+            moved = gmap.pop(g_on)
+            for g in moved:
+                g.voice = cand_v
+            grace_by_msv.setdefault((m, staff, cand_v), {}).setdefault(g_on, []).extend(moved)
+        if not gmap:
+            grace_by_msv.pop((m, staff, voice), None)
+
+
 def _fix_chord_augmented_unisons_in_records(
     records_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]],
     key_by_measure: Mapping[int, Tuple[int, str]],
@@ -2903,7 +3021,8 @@ def _fix_chord_augmented_unisons_in_records(
                 chain_by_key[(seg.tie_group_id, seg.pitch, staff, voice)].append(seg)
 
     for (m, staff, voice) in sorted(records_by_msv.keys()):
-        kf = int(key_by_measure.get(m, (0, "major"))[0])
+        raw_kf, raw_km = key_by_measure.get(m, (0, "major"))
+        kf, km = int(raw_kf), str(raw_km or "major")
         for _on_d, _dur_d, uniq_chord in records_by_msv[(m, staff, voice)]:
             if len(uniq_chord) < 2:
                 continue
@@ -2916,6 +3035,7 @@ def _fix_chord_augmented_unisons_in_records(
                 pitches,
                 spellings,
                 key_fifths=kf,
+                key_mode=km,
                 mutable_mask=mut_mask,
             )
             for seg, old_sp, new_sp in zip(uniq_chord, spellings, resolved):
@@ -2925,7 +3045,8 @@ def _fix_chord_augmented_unisons_in_records(
 
     if grace_by_msv:
         for (m, staff, voice) in sorted(grace_by_msv.keys()):
-            kf = int(key_by_measure.get(m, (0, "major"))[0])
+            raw_kf, raw_km = key_by_measure.get(m, (0, "major"))
+            kf, km = int(raw_kf), str(raw_km or "major")
             for g_list in grace_by_msv[(m, staff, voice)].values():
                 if len(g_list) < 2:
                     continue
@@ -2934,7 +3055,12 @@ def _fix_chord_augmented_unisons_in_records(
                         continue
                     pitches = [int(g.pitch) for g in cl]
                     spellings = [(g.step, int(g.alter), int(g.octave)) for g in cl]
-                    resolved = resolve_chord_augmented_unison_spellings(pitches, spellings, key_fifths=kf)
+                    resolved = resolve_chord_augmented_unison_spellings(
+                        pitches,
+                        spellings,
+                        key_fifths=kf,
+                        key_mode=km,
+                    )
                     for g, old_sp, new_sp in zip(cl, spellings, resolved):
                         if new_sp != old_sp:
                             g.step, g.alter, g.octave = new_sp
@@ -3578,12 +3704,171 @@ def _split_intervals_at_boundaries(
     return out
 
 
+def build_measure_map(
+    score_result: ScoreResult,
+    grid_v2: Optional[object] = None,
+) -> List[Dict[str, object]]:
+    """Build per-measure timeline mapping using exact MusicXML writer layout/pickup-trim rules.
+
+    Each returned dictionary corresponds to one unfolded MusicXML measure (``0`` for a written
+    pickup, else ``1..M``) with keys:
+      ``{measure, is_pickup, display_time_signature, nominal_time_signature,
+         start_beat, end_beat, start_quarter, end_quarter, start_sec, end_sec}``.
+    """
+    grid = score_result.beat_grid
+    if not score_result.notes and not getattr(grid, "beats_sec", ()):
+        return []
+
+    meta = score_result.metadata if isinstance(score_result.metadata, dict) else {}
+    grid_v2_obj = grid_v2 if grid_v2 is not None else meta.get("beat_grid_v2")
+    if grid_v2_obj is None and hasattr(grid, "quarter_to_beat") and hasattr(grid, "metre_segments"):
+        grid_v2_obj = grid
+
+    # Consume the exact same measure layout as build_musicxml_tree(score_result)
+    layout = _build_measure_layout(score_result)
+    first_m, last_m = layout.first_measure, layout.last_measure
+
+    raw_segs = meta.get("metre_segments")
+    if not raw_segs and grid_v2_obj is not None and hasattr(grid_v2_obj, "measure_time_signatures"):
+        raw_segs = grid_v2_obj.measure_time_signatures()
+    metre_segments: Optional[List[Tuple[int, int, TimeSignature]]] = None
+    if raw_segs:
+        metre_segments = []
+        for s_b, e_b, seg_ts in raw_segs:
+            ts_obj = TimeSignature.parse(seg_ts) if isinstance(seg_ts, str) else seg_ts
+            metre_segments.append((int(s_b), int(e_b), ts_obj))
+
+    all_m = list(range(first_m, last_m + 1))
+    b_pos: Dict[int, float] = {}
+    if grid_v2_obj is not None and hasattr(grid_v2_obj, "quarter_to_beat"):
+        for um in all_m:
+            b_pos[um] = float(grid_v2_obj.quarter_to_beat(layout.starts[um] / float(DIVISIONS_PER_QUARTER)))
+        b_pos[last_m + 1] = float(grid_v2_obj.quarter_to_beat(layout.ends[last_m] / float(DIVISIONS_PER_QUARTER)))
+    else:
+        q0 = max(0.0625, layout.grid_qpb_for(0 if first_m == 1 else first_m))
+        cur_b = (layout.starts[first_m] / float(DIVISIONS_PER_QUARTER)) / q0
+        b_pos[first_m] = cur_b
+        for um in all_m:
+            cur_b += (layout.length(um) / float(DIVISIONS_PER_QUARTER)) / max(0.0625, layout.grid_qpb_for(um))
+            b_pos[um + 1] = cur_b
+
+    sec_grid = grid_v2_obj if grid_v2_obj is not None else grid
+    out: List[Dict[str, object]] = []
+    for um in all_m:
+        bar_0 = max(0, um - 1)
+        nom_ts = _time_sig_for_bar(bar_0, grid.time_signature, metre_segments)
+        disp_ts = layout.time_sigs[um]
+        s_q = float(layout.starts[um]) / float(DIVISIONS_PER_QUARTER)
+        e_q = float(layout.ends[um]) / float(DIVISIONS_PER_QUARTER)
+        s_b = float(b_pos[um])
+        e_b = float(b_pos[um + 1])
+        s_sec = _beat_to_sec_for_grid(sec_grid, s_b)
+        e_sec = _beat_to_sec_for_grid(sec_grid, e_b)
+        out.append(
+            {
+                "measure": int(um),
+                "is_pickup": bool(um == 0),
+                "display_time_signature": disp_ts.label,
+                "nominal_time_signature": nom_ts.label,
+                "start_beat": s_b,
+                "end_beat": e_b,
+                "start_quarter": s_q,
+                "end_quarter": e_q,
+                "start_sec": float(s_sec),
+                "end_sec": float(e_sec),
+            }
+        )
+    return out
+
+
+def _plan_secondary_voice_gap(
+    cur: int,
+    target: int,
+    tuplet_spans: Sequence[Tuple[int, int]],
+    *,
+    ts_m: TimeSignature,
+    beat_divs: int,
+    m_len: int,
+    is_pickup: bool,
+    phase_offset: int,
+) -> List[Tuple[str, int, int]]:
+    """Split a secondary-voice silent gap `[cur, target)` into `'forward'` vs `'hidden_rest'`.
+
+    Never emits `<forward>` inside an active tuplet span or on triplet subdivisions
+    (`(tick + phase_offset) % 3 != 0`), preventing OSMD 3.0.0 fraction-arithmetic crashes.
+    """
+    a0, b0 = int(cur), int(target)
+    if b0 <= a0:
+        return []
+    ph = int(phase_offset)
+    b_divs = max(1, int(beat_divs))
+
+    # Split at tuplet span boundaries first, then align interior triplet edges to beats.
+    cuts = sorted({p for ta, tb in tuplet_spans for p in (ta, tb) if a0 < p < b0})
+    bounds = [a0] + cuts + [b0]
+
+    raw_items: List[Tuple[str, int, int]] = []
+    for k in range(len(bounds) - 1):
+        sa, sb = bounds[k], bounds[k + 1]
+        if sb <= sa:
+            continue
+        if any(ta < sb and sa < tb for ta, tb in tuplet_spans):
+            for r_on, r_dur in _decompose_rest_span(
+                sa, sb, b_divs, ts_m=ts_m, m_len=m_len, is_pickup=is_pickup, phase_offset=ph
+            ):
+                raw_items.append(("hidden_rest", r_on, r_dur))
+            continue
+
+        # Disjoint from tuplet spans: isolate any beat chunk whose endpoint has % 3 != 0 or needs time-mod rests.
+        b_cuts = [sa]
+        if not is_pickup and ph == 0 and b_divs > 0:
+            step_b = (((sa + ph) // b_divs) + 1) * b_divs - ph
+            while step_b < sb:
+                if step_b > b_cuts[-1]:
+                    b_cuts.append(step_b)
+                step_b += b_divs
+        b_cuts.append(sb)
+        for j in range(len(b_cuts) - 1):
+            ca, cb = b_cuts[j], b_cuts[j + 1]
+            if cb <= ca:
+                continue
+            off_triplet = (
+                ((cb - ca) % 3 != 0)
+                or (ca % 3 != 0)
+                or (((ca + ph) % 3) != 0)
+                or (((cb + ph) % 3) != 0)
+            )
+            r_parts = _decompose_rest_span(
+                ca, cb, b_divs, ts_m=ts_m, m_len=m_len, is_pickup=is_pickup, phase_offset=ph
+            )
+            has_tmod = any(_DIV_TO_SYMBOL.get(int(d), ("quarter", 0, None))[2] is not None for _, d in r_parts)
+            if off_triplet or has_tmod:
+                for r_on, r_dur in r_parts:
+                    raw_items.append(("hidden_rest", r_on, r_dur))
+            else:
+                raw_items.append(("forward", ca, cb - ca))
+
+    merged: List[Tuple[str, int, int]] = []
+    for kind, on_d, dur_d in raw_items:
+        if (
+            kind == "forward"
+            and merged
+            and merged[-1][0] == "forward"
+            and merged[-1][1] + merged[-1][2] == on_d
+        ):
+            merged[-1] = ("forward", merged[-1][1], merged[-1][2] + dur_d)
+        else:
+            merged.append((kind, on_d, dur_d))
+    return merged
+
+
 def build_musicxml_tree(
     result: ScoreResult,
     auto_clefs: bool = True,
     detect_repeats: bool = False,
     repeat_config: Optional[RepeatConfig] = None,
     tidy_micro_rests: bool = True,
+    avoid_forward_in_tuplets: bool = True,
 ) -> ET.ElementTree:
     """Build a valid MusicXML 3.1 ElementTree for a two-staff piano ScoreResult."""
     unfolded_layout = _build_measure_layout(result)
@@ -3643,13 +3928,37 @@ def build_musicxml_tree(
                 if rv is not None:
                     blocked_cross_bar.update({int(rv[0]) - 1, int(rv[1])})
 
+    # Normalize pedal intervals at exact integer division resolution before tidying micro-rests
+    # so sustain-covered post-release gaps never trigger spurious <staccato/>.
+    raw_pedal_divs: List[Tuple[int, int]] = []
+    for pl in result.pedal_lines:
+        on_d = max(total_start_div, min(total_piece_divs, int(round(pl.onset_quarter * DIVISIONS_PER_QUARTER))))
+        off_d = max(total_start_div, min(total_piece_divs, int(round(pl.offset_quarter * DIVISIONS_PER_QUARTER))))
+        if off_d <= on_d:
+            continue
+        raw_pedal_divs.append((on_d, off_d))
+    raw_pedal_divs.sort()
+    merged_pedal_divs: List[Tuple[int, int]] = []
+    for on_d, off_d in raw_pedal_divs:
+        if merged_pedal_divs and on_d <= merged_pedal_divs[-1][1]:
+            merged_pedal_divs[-1] = (merged_pedal_divs[-1][0], max(merged_pedal_divs[-1][1], off_d))
+        else:
+            merged_pedal_divs.append((on_d, off_d))
+
     if tidy_micro_rests:
         _tidy_micro_rests(
             unfolded_records_by_msv,
             unfolded_grace_by_msv,
             unfolded_layout,
             blocked_cross_bar_measures=blocked_cross_bar,
+            pedal_divs=merged_pedal_divs,
         )
+
+    _relocate_grace_notes_inside_held_notes(
+        unfolded_records_by_msv,
+        unfolded_grace_by_msv,
+        unfolded_layout,
+    )
 
     raw_key_segs = meta.get("key_segments")
     key_segments: Optional[List[Tuple[int, int, int, str]]] = None
@@ -3668,23 +3977,6 @@ def build_musicxml_tree(
         ]
 
     explicit_clef_segs = _parse_clef_segments_metadata(meta.get("clef_segments"), unfolded_last_m)
-
-    # Normalize pedal intervals at exact integer division resolution: strictly disjoint & alternating,
-    # clipped to [total_start_div, total_piece_divs] so pre-pickup pedals cannot clamp to zero and stick ON.
-    raw_pedal_divs: List[Tuple[int, int]] = []
-    for pl in result.pedal_lines:
-        on_d = max(total_start_div, min(total_piece_divs, int(round(pl.onset_quarter * DIVISIONS_PER_QUARTER))))
-        off_d = max(total_start_div, min(total_piece_divs, int(round(pl.offset_quarter * DIVISIONS_PER_QUARTER))))
-        if off_d <= on_d:
-            continue
-        raw_pedal_divs.append((on_d, off_d))
-    raw_pedal_divs.sort()
-    merged_pedal_divs: List[Tuple[int, int]] = []
-    for on_d, off_d in raw_pedal_divs:
-        if merged_pedal_divs and on_d <= merged_pedal_divs[-1][1]:
-            merged_pedal_divs[-1] = (merged_pedal_divs[-1][0], max(merged_pedal_divs[-1][1], off_d))
-        else:
-            merged_pedal_divs.append((on_d, off_d))
 
     left_barlines: Dict[int, Tuple[Optional[str], Optional[Tuple[str, str]], Optional[str]]] = {}
     right_barlines: Dict[int, Tuple[Optional[str], Optional[Tuple[str, str]], Optional[str]]] = {}
@@ -4121,10 +4413,129 @@ def build_musicxml_tree(
             # Compute multi-level beat beaming (beam 1..4 + hooks) and explicit tuplet brackets
             phase_off = layout.phase_offset_for(m)
             beams = _compute_beam_levels(chord_records, beat_divs, phase_offset=phase_off)
-            tuplet_starts, tuplet_stops = _compute_tuplet_brackets(chord_records, phase_offset=phase_off)
             is_secondary_voice = voice > 1
-
             is_pickup_m = (m == 0)
+
+            if is_secondary_voice and avoid_forward_in_tuplets:
+                tuplet_spans = _collect_tuplet_spans(chord_records, phase_offset=phase_off, m_len=m_len)
+                # Build chronological timeline replacing any tuplet/triplet-tick gaps with invisible rests
+                sec_events: List[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]] = []
+                cur_plan = 0
+                gp_plan = 0
+                for idx_r, (on_d, dur_d, uniq_chord) in enumerate(chord_records):
+                    while gp_plan < len(grace_onsets) and grace_onsets[gp_plan] < on_d:
+                        g_on = grace_onsets[gp_plan]
+                        if g_on > cur_plan:
+                            for gk, g_st, g_du in _plan_secondary_voice_gap(
+                                cur_plan, g_on, tuplet_spans, ts_m=ts_m, beat_divs=beat_divs, m_len=m_len, is_pickup=is_pickup_m, phase_offset=phase_off
+                            ):
+                                sec_events.append((gk, g_st, g_du, None, -1))
+                            cur_plan = g_on
+                        gp_plan += 1
+                    if on_d > cur_plan:
+                        for gk, g_st, g_du in _plan_secondary_voice_gap(
+                            cur_plan, on_d, tuplet_spans, ts_m=ts_m, beat_divs=beat_divs, m_len=m_len, is_pickup=is_pickup_m, phase_offset=phase_off
+                        ):
+                            sec_events.append((gk, g_st, g_du, None, -1))
+                        cur_plan = on_d
+                    while gp_plan < len(grace_onsets) and grace_onsets[gp_plan] <= on_d:
+                        gp_plan += 1
+                    sec_events.append(("chord", on_d, dur_d, uniq_chord, idx_r))
+                    cur_plan = on_d + dur_d
+                while gp_plan < len(grace_onsets):
+                    g_on = min(m_len, grace_onsets[gp_plan])
+                    if g_on > cur_plan:
+                        for gk, g_st, g_du in _plan_secondary_voice_gap(
+                            cur_plan, g_on, tuplet_spans, ts_m=ts_m, beat_divs=beat_divs, m_len=m_len, is_pickup=is_pickup_m, phase_offset=phase_off
+                        ):
+                            sec_events.append((gk, g_st, g_du, None, -1))
+                        cur_plan = g_on
+                    gp_plan += 1
+                if cur_plan < m_len:
+                    for gk, g_st, g_du in _plan_secondary_voice_gap(
+                        cur_plan, m_len, tuplet_spans, ts_m=ts_m, beat_divs=beat_divs, m_len=m_len, is_pickup=is_pickup_m, phase_offset=phase_off
+                    ):
+                        sec_events.append((gk, g_st, g_du, None, -1))
+
+                # Compute unified tuplet brackets over chords + invisible rests (excluding forward advances)
+                timed_ev_map: Dict[int, int] = {}
+                timed_recs: List[Tuple[int, int, object]] = []
+                timed_rest_flags: List[bool] = []
+                for ev_i, (ekind, eon, edur, _ech, _eridx) in enumerate(sec_events):
+                    if ekind != "forward":
+                        timed_ev_map[ev_i] = len(timed_recs)
+                        timed_recs.append((eon, edur, None))
+                        timed_rest_flags.append(ekind != "chord")
+                t_starts_ev, t_stops_ev = _compute_tuplet_brackets(
+                    timed_recs, phase_offset=phase_off, is_rest_flags=timed_rest_flags
+                )
+
+                cur = 0
+                for ev_i, (ekind, eon, edur, ech, eridx) in enumerate(sec_events):
+                    while g_ptr < len(grace_onsets) and grace_onsets[g_ptr] <= eon:
+                        while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
+                            _emit_pedal_direction(m_el, p_events[p_ptr][1])
+                            p_ptr += 1
+                        _emit_grace_at_onset(m_el, grace_by_on[grace_onsets[g_ptr]], staff, xml_voice)
+                        g_ptr += 1
+                    while p_ptr < len(p_events) and p_events[p_ptr][0] <= eon:
+                        _emit_pedal_direction(m_el, p_events[p_ptr][1])
+                        p_ptr += 1
+
+                    if ekind == "forward":
+                        _emit_forward(m_el, edur, staff, xml_voice)
+                    elif ekind == "hidden_rest":
+                        ti = timed_ev_map[ev_i]
+                        _append_note_element(
+                            m_el,
+                            is_rest=True,
+                            dur_div=edur,
+                            staff=staff,
+                            xml_voice=xml_voice,
+                            tuplet_start=t_starts_ev[ti],
+                            tuplet_stop=t_stops_ev[ti],
+                            print_object=False,
+                        )
+                    else:
+                        assert ech is not None
+                        ti = timed_ev_map[ev_i]
+                        while p_ptr < len(p_events) and cur < p_events[p_ptr][0] < cur + edur:
+                            ev_div, ptype = p_events[p_ptr]
+                            _emit_pedal_direction(m_el, ptype, offset_div=ev_div - cur)
+                            p_ptr += 1
+                        for c_idx, seg in enumerate(ech):
+                            _append_note_element(
+                                m_el,
+                                is_rest=False,
+                                dur_div=edur,
+                                staff=staff,
+                                xml_voice=xml_voice,
+                                step=seg.step,
+                                alter=seg.alter,
+                                octave=seg.octave,
+                                is_chord=(c_idx > 0),
+                                tie_start=seg.tie_start,
+                                tie_stop=seg.tie_stop,
+                                accidental=seg.accidental,
+                                beam_states=beams[eridx] if c_idx == 0 else None,
+                                tuplet_start=t_starts_ev[ti] if c_idx == 0 else False,
+                                tuplet_stop=t_stops_ev[ti] if c_idx == 0 else False,
+                                staccato=seg.staccato if c_idx == 0 else False,
+                            )
+                    cur = eon + edur
+
+                while g_ptr < len(grace_onsets):
+                    while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
+                        _emit_pedal_direction(m_el, p_events[p_ptr][1])
+                        p_ptr += 1
+                    _emit_grace_at_onset(m_el, grace_by_on[grace_onsets[g_ptr]], staff, xml_voice)
+                    g_ptr += 1
+                while p_ptr < len(p_events):
+                    _emit_pedal_direction(m_el, p_events[p_ptr][1])
+                    p_ptr += 1
+                continue
+
+            tuplet_starts, tuplet_stops = _compute_tuplet_brackets(chord_records, phase_offset=phase_off)
             cur = 0
             for idx_r, (on_d, dur_d, uniq_chord) in enumerate(chord_records):
                 while g_ptr < len(grace_onsets) and grace_onsets[g_ptr] < on_d:
@@ -4267,6 +4678,7 @@ def export_musicxml(
     detect_repeats: bool = False,
     repeat_config: Optional[RepeatConfig] = None,
     tidy_micro_rests: bool = True,
+    avoid_forward_in_tuplets: bool = True,
 ) -> Path:
     """Write a ScoreResult to a MusicXML file with proper XML declaration and DOCTYPE."""
     output_path = Path(output_path)
@@ -4277,6 +4689,7 @@ def export_musicxml(
         detect_repeats=detect_repeats,
         repeat_config=repeat_config,
         tidy_micro_rests=tidy_micro_rests,
+        avoid_forward_in_tuplets=avoid_forward_in_tuplets,
     )
     xml_body = ET.tostring(tree.getroot(), encoding="unicode")
     header = (

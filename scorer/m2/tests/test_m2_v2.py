@@ -668,3 +668,69 @@ def test_decoder_edge_cases_second_pass_grace_pickup_three_voice_entrance_and_pe
     assert len(root_t.findall(".//measure[@number='1']/note/chord")) == 1
     assert len(root_t.findall(".//measure[@number='2']/note/chord")) == 1
 
+
+def test_ios_memo_determinism_stable_sort_seq_mean_and_chunked_stitching() -> None:
+    """Verify Item #10 stable sorting >16 equal-pitch clusters, deterministic sequential float64 means, and chunked stitching parity."""
+    from scorer.m2.features import encode_note_window_features
+    from scorer.m2.m2_decode import _seq_mean_f64, assign_voices_structured, compute_duration_candidates
+
+    # 1. >16 simultaneous notes with equal pitches preserve exact deterministic input order (stable sort)
+    grid = _make_simple_4_4_grid(num_bars=2, ibi=0.5)
+    cluster_notes = [
+        NoteEvent(0.0, 0.25, 60 if k < 20 else 64, 70 + (k % 30), f"c{k}")
+        for k in range(24)
+    ]
+    b_pos = np.zeros(24, dtype=np.float64)
+    bib = np.zeros(24, dtype=np.float64)
+    ibis = np.full(24, 0.5, dtype=np.float64)
+    g_ids = np.full(24, 2, dtype=np.int32)
+    qpbs = np.ones(24, dtype=np.float64)
+    confs = np.ones(24, dtype=np.float64)
+    feats_c, _ = encode_note_window_features(cluster_notes, [], b_pos, bib, ibis, g_ids, qpbs, confs)
+    # Ranks among the 20 identical pitch=60 notes must strictly increase 0/23 .. 19/23!
+    expected_ranks = np.arange(20, dtype=np.float32) / 23.0
+    np.testing.assert_allclose(feats_c[:20, 21], expected_ranks, atol=1e-6)
+    assert not np.any(np.signbit(feats_c[feats_c == 0.0]))
+
+    # 2. 24-class duration top-k tie breaking stays deterministic in true descending order ([0, 1, 2])
+    tied_logits = np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32)
+    tied_dlog = np.zeros(2, dtype=np.float32)
+    cands = compute_duration_candidates(
+        cluster_notes[:2], grid, np.array([0.0, 1.0]), tied_logits, tied_dlog,
+        np.array([False, False]), reg_weight=0.0, top_k=3,
+    )
+    assert cands["top_k_classes"].shape == (2, 3)
+    assert cands["top_k_classes"][0].tolist() == [0, 1, 2]
+    assert cands["top_k_classes"][1].tolist() == [0, 1, 2]
+
+    # 3. Sequential float64 mean matches explicit accumulation and handles symmetric 4-note chord deterministically
+    vals = [1.0 / 3.0, 2.0 / 3.0, 1.0 / 6.0, 0.25]
+    acc = 0.0
+    for v in vals:
+        acc += v
+    assert _seq_mean_f64(vals) == acc / 4.0
+
+    sym_q = [
+        QuantizedNote(f"s{k}", p, 0.0, 0.5, 80, 0.0, 1.0, 0.0, 1.0, 1, 0.0, 4, 1, 1)
+        for k, p in enumerate((72, 68, 64, 60))
+    ]
+    v_lg = np.full((4, 34), -4.0, dtype=np.float32)
+    v_lg[:, 32] = 0.0   # new_voice
+    v_lg[:, 33] = 3.0   # chord_mate
+    assign_voices_structured(sym_q, voice_logits=v_lg, full_window_pointer=False)
+    assert [q.voice for q in sym_q] == [1, 1, 1, 1]
+
+    # 4. Chunked _finalize_stitched_voice_log_probs is bit-identical across chunk sizes
+    rng = np.random.default_rng(77)
+    n_test = 60
+    acc_v_lb = rng.normal(0.0, 2.0, size=(n_test, 511))
+    w_v_lb = rng.uniform(0.0, 2.0, size=(n_test, 511))
+    w_v_lb[0, :] = 0.0
+    acc_v_spec = rng.normal(0.0, 2.0, size=(n_test, 2))
+    w_node = rng.uniform(0.5, 2.0, size=(n_test,))
+    lb_1, sp_1 = _finalize_stitched_voice_log_probs(acc_v_lb, w_v_lb, acc_v_spec, w_node, chunk_rows=1024)
+    lb_c, sp_c = _finalize_stitched_voice_log_probs(acc_v_lb, w_v_lb, acc_v_spec, w_node, chunk_rows=7)
+    np.testing.assert_array_equal(lb_1, lb_c)
+    np.testing.assert_array_equal(sp_1, sp_c)
+
+

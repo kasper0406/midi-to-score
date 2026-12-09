@@ -194,13 +194,15 @@ def _key_sig_alters_dict(fifths: int) -> Dict[str, int]:
     return alters
 
 
-def _is_clear_short_post_silence_key(
+def _is_clear_coda_key(
     notes: Sequence[QuantizedNote],
     cand_kf: int,
     cand_km: str,
     prev_kf: int,
+    *,
+    strict_short: bool = True,
 ) -> bool:
-    """Verify a short (< min_segment_bars) post-silence coda truly establishes a distinct non-chromatic key."""
+    """Verify a post-silence or late-piece coda segment truly establishes a distinct tonal key."""
     if not notes or (cand_kf % 12) == (prev_kf % 12):
         return False
 
@@ -246,8 +248,17 @@ def _is_clear_short_post_silence_key(
     dia_frac = float(pc_w[sorted(scale_pcs)].sum()) / total_w
     td_frac = float(pc_w[tonic_pc] + pc_w[(tonic_pc + 7) % 12]) / total_w
 
-    if corr < 0.60 or dia_frac < 0.92 or td_frac < 0.30:
-        return False
+    min_corr = 0.60 if strict_short else 0.68
+    min_dia = 0.92 if strict_short else 0.85
+    min_acc = 0.02 if strict_short else 0.015
+    # Purely diatonic modulations (e.g. uniform scale motion with td = 2/7 = 0.286) are genuine keys,
+    # unlike chromatic/12-tone codas which show heavy non-diatonic pitch content.
+    pure_diatonic_mod = (
+        (not strict_short) and (corr >= 0.65) and (dia_frac >= 0.94) and (td_frac >= 0.22)
+    )
+    if not pure_diatonic_mod:
+        if corr < min_corr or dia_frac < min_dia or td_frac < 0.30:
+            return False
 
     if cand_kf != 0:
         natural_pcs = {0, 2, 4, 5, 7, 9, 11}
@@ -255,10 +266,20 @@ def _is_clear_short_post_silence_key(
         if cand_km == "minor" and float(pc_w[(tonic_pc + 11) % 12]) >= 0.02 * total_w:
             # In harmonic minor V7 -> i cadences (e.g. A7 -> Dm), scale degrees b6/b7 may be omitted
             sig_accs = sig_accs - {(tonic_pc + 8) % 12, (tonic_pc + 10) % 12}
-        if sig_accs and float(pc_w[list(sig_accs)].sum()) < 0.02 * total_w:
+        if sig_accs and float(pc_w[list(sig_accs)].sum()) < min_acc * total_w:
             return False
 
     return True
+
+
+def _is_clear_short_post_silence_key(
+    notes: Sequence[QuantizedNote],
+    cand_kf: int,
+    cand_km: str,
+    prev_kf: int,
+) -> bool:
+    """Verify a short (< min_segment_bars) post-silence coda truly establishes a distinct non-chromatic key."""
+    return _is_clear_coda_key(notes, cand_kf, cand_km, prev_kf, strict_short=True)
 
 
 def estimate_key_segments(
@@ -348,14 +369,20 @@ def estimate_key_segments(
                     active_sec_bars = len(
                         {max(0, min((e_b - s_b) - 1, int(nt.measure) - 1)) for nt in sec_notes}
                     )
+                eff_sec_bars = min(e_b - s_b, active_sec_bars)
+                l_min = max(1, int(min_segment_bars))
                 if (
                     sec_idx > 0
                     and combined
-                    and min(e_b - s_b, active_sec_bars) < max(1, int(min_segment_bars))
+                    and eff_sec_bars < 2 * l_min
                     and len(sec_segs) == 1
                     and (sec_segs[0][2] % 12) != (combined[-1][2] % 12)
-                    and not _is_clear_short_post_silence_key(
-                        sec_notes, sec_segs[0][2], sec_segs[0][3], combined[-1][2]
+                    and not _is_clear_coda_key(
+                        sec_notes,
+                        sec_segs[0][2],
+                        sec_segs[0][3],
+                        combined[-1][2],
+                        strict_short=(eff_sec_bars < l_min),
                     )
                 ):
                     prev_a, _prev_z, prev_kf, prev_km = combined[-1]
@@ -549,6 +576,34 @@ def estimate_key_segments(
     if len(resolved) <= 1:
         return _single_key_result()
 
+    # Reject chromatic / harmonically ambiguous late-piece codas (< 2 * min_segment_bars in final 25% of piece)
+    if len(resolved) > 1:
+        s_last, e_last, kf_last, km_last = resolved[-1]
+        active_last_bars = len(
+            {
+                max(0, min(n_bars - 1, int(nt.measure) - 1))
+                for nt in notes
+                if s_last <= max(0, min(n_bars - 1, int(nt.measure) - 1)) < e_last
+                and not bool(getattr(nt, "is_grace", False))
+            }
+        )
+        if active_last_bars < 2 * L and s_last >= max(L, int(0.75 * n_bars)):
+            tail_notes = [
+                nt
+                for nt in notes
+                if s_last <= max(0, min(n_bars - 1, int(nt.measure) - 1)) < e_last
+            ]
+            if tail_notes and not _is_clear_coda_key(
+                tail_notes,
+                kf_last,
+                km_last,
+                resolved[-2][2],
+                strict_short=(active_last_bars < L),
+            ):
+                prev_s, _, prev_f, prev_m = resolved[-2]
+                resolved[-2] = (prev_s, e_last, prev_f, prev_m)
+                resolved.pop()
+
     return resolved
 
 
@@ -735,18 +790,30 @@ def _morph_to_exact_spelling(midi_pitch: int, morph: int) -> Optional[Tuple[str,
     return step, alter, int(octave)
 
 
+def _minor_leading_tone_spelling(key_fifths: int) -> Tuple[int, str, int]:
+    """Return `(pitch_class, step, alter)` for the raised harmonic-minor leading tone `#7`."""
+    f = max(-7, min(7, int(key_fifths)))
+    tpc = f + 8
+    pc = (7 * tpc) % 12
+    step = _MORPH_TO_STEP[(4 * tpc) % 7]
+    alter = (tpc + 1) // 7
+    return pc, step, int(alter)
+
+
 def resolve_chord_augmented_unison_spellings(
     pitches: Sequence[int],
     spellings: Sequence[Tuple[str, int, int]],
     *,
     key_fifths: int = 0,
+    key_mode: str = "major",
     mutable_mask: Optional[Sequence[bool]] = None,
 ) -> List[Tuple[str, int, int]]:
     """Respell simultaneous augmented unisons (e.g. E5 + E#5) in a chord into minor 2nds.
 
     Two pitches 1 semitone apart in the same chord sharing `(step, octave)` are respelled to
-    adjacent diatonic letter names (e.g. `E5 + F5` or `B4 + C5`), skipping pitches inside a
-    3+ note consecutive chromatic cluster where staff collision is unavoidable.
+    adjacent diatonic letter names (e.g. `E5 + F5` or `B4 + C5`), preserving raised
+    harmonic-minor leading tones (`#7`, e.g. `F##` in G# minor, `C#` in D minor) in minor
+    keys and skipping pitches inside a 3+ note consecutive chromatic cluster.
     """
     n = len(pitches)
     if n < 2:
@@ -770,6 +837,7 @@ def resolve_chord_augmented_unison_spellings(
 
     ks_alters = _key_sig_alters_dict(key_fifths)
     kf = int(key_fifths)
+    lead_sp = _minor_leading_tone_spelling(kf) if str(key_mode or "major") == "minor" else None
 
     # Check all pairs (i, j) 1 semitone apart sharing identical (step, octave)
     order = sorted(range(n), key=lambda idx: int(pitches[idx]))
@@ -798,9 +866,9 @@ def resolve_chord_augmented_unison_spellings(
                 continue
 
             candidates: List[Tuple[float, int, int, Tuple[str, int, int]]] = []
-            for idx_chg, p_chg, target_m, kept_step, kept_alt in (
-                (ib, pb, (cur_m + 1) % 7, sa, aa),
-                (ia, pa, (cur_m - 1) % 7, sb, ab),
+            for idx_chg, p_chg, target_m, kept_p, kept_step, kept_alt in (
+                (ib, pb, (cur_m + 1) % 7, pa, sa, aa),
+                (ia, pa, (cur_m - 1) % 7, pb, sb, ab),
             ):
                 if not mut[idx_chg]:
                     continue
@@ -821,6 +889,11 @@ def resolve_chord_augmented_unison_spellings(
                     sc += 0.5
                 if (kf > 0 and n_alt < 0) or (kf < 0 and n_alt > 0):
                     sc -= 1.5
+                if lead_sp is not None and (
+                    (p_chg % 12, n_step, n_alt) == lead_sp
+                    or (kept_p % 12, kept_step, kept_alt) == lead_sp
+                ):
+                    sc += 58.0
                 candidates.append((sc, idx_chg, p_chg, cand_sp))
 
             if candidates:
@@ -837,6 +910,7 @@ def fix_simultaneous_augmented_unisons(
     notes: Sequence[QuantizedNote],
     *,
     default_fifths: int = 0,
+    default_mode: str = "major",
     key_segments: Optional[Sequence[Tuple[int, int, int, str]]] = None,
     divisions_per_quarter: int = 24,
 ) -> int:
@@ -871,12 +945,15 @@ def fix_simultaneous_augmented_unisons(
             clusters = [raw_idxs]
 
         kf = int(default_fifths)
+        km = str(default_mode or "major")
         if key_segments:
             b0 = max(0, meas - 1)
             kf = int(key_segments[-1][2])
-            for s_b, e_b, seg_f, _ in key_segments:
+            km = str(key_segments[-1][3] or "major")
+            for s_b, e_b, seg_f, seg_m in key_segments:
                 if s_b <= b0 < e_b:
                     kf = int(seg_f)
+                    km = str(seg_m or "major")
                     break
 
         for idxs in clusters:
@@ -884,7 +961,12 @@ def fix_simultaneous_augmented_unisons(
                 continue
             pitches = [int(notes[i].pitch) for i in idxs]
             spellings = [(str(notes[i].step), int(notes[i].alter), int(notes[i].octave)) for i in idxs]
-            resolved = resolve_chord_augmented_unison_spellings(pitches, spellings, key_fifths=kf)
+            resolved = resolve_chord_augmented_unison_spellings(
+                pitches,
+                spellings,
+                key_fifths=kf,
+                key_mode=km,
+            )
             for i, old_sp, new_sp in zip(idxs, spellings, resolved):
                 if new_sp != old_sp:
                     notes[i].step, notes[i].alter, notes[i].octave = new_sp
