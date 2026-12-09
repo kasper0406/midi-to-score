@@ -569,12 +569,26 @@ def decode_staves_viterbi(
         prev_dp = dp_scores[si - 1]
         cur_dp = np.empty((len(cur_cands),), dtype=np.float64)
         cur_bp = np.empty((len(cur_cands),), dtype=np.int32)
+        both_mono = (len(slices[si]) == 1) and (len(slices[si - 1]) == 1)
+        mono_step_dist = (
+            abs(int(pitches[slices[si][0]]) - int(pitches[slices[si - 1][0]]))
+            if both_mono
+            else 999
+        )
+        mono_switch_pen = (
+            1.50
+            if (both_mono and dt <= 1.20 and mono_step_dist <= 4)
+            else (0.70 if (both_mono and dt <= 1.20 and mono_step_dist <= 7) else 0.0)
+        )
 
         for ci, (_a_c, em_c, rh_min_c, rh_max_c, lh_min_c, lh_max_c) in enumerate(cur_cands):
             best_val = -1e18
             best_pi = 0
             for pi, (_a_p, _em_p, rh_min_p, rh_max_p, lh_min_p, lh_max_p) in enumerate(prev_cands):
                 trans = 0.0
+                if mono_switch_pen > 0.0 and ((rh_min_c is not None) != (rh_min_p is not None)):
+                    # Preserve single-hand continuity on stepwise monophonic lines (e.g. scales / melodies)
+                    trans -= mono_switch_pen
                 if dt <= 0.30:
                     # Rapid-succession same-hand span check (rolled / broken chords <= 80 ms)
                     if dt <= 0.08:
@@ -639,12 +653,14 @@ def decode_durations_structured(
     duration_log_q: np.ndarray,
     is_grace: np.ndarray,
     *,
+    pedals: Optional[Sequence[PedalInterval]] = None,
+    offset_semantics: float = 0.0,
     reg_weight: float = 0.60,
     reg_sigma: float = 0.35,
     next_onset_bonus: float = 0.32,
     bar_fill_bonus: float = 0.22,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Fuse `duration_logits` + `duration_log_q` with same-pitch cap and next-same-staff / bar-fill bonuses.
+    """Fuse `duration_logits` + `duration_log_q` with same-pitch cap and pedal-aware next-onset / bar-fill bonuses.
 
     Returns:
         `(dur_quarters, is_grace_out, dur_classes)` aligned with `notes`.
@@ -663,14 +679,17 @@ def decode_durations_structured(
 
     pitches = np.array([nt.pitch for nt in notes], dtype=np.int32)
     on_sec = np.array([nt.onset_sec for nt in notes], dtype=np.float64)
-    sound_dur_sec = np.maximum(0.01, np.array([nt.offset_sec - nt.onset_sec for nt in notes], dtype=np.float64))
+    off_sec = np.array([nt.offset_sec for nt in notes], dtype=np.float64)
+    sound_dur_sec = np.maximum(0.01, off_sec - on_sec)
     onset_q = np.array([grid.beat_to_quarter(float(b)) for b in onset_beats], dtype=np.float64)
     ob_key = np.rint(onset_beats * 48.0).astype(np.int64)
 
-    # Same-pitch next onset in quarters
+    # Same-pitch next onset in quarters and seconds (never extend past own re-strike)
     same_pitch_gap_q = np.full(n, 16.0, dtype=np.float64)
+    next_same_pitch_sec = np.full(n, np.inf, dtype=np.float64)
     time_order = np.argsort(ob_key, kind="mergesort")
     last_pitch_q: Dict[int, float] = {}
+    last_pitch_sec: Dict[int, float] = {}
     pos = n - 1
     while pos >= 0:
         kv = ob_key[time_order[pos]]
@@ -679,13 +698,41 @@ def decode_durations_structured(
             lo -= 1
         for p_i in range(lo, pos + 1):
             ni = int(time_order[p_i])
-            nxt_q = last_pitch_q.get(int(pitches[ni]))
+            p_val = int(pitches[ni])
+            nxt_q = last_pitch_q.get(p_val)
             if nxt_q is not None and nxt_q > onset_q[ni] + 1e-4:
                 same_pitch_gap_q[ni] = nxt_q - onset_q[ni]
+            nxt_s = last_pitch_sec.get(p_val)
+            if nxt_s is not None and nxt_s > on_sec[ni] + 1e-4:
+                next_same_pitch_sec[ni] = nxt_s
         for p_i in range(lo, pos + 1):
             ni = int(time_order[p_i])
-            last_pitch_q[int(pitches[ni])] = float(onset_q[ni])
+            p_val = int(pitches[ni])
+            last_pitch_q[p_val] = float(onset_q[ni])
+            last_pitch_sec[p_val] = float(on_sec[ni])
         pos = lo - 1
+
+    # Pedal-aware effective sounding duration for key-held / finger-release inputs (`offset_semantics < 0.5`)
+    # so early finger lifts under active sustain pedal (e.g., pedaled bass leaps) aren't misclassified as staccato.
+    eff_sound_dur_sec = sound_dur_sec.copy()
+    if pedals and float(offset_semantics) < 0.5:
+        ped_iv = sorted(
+            (float(p.onset_sec), float(p.offset_sec))
+            for p in pedals
+            if float(p.offset_sec) > float(p.onset_sec) + 1e-3
+        )
+        if ped_iv:
+            p_starts = np.array([iv[0] for iv in ped_iv], dtype=np.float64)
+            p_ends = np.array([iv[1] for iv in ped_iv], dtype=np.float64)
+            # For each note release, check the latest pedal interval starting at or before offset_sec + 40 ms
+            idx_p = np.searchsorted(p_starts, off_sec + 0.04, side="right") - 1
+            for i in range(n):
+                pi = int(idx_p[i])
+                if pi >= 0 and p_ends[pi] > off_sec[i]:
+                    # Pedal is down across the finger release -> cap sustained sound at pedal-up or same-pitch restrike
+                    eff_off = min(float(p_ends[pi]), float(next_same_pitch_sec[i]))
+                    if eff_off > off_sec[i]:
+                        eff_sound_dur_sec[i] = max(float(sound_dur_sec[i]), eff_off - float(on_sec[i]))
 
     # Next distinct quantized onset on same staff (quarters + seconds)
     next_staff_q = np.full(n, 16.0, dtype=np.float64)
@@ -741,7 +788,7 @@ def decode_durations_structured(
         # Gentle next-same-staff-onset bonus (cures ref=1.0 -> est=0.5 detachment)
         ns_q = float(next_staff_q[i])
         ns_s = float(next_staff_sec[i])
-        not_staccato = float(sound_dur_sec[i]) >= 0.25 * ns_s
+        not_staccato = float(eff_sound_dur_sec[i]) >= 0.25 * ns_s
         if ns_q <= 4.05 and not_staccato:
             match_ns = np.abs(dur_vocab - ns_q) <= max(0.02, 0.03 * ns_q)
             if np.any(match_ns):

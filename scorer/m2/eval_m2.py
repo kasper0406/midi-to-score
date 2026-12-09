@@ -350,8 +350,9 @@ def run_m2_evaluation(
     splits: Sequence[str] = ("validation", "test"),
     export_examples_count: int = 5,
     run_oracle_m2_ablation: bool = True,
+    finger_release: bool = False,
 ) -> dict:
-    """Evaluate Milestone 2 pipeline on all 120 held-out (n)ASAP pieces (`clean_midi` & `v040_audio`)."""
+    """Evaluate Milestone 2 pipeline on all 120 held-out (n)ASAP pieces (`clean_midi` & audio transcription)."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -376,8 +377,13 @@ def run_m2_evaluation(
         require_audio=True,
     )
     tx_probe = AudioTranscriber(
-        v040_ckpt_dir, cache_dir=v040_cache_dir, pedal_extend_threshold=None, decoder="rust"
+        v040_ckpt_dir,
+        cache_dir=v040_cache_dir,
+        pedal_extend_threshold=None,
+        decoder="rust",
+        finger_release=finger_release,
     )
+    tx_offset_sem = tx_probe.offset_semantics
 
     records: List[PieceEvalRecord] = []
     extra_diag: Dict[str, List[dict]] = defaultdict(list)
@@ -386,7 +392,7 @@ def run_m2_evaluation(
 
     oracle_m2_records: Dict[str, List[PieceEvalRecord]] = {"clean_midi": [], "v040_audio": []}
 
-    print(f"Running Milestone 2 eval on {len(entries)} held-out pieces (model2={'ON' if model2 else 'OFF'})...", flush=True)
+    print(f"Running Milestone 2 eval on {len(entries)} held-out pieces (model2={'ON' if model2 else 'OFF'}, finger_release={finger_release})...", flush=True)
     for idx, e in enumerate(entries, start=1):
         piece = load_asap_piece(e, asap_dir, maestro_dir, annotations=anns, load_score_alignment=True)
         pieces_by_id[piece.piece_id] = piece
@@ -400,7 +406,7 @@ def run_m2_evaluation(
 
         for src, (nts, pds, sem) in (
             ("clean_midi", (piece.notes, piece.pedals, 0.0)),
-            ("v040_audio", (tx_notes, tx_peds, 1.0)),
+            ("v040_audio", (tx_notes, tx_peds, tx_offset_sem)),
         ):
             t0 = time.perf_counter()
             res, grid_v2 = score_piece_m2(
@@ -587,8 +593,9 @@ def main() -> None:
     p.add_argument("--written-scale-check", action="store_true")
     p.add_argument("--asap-dir", type=Path, default=Path("./datasets/asap-dataset"))
     p.add_argument("--maestro-dir", type=Path, default=Path("./datasets/maestro-v3.0.0"))
-    p.add_argument("--v040-cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v040")
-    p.add_argument("--v040-ckpt", type=Path, default=Path("./audio_to_midi_checkpoints"))
+    p.add_argument("--a2m-cache", "--v040-cache", dest="v040_cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v050_fr")
+    p.add_argument("--a2m-ckpt", "--v040-ckpt", dest="v040_ckpt", type=Path, default=Path("./audio_to_midi_checkpoints"))
+    p.add_argument("--finger-release", action="store_true", help="Use audio-to-midi v0.5.0 calibrated --finger-release key-up decoding (offset_semantics=0.0).")
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/eval"))
     p.add_argument("--examples", type=int, default=5)
     args = p.parse_args()
@@ -605,6 +612,7 @@ def main() -> None:
         v040_ckpt_dir=args.v040_ckpt,
         output_dir=args.output_dir,
         export_examples_count=args.examples,
+        finger_release=args.finger_release,
     )
 
 

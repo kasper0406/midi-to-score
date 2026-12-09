@@ -1068,3 +1068,102 @@ def test_negative_lead_returns_synced_effective_grid_and_respects_locks(monkeypa
     res_l, eff_l = decode_piece_with_model2(model2, notes, [], locked_grid, return_effective_grid=True)
     assert len(eff_l.beats_sec) == len(locked_grid.beats_sec)
     assert list(res_l.beat_grid.beats_sec) == pytest.approx(list(locked_grid.beats_sec))
+
+
+def test_pedal_aware_not_staccato_gate_for_finger_release() -> None:
+    """Under offset_semantics=0.0, an early finger-up bass note held by sustain pedal gets next-onset support."""
+    import math
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.m2.m2_decode import decode_durations_structured
+    from scorer.m2.vocab import DURATION_QUARTERS_VOCAB, NUM_DURATION_CLASSES
+    from scorer.types import NoteEvent, PedalInterval
+
+    grid = BeatGridV2(
+        beats_sec=[float(i) * 1.0 for i in range(8)],
+        downbeat_indices=[0, 4],
+        metre_segments=[MetreSegment(0, 2, 2, 0, 1.0)],
+        pickup_beats=0,
+        tempo_bpm_median=60.0,
+        beat_confidences=[1.0] * 8,
+    )
+    # Bass note tapped for only 0.12s (< 0.25 * 1.0s) before leaping up to next chord at 1.0s, under sustain pedal [0, 1.2s]
+    notes = [
+        NoteEvent(0.0, 0.12, 36, 80),
+        NoteEvent(1.0, 1.50, 48, 80),
+    ]
+    pedals = [PedalInterval(0.0, 1.2, 1.0)]
+    onset_beats = np.array([0.0, 1.0], dtype=np.float64)
+    staff_ids = np.array([1, 1], dtype=np.int32)
+    is_grace = np.array([False, False], dtype=bool)
+
+    idx_eighth = int(np.argmin(np.abs(np.asarray(DURATION_QUARTERS_VOCAB[: NUM_DURATION_CLASSES - 1]) - 0.5)))
+    idx_quarter = int(np.argmin(np.abs(np.asarray(DURATION_QUARTERS_VOCAB[: NUM_DURATION_CLASSES - 1]) - 1.0)))
+    logits = np.full((2, NUM_DURATION_CLASSES), -5.0, dtype=np.float32)
+    # Slightly favor eighth over quarter in raw logits (margin 0.15 < next_onset_bonus 0.32)
+    logits[0, idx_eighth] = 0.15
+    logits[0, idx_quarter] = 0.0
+    logits[1, idx_quarter] = 2.0
+    log_q = np.array([-0.5, 0.0], dtype=np.float32)  # exact log2 midpoint of 0.5q and 1.0q
+
+    # Without pedal: short physical tap stays eighth (0.5q)
+    dur_dry, _, _ = decode_durations_structured(
+        notes, grid, onset_beats, staff_ids, logits, log_q, is_grace, pedals=[], offset_semantics=0.0
+    )
+    assert float(dur_dry[0]) == pytest.approx(0.5)
+
+    # With active sustain pedal: pedal-sustained sound triggers next_onset_bonus -> quarter (1.0q)
+    dur_ped, _, _ = decode_durations_structured(
+        notes, grid, onset_beats, staff_ids, logits, log_q, is_grace, pedals=pedals, offset_semantics=0.0
+    )
+    assert float(dur_ped[0]) == pytest.approx(1.0)
+
+
+def test_monophonic_scale_stays_on_single_staff() -> None:
+    """Stepwise monophonic scale at ~143 BPM (dt=0.42s) should not split hands on weak ambiguous logits."""
+    from scorer.m2.m2_decode import decode_staves_viterbi
+    from scorer.types import NoteEvent
+
+    scale_pitches = [60, 62, 64, 65, 67, 69, 71, 72]
+    notes = [NoteEvent(i * 0.42, i * 0.42 + 0.38, p, 80) for i, p in enumerate(scale_pitches)]
+    onset_beats = np.arange(len(notes), dtype=np.float64)
+    # First 2 notes mildly lean LH (-0.2), upper 6 notes strongly lean RH (+1.2)
+    staff_logits = np.zeros((len(notes), 2), dtype=np.float32)
+    for i in range(len(notes)):
+        if i < 2:
+            staff_logits[i] = [0.0, 0.25]  # slight LH preference
+        else:
+            staff_logits[i] = [1.5, 0.0]   # strong RH preference
+
+    st = decode_staves_viterbi(notes, onset_beats, staff_logits)
+    assert list(st) == [0] * len(notes)
+
+
+def test_estimate_key_segments_resets_across_long_silence_gap() -> None:
+    """An outro in A major after a >=4.5s silent bar must not leak +3 sharps backward into the Db major cadence."""
+    from scorer.pitch import estimate_key_segments
+
+    notes: List[QuantizedNote] = []
+    # Bars 1..12: pure Db major (-5) at 1s/beat (4s/bar -> ends at t=48s)
+    db_chord = [49, 53, 56, 61]
+    for m in range(1, 13):
+        t_bar = (m - 1) * 4.0
+        for bi, p in enumerate(db_chord):
+            qn = _qn(f"db_{m}_{bi}", p, t_bar + bi, 1.0, measure=m, bib=float(bi))
+            qn.onset_sec = t_bar + bi
+            qn.offset_sec = t_bar + bi + 0.9
+            notes.append(qn)
+    # Bar 13: completely silent (48s -> 58s = 10s silence gap!)
+    # Bars 14..18 (5 bars < min_segment_bars=8): bright A major (+3) outro starting at t=58s
+    a_chord = [57, 61, 64, 69]
+    for idx, m in enumerate(range(14, 19)):
+        t_bar = 58.0 + idx * 4.0
+        for bi, p in enumerate(a_chord):
+            qn = _qn(f"a_{m}_{bi}", p, (m - 1) * 4.0 + bi, 1.0, measure=m, bib=float(bi))
+            qn.onset_sec = t_bar + bi
+            qn.offset_sec = t_bar + bi + 0.9
+            notes.append(qn)
+
+    segs = estimate_key_segments(notes, initial_key=(-5, "major"), num_bars=18)
+    # Main piece bars 0..12 (measures 1..13) MUST stay strictly -5 (Db major), outro bars 13..18 -> +3 (A major)
+    assert segs[0][0] == 0 and segs[0][1] == 13 and segs[0][2] == -5
+    assert segs[-1][0] == 13 and segs[-1][1] == 18 and segs[-1][2] == 3

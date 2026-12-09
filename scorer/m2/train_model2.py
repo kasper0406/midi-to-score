@@ -588,7 +588,14 @@ def compute_model2_loss(
     n_denom = jnp.maximum(1.0, jnp.sum(nmask))
 
     if freeze_pass1:
-        out = model.run_pass2(x2, valid_mask, deterministic=deterministic, rngs=rngs)
+        if model.config.shared_encoder:
+            x1 = batch["x1"].astype(cdtype)
+            out1 = model.run_pass1(x1, valid_mask, deterministic=True)
+            h_frozen = jax.lax.stop_gradient(out1["hidden"])
+            p2_in = jnp.concatenate([h_frozen, x2[..., M2_PASS1_DIM:]], axis=-1)
+            out = model.run_pass2(p2_in, valid_mask, deterministic=deterministic, rngs=rngs)
+        else:
+            out = model.run_pass2(x2, valid_mask, deterministic=deterministic, rngs=rngs)
         zero = jnp.asarray(0.0, dtype=jnp.float32)
         loss_onset = zero
         loss_staff = zero
@@ -738,12 +745,14 @@ def predict_piece_model2(
         x1_windows.append(xw)
         m_windows.append(mw)
 
-    # ---- PASS 1: onset_logits, staff_logits, scale_logits ----
+    # ---- PASS 1: onset_logits, staff_logits, scale_logits (+ optional per-window hidden states) ----
     acc_onset = np.zeros((n_total, NUM_ONSET_CLASSES), dtype=np.float64)
     acc_staff = np.zeros((n_total, 2), dtype=np.float64)
     w_node = np.zeros((n_total,), dtype=np.float64)
     scale_logit_sum = np.zeros((3,), dtype=np.float64)
     scale_w_sum = 0.0
+    shared_enc = bool(getattr(model2.config, "shared_encoder", False))
+    h1_windows: List[np.ndarray] = []
 
     for b0 in range(0, len(starts), batch_size):
         b1 = min(len(starts), b0 + batch_size)
@@ -757,6 +766,10 @@ def predict_piece_model2(
         on_np = np.asarray(out1["onset_logits"][:real_n], dtype=np.float32)
         st_np = np.asarray(out1["staff_logits"][:real_n], dtype=np.float32)
         sc_np = np.asarray(out1["scale_logits"][:real_n], dtype=np.float32)
+        if shared_enc:
+            h_np = np.asarray(out1["hidden"][:real_n], dtype=np.float32)
+            for idx_c in range(real_n):
+                h1_windows.append(h_np[idx_c])
 
         for idx_c, s in enumerate(starts[b0:b1]):
             cnt = min(M2_WINDOW_NOTES, n_total - s)
@@ -875,7 +888,8 @@ def predict_piece_model2(
             cnt = min(M2_WINDOW_NOTES, n_total - s)
             ex_pad = np.zeros((M2_WINDOW_NOTES, extra_full.shape[1]), dtype=np.float32)
             ex_pad[:cnt] = extra_full[s : s + cnt]
-            x2s.append(np.concatenate([x1_windows[b0 + loc_i], ex_pad], axis=-1))
+            base_w = h1_windows[b0 + loc_i] if shared_enc else x1_windows[b0 + loc_i]
+            x2s.append(np.concatenate([base_w, ex_pad], axis=-1))
         while len(x2s) < batch_size:
             x2s.append(x2s[-1])
             ms.append(ms[-1])
@@ -912,7 +926,15 @@ def predict_piece_model2(
 
     # Structured Pass-2 decoding: duration fusion + beam voices + key-aware ps13 (or opt-in neural spelling)
     dur_quarters, is_grace_final, _dur_classes = decode_durations_structured(
-        ordered, eff_grid, onset_beats, staff_ids, stitched_dur, stitched_dur_log, is_grace_p1
+        ordered,
+        eff_grid,
+        onset_beats,
+        staff_ids,
+        stitched_dur,
+        stitched_dur_log,
+        is_grace_p1,
+        pedals=pedals,
+        offset_semantics=offset_semantics,
     )
 
     qnotes: List[QuantizedNote] = []
@@ -1079,6 +1101,7 @@ def save_model2_checkpoint(path: Path, model: TwoPassNoteRefinerNNX, config: Mod
         dropout_rate=config.dropout_rate,
         base_rope_theta=config.base_rope_theta,
         compute_dtype="float32",
+        shared_encoder=config.shared_encoder,
     )
     payload = {"config": asdict(export_cfg), "params": params_np, "extra": extra}
     tmp = path.with_suffix(".tmp")
@@ -1117,6 +1140,7 @@ class _M2CachedPiece:
     offset_semantics: float
     key_fifths: int = 0
     key_mode: str = "major"
+    source_kind: str = "asap_clean"
     oof_p1_oracle: Optional[Tuple[np.ndarray, np.ndarray]] = None
     oof_p1_pred: Optional[Tuple[np.ndarray, np.ndarray]] = None
 
@@ -1141,8 +1165,8 @@ _M2_FORK_CTX: Dict[str, object] = {}
 
 def _precompute_m1_grids_worker(
     model1_ckpt_str: str,
-    payload_items: List[Tuple[str, float, List[NoteEvent], List[PedalInterval]]],
-) -> Dict[Tuple[str, float], BeatGridV2]:
+    payload_items: List[Tuple[str, str, float, List[NoteEvent], List[PedalInterval]]],
+) -> Dict[Tuple[str, str], BeatGridV2]:
     """Run Model 1 + Rust reconciler in an isolated `spawn` child process so parent remains CUDA-free before `fork`."""
     from concurrent.futures import ThreadPoolExecutor
     from .features import encode_piece_frames
@@ -1157,25 +1181,25 @@ def _precompute_m1_grids_worker(
     m1_rc = ReconcilerConfig(**rc_dict) if isinstance(rc_dict, dict) else ReconcilerConfig()
 
     ems = []
-    for pid, sem, nts, pds in payload_items:
+    for pid, skind, sem, nts, pds in payload_items:
         try:
             xf = encode_piece_frames(nts, pds, offset_semantics=sem)
             em = predict_piece_model1(m1_model, xf, batch_size=4, event_temp=ev_t, event_bias=ev_b)
-            ems.append((pid, sem, em))
+            ems.append((pid, skind, em))
         except Exception:
             pass
 
     def _dec(row):
-        pid, sem, em = row
+        pid, skind, em = row
         try:
             pg = reconcile_beats_semi_markov(em, config=m1_rc, use_rust=True)
             if len(pg.beats_sec) >= 4:
-                return (pid, sem), pg
+                return (pid, skind), pg
         except Exception:
             pass
         return None
 
-    out: Dict[Tuple[str, float], BeatGridV2] = {}
+    out: Dict[Tuple[str, str], BeatGridV2] = {}
     with ThreadPoolExecutor(max_workers=12) as ex:
         for res in ex.map(_dec, ems):
             if res is not None:
@@ -1185,9 +1209,9 @@ def _precompute_m1_grids_worker(
 
 def _precompute_pass1_oof_worker(
     model2_ckpt_str: str,
-    payload_items: List[Tuple[str, float, str, List[NoteEvent], List[PedalInterval], BeatGridV2]],
+    payload_items: List[Tuple[str, str, float, str, List[NoteEvent], List[PedalInterval], BeatGridV2]],
     batch_size: int = 16,
-) -> Dict[Tuple[str, float, str], Tuple[np.ndarray, np.ndarray]]:
+) -> Dict[Tuple[str, str, str], Tuple[np.ndarray, np.ndarray]]:
     """Run stitched structured Pass 1 (`decode_onsets_structured` + `decode_staves_viterbi`) in a `spawn` child."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1199,9 +1223,9 @@ def _precompute_pass1_oof_worker(
     tri_w = np.maximum(0.1, tri_w / (M2_WINDOW_NOTES * 0.5))
 
     stitched_jobs: List[
-        Tuple[Tuple[str, float, str], List[NoteEvent], BeatGridV2, np.ndarray, np.ndarray, np.ndarray]
+        Tuple[Tuple[str, str, str], List[NoteEvent], BeatGridV2, np.ndarray, np.ndarray, np.ndarray]
     ] = []
-    for pid, sem, gtag, nts, pds, grid in payload_items:
+    for pid, skind, sem, gtag, nts, pds, grid in payload_items:
         n_total = len(nts)
         if n_total == 0:
             continue
@@ -1255,7 +1279,7 @@ def _precompute_pass1_oof_worker(
 
             w_node = np.maximum(w_node, 1e-6)
             stitched_jobs.append((
-                (pid, sem, gtag),
+                (pid, skind, gtag),
                 nts,
                 grid,
                 b_pos,
@@ -1274,7 +1298,7 @@ def _precompute_pass1_oof_worker(
         except Exception:
             return None
 
-    out: Dict[Tuple[str, float, str], Tuple[np.ndarray, np.ndarray]] = {}
+    out: Dict[Tuple[str, str, str], Tuple[np.ndarray, np.ndarray]] = {}
     with ThreadPoolExecutor(max_workers=12) as ex:
         for res in ex.map(_dec, stitched_jobs):
             if res is not None:
@@ -1375,6 +1399,7 @@ def _build_noisy_pass2_inputs(
 def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, np.ndarray]:
     pdmx_scores = _M2_FORK_CTX["pdmx_scores"]
     train_clean = _M2_FORK_CTX["train_clean"]
+    train_v050 = _M2_FORK_CTX.get("train_v050", [])
     train_v040 = _M2_FORK_CTX["train_v040"]
     pass1_oof_mix = float(_M2_FORK_CTX.get("pass1_oof_mix", 0.0))
     oof_pair: Optional[Tuple[np.ndarray, np.ndarray]] = None
@@ -1406,7 +1431,12 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
         nts, pds, refs, sem = perf.notes, perf.pedals, srefs, perf.offset_semantics
         kf, km = estimate_key_signature(nts)
     else:
-        pool = train_v040 if (src == "v040" and train_v040) else train_clean
+        if src == "v050" and train_v050:
+            pool = train_v050
+        elif src == "v040" and train_v040:
+            pool = train_v040
+        else:
+            pool = train_clean
         item = pool[int(local_rng.integers(0, len(pool)))]
         oracle_grid = item.oracle_grid
         r_g = float(local_rng.random())
@@ -1590,7 +1620,9 @@ def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *,
             ref_phases.append(rph)
             under_pedals.append(up)
             masks_valid.append(vm)
-            win_meta.append((sub_n, grid_use, item.oracle_grid, bp_sub, item.key_fifths, item.key_mode))
+            win_meta.append(
+                (sub_n, item.pedals, item.offset_semantics, grid_use, item.oracle_grid, bp_sub, item.key_fifths, item.key_mode)
+            )
 
     if not x1s:
         return None
@@ -1621,6 +1653,8 @@ def train_model2(
     checkpoint_dir: Optional[Path],
     pdmx_clean_dir: Optional[Path],
     output_dir: Path,
+    v050_cache_dir: Optional[Path] = None,
+    v050_checkpoint_dir: Optional[Path] = None,
     model1_ckpt: Optional[Path] = None,
     init_ckpt: Optional[Path] = None,
     oof_pass1_ckpt: Optional[Path] = None,
@@ -1636,6 +1670,8 @@ def train_model2(
     num_heads: int = 6,
     pass1_layers: int = 3,
     pass2_layers: int = 4,
+    ffn_mult: int = 4,
+    shared_encoder: bool = False,
     dropout_rate: float = 0.12,
     num_workers: int = 12,
     seed: int = 43,
@@ -1675,8 +1711,19 @@ def train_model2(
         if (v040_cache_dir is not None and checkpoint_dir is not None)
         else None
     )
+    v050_probe = (
+        AudioTranscriber(
+            v050_checkpoint_dir,
+            cache_dir=v050_cache_dir,
+            pedal_extend_threshold=None,
+            decoder="rust",
+            finger_release=True,
+        )
+        if (v050_cache_dir is not None and v050_checkpoint_dir is not None)
+        else None
+    )
 
-    train_clean, train_v040, dev_clean, dev_v040 = [], [], [], []
+    train_clean, train_v050, train_v040, dev_clean, dev_v050, dev_v040 = [], [], [], [], [], []
     for idx, e in enumerate(entries, start=1):
         row = rows_by_id[e.piece_id]
         sp = row["split"]
@@ -1689,9 +1736,22 @@ def train_model2(
         clean_rp, _ = compute_piece_ref_pulses(ord_clean, clean_refs, oracle)
         ckf, ckm = estimate_key_signature(ord_clean)
         c_item = _M2CachedPiece(
-            piece.piece_id, sp, ord_clean, piece.pedals, clean_refs, clean_rp, oracle, None, 0.0, ckf, ckm
+            piece.piece_id, sp, ord_clean, piece.pedals, clean_refs, clean_rp, oracle, None, 0.0, ckf, ckm, "asap_clean"
         )
         (train_clean if sp == "train" else dev_clean).append(c_item)
+
+        if v050_probe is not None:
+            cpath5 = v050_probe.cache_path_for(e.piece_id)
+            if cpath5 is not None and cpath5.is_file():
+                tx5_notes, tx5_peds, _ = load_cached_transcription(cpath5)
+                ord_tx5 = sorted(tx5_notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
+                tx5_refs = _match_tx_notes_to_score_refs(piece, ord_tx5)
+                tx5_rp, _ = compute_piece_ref_pulses(ord_tx5, tx5_refs, oracle)
+                v5kf, v5km = estimate_key_signature(ord_tx5)
+                v5_item = _M2CachedPiece(
+                    piece.piece_id, sp, ord_tx5, tx5_peds, tx5_refs, tx5_rp, oracle, None, 0.0, v5kf, v5km, "asap_v050_fr"
+                )
+                (train_v050 if sp == "train" else dev_v050).append(v5_item)
 
         if v040_probe is not None:
             cpath = v040_probe.cache_path_for(e.piece_id)
@@ -1702,27 +1762,31 @@ def train_model2(
                 tx_rp, _ = compute_piece_ref_pulses(ord_tx, tx_refs, oracle)
                 vkf, vkm = estimate_key_signature(ord_tx)
                 v_item = _M2CachedPiece(
-                    piece.piece_id, sp, ord_tx, tx_peds, tx_refs, tx_rp, oracle, None, 1.0, vkf, vkm
+                    piece.piece_id, sp, ord_tx, tx_peds, tx_refs, tx_rp, oracle, None, 1.0, vkf, vkm, "asap_v040"
                 )
                 (train_v040 if sp == "train" else dev_v040).append(v_item)
         if idx % 150 == 0 or idx == len(entries):
             print(
                 f"Loaded {idx}/{len(entries)} robust pieces for Model 2 "
-                f"(train clean={len(train_clean)}, v040={len(train_v040)}; dev clean={len(dev_clean)}, v040={len(dev_v040)})",
+                f"(train clean={len(train_clean)}, v050={len(train_v050)}, v040={len(train_v040)}; "
+                f"dev clean={len(dev_clean)}, v050={len(dev_v050)}, v040={len(dev_v040)})",
                 flush=True,
             )
+
+    dev_audio = dev_v050 if dev_v050 else dev_v040
+    dev_audio_tag = "v050" if dev_v050 else "v040"
 
     # Precompute real Model 1 + Rust predicted grids in isolated `spawn` child BEFORE `fork`
     if model1_ckpt is not None and Path(model1_ckpt).is_file():
         t_p0 = time.perf_counter()
-        all_m1_items = train_clean + train_v040 + dev_v040
-        payload_items = [(it.piece_id, it.offset_semantics, it.notes, it.pedals) for it in all_m1_items]
+        all_m1_items = train_clean + train_v050 + train_v040 + dev_audio
+        payload_items = [(it.piece_id, it.source_kind, it.offset_semantics, it.notes, it.pedals) for it in all_m1_items]
         spawn_ctx = mp.get_context("spawn")
         with spawn_ctx.Pool(processes=1) as sp_pool:
             grid_map = sp_pool.apply(_precompute_m1_grids_worker, (str(model1_ckpt), payload_items))
         n_ok = 0
         for item in all_m1_items:
-            pg = grid_map.get((item.piece_id, item.offset_semantics))
+            pg = grid_map.get((item.piece_id, item.source_kind))
             if pg is not None:
                 item.pred_grid = pg
                 n_ok += 1
@@ -1739,22 +1803,22 @@ def train_model2(
         if not eff_oof_path.is_file():
             raise FileNotFoundError(f"OOF Pass-1 checkpoint not found: {eff_oof_path}")
         t_o0 = time.perf_counter()
-        oof_items = train_clean + train_v040
-        oof_payload: List[Tuple[str, float, str, List[NoteEvent], List[PedalInterval], BeatGridV2]] = []
+        oof_items = train_clean + train_v050 + train_v040
+        oof_payload: List[Tuple[str, str, float, str, List[NoteEvent], List[PedalInterval], BeatGridV2]] = []
         for it in oof_items:
-            oof_payload.append((it.piece_id, it.offset_semantics, "oracle", it.notes, it.pedals, it.oracle_grid))
+            oof_payload.append((it.piece_id, it.source_kind, it.offset_semantics, "oracle", it.notes, it.pedals, it.oracle_grid))
             if it.pred_grid is not None:
-                oof_payload.append((it.piece_id, it.offset_semantics, "pred", it.notes, it.pedals, it.pred_grid))
+                oof_payload.append((it.piece_id, it.source_kind, it.offset_semantics, "pred", it.notes, it.pedals, it.pred_grid))
         spawn_ctx = mp.get_context("spawn")
         with spawn_ctx.Pool(processes=1) as sp_pool:
             oof_map = sp_pool.apply(_precompute_pass1_oof_worker, (str(eff_oof_path), oof_payload))
         n_oof_ora, n_oof_pred = 0, 0
         for it in oof_items:
-            po = oof_map.get((it.piece_id, it.offset_semantics, "oracle"))
+            po = oof_map.get((it.piece_id, it.source_kind, "oracle"))
             if po is not None:
                 it.oof_p1_oracle = po
                 n_oof_ora += 1
-            pp = oof_map.get((it.piece_id, it.offset_semantics, "pred"))
+            pp = oof_map.get((it.piece_id, it.source_kind, "pred"))
             if pp is not None:
                 it.oof_p1_pred = pp
                 n_oof_pred += 1
@@ -1767,7 +1831,7 @@ def train_model2(
     pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path, max_scores=15000) if pdmx_clean_dir else []
     print(f"Loaded {len(pdmx_scores)} PDMX scores for Model 2 online expressive synthesis.", flush=True)
 
-    dev_v040_cohort = dev_v040[:40]
+    dev_v040_cohort = dev_audio[:40]
     static_dev_clean = _prebuild_static_m2_dev(dev_clean[:40], max_n=40, use_pred_grid=False)
     static_dev_v040 = (
         _prebuild_static_m2_dev(dev_v040_cohort, max_n=len(dev_v040_cohort), use_pred_grid=False)
@@ -1778,7 +1842,7 @@ def train_model2(
         it for it in dev_v040_cohort if it.pred_grid is not None and any(r is not None for r in it.score_refs)
     ]
     print(
-        f"Model 2 dev_v040 predicted-grid coverage: {len(pred_cohort)}/{len(dev_v040_cohort)} pieces",
+        f"Model 2 dev_{dev_audio_tag} predicted-grid coverage: {len(pred_cohort)}/{len(dev_v040_cohort)} pieces",
         flush=True,
     )
     static_dev_v040_pred = (
@@ -1793,6 +1857,7 @@ def train_model2(
     # Fork CPU workers BEFORE any JAX GPU initialization
     _M2_FORK_CTX["pdmx_scores"] = pdmx_scores
     _M2_FORK_CTX["train_clean"] = train_clean
+    _M2_FORK_CTX["train_v050"] = train_v050
     _M2_FORK_CTX["train_v040"] = train_v040
     _M2_FORK_CTX["pass1_oof_mix"] = pass1_oof_mix
     mp_ctx = mp.get_context("fork")
@@ -1816,12 +1881,16 @@ def train_model2(
             num_heads = int(saved_cfg.get("num_heads", num_heads))
             pass1_layers = int(saved_cfg.get("pass1_layers", pass1_layers))
             pass2_layers = int(saved_cfg.get("pass2_layers", pass2_layers))
+            ffn_mult = int(saved_cfg.get("ffn_mult", ffn_mult))
+            shared_encoder = bool(saved_cfg.get("shared_encoder", shared_encoder))
 
     train_cfg = Model2Config(
         d_model=d_model,
         num_heads=num_heads,
         pass1_layers=pass1_layers,
         pass2_layers=pass2_layers,
+        ffn_mult=ffn_mult,
+        shared_encoder=shared_encoder,
         dropout_rate=dropout_rate,
         compute_dtype="bfloat16",
     )
@@ -1830,6 +1899,8 @@ def train_model2(
         num_heads=num_heads,
         pass1_layers=pass1_layers,
         pass2_layers=pass2_layers,
+        ffn_mult=ffn_mult,
+        shared_encoder=shared_encoder,
         dropout_rate=dropout_rate,
         compute_dtype="float32",
     )
@@ -1843,7 +1914,8 @@ def train_model2(
 
     print(
         f"Initialized TwoPassNoteRefinerNNX (d={d_model}, h={num_heads}, L1={pass1_layers}, L2={pass2_layers}, "
-        f"BS={batch_size}, accum={grad_accum}x{micro_bs}, BF16+Muon, freeze_p1={freeze_pass1}, oof_mix={pass1_oof_mix:.2f}): "
+        f"ffn={ffn_mult}x, shared={shared_encoder}, BS={batch_size}, accum={grad_accum}x{micro_bs}, BF16+Muon, "
+        f"freeze_p1={freeze_pass1}, oof_mix={pass1_oof_mix:.2f}): "
         f"{count_parameters(model):,} params (P1={count_parameters(model.pass1):,}, P2={count_parameters(model.pass2):,})",
         flush=True,
     )
@@ -1943,12 +2015,13 @@ def train_model2(
             out1 = pure_eval_pass1(p_state, jnp.asarray(x1b), jnp.asarray(mb))
             on_logits_b = np.asarray(out1["onset_logits"][:real], dtype=np.float32)
             st_logits_b = np.asarray(out1["staff_logits"][:real], dtype=np.float32)
+            h_logits_b = np.asarray(out1["hidden"][:real], dtype=np.float32) if shared_encoder else None
 
             # Production Pass-1 decoding (`decode_onsets_structured` + `decode_staves_viterbi`) -> Pass-2 inputs
             x2_list = []
             p1_decoded = []
             for loc_i in range(real):
-                sub_n, g_use, g_ora, bp_sub, kf_i, km_i = sdev["win_meta"][b0 + loc_i]
+                sub_n, sub_peds, sub_sem, g_use, g_ora, bp_sub, kf_i, km_i = sdev["win_meta"][b0 + loc_i]
                 cnt = len(sub_n)
                 ob_pred, is_grace_p1, _oc_w, _bm = decode_onsets_structured(
                     sub_n, bp_sub, on_logits_b[loc_i, :cnt], g_use
@@ -1963,8 +2036,9 @@ def train_model2(
                     key_mode=km_i,
                     window_size=M2_WINDOW_NOTES,
                 )
-                x2_list.append(np.concatenate([sdev["x1"][b0 + loc_i], ex_w], axis=-1))
-                p1_decoded.append((sub_n, g_use, g_ora, ob_pred, st01_w, is_grace_p1))
+                base_feat = h_logits_b[loc_i] if h_logits_b is not None else sdev["x1"][b0 + loc_i]
+                x2_list.append(np.concatenate([base_feat, ex_w], axis=-1))
+                p1_decoded.append((sub_n, sub_peds, sub_sem, g_use, g_ora, ob_pred, st01_w, is_grace_p1))
             while len(x2_list) < bs:
                 x2_list.append(x2_list[-1])
 
@@ -1977,7 +2051,7 @@ def train_model2(
                 vm_w = sdev["vm"][b0 + loc_i]
                 if not np.any(vm_w):
                     continue
-                sub_n, g_use, g_ora, ob_pred, st01_w, is_grace_p1 = p1_decoded[loc_i]
+                sub_n, sub_peds, sub_sem, g_use, g_ora, ob_pred, st01_w, is_grace_p1 = p1_decoded[loc_i]
                 cnt = len(sub_n)
                 vm_c = vm_w[:cnt]
                 if not np.any(vm_c):
@@ -1992,6 +2066,8 @@ def train_model2(
                     du_logits_b[loc_i, :cnt],
                     dl_b[loc_i, :cnt],
                     is_grace_p1,
+                    pedals=sub_peds,
+                    offset_semantics=sub_sem,
                 )
                 rd_q = sdev["ref_dur"][b0 + loc_i, :cnt]
                 dur_ok = np.abs(pd_q - rd_q) <= np.maximum(0.125, 0.15 * rd_q)
@@ -2044,8 +2120,12 @@ def train_model2(
             return dur_comb
         return 0.45 * dur_comb + 0.30 * d["subbeat"] + 0.25 * d["staff"]
 
-    src_names = ("pdmx", "clean", "v040")
-    w_raw = [0.40 if pdmx_scores else 0.0, 0.30, 0.30 if train_v040 else 0.0]
+    if train_v050:
+        src_names = ("pdmx", "clean", "v050", "v040")
+        w_raw = [0.36 if pdmx_scores else 0.0, 0.24, 0.28, 0.12 if train_v040 else 0.0]
+    else:
+        src_names = ("pdmx", "clean", "v040")
+        w_raw = [0.40 if pdmx_scores else 0.0, 0.30, 0.30 if train_v040 else 0.0]
     w_tot = sum(w_raw)
     src_probs = tuple(w / w_tot for w in w_raw)
     task_args = [(s, seed, batch_size, src_names, src_probs) for s in range(1, num_steps + 1)]
@@ -2118,17 +2198,17 @@ def train_model2(
                     dp = eval_static_dev(full_ema, static_dev_v040_pred)
                     sc = 0.5 * _dev_selection_score(dv_sel) + 0.5 * _dev_selection_score(dp)
                     pred_str = (
-                        f"v040-pred dur={dp['dur_strict']:.3f}(dry={dp['dur_dry']:.3f},ped={dp['dur_pedal']:.3f}) "
+                        f"{dev_audio_tag}-pred dur={dp['dur_strict']:.3f}(dry={dp['dur_dry']:.3f},ped={dp['dur_pedal']:.3f}) "
                         f"sub={dp['subbeat']:.3f} st={dp['staff']:.3f} sp={dp['spell']:.3f}"
                     )
                 else:
                     dp = None
                     sc = _dev_selection_score(dv)
-                    pred_str = "v040-pred=N/A"
+                    pred_str = f"{dev_audio_tag}-pred=N/A"
                 print(
                     f"  [M2 DEV step {step}] clean dur={dc['dur_strict']:.3f}(dry={dc['dur_dry']:.3f},ped={dc['dur_pedal']:.3f}) "
                     f"sub={dc['subbeat']:.3f} st={dc['staff']:.3f} sp={dc['spell']:.3f} | "
-                    f"v040-ora dur={dv['dur_strict']:.3f}(dry={dv['dur_dry']:.3f},ped={dv['dur_pedal']:.3f}) "
+                    f"{dev_audio_tag}-ora dur={dv['dur_strict']:.3f}(dry={dv['dur_dry']:.3f},ped={dv['dur_pedal']:.3f}) "
                     f"sub={dv['subbeat']:.3f} st={dv['staff']:.3f} sp={dv['spell']:.3f} | {pred_str}",
                     flush=True,
                 )
@@ -2166,6 +2246,8 @@ def main() -> None:
     p.add_argument("--maestro-dir", type=Path, default=Path("./datasets/maestro-v3.0.0"))
     p.add_argument("--v040-cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v040")
     p.add_argument("--checkpoint", type=Path, default=Path("./audio_to_midi_checkpoints"))
+    p.add_argument("--v050-cache", type=Path, default=None, help="Optional v0.5.0 --finger-release cached transcription directory.")
+    p.add_argument("--v050-checkpoint", type=Path, default=None, help="Optional v0.5.0 audio-to-MIDI checkpoint directory.")
     p.add_argument("--pdmx-dir", type=Path, default=Path("scorer/results/m2/pdmx_clean"))
     p.add_argument("--model1-ckpt", type=Path, default=None)
     p.add_argument("--init-ckpt", type=Path, default=None, help="Optional Model 2 checkpoint to initialize weights from.")
@@ -2197,6 +2279,12 @@ def main() -> None:
     p.add_argument("--num-heads", type=int, default=6)
     p.add_argument("--pass1-layers", type=int, default=3)
     p.add_argument("--pass2-layers", type=int, default=4)
+    p.add_argument("--ffn-mult", type=int, default=4)
+    p.add_argument(
+        "--shared-encoder",
+        action="store_true",
+        help="Share Pass-1 hidden states into Pass-2 refinement (`[hidden, extra_20]` instead of re-encoding x1).",
+    )
     p.add_argument("--dropout", type=float, default=0.12)
     p.add_argument("--num-workers", type=int, default=12)
     args = p.parse_args()
@@ -2207,6 +2295,8 @@ def main() -> None:
         maestro_dir=args.maestro_dir,
         v040_cache_dir=args.v040_cache,
         checkpoint_dir=args.checkpoint,
+        v050_cache_dir=args.v050_cache,
+        v050_checkpoint_dir=args.v050_checkpoint,
         pdmx_clean_dir=args.pdmx_dir if args.pdmx_dir.is_dir() else None,
         model1_ckpt=args.model1_ckpt,
         init_ckpt=args.init_ckpt,
@@ -2224,6 +2314,8 @@ def main() -> None:
         num_heads=args.num_heads,
         pass1_layers=args.pass1_layers,
         pass2_layers=args.pass2_layers,
+        ffn_mult=args.ffn_mult,
+        shared_encoder=args.shared_encoder,
         dropout_rate=args.dropout,
         num_workers=args.num_workers,
     )

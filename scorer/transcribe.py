@@ -1,8 +1,8 @@
-"""Real audio-to-midi transcriber runner and disk cache for Milestone 1 evaluation.
+"""Real audio-to-midi transcriber runner and disk cache for Milestone 1 & 2 evaluation.
 
-Runs the frozen JAX checkpoint (default: v0.4.0) with the compiled Rust decoder
-(`modelutil.decode_factored_events_rust`) on MAESTRO-backed (n)ASAP audio slices
-and caches decoded note events + pedal intervals on disk.
+Runs frozen audio-to-midi JAX checkpoints (v0.4.0 acoustic or v0.5.0 with calibrated
+playable `--finger-release` key-up durations) via the compiled Rust decoder
+(`modelutil.decode_factored_events_rust`) and caches decoded notes + pedals on disk.
 """
 
 from __future__ import annotations
@@ -42,11 +42,14 @@ def _cache_key(
     checkpoint_step: int,
     pedal_extend_threshold: Optional[float],
     decoder: str,
+    finger_release: bool = False,
 ) -> str:
     raw = (
         f"{piece_id}|{Path(checkpoint_dir).resolve()}|step={checkpoint_step}|"
         f"pe={pedal_extend_threshold}|dec={decoder}"
     )
+    if finger_release:
+        raw += "|fr=1"
     h = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
     safe = piece_id.replace("/", "__").replace(".mid", "")
     return f"{safe}__{h}.json"
@@ -120,6 +123,7 @@ class AudioTranscriber:
         decoder: str = "rust",
         batch_size: int = 4,
         overlap: float = 0.5,
+        finger_release: bool = False,
     ) -> None:
         self.checkpoint_dir = Path(checkpoint_dir).resolve()
         self.checkpoint_step = _resolve_checkpoint_step(self.checkpoint_dir)
@@ -128,10 +132,16 @@ class AudioTranscriber:
         self.decoder = decoder
         self.batch_size = int(batch_size)
         self.overlap = float(overlap)
+        self.finger_release = bool(finger_release)
         self._model = None
         self._state = None
         self._sample_rate = 16000
         self._decode_config = None
+
+    @property
+    def offset_semantics(self) -> float:
+        """0.0 for key-held finger-release durations (v0.5.0); 1.0 for acoustic sustain-extended."""
+        return 0.0 if self.finger_release else 1.0
 
     def _ensure_loaded(self) -> None:
         if self._model is not None:
@@ -152,9 +162,16 @@ class AudioTranscriber:
             model_replication=False,
         )
         self._sample_rate = get_model_sample_rate(self._model)
-        self._decode_config = DecodeConfig(
-            pedal_extend_threshold=self.pedal_extend_threshold,
-        )
+        if self.finger_release:
+            from infer import require_finger_release_head
+            from labels import FINGER_RELEASE_DECODE_CONFIG
+
+            require_finger_release_head(self._model)
+            self._decode_config = FINGER_RELEASE_DECODE_CONFIG
+        else:
+            self._decode_config = DecodeConfig(
+                pedal_extend_threshold=self.pedal_extend_threshold,
+            )
 
     def cache_path_for(self, piece_id: str) -> Optional[Path]:
         if self.cache_dir is None:
@@ -165,36 +182,74 @@ class AudioTranscriber:
             self.checkpoint_step,
             self.pedal_extend_threshold,
             self.decoder,
+            finger_release=self.finger_release,
         )
 
-    def transcribe_piece(
+    def transcribe_audio_array(
         self,
-        piece: AsapPiece,
-        *,
-        force: bool = False,
-    ) -> Tuple[List[NoteEvent], List[PedalInterval], dict]:
-        """Transcribe one (n)ASAP piece from its MAESTRO audio slice (or load from disk cache)."""
-        cpath = self.cache_path_for(piece.piece_id)
-        if cpath is not None and cpath.is_file() and not force:
-            return load_cached_transcription(cpath)
-
+        audio: np.ndarray,
+        sample_rate: int,
+    ) -> Tuple[List[NoteEvent], List[PedalInterval], float, int]:
+        """Transcribe an in-memory mono/stereo audio array into `(notes, pedals, elapsed_sec, valid_samples)`."""
         self._ensure_loaded()
-        from evaluate import decode_audio_array
+        from evaluate import decode_audio_array, decode_packed_with_backend, predict_stitched_audio_array
         from infer import predict_and_stitch as infer_predict_and_stitch
 
         t0 = time.perf_counter()
-        audio, sr = load_asap_audio_slice(piece, target_sr=self._sample_rate)
-        decoded, dpf, valid_samples = decode_audio_array(
-            self._model,
-            self._state,
-            audio,
-            sample_rate=sr,
-            overlap=self.overlap,
-            batch_size=self.batch_size,
-            decode_config=self._decode_config,
-            decoder=self.decoder,
-            predict_fn=infer_predict_and_stitch,
-        )
+        if self.finger_release:
+            from labels import build_finger_release_packed_probs
+
+            def _predict_fr(
+                model,
+                state,
+                samples,
+                window_duration,
+                *,
+                overlap: float = 0.5,
+                valid_samples: Optional[int] = None,
+                sample_rate: Optional[int] = None,
+                batch_size: int = 1,
+            ):
+                return infer_predict_and_stitch(
+                    model,
+                    state,
+                    samples,
+                    window_duration,
+                    overlap=overlap,
+                    valid_samples=valid_samples,
+                    sample_rate=sample_rate,
+                    batch_size=batch_size,
+                    include_finger_release=True,
+                )
+
+            stitched_probs_np, dpf, valid_samples = predict_stitched_audio_array(
+                self._model,
+                self._state,
+                audio,
+                sample_rate=int(sample_rate),
+                overlap=self.overlap,
+                batch_size=self.batch_size,
+                predict_fn=_predict_fr,
+            )
+            remapped = build_finger_release_packed_probs(stitched_probs_np)
+            decoded = decode_packed_with_backend(
+                remapped,
+                duration_per_frame=dpf,
+                config=self._decode_config,
+                decoder=self.decoder,
+            )
+        else:
+            decoded, _dpf, valid_samples = decode_audio_array(
+                self._model,
+                self._state,
+                audio,
+                sample_rate=int(sample_rate),
+                overlap=self.overlap,
+                batch_size=self.batch_size,
+                decode_config=self._decode_config,
+                decoder=self.decoder,
+                predict_fn=infer_predict_and_stitch,
+            )
         elapsed = time.perf_counter() - t0
 
         notes = [
@@ -217,12 +272,30 @@ class AudioTranscriber:
             )
             for p in decoded.pedals
         ]
+        return notes, pedals, elapsed, int(valid_samples)
+
+    def transcribe_piece(
+        self,
+        piece: AsapPiece,
+        *,
+        force: bool = False,
+    ) -> Tuple[List[NoteEvent], List[PedalInterval], dict]:
+        """Transcribe one (n)ASAP piece from its MAESTRO audio slice (or load from disk cache)."""
+        cpath = self.cache_path_for(piece.piece_id)
+        if cpath is not None and cpath.is_file() and not force:
+            return load_cached_transcription(cpath)
+
+        self._ensure_loaded()
+        audio, sr = load_asap_audio_slice(piece, target_sr=self._sample_rate)
+        notes, pedals, elapsed, valid_samples = self.transcribe_audio_array(audio, sr)
 
         meta = {
             "piece_id": piece.piece_id,
             "checkpoint": str(self.checkpoint_dir),
             "checkpoint_step": int(self.checkpoint_step),
             "decoder": self.decoder,
+            "finger_release": bool(self.finger_release),
+            "offset_semantics": float(self.offset_semantics),
             "decode_config": asdict(self._decode_config),
             "sample_rate": int(sr),
             "audio_sec": round(float(valid_samples) / float(sr), 3),
@@ -247,6 +320,7 @@ def _precache_worker(worker_args: tuple) -> List[Tuple[str, float, int]]:
         cache_dir,
         pedal_extend_threshold,
         batch_size,
+        finger_release,
     ) = worker_args
     from .asap_loader import load_annotations_json, load_asap_piece
 
@@ -257,6 +331,7 @@ def _precache_worker(worker_args: tuple) -> List[Tuple[str, float, int]]:
         pedal_extend_threshold=pedal_extend_threshold,
         decoder="rust",
         batch_size=batch_size,
+        finger_release=finger_release,
     )
     done: List[Tuple[str, float, int]] = []
     for idx, entry in enumerate(entries_shard, start=1):
@@ -288,6 +363,7 @@ def precache_entries(
     pedal_extend_threshold: Optional[float] = None,
     batch_size: int = 4,
     num_workers: int = 1,
+    finger_release: bool = False,
 ) -> int:
     """Transcribe and cache a list of AsapEntry objects using 1 or more worker processes."""
     import multiprocessing
@@ -299,6 +375,7 @@ def precache_entries(
         pedal_extend_threshold=pedal_extend_threshold,
         decoder="rust",
         batch_size=batch_size,
+        finger_release=finger_release,
     )
     pending = [
         e for e in entries
@@ -310,7 +387,7 @@ def precache_entries(
     w = max(1, min(int(num_workers), len(pending)))
     if w == 1:
         _precache_worker(
-            (0, list(pending), asap_dir, maestro_dir, checkpoint_dir, cache_dir, pedal_extend_threshold, batch_size)
+            (0, list(pending), asap_dir, maestro_dir, checkpoint_dir, cache_dir, pedal_extend_threshold, batch_size, finger_release)
         )
         return len(pending)
 
@@ -321,7 +398,7 @@ def precache_entries(
 
     ctx = multiprocessing.get_context("spawn")
     tasks = [
-        (wid, shard, asap_dir, maestro_dir, checkpoint_dir, cache_dir, pedal_extend_threshold, batch_size)
+        (wid, shard, asap_dir, maestro_dir, checkpoint_dir, cache_dir, pedal_extend_threshold, batch_size, finger_release)
         for wid, shard in enumerate(shards)
     ]
     with ctx.Pool(processes=w) as pool:

@@ -1,4 +1,4 @@
-"""Run frozen v0.4.0 transcription + Milestone 2 scorer on real piano audio recordings & validate MusicXML."""
+"""Run audio-to-midi (v0.5.0 --finger-release or acoustic) + Milestone 2 scorer on real piano audio recordings."""
 
 from __future__ import annotations
 
@@ -35,11 +35,7 @@ def transcribe_or_load_audio(
     import numpy as np
     import soundfile as sf
 
-    # Decode any audio format (aac/m4a/mp3/aif) to 16 kHz stereo WAV via ffmpeg so v0.4.0 handles it identically to iOS
-    from evaluate import decode_audio_array
-    from infer import predict_and_stitch as infer_predict_and_stitch
-    from ..types import NoteEvent, PedalInterval
-
+    # Decode any audio format (aac/m4a/mp3/aif) to 16 kHz stereo WAV via ffmpeg so audio-to-midi matches iOS
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
         subprocess.run(
             ["ffmpeg", "-y", "-i", str(audio_path), "-ar", "16000", "-ac", "2", "-f", "wav", tmp.name],
@@ -50,31 +46,15 @@ def transcribe_or_load_audio(
         data, sr = sf.read(tmp.name, dtype="float32", always_2d=True)
         audio = np.ascontiguousarray(data.T[:2], dtype=np.float32)
 
-    transcriber._ensure_loaded()
-    t0 = time.perf_counter()
-    decoded, _dpf, _valid = decode_audio_array(
-        transcriber._model,
-        transcriber._state,
-        audio,
-        sample_rate=int(sr),
-        overlap=transcriber.overlap,
-        batch_size=transcriber.batch_size,
-        decode_config=transcriber._decode_config,
-        decoder=transcriber.decoder,
-        predict_fn=infer_predict_and_stitch,
-    )
-    notes = sorted(
-        (
-            NoteEvent(float(n.onset_sec), float(n.offset_sec), int(n.midi_key), int(n.midi_velocity), f"t{i}")
-            for i, n in enumerate(decoded.notes)
-        ),
-        key=lambda x: (x.onset_sec, x.pitch, x.note_id),
-    )
-    pedals = [PedalInterval(float(p.onset_sec), float(p.offset_sec), float(p.value)) for p in decoded.pedals]
+    notes, pedals, elapsed, _valid = transcriber.transcribe_audio_array(audio, int(sr))
     meta = {
         "piece_id": slug,
+        "checkpoint": str(transcriber.checkpoint_dir),
+        "checkpoint_step": int(transcriber.checkpoint_step),
+        "finger_release": bool(transcriber.finger_release),
+        "offset_semantics": float(transcriber.offset_semantics),
         "audio_sec": round(audio.shape[1] / float(sr), 2),
-        "inference_sec": round(time.perf_counter() - t0, 2),
+        "inference_sec": round(elapsed, 2),
     }
     save_cached_transcription(cpath, notes, pedals, meta)
     return notes, pedals, meta
@@ -87,9 +67,11 @@ def run_piano_examples(
     model2_ckpt: Optional[Path],
     beat_metre_ckpt: Optional[Path] = None,
     topk_rerank: int = 1,
-    v040_ckpt_dir: Path,
+    a2m_ckpt_dir: Path,
     output_dir: Path,
     cache_dir: Path,
+    finger_release: bool = True,
+    detect_repeats: bool = False,
     filenames: Optional[Sequence[str]] = None,
 ) -> List[dict]:
     output_dir = Path(output_dir)
@@ -107,8 +89,15 @@ def run_piano_examples(
             raise FileNotFoundError(f"BeatMetre checkpoint not found: {beat_metre_ckpt}")
         beat_metre_model = load_beat_metre_checkpoint(beat_metre_ckpt)[0]
     transcriber = AudioTranscriber(
-        v040_ckpt_dir, cache_dir=cache_dir, pedal_extend_threshold=None, decoder="rust", batch_size=1
+        a2m_ckpt_dir,
+        cache_dir=cache_dir,
+        pedal_extend_threshold=None,
+        decoder="rust",
+        batch_size=1,
+        finger_release=finger_release,
     )
+    offset_sem = transcriber.offset_semantics
+    composer_tag = "Real Recording (v0.5.0 finger-release -> M2)" if finger_release else "Real Recording (a2m acoustic -> M2)"
 
     if filenames:
         audio_files = [examples_dir / fn for fn in filenames if (examples_dir / fn).is_file()]
@@ -133,15 +122,15 @@ def run_piano_examples(
             model2=model2,
             beat_metre_model=beat_metre_model,
             topk_rerank=topk_rerank,
-            offset_semantics=1.0,
+            offset_semantics=offset_sem,
             title=ap.stem,
-            composer="Real Recording (v0.4.0 -> M2)",
+            composer=composer_tag,
         )
         t_sc = time.perf_counter() - t1
 
         slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in ap.stem)
         xml_path = output_dir / f"{slug}_m2.musicxml"
-        export_musicxml(res, xml_path)
+        export_musicxml(res, xml_path, detect_repeats=detect_repeats)
         val = validate_musicxml(xml_path)
 
         segs = [
@@ -155,6 +144,8 @@ def run_piano_examples(
         ]
         rec = {
             "file": ap.name,
+            "finger_release": bool(finger_release),
+            "offset_semantics": float(offset_sem),
             "num_notes": len(notes),
             "num_pedals": len(pedals),
             "num_beats": len(grid_v2.beats_sec),
@@ -173,7 +164,7 @@ def run_piano_examples(
         print(
             f"  {ap.name:48s} | notes={len(notes):4d} beats={len(grid_v2.beats_sec):4d} bars={len(grid_v2.downbeat_indices):3d} "
             f"bpm={grid_v2.tempo_bpm_median:5.1f} ts={grid_v2.time_signature.label:5s} key={res.key_fifths:+d}({res.key_mode}) "
-            f"valid={val.get('valid')} ({t_sc:.2f}s)",
+            f"valid={val.get('valid')} (tx={t_tx:.2f}s sc={t_sc:.2f}s)",
             flush=True,
         )
 
@@ -182,15 +173,17 @@ def run_piano_examples(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Score real piano audio recordings with v0.4.0 + Milestone 2.")
+    p = argparse.ArgumentParser(description="Score real piano audio recordings with audio-to-midi v0.5.0 + Milestone 2.")
     p.add_argument("--examples-dir", type=Path, default=Path("./piano-examples"))
     p.add_argument("--model1-ckpt", type=Path, required=True)
     p.add_argument("--model2-ckpt", type=Path, default=None)
     p.add_argument("--beat-metre-ckpt", type=Path, default=None)
     p.add_argument("--topk-rerank", type=int, default=1)
-    p.add_argument("--v040-ckpt", type=Path, default=Path("./audio_to_midi_checkpoints"))
-    p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/piano_examples"))
-    p.add_argument("--cache-dir", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "piano_examples_v040")
+    p.add_argument("--a2m-ckpt", "--v040-ckpt", dest="a2m_ckpt", type=Path, default=Path("./audio_to_midi_checkpoints"))
+    p.add_argument("--no-finger-release", action="store_true", help="Use acoustic sustain-extended decoding instead of v0.5.0 --finger-release.")
+    p.add_argument("--detect-repeats", action="store_true", help="Enable opt-in repeat/volta folding during MusicXML export.")
+    p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/piano_examples_v050"))
+    p.add_argument("--cache-dir", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "piano_examples_v050_fr")
     args = p.parse_args()
 
     run_piano_examples(
@@ -199,9 +192,11 @@ def main() -> None:
         model2_ckpt=args.model2_ckpt,
         beat_metre_ckpt=args.beat_metre_ckpt,
         topk_rerank=args.topk_rerank,
-        v040_ckpt_dir=args.v040_ckpt,
+        a2m_ckpt_dir=args.a2m_ckpt,
         output_dir=args.output_dir,
         cache_dir=args.cache_dir,
+        finger_release=not args.no_finger_release,
+        detect_repeats=args.detect_repeats,
     )
 
 
