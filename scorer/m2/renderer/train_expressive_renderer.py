@@ -380,13 +380,36 @@ def load_extra_aligned_shards(
     extra_dir: Path,
     *,
     protected_works: set,
+    manifest_path: Optional[Path] = None,
+    max_perfs_per_work: int = 4,
     max_records: Optional[int] = None,
 ) -> List[AlignedPerformanceRecord]:
-    """Optional loader for external aligned score+performance `.jsonl.gz` shards (e.g., Bet A corpora)."""
+    """Optional loader for external aligned score+performance shards (supports Bet A compiled_v1 + custom `.jsonl.gz`)."""
     extra_dir = Path(extra_dir)
     if not extra_dir.is_dir():
         return []
     records: List[AlignedPerformanceRecord] = []
+    if (extra_dir / "external_corpus_manifest.json").is_file():
+        from ..external_corpus import iter_external_asap_pieces
+        from ..splits import canonical_work_id as _canon_wid
+
+        for ep in iter_external_asap_pieces(
+            extra_dir,
+            manifest_path=manifest_path,
+            license_filter="all",
+            max_perfs_per_work=max_perfs_per_work,
+            load_score_alignment=True,
+        ):
+            wid = _canon_wid(ep.composer, ep.title).strip().lower()
+            if protected_works and ((not wid) or (wid in protected_works)):
+                continue
+            al = build_aligned_record_from_asap(ep, canonical_work_id=wid, split="train")
+            if al is not None:
+                records.append(al)
+                if max_records is not None and len(records) >= max_records:
+                    return records
+        return records
+
     for sp in sorted(extra_dir.glob("*.jsonl.gz")):
         with gzip.open(sp, "rt", encoding="utf-8") as f:
             for line in f:
@@ -475,7 +498,11 @@ def load_asap_renderer_pools(
             break
 
     if extra_aligned_dir is not None and Path(extra_aligned_dir).is_dir():
-        ext_recs = load_extra_aligned_shards(extra_aligned_dir, protected_works=protected_works)
+        ext_recs = load_extra_aligned_shards(
+            extra_aligned_dir,
+            protected_works=protected_works,
+            manifest_path=manifest_path,
+        )
         train_recs.extend(ext_recs)
         print(f"Added {len(ext_recs)} external aligned training records from {extra_aligned_dir}", flush=True)
 

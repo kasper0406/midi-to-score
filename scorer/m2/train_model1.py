@@ -1404,6 +1404,26 @@ def fit_reconciler_calibration(
     best_bias = [0.0, 0.0, 0.0]
     best_cfg_dict = asdict(ReconcilerConfig())
 
+    def _eval_cfg(shifted_pairs, cfg_obj):
+        def _score_one(pair, _cfg=cfg_obj):
+            it, em_u = pair
+            grid = reconcile_beats_semi_markov(em_u, config=_cfg, use_rust=True)
+            eb = np.asarray(grid.beats_sec, dtype=np.float64)
+            edb = np.asarray(grid.downbeats_sec, dtype=np.float64)
+            rb = np.asarray(it.beats_sec, dtype=np.float64)
+            rdb = np.asarray(it.downbeats_sec, dtype=np.float64)
+            bf1 = float(mir_eval.beat.f_measure(rb, eb)) if len(eb) >= 2 else 0.0
+            dbf1 = float(mir_eval.beat.f_measure(rdb, edb)) if len(edb) >= 1 and len(rdb) >= 1 else 0.0
+            _, cmlt, _, _ = mir_eval.beat.continuity(rb, eb) if len(eb) >= 2 else (0.0, 0.0, 0.0, 0.0)
+            gacc = compute_metre_diagnostics(rb, it.time_signatures, grid).pulse_grouping_acc
+            return it.canonical_work_id, (0.35 * bf1 + 0.30 * dbf1 + 0.15 * float(cmlt) + 0.20 * gacc)
+
+        by_w: Dict[str, List[float]] = {}
+        for wid, sc in ex.map(_score_one, shifted_pairs):
+            by_w.setdefault(wid, []).append(sc)
+        return float(np.mean([np.mean(v) for v in by_w.values()])) if by_w else 0.0
+
+    best_shifted = None
     with ThreadPoolExecutor(max_workers=12) as ex:
         for b_bt, b_db in ((-0.2, 0.0), (0.0, 0.0), (0.4, 0.2), (0.8, 0.4), (1.2, 0.6), (1.6, 0.8)):
             shifted = []
@@ -1421,28 +1441,35 @@ def fit_reconciler_calibration(
                 for gw in (0.8, 1.2):
                     for pw in (0.8, 1.2):
                         cfg = ReconcilerConfig(huber_weight=hw, grouping_weight=gw, phase_weight=pw)
-
-                        def _score_one(pair, _cfg=cfg):
-                            it, em_u = pair
-                            grid = reconcile_beats_semi_markov(em_u, config=_cfg, use_rust=True)
-                            eb = np.asarray(grid.beats_sec, dtype=np.float64)
-                            edb = np.asarray(grid.downbeats_sec, dtype=np.float64)
-                            rb = np.asarray(it.beats_sec, dtype=np.float64)
-                            rdb = np.asarray(it.downbeats_sec, dtype=np.float64)
-                            bf1 = float(mir_eval.beat.f_measure(rb, eb)) if len(eb) >= 2 else 0.0
-                            dbf1 = float(mir_eval.beat.f_measure(rdb, edb)) if len(edb) >= 1 and len(rdb) >= 1 else 0.0
-                            _, cmlt, _, _ = mir_eval.beat.continuity(rb, eb) if len(eb) >= 2 else (0.0, 0.0, 0.0, 0.0)
-                            gacc = compute_metre_diagnostics(rb, it.time_signatures, grid).pulse_grouping_acc
-                            return it.canonical_work_id, (0.35 * bf1 + 0.30 * dbf1 + 0.15 * float(cmlt) + 0.20 * gacc)
-
-                        by_w: Dict[str, List[float]] = {}
-                        for wid, sc in ex.map(_score_one, shifted):
-                            by_w.setdefault(wid, []).append(sc)
-                        obj = float(np.mean([np.mean(v) for v in by_w.values()])) if by_w else 0.0
+                        obj = _eval_cfg(shifted, cfg)
                         if obj > best_obj:
                             best_obj = obj
                             best_bias = [0.0, float(b_bt), float(b_db)]
                             best_cfg_dict = asdict(cfg)
+                            best_shifted = shifted
+
+        # Stage-2 refinement: test Wave-3 duration-normalized / missed-beat / anchor-tempo DP modes
+        if best_shifted is not None:
+            base_hw = float(best_cfg_dict["huber_weight"])
+            base_gw = float(best_cfg_dict["grouping_weight"])
+            base_pw = float(best_cfg_dict["phase_weight"])
+            for dur_norm in (False, True):
+                for miss_w in (0.0, 0.25, 0.50):
+                    for anch in (False, True):
+                        if not dur_norm and miss_w == 0.0 and not anch:
+                            continue
+                        cfg2 = ReconcilerConfig(
+                            huber_weight=base_hw,
+                            grouping_weight=base_gw,
+                            phase_weight=base_pw,
+                            duration_normalize=dur_norm,
+                            missed_beat_weight=miss_w,
+                            anchor_tempo=anch,
+                        )
+                        obj2 = _eval_cfg(best_shifted, cfg2)
+                        if obj2 > best_obj:
+                            best_obj = obj2
+                            best_cfg_dict = asdict(cfg2)
 
     return 1.0, best_bias, best_cfg_dict
 
