@@ -85,6 +85,16 @@ pub struct ReconcilerConfig {
     pub max_ibi_delta_bins: usize,
     pub rubato_extra_cost: f64,
     pub subbeat_weight: f64,
+    /// Normalize interval scores (`weighted_ibi`, `ph_term`, `sb_mid`) by elapsed duration `d * FRAME_HOP_SEC`.
+    pub duration_normalize: bool,
+    /// Penalty weight for skipping clear interior beat peaks (`p_ev > 0.5`) inside an edge.
+    pub missed_beat_weight: f64,
+    /// Decouple phrase tempo anchor `k_anchor` from instantaneous rubato edge bin `kp_edge`.
+    pub anchor_tempo: bool,
+    /// Max `k_anchor` drift (bins) per interior beat when `anchor_tempo` is enabled.
+    pub anchor_max_drift_bins: usize,
+    /// Max `k_anchor` drift (bins) at barlines / fermatas / cadence resets when `anchor_tempo` is enabled.
+    pub anchor_barline_drift_bins: usize,
 }
 
 impl Default for ReconcilerConfig {
@@ -109,6 +119,11 @@ impl Default for ReconcilerConfig {
             max_ibi_delta_bins: 5,
             rubato_extra_cost: 1.0,
             subbeat_weight: 0.35,
+            duration_normalize: false,
+            missed_beat_weight: 0.0,
+            anchor_tempo: false,
+            anchor_max_drift_bins: 1,
+            anchor_barline_drift_bins: 2,
         }
     }
 }
@@ -207,9 +222,11 @@ struct DestItem {
     rank: f64,
     cj: usize,
     d: i32,
+    ibi_sc: f64,
     ph_term: f64,
     sb_sim_term: f64,
     sb_cmp_term: f64,
+    miss_pen: f64,
 }
 
 impl Default for DestItem {
@@ -218,9 +235,11 @@ impl Default for DestItem {
             rank: f64::NEG_INFINITY,
             cj: 0,
             d: 0,
+            ibi_sc: 0.0,
             ph_term: 0.0,
             sb_sim_term: 0.0,
             sb_cmp_term: 0.0,
+            miss_pen: 0.0,
         }
     }
 }
@@ -891,6 +910,33 @@ pub fn reconcile_dp_core<T: FloatElem>(
         }
     }
 
+    // Precompute O(1)-query prefix sum of clear interior beat peaks (`p_ev > 0.5`) for missed-beat penalty
+    let use_missed_beat = cfg.missed_beat_weight > 0.0;
+    let mut cs_miss = if use_missed_beat {
+        vec![0.0_f64; n_frames + 1]
+    } else {
+        Vec::new()
+    };
+    if use_missed_beat {
+        let mut acc = 0.0_f64;
+        for f in 0..n_frames {
+            let mut v = 0.0_f64;
+            if f >= 1 && f + 1 < n_frames && p_ev[f] >= p_ev[f - 1] && p_ev[f] > p_ev[f + 1] && p_ev[f] > 0.50 {
+                let sb_v = subbeat_probs
+                    .map(|sb| sb[f].to_f64().clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let p_eff = (p_ev[f] - 0.5 * sb_v).clamp(0.0, 0.98);
+                if p_eff > 0.50 {
+                    v = -(1.0 - p_eff).ln() - std::f64::consts::LN_2;
+                }
+            }
+            acc += v;
+            cs_miss[f + 1] = acc;
+        }
+    }
+    let anchor_max_drift = cfg.anchor_max_drift_bins.min(max_delta);
+    let anchor_barline_drift = cfg.anchor_barline_drift_bins.min(max_delta).max(anchor_max_drift);
+
     // 5. Nominal opening tempo bins from first 30 s IBI mass (respecting tempo-band constraints)
     let init_window = n_frames.min((30.0 * FRAME_RATE_HZ) as usize);
     let mut init_ibi = [0.0_f64; NUM_IBI_BINS];
@@ -906,21 +952,23 @@ pub fn reconcile_dp_core<T: FloatElem>(
     }
 
     let (seed_k_lo, seed_k_hi) = if has_tempo_band {
-        let t_sc0 = cand_tempo_scale[0];
-        let shift = if (t_sc0 - 1.0).abs() > 1e-12 && t_sc0 > 0.0 {
-            (IBI_BINS_PER_OCTAVE * t_sc0.log2()).round_ties_even() as isize
-        } else {
-            0
-        };
-        let lo = (tb_min as isize + shift).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize;
-        let hi = (tb_max as isize + shift).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize;
-        (lo.min(hi), lo.max(hi))
+        (tb_min, tb_max)
     } else {
         (0, NUM_IBI_BINS - 1)
     };
+    let t_sc0 = cand_tempo_scale[0];
+    let seed_ibi_shift: isize = if (t_sc0 - 1.0).abs() > 1e-12 && t_sc0 > 0.0 {
+        (IBI_BINS_PER_OCTAVE * t_sc0.log2()).round_ties_even() as isize
+    } else {
+        0
+    };
+    let init_ibi_phys = |b: usize| -> f64 {
+        let k_ibi = (b as isize + seed_ibi_shift).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize;
+        init_ibi[k_ibi]
+    };
 
     let mut bin_order: Vec<usize> = (seed_k_lo..=seed_k_hi).collect();
-    bin_order.sort_by(|&a, &b| init_ibi[a].total_cmp(&init_ibi[b]).then_with(|| a.cmp(&b)));
+    bin_order.sort_by(|&a, &b| init_ibi_phys(a).total_cmp(&init_ibi_phys(b)).then_with(|| a.cmp(&b)));
     let take_start = bin_order.len().saturating_sub(8);
     let mut seed_bins: Vec<usize> = bin_order[take_start..]
         .iter()
@@ -973,6 +1021,12 @@ pub fn reconcile_dp_core<T: FloatElem>(
         } else {
             &active_groupings
         };
+        let t_sci = cand_tempo_scale[ci];
+        let seed_rebase: isize = if (t_sci - t_sc0).abs() > 1e-6 && t_sc0 > 0.0 && t_sci > 0.0 {
+            (IBI_BINS_PER_OCTAVE * (t_sc0 / t_sci).log2()).round_ties_even() as isize
+        } else {
+            0
+        };
         let time_pen = 0.02 * (f as f64 / FRAME_RATE_HZ);
         for &m in allowed_g {
             if m >= NUM_PULSE_GROUPINGS {
@@ -986,7 +1040,12 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 }
                 let ev_sc = if phi == 0 { lo_db[ci] } else { lo_beat[ci] };
                 let base_sc = ev_sc + g_score - time_pen - cand_sb_end_pen[ci];
-                for &k in &seed_bins {
+                for &k_raw in &seed_bins {
+                    let k = if seed_rebase == 0 {
+                        k_raw
+                    } else {
+                        (k_raw as isize + seed_rebase).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize
+                    };
                     let st = encode_state(k, m, phi, 0);
                     slot.push(TempEntry {
                         state: st,
@@ -1287,6 +1346,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
         let f_s = cand_frames[ci];
         let t_scale = cand_tempo_scale[ci];
         let is_unit_scale = (t_scale - 1.0).abs() < 1e-12;
+
         let max_cj = (num_c - 1).min(next_mandatory_ci);
         let mandatory_in_range = if next_mandatory_ci <= max_cj {
             next_mandatory_ci
@@ -1312,21 +1372,43 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 break;
             }
             if d >= MIN_IBI_FRAMES {
+                let edge_scale = if is_unit_scale { t_scale } else { t_scale };
+                let suppress_miss = !is_unit_scale && edge_scale < 0.75;
+                let miss_pen = if use_missed_beat && !suppress_miss {
+                    let margin = 3usize.min((d as usize) / 3);
+                    let lo = f_s + margin;
+                    let hi = f_t.saturating_sub(margin);
+                    if hi >= lo {
+                        cfg.missed_beat_weight * (cs_miss[hi + 1] - cs_miss[lo])
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 if d <= MAX_IBI_FRAMES {
                     let raw_bin = coarse_bin_lut[d as usize];
                     if has_tempo_band && (raw_bin < tb_min || raw_bin > tb_max) {
                         cj += 1;
                         continue;
                     }
-                    let kp = if is_unit_scale {
+                    // Physical tempo bin `kp = raw_bin` keeps state continuous across local tempo_scale locks;
+                    // look up Model 1 IBI emission at scaled bin `kp_ibi`.
+                    let kp = raw_bin;
+                    let kp_ibi = if is_unit_scale {
                         raw_bin
                     } else {
                         let d_scaled = (d as f64 * t_scale).round_ties_even() as i32;
                         frames_to_coarse_bin(d_scaled)
                     };
                     if ((gather_kp_mask >> kp) & 1) != 0 {
-                        let ibi_sc = weighted_ibi[cj * NUM_IBI_BINS + kp];
-                        let ph_term = if use_phase {
+                        let dur_scale = if cfg.duration_normalize {
+                            (d as f64) * FRAME_HOP_SEC
+                        } else {
+                            1.0
+                        };
+                        let ibi_sc = weighted_ibi[cj * NUM_IBI_BINS + kp_ibi] * dur_scale;
+                        let ph_term = if use_phase && is_unit_scale {
                             let ph = phase_sc.unwrap();
                             let du = d as usize;
                             let f14 = f_s + du / 4;
@@ -1340,11 +1422,11 @@ pub fn reconcile_dp_core<T: FloatElem>(
                             let cos_v = ph[f_t * 2 + 1].to_f64();
                             let ep_mid = 0.5 * (cos_u + cos_v) - cos_mid;
                             let sub_pen = cos_u.min(cos_v).min(0.0);
-                            cfg.phase_weight * (interior + 0.5 * ep_mid + 0.5 * sub_pen)
+                            cfg.phase_weight * (interior + 0.5 * ep_mid + 0.5 * sub_pen) * dur_scale
                         } else {
                             0.0
                         };
-                        let (sb_sim_term, sb_cmp_term) = if use_subbeat {
+                        let (sb_sim_term, sb_cmp_term) = if use_subbeat && is_unit_scale {
                             let sb = subbeat_probs.unwrap();
                             let du = d as usize;
                             let sb_mid_sim = sb[f_s + du / 2].to_f64().clamp(0.0, 1.0);
@@ -1353,23 +1435,28 @@ pub fn reconcile_dp_core<T: FloatElem>(
                                     + sb[f_s + (2 * du) / 3].to_f64().clamp(0.0, 1.0));
                             let end_pen = cand_sb_end_pen[cj];
                             (
-                                cfg.subbeat_weight * sb_mid_sim - end_pen,
-                                cfg.subbeat_weight * sb_mid_cmp - end_pen,
+                                cfg.subbeat_weight * sb_mid_sim * dur_scale - end_pen,
+                                cfg.subbeat_weight * sb_mid_cmp * dur_scale - end_pen,
                             )
                         } else {
                             (0.0, 0.0)
                         };
-                        let rank_sc =
-                            cand_ev_max[cj] + ibi_sc + ph_term + sb_sim_term.max(sb_cmp_term);
+                        let rank_sc = cand_ev_max[cj]
+                            + ibi_sc
+                            + ph_term
+                            + sb_sim_term.max(sb_cmp_term)
+                            - miss_pen;
                         touched_mask |= 1u64 << kp;
                         dest_bins[kp].push(
                             DestItem {
                                 rank: rank_sc,
                                 cj,
                                 d,
+                                ibi_sc,
                                 ph_term,
                                 sb_sim_term,
                                 sb_cmp_term,
+                                miss_pen,
                             },
                             mandatory_in_range,
                         );
@@ -1377,12 +1464,14 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 } else if any_non_fermata {
                     fermata_bin.push(
                         DestItem {
-                            rank: cand_ev_max[cj],
+                            rank: cand_ev_max[cj] - miss_pen,
                             cj,
                             d,
+                            ibi_sc: 0.0,
                             ph_term: 0.0,
                             sb_sim_term: 0.0,
                             sb_cmp_term: 0.0,
+                            miss_pen,
                         },
                         mandatory_in_range,
                     );
@@ -1418,14 +1507,36 @@ pub fn reconcile_dp_core<T: FloatElem>(
             for &dest in dests {
                 let cj_idx = dest.cj;
                 let f_t = cand_frames[cj_idx];
-                let tok_base = cand_tok[cj_idx] * NUM_PULSE_GROUPINGS;
-                let ibi_plus_ph = weighted_ibi[cj_idx * NUM_IBI_BINS + kp] + dest.ph_term;
-                let d_sec_grp = cfg.grouping_weight * (dest.d as f64) * FRAME_HOP_SEC;
+                let t_scale_t = cand_tempo_scale[cj_idx];
+                // Rebase stored physical tempo state `k` whenever an edge crosses a local tempo_scale boundary
+                let k_rebase_shift: isize = if (t_scale_t - t_scale).abs() > 1e-6
+                    && t_scale > 0.0
+                    && t_scale_t > 0.0
+                {
+                    (IBI_BINS_PER_OCTAVE * (t_scale / t_scale_t).log2()).round_ties_even() as isize
+                } else {
+                    0
+                };
+                let rebase_k = |k_in: usize| -> usize {
+                    if k_rebase_shift == 0 {
+                        k_in
+                    } else {
+                        (k_in as isize + k_rebase_shift).clamp(0, (NUM_IBI_BINS - 1) as isize)
+                            as usize
+                    }
+                };
+                let kp_stored = rebase_k(kp);
+                let tok_t = cand_tok[cj_idx];
+                let tok_base = tok_t * NUM_PULSE_GROUPINGS;
+                let d_sec = (dest.d as f64) * FRAME_HOP_SEC;
+                let ibi_plus_ph = dest.ibi_sc + dest.ph_term - dest.miss_pen;
+                let d_sec_grp = cfg.grouping_weight * d_sec;
                 let ev_db = lo_db[cj_idx];
                 let ev_bt = lo_beat[cj_idx];
                 let locked_db_t = cand_is_locked_db[cj_idx];
                 let locked_grp_t = cand_locked_grp[cj_idx];
                 let chg_pen_base = cand_chg_pen_base[cj_idx];
+                let chg_p_t = chg_probs[tok_t].to_f64();
                 let rub_scale = cand_rubato_scale[cj_idx];
                 let dst_slot = &mut ring[cj_idx & RING_MASK];
 
@@ -1455,9 +1566,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
                     }
                 }
 
-                for idx_n in 0..n_norm {
-                    let item = &beam_items[norm_nodes[idx_n]];
-                    let dk = norm_dk[idx_n];
+                let mut expand_item = |item: &BeamItem, pre_sc: f64, dk: usize| {
                     let rub_pen = if dk > 3 {
                         rub_scale * ((dk - 3) as f64)
                     } else {
@@ -1468,64 +1577,8 @@ pub fn reconcile_dp_core<T: FloatElem>(
                     } else {
                         dest.sb_sim_term
                     };
-                    let base_sc = (norm_sc[idx_n] - rub_pen) + ibi_plus_ph + sb_term;
-                    if item.next_phi == 0 {
-                        let base_db = base_sc + ev_db;
-                        for &m_next in cand_ms {
-                            if m_next >= NUM_PULSE_GROUPINGS {
-                                continue;
-                            }
-                            let chg_pen = if m_next != item.m && !zero_chg_mask[m_next] {
-                                chg_pen_base
-                            } else {
-                                0.0
-                            };
-                            let new_sc = base_db + grp_terms[m_next] - chg_pen;
-                            if new_sc > best_db_sc[m_next] {
-                                best_db_sc[m_next] = new_sc;
-                                best_db_prev[m_next] = item.prev_idx;
-                                any_db = true;
-                            }
-                        }
-                    } else {
-                        if !locked_db_t {
-                            let new_sc = base_sc + ev_bt + grp_terms[item.m];
-                            dst_slot.push(TempEntry {
-                                state: encode_state(kp, item.m, item.next_phi, 0),
-                                score: new_sc,
-                                prev_node_idx: item.prev_idx,
-                            });
-                        }
-                        if item.phi >= 1 && resync_enabled {
-                            let m_resync = locked_grp_t.unwrap_or(item.m);
-                            let new_sc =
-                                base_sc + ev_db + grp_terms[m_resync] - cfg.phase_resync_cost;
-                            if new_sc > best_db_sc[m_resync] {
-                                best_db_sc[m_resync] = new_sc;
-                                best_db_prev[m_resync] = item.prev_idx;
-                                any_db = true;
-                            }
-                        }
-                    }
-                }
-
-                if beam_items.len() > 64 {
-                    for item in beam_items.iter().skip(64) {
-                        let dk = item.k.abs_diff(kp);
-                        if dk > max_delta {
-                            continue;
-                        }
-                        let rub_pen = if dk > 3 {
-                            rub_scale * ((dk - 3) as f64)
-                        } else {
-                            0.0
-                        };
-                        let sb_term = if PULSE_GROUPING_IS_COMPOUND[item.m] {
-                            dest.sb_cmp_term
-                        } else {
-                            dest.sb_sim_term
-                        };
-                        let base_sc = ((item.score - smooth_lut[dk]) - rub_pen) + ibi_plus_ph + sb_term;
+                    let base_sc = (pre_sc - rub_pen) + ibi_plus_ph + sb_term;
+                    if !cfg.anchor_tempo {
                         if item.next_phi == 0 {
                             let base_db = base_sc + ev_db;
                             for &m_next in cand_ms {
@@ -1548,7 +1601,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
                             if !locked_db_t {
                                 let new_sc = base_sc + ev_bt + grp_terms[item.m];
                                 dst_slot.push(TempEntry {
-                                    state: encode_state(kp, item.m, item.next_phi, 0),
+                                    state: encode_state(kp_stored, item.m, item.next_phi, 0),
                                     score: new_sc,
                                     prev_node_idx: item.prev_idx,
                                 });
@@ -1564,6 +1617,94 @@ pub fn reconcile_dp_core<T: FloatElem>(
                                 }
                             }
                         }
+                    } else {
+                        // Anchor-tempo state `(k_anchor, kp_edge)`:
+                        // Allow instantaneous `|kp_edge - k_anchor| <= max_delta` (e.g. +-5 bins = +-35% rubato),
+                        // while constraining phrase tempo anchor drift `|k_anchor_next - k_anchor| <= anchor_max_drift`
+                        // (`<= anchor_barline_drift` at barlines, resync downbeats, fermatas, or cadence resets).
+                        let drift_for = |max_step: usize| -> ([usize; 2], usize) {
+                            let k_drifted = if kp > item.k {
+                                (item.k + max_step).min(kp)
+                            } else {
+                                item.k.saturating_sub(max_step).max(kp)
+                            };
+                            let k_d_st = rebase_k(k_drifted);
+                            let k_h_st = rebase_k(item.k);
+                            if k_d_st == k_h_st {
+                                ([k_d_st, k_h_st], 1)
+                            } else {
+                                ([k_d_st, k_h_st], 2)
+                            }
+                        };
+                        let (kt_db, n_kt_db) = drift_for(anchor_barline_drift);
+
+                        if item.next_phi == 0 {
+                            let base_db = base_sc + ev_db;
+                            for &m_next in cand_ms {
+                                if m_next >= NUM_PULSE_GROUPINGS {
+                                    continue;
+                                }
+                                let chg_pen = if m_next != item.m && !zero_chg_mask[m_next] {
+                                    chg_pen_base
+                                } else {
+                                    0.0
+                                };
+                                let new_sc = base_db + grp_terms[m_next] - chg_pen;
+                                for &k_next in &kt_db[..n_kt_db] {
+                                    dst_slot.push(TempEntry {
+                                        state: encode_state(k_next, m_next, 0, 0),
+                                        score: new_sc,
+                                        prev_node_idx: item.prev_idx,
+                                    });
+                                }
+                            }
+                        } else {
+                            if !locked_db_t {
+                                let is_cadence_non_db = item.ff != 0
+                                    || chg_p_t >= 0.20
+                                    || (dest.d as f64) >= 1.25 * bin_centers_frames[item.k];
+                                let (kt_nb, n_kt_nb) = if is_cadence_non_db {
+                                    (kt_db, n_kt_db)
+                                } else {
+                                    drift_for(anchor_max_drift)
+                                };
+                                let new_sc = base_sc + ev_bt + grp_terms[item.m];
+                                for &k_next in &kt_nb[..n_kt_nb] {
+                                    dst_slot.push(TempEntry {
+                                        state: encode_state(k_next, item.m, item.next_phi, 0),
+                                        score: new_sc,
+                                        prev_node_idx: item.prev_idx,
+                                    });
+                                }
+                            }
+                            if item.phi >= 1 && resync_enabled {
+                                let m_resync = locked_grp_t.unwrap_or(item.m);
+                                let new_sc =
+                                    base_sc + ev_db + grp_terms[m_resync] - cfg.phase_resync_cost;
+                                for &k_next in &kt_db[..n_kt_db] {
+                                    dst_slot.push(TempEntry {
+                                        state: encode_state(k_next, m_resync, 0, 0),
+                                        score: new_sc,
+                                        prev_node_idx: item.prev_idx,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                };
+
+                for idx_n in 0..n_norm {
+                    let item = &beam_items[norm_nodes[idx_n]];
+                    expand_item(item, norm_sc[idx_n], norm_dk[idx_n]);
+                }
+
+                if beam_items.len() > 64 {
+                    for item in beam_items.iter().skip(64) {
+                        let dk = item.k.abs_diff(kp);
+                        if dk > max_delta {
+                            continue;
+                        }
+                        expand_item(item, item.score - smooth_lut[dk], dk);
                     }
                 }
 
@@ -1571,7 +1712,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
                     for m_next in 0..NUM_PULSE_GROUPINGS {
                         if best_db_prev[m_next] >= 0 {
                             dst_slot.push(TempEntry {
-                                state: encode_state(kp, m_next, 0, 0),
+                                state: encode_state(kp_stored, m_next, 0, 0),
                                 score: best_db_sc[m_next],
                                 prev_node_idx: best_db_prev[m_next],
                             });
@@ -1583,7 +1724,6 @@ pub fn reconcile_dp_core<T: FloatElem>(
 
         // Expand non-consecutive fermata edges using exact bitmask dispatch
         if any_non_fermata {
-            let inv_t_scale = 1.0 / t_scale.max(0.25);
             let ferm_touched = touched_mask & ferm_kp_mask;
             let f_dests = if fermata_bin.count > 0 {
                 fermata_bin.finalize()
@@ -1596,10 +1736,9 @@ pub fn reconcile_dp_core<T: FloatElem>(
                     if item.ff != 0 {
                         continue;
                     }
-                    let nom_d = bin_centers_frames[item.k] * inv_t_scale;
+                    let nom_d = bin_centers_frames[item.k];
                     let d_lo = 1.25 * nom_d;
                     let d_hi = 2.55 * nom_d;
-                    let base_f_sc = item.score - cfg.fermata_cost;
 
                     let mut fm = ferm_touched & ferm_range_masks[item.k];
                     while fm != 0 {
@@ -1615,14 +1754,26 @@ pub fn reconcile_dp_core<T: FloatElem>(
                             if cand_is_locked_db[cj_idx] && item.next_phi != 0 {
                                 continue;
                             }
+                            let t_scale_t = cand_tempo_scale[cj_idx];
+                            let k_f_st = if (t_scale_t - t_scale).abs() > 1e-6
+                                && t_scale > 0.0
+                                && t_scale_t > 0.0
+                            {
+                                let sh = (IBI_BINS_PER_OCTAVE * (t_scale / t_scale_t).log2())
+                                    .round_ties_even() as isize;
+                                (item.k as isize + sh).clamp(0, (NUM_IBI_BINS - 1) as isize)
+                                    as usize
+                            } else {
+                                item.k
+                            };
                             let (m_next_f, ev_term) = if item.next_phi == 0 {
                                 (cand_locked_grp[cj_idx].unwrap_or(item.m), lo_db[cj_idx])
                             } else {
                                 (item.m, lo_beat[cj_idx])
                             };
                             ring[cj_idx & RING_MASK].push(TempEntry {
-                                state: encode_state(item.k, m_next_f, item.next_phi, 1),
-                                score: base_f_sc + ev_term,
+                                state: encode_state(k_f_st, m_next_f, item.next_phi, 1),
+                                score: (item.score + ev_term) - cfg.fermata_cost - dest.miss_pen,
                                 prev_node_idx: item.prev_idx,
                             });
                         }
@@ -1637,14 +1788,25 @@ pub fn reconcile_dp_core<T: FloatElem>(
                         if cand_is_locked_db[cj_idx] && item.next_phi != 0 {
                             continue;
                         }
+                        let t_scale_t = cand_tempo_scale[cj_idx];
+                        let k_f_st = if (t_scale_t - t_scale).abs() > 1e-6
+                            && t_scale > 0.0
+                            && t_scale_t > 0.0
+                        {
+                            let sh = (IBI_BINS_PER_OCTAVE * (t_scale / t_scale_t).log2())
+                                .round_ties_even() as isize;
+                            (item.k as isize + sh).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize
+                        } else {
+                            item.k
+                        };
                         let (m_next_f, ev_term) = if item.next_phi == 0 {
                             (cand_locked_grp[cj_idx].unwrap_or(item.m), lo_db[cj_idx])
                         } else {
                             (item.m, lo_beat[cj_idx])
                         };
                         ring[cj_idx & RING_MASK].push(TempEntry {
-                            state: encode_state(item.k, m_next_f, item.next_phi, 1),
-                            score: base_f_sc + ev_term,
+                            state: encode_state(k_f_st, m_next_f, item.next_phi, 1),
+                            score: (item.score + ev_term) - cfg.fermata_cost - dest.miss_pen,
                             prev_node_idx: item.prev_idx,
                         });
                     }
@@ -2286,5 +2448,309 @@ mod tests {
         )
         .unwrap();
         assert!(res_cmp_sb.dp_score > res_cmp_0.dp_score);
+    }
+
+    #[test]
+    fn test_duration_normalize_rejects_double_rate_and_missed_beat_rejects_half_rate() {
+        // Bimodal 1x (0.60s) vs 2x (0.30s) IBI with NO phase_sc and NO subbeat_probs.
+        // Half-beat subdivisions have p_ev = 0.30 (negative log-odds ~ -0.85), while true beats
+        // have p_ev = 0.85. Legacy non-normalized DP harvests 2x weighted_ibi and locks onto 2x (~40 beats);
+        // duration_normalize=true eliminates the 2x reward bias and cleanly recovers 1x (~20 beats)!
+        let true_ibi = 0.60_f64;
+        let num_beats = 20usize;
+        let n_f = ((0.4 + (num_beats + 2) as f64 * true_ibi) * FRAME_RATE_HZ).round() as usize;
+        let n_tok = (n_f + 1) / 2;
+
+        let mut ev = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev[f * 3] = 0.985;
+            ev[f * 3 + 1] = 0.010;
+            ev[f * 3 + 2] = 0.005;
+        }
+        let soft_1x = make_soft_ibi(true_ibi, 0.7);
+        let soft_half = make_soft_ibi(true_ibi * 0.5, 0.7);
+        let mut bimodal = [0.0_f32; NUM_IBI_BINS];
+        for k in 0..NUM_IBI_BINS {
+            bimodal[k] = 0.5 * soft_1x[k] + 0.5 * soft_half[k];
+        }
+        let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
+        for f in 0..n_f {
+            ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&bimodal);
+        }
+
+        for k in 0..(num_beats * 2) {
+            let t = 0.4 + k as f64 * (true_ibi * 0.5);
+            let f = (t * FRAME_RATE_HZ).round() as usize;
+            if f < n_f {
+                if k % 2 == 0 {
+                    if (k / 2) % 4 == 0 {
+                        ev[f * 3] = 0.12;
+                        ev[f * 3 + 1] = 0.18;
+                        ev[f * 3 + 2] = 0.70;
+                    } else {
+                        ev[f * 3] = 0.15;
+                        ev[f * 3 + 1] = 0.78;
+                        ev[f * 3 + 2] = 0.07;
+                    }
+                } else {
+                    // Weak half-beat subdivision: p_ev = 0.30 (< 0.50 -> negative log-odds)
+                    ev[f * 3] = 0.70;
+                    ev[f * 3 + 1] = 0.26;
+                    ev[f * 3 + 2] = 0.04;
+                }
+            }
+        }
+        let sub = vec![0.0_f32; n_f];
+        let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for tok in 0..n_tok {
+            grp[tok * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg = vec![0.01_f32; n_tok];
+
+        let res_legacy = reconcile_dp_core(
+            &ev, &ibi, &sub, &grp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &ReconcilerConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            res_legacy.beats_sec.len() >= 34,
+            "legacy non-normalized DP should lock 2x (~40 beats), got {}",
+            res_legacy.beats_sec.len()
+        );
+
+        let mut cfg_norm = ReconcilerConfig::default();
+        cfg_norm.duration_normalize = true;
+        cfg_norm.missed_beat_weight = 1.0;
+        let res_norm = reconcile_dp_core(
+            &ev, &ibi, &sub, &grp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &cfg_norm,
+        )
+        .unwrap();
+        assert!(
+            (18..=22).contains(&res_norm.beats_sec.len()),
+            "duration_normalize must reject 2x double-rate and recover ~20 true beats, got {}",
+            res_norm.beats_sec.len()
+        );
+
+        // Also verify missed_beat_weight rejects 0.5x skipping when IBI leans toward 2x slower (1.20s)
+        // despite clear 1x beats (p_ev = 0.90) every 0.60s!
+        let soft_slow = make_soft_ibi(true_ibi * 2.0, 0.7);
+        let mut ibi_slow = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
+        for f in 0..n_f {
+            for k in 0..NUM_IBI_BINS {
+                ibi_slow[f * NUM_IBI_BINS + k] = 0.85 * soft_slow[k] + 0.15 * soft_1x[k];
+            }
+        }
+        let mut ev_1x = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev_1x[f * 3] = 0.985;
+            ev_1x[f * 3 + 1] = 0.010;
+            ev_1x[f * 3 + 2] = 0.005;
+        }
+        for k in 0..num_beats {
+            let f = ((0.4 + k as f64 * true_ibi) * FRAME_RATE_HZ).round() as usize;
+            if f < n_f {
+                if k % 4 == 0 {
+                    ev_1x[f * 3] = 0.08;
+                    ev_1x[f * 3 + 1] = 0.12;
+                    ev_1x[f * 3 + 2] = 0.80;
+                } else {
+                    ev_1x[f * 3] = 0.10;
+                    ev_1x[f * 3 + 1] = 0.82;
+                    ev_1x[f * 3 + 2] = 0.08;
+                }
+            }
+        }
+        let mut cfg_miss = ReconcilerConfig::default();
+        cfg_miss.duration_normalize = true;
+        cfg_miss.missed_beat_weight = 1.5;
+        let res_no_skip = reconcile_dp_core(
+            &ev_1x, &ibi_slow, &sub, &grp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &cfg_miss,
+        )
+        .unwrap();
+        assert!(
+            res_no_skip.beats_sec.len() >= 18,
+            "missed_beat_weight must prevent 0.5x skipping over clear 1x beats, got {}",
+            res_no_skip.beats_sec.len()
+        );
+    }
+
+    #[test]
+    fn test_anchor_tempo_35pct_rubato_and_blocks_octave_random_walk() {
+        // Part A: +-35% single-beat rubato excursion (0.60s -> 0.81s (+5 bins) -> 0.60s, and 0.60s -> 0.45s (-5 bins) -> 0.60s)
+        // must be recovered cleanly without drifting the phrase tempo anchor!
+        let mut beat_times = Vec::new();
+        let mut t = 0.4_f64;
+        for b in 0..24 {
+            beat_times.push(t);
+            let dt = if b == 8 {
+                0.81 // +35% single-beat stretch (+5 bins)
+            } else if b == 15 {
+                0.45 // -25% single-beat compression (-5 bins)
+            } else {
+                0.60
+            };
+            t += dt;
+        }
+        let n_f = ((beat_times.last().unwrap() + 1.0) * FRAME_RATE_HZ).round() as usize;
+        let n_tok = (n_f + 1) / 2;
+
+        let mut ev = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev[f * 3] = 0.985;
+            ev[f * 3 + 1] = 0.010;
+            ev[f * 3 + 2] = 0.005;
+        }
+        let soft_nom = make_soft_ibi(0.60, 0.9);
+        let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_f * NUM_IBI_BINS];
+        for f in 0..n_f {
+            ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft_nom);
+        }
+        for (k, &bt) in beat_times.iter().enumerate() {
+            let f = (bt * FRAME_RATE_HZ).round() as usize;
+            if f < n_f {
+                if k % 4 == 0 {
+                    ev[f * 3] = 0.04;
+                    ev[f * 3 + 1] = 0.08;
+                    ev[f * 3 + 2] = 0.88;
+                } else {
+                    ev[f * 3] = 0.05;
+                    ev[f * 3 + 1] = 0.88;
+                    ev[f * 3 + 2] = 0.07;
+                }
+            }
+        }
+        let sub = vec![0.0_f32; n_f];
+        let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for tok in 0..n_tok {
+            grp[tok * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg = vec![0.01_f32; n_tok];
+
+        let mut cfg_anchor = ReconcilerConfig::default();
+        cfg_anchor.duration_normalize = true;
+        cfg_anchor.missed_beat_weight = 1.0;
+        cfg_anchor.anchor_tempo = true;
+        cfg_anchor.anchor_max_drift_bins = 1;
+        cfg_anchor.anchor_barline_drift_bins = 2;
+
+        let res_rub = reconcile_dp_core(
+            &ev, &ibi, &sub, &grp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &cfg_anchor,
+        )
+        .unwrap();
+        let hits = beat_times
+            .iter()
+            .filter(|&&r| res_rub.beats_sec.iter().any(|&e| (e - r).abs() <= 0.03))
+            .count();
+        assert_eq!(
+            hits,
+            beat_times.len(),
+            "anchor_tempo must recover all 24 beats across +-35% single-beat rubato (got {hits}/24)"
+        );
+
+        // Part B: 3-beat accelerating flurry trap attempting to walk k from bin 24 (0.64s) -> 19 -> 14 -> 12 (0.32s, 2x octave!).
+        // Without anchor_tempo, a free ±5-bin chain jumps 12 bins in 3 beats and flips into 2x double-rate.
+        // With anchor_tempo (drift <= 1/beat, <= 2/barline), the 3-beat random walk is structurally blocked!
+        let mut t_walk = 0.4_f64;
+        let mut true_beats_b = Vec::new();
+        for _ in 0..24 {
+            true_beats_b.push(t_walk);
+            t_walk += 0.64;
+        }
+        let n_fb = ((true_beats_b.last().unwrap() + 1.0) * FRAME_RATE_HZ).round() as usize;
+        let n_tokb = (n_fb + 1) / 2;
+        let mut ev_b = vec![0.0_f32; n_fb * 3];
+        for f in 0..n_fb {
+            ev_b[f * 3] = 0.985;
+            ev_b[f * 3 + 1] = 0.010;
+            ev_b[f * 3 + 2] = 0.005;
+        }
+        let soft_64 = make_soft_ibi(0.64, 0.7);
+        let soft_32 = make_soft_ibi(0.32, 0.7);
+        let mut ibi_b = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_fb * NUM_IBI_BINS];
+        for f in 0..n_fb {
+            let t_sec = f as f64 * FRAME_HOP_SEC;
+            if t_sec < true_beats_b[8] {
+                ibi_b[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft_64);
+            } else {
+                // Bimodal 1x / 2x IBI after beat 8
+                for k in 0..NUM_IBI_BINS {
+                    ibi_b[f * NUM_IBI_BINS + k] = 0.48 * soft_64[k] + 0.52 * soft_32[k];
+                }
+            }
+        }
+        for (k, &bt) in true_beats_b.iter().enumerate() {
+            let f = (bt * FRAME_RATE_HZ).round() as usize;
+            if f < n_fb {
+                if k % 4 == 0 {
+                    ev_b[f * 3] = 0.08;
+                    ev_b[f * 3 + 1] = 0.12;
+                    ev_b[f * 3 + 2] = 0.80;
+                } else {
+                    ev_b[f * 3] = 0.12;
+                    ev_b[f * 3 + 1] = 0.80;
+                    ev_b[f * 3 + 2] = 0.08;
+                }
+            }
+            // Add tempting 3-beat stepping stones (0.48 -> 0.36 -> 0.32) right after beat 8 + moderate 2x half-beats thereafter
+            if k >= 10 {
+                let f_mid = ((bt + 0.32) * FRAME_RATE_HZ).round() as usize;
+                if f_mid < n_fb {
+                    ev_b[f_mid * 3] = 0.42;
+                    ev_b[f_mid * 3 + 1] = 0.52;
+                    ev_b[f_mid * 3 + 2] = 0.06;
+                }
+            }
+        }
+        // Inject stepping stones at t8 + 0.48, t8 + 0.48 + 0.36, t8 + 0.48 + 0.36 + 0.32 to enable 3-beat octave walk
+        for &dt_step in &[0.48_f64, 0.48 + 0.36, 0.48 + 0.36 + 0.32] {
+            let f_st = ((true_beats_b[8] + dt_step) * FRAME_RATE_HZ).round() as usize;
+            if f_st < n_fb {
+                ev_b[f_st * 3] = 0.20;
+                ev_b[f_st * 3 + 1] = 0.75;
+                ev_b[f_st * 3 + 2] = 0.05;
+            }
+        }
+        let sub_b = vec![0.0_f32; n_fb];
+        let mut grp_b = vec![-3.0_f32; n_tokb * NUM_PULSE_GROUPINGS];
+        for tok in 0..n_tokb {
+            grp_b[tok * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg_b = vec![0.01_f32; n_tokb];
+
+        let mut cfg_no_anchor = cfg_anchor;
+        cfg_no_anchor.anchor_tempo = false;
+        let res_free = reconcile_dp_core(
+            &ev_b, &ibi_b, &sub_b, &grp_b, &chg_b, None, None, n_fb, n_tokb,
+            &[], &[], &[], &[], &[], &[], None, &cfg_no_anchor,
+        )
+        .unwrap();
+        let res_anchored = reconcile_dp_core(
+            &ev_b, &ibi_b, &sub_b, &grp_b, &chg_b, None, None, n_fb, n_tokb,
+            &[], &[], &[], &[], &[], &[], None, &cfg_anchor,
+        )
+        .unwrap();
+
+        // Check tail IBI (second half of piece): anchor_tempo must stay at ~0.64s (1x), not 0.32s (2x)!
+        let tail_med_ibi = |beats: &[f64]| -> f64 {
+            let half = beats.len() / 2;
+            let mut diffs: Vec<f64> = beats[half..].windows(2).map(|w| w[1] - w[0]).collect();
+            diffs.sort_by(|a, b| a.total_cmp(b));
+            diffs[diffs.len() / 2]
+        };
+        let ibi_anchored = tail_med_ibi(&res_anchored.beats_sec);
+        let ibi_free = tail_med_ibi(&res_free.beats_sec);
+        assert!(
+            (0.56..=0.72).contains(&ibi_anchored),
+            "anchor_tempo must stay locked to 1x (~0.64s), got tail median IBI {ibi_anchored:.3}s (free={ibi_free:.3}s)"
+        );
+        assert!(
+            res_anchored.beats_sec.len() <= 27,
+            "anchor_tempo must not flip to 2x double-rate, got {} beats (free={})",
+            res_anchored.beats_sec.len(),
+            res_free.beats_sec.len()
+        );
     }
 }

@@ -35,7 +35,7 @@ import optax
 from flax import nnx
 
 from ..types import NoteEvent, PedalInterval, TimeSignature
-from .beatgrid_v2 import BeatGridV2, MetreSegment
+from .beatgrid_v2 import BeatGridV2, MetreSegment, UserOverrideLock
 from .model1_nnx import (
     CoreMLTransformerBlock,
     build_muon_optimizer,
@@ -45,14 +45,17 @@ from .model1_nnx import (
 )
 from .vocab import (
     BM_FEATURE_DIM,
+    BM_FEATURE_DIM_V4,
     BM_MAX_BEATS,
     FRAME_RATE_HZ,
     M1_STRIDE,
+    NUM_IBI_BINS,
     NUM_PULSE_GROUPINGS,
     NUM_WRITTEN_TS,
     PULSE_GROUPING_BEATS_PER_BAR,
     WRITTEN_TS_NAMES,
     compatible_written_ts_ids,
+    ibi_sec_to_bin,
     ts_to_pulse_grouping_id,
     ts_to_written_id,
     written_ts_quarters_per_beat,
@@ -180,15 +183,39 @@ def _softmax_np(logits: np.ndarray) -> np.ndarray:
     return (e / np.maximum(1e-12, np.sum(e, axis=-1, keepdims=True))).astype(np.float32)
 
 
+def _bidirectional_lag_cosine(vecs: np.ndarray, lags: Sequence[int]) -> np.ndarray:
+    """Compute bidirectional cosine similarity `[N, len(lags)]` for row vectors `vecs[N, D]`."""
+    n = vecs.shape[0]
+    out = np.zeros((n, len(lags)), dtype=np.float32)
+    if n < 2:
+        return out
+    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+    u = np.where(norms > 1e-4, vecs / np.maximum(1e-4, norms), 0.0)
+    for col, lag in enumerate(lags):
+        if lag >= n:
+            continue
+        dot = np.sum(u[lag:] * u[:-lag], axis=1)
+        sim_sum = np.zeros(n, dtype=np.float64)
+        sim_cnt = np.zeros(n, dtype=np.float64)
+        sim_sum[lag:] += dot
+        sim_cnt[lag:] += 1.0
+        sim_sum[:-lag] += dot
+        sim_cnt[:-lag] += 1.0
+        out[:, col] = np.where(sim_cnt > 0.0, sim_sum / np.maximum(1.0, sim_cnt), 0.0).astype(np.float32)
+    return out
+
+
 def extract_beat_sync_features(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
     beats_sec: Sequence[float],
     m1_preds: Optional[Dict[str, np.ndarray]] = None,
+    *,
+    feature_dim: int = BM_FEATURE_DIM,
 ) -> np.ndarray:
-    """Extract `[N_beats, 48]` beat-synchronous symbolic & Model-1 summary features.
+    """Extract `[N_beats, feature_dim]` (`48` v3 or `96` v4) beat-synchronous symbolic & Model-1 summary features.
 
-    Channels (`48` total):
+    Channels (`48` base + `48` v4 expanded when `feature_dim >= 96`):
       - `0..3`  : log2(IBI/0.625), log2(IBI_i/IBI_{i-1}), log2(IBI_{i+1}/IBI_i), log2(IBI_i/med_IBI)
       - `4..7`  : total note count, bass (<55), mid (55..71), treble (>=72) counts in beat
       - `8..10` : bass onset velocity near beat, max onset velocity near beat, chord multiplicity
@@ -203,11 +230,21 @@ def extract_beat_sync_features(
       - `33..34`: M1 pooled `(downbeat_prob, beat_prob)` around beat
       - `35..44`: M1 pooled `grouping_probs[10]`
       - `45..47`: M1 pooled `written_ts` denominator summary (`denom=2`, `denom=4`, `denom=8/16`)
+      - `48..55`: accompaniment-contour lag similarity (`lags 1, 2, 3, 4, 6, 8, 12, 16`)
+      - `56..63`: rhythm-histogram lag similarity (`lags 1, 2, 3, 4, 6, 8, 12, 16`)
+      - `64..65`: extended chroma cosine similarity (`lags 12, 16`)
+      - `66..69`: functional bass `V->I`, `I->V`, `IV->I` arrivals & signed bass leap
+      - `70..73`: pre-beat rest flag, pre-beat gap ratio, pickup candidate flag, opening decay
+      - `74..81`: quantized IOI entropy (local/piece) x absolute `log(IBI)` percentiles (`p10, p50, p90`) & density
+      - `82..89`: neighbor salience contrasts (count, bass vel, chord, agogic), 1/2-beat chroma novelty, syncopation, melody delta
+      - `90..95`: extended M1 summaries (subbeat mid/thirds/on-beat, IBI 1x/0.5x/2x support)
     """
+    dim = max(BM_FEATURE_DIM, int(feature_dim))
     n_b = len(beats_sec)
-    feats = np.zeros((n_b, BM_FEATURE_DIM), dtype=np.float32)
+    feats = np.zeros((n_b, dim), dtype=np.float32)
     if n_b == 0:
         return feats
+    want_v4 = dim >= BM_FEATURE_DIM_V4
 
     b_arr = np.asarray(beats_sec, dtype=np.float64)
     if n_b >= 2:
@@ -230,6 +267,14 @@ def extract_beat_sync_features(
     valid_notes = [n for n in notes if math.isfinite(n.onset_sec)]
     chroma = np.zeros((n_b, 12), dtype=np.float64)
     bass_root_pc = np.full(n_b, -1, dtype=np.int32)
+    bass_min_pitch = np.full(n_b, -1, dtype=np.int32)
+    treb_max_pitch = np.full(n_b, -1, dtype=np.int32)
+    accomp_vec = np.zeros((n_b, 8), dtype=np.float64) if want_v4 else None
+    rhythm_vec = np.zeros((n_b, 8), dtype=np.float64) if want_v4 else None
+    ioi_hist = np.zeros((n_b, 8), dtype=np.float64) if want_v4 else None
+    distinct_on_cnt = np.zeros((n_b,), dtype=np.float64) if want_v4 else None
+    pre_gap_sec = np.zeros((n_b,), dtype=np.float64) if want_v4 else None
+    offbeat_frac = np.zeros((n_b,), dtype=np.float64) if want_v4 else None
 
     if valid_notes:
         on_arr = np.fromiter((n.onset_sec for n in valid_notes), dtype=np.float64, count=len(valid_notes))
@@ -246,7 +291,8 @@ def extract_beat_sync_features(
         ) / 127.0
         order = np.argsort(on_arr, kind="mergesort")
         on_s = on_arr[order]
-        dur_s = np.maximum(0.02, off_arr[order] - on_s)
+        off_s = off_arr[order]
+        dur_s = np.maximum(0.02, off_s - on_s)
         pit_s = pit_arr[order]
         vel_s = vel_arr[order]
 
@@ -258,12 +304,23 @@ def extract_beat_sync_features(
 
         bin_centers = np.array([0.0, 0.25, 0.5, 0.75], dtype=np.float64)
         ter_centers = np.array([0.0, 1.0 / 3.0, 2.0 / 3.0], dtype=np.float64)
+        # 8 quantized log2(IOI/IBI) bin edges covering 1/8, 1/6, 1/4, 1/3, 1/2, 2/3, 1, >=2 beats
+        ioi_bin_edges = np.array([-2.8, -2.3, -1.8, -1.3, -0.8, -0.35, 0.35], dtype=np.float64)
+        max_off_prefix = np.maximum.accumulate(off_s) if want_v4 else None
 
         for i in range(n_b):
             lo = int(idx_lo[i])
             hi = int(idx_hi[i])
             ibi_i = float(ibis[i])
             bt_i = float(b_arr[i])
+            if want_v4 and pre_gap_sec is not None:
+                # Gap since latest note ending/onset strictly before this beat window
+                prev_idx = int(np.searchsorted(on_s, bt_i - 0.05 * ibi_i, side="left")) - 1
+                if prev_idx >= 0:
+                    last_act = max(float(on_s[prev_idx]), float(max_off_prefix[prev_idx])) if max_off_prefix is not None else float(on_s[prev_idx])
+                    pre_gap_sec[i] = max(0.0, bt_i - last_act)
+                else:
+                    pre_gap_sec[i] = 2.0 * ibi_i
             if hi <= lo:
                 feats[i, 31] = 0.5
                 continue
@@ -340,7 +397,41 @@ def extract_beat_sync_features(
             min_p = int(np.min(seg_pit))
             feats[i, 31] = float(np.clip((min_p - 21.0) / 87.0, 0.0, 1.0))
             if np.any(bass_m):
-                bass_root_pc[i] = int(np.min(seg_pit[bass_m])) % 12
+                bp_min = int(np.min(seg_pit[bass_m]))
+                bass_root_pc[i] = bp_min % 12
+                bass_min_pitch[i] = bp_min
+            if np.any(treb_m):
+                treb_max_pitch[i] = int(np.max(seg_pit[treb_m]))
+
+            if want_v4:
+                assert accomp_vec is not None and rhythm_vec is not None and ioi_hist is not None
+                assert distinct_on_cnt is not None and offbeat_frac is not None
+                n_groups = len(grp_s)
+                distinct_on_cnt[i] = float(n_groups)
+                offbeat_frac[i] = float(1.0 - (np.count_nonzero(near_m) / max(1, cnt)))
+                b_mean = (float(np.mean(seg_pit[bass_m])) - 21.0) / 87.0 if np.any(bass_m) else 0.0
+                b_min_n = (float(bass_min_pitch[i]) - 21.0) / 87.0 if bass_min_pitch[i] >= 0 else 0.0
+                m_mean = (float(np.mean(seg_pit[mid_m])) - 21.0) / 87.0 if np.any(mid_m) else 0.0
+                accomp_vec[i] = [
+                    b_mean,
+                    b_min_n,
+                    m_mean,
+                    float(feats[i, 5]),
+                    float(feats[i, 6]),
+                    float(feats[i, 7]),
+                    float(feats[i, 10]),
+                    float(feats[i, 9]),
+                ]
+                rhythm_vec[i, 0:4] = np.clip(h_bin, 0.0, 1.0)
+                rhythm_vec[i, 4:7] = np.clip(h_ter, 0.0, 1.0)
+                rhythm_vec[i, 7] = math.log1p(n_groups) / 2.5
+                if distinct_iois.size > 0:
+                    lratios = np.log2(np.maximum(0.03, distinct_iois / ibi_i))
+                    bins = np.searchsorted(ioi_bin_edges, lratios)
+                    np.add.at(ioi_hist[i], bins, 1.0)
+                else:
+                    # Single onset group -> >= 1 beat IOI (bin 6)
+                    ioi_hist[i, 6] += 1.0
 
     # Sustain pedal resets & held fraction per beat (channels 22..23)
     if pedals:
@@ -362,7 +453,6 @@ def extract_beat_sync_features(
     # Beat-to-beat chroma cosine similarity at lags 1, 2, 3, 4, 6, 8 (channels 24..29)
     cnorm = np.linalg.norm(chroma, axis=1, keepdims=True)
     chroma_u = np.where(cnorm > 1e-4, chroma / np.maximum(1e-4, cnorm), 0.0)
-    idx_b = np.arange(n_b)
     for ch_off, lag in enumerate((1, 2, 3, 4, 6, 8)):
         if lag >= n_b:
             continue
@@ -375,15 +465,112 @@ def extract_beat_sync_features(
         sim_cnt[:-lag] += 1.0
         feats[:, 24 + ch_off] = np.where(sim_cnt > 0.0, sim_sum / np.maximum(1.0, sim_cnt), 0.0).astype(np.float32)
 
-    # Bass root-class change flag (channel 30)
+    # Bass root-class change flag (channel 30) + optional v4 functional bass arrivals (channels 66..69)
     last_root = -1
+    last_bass_p = -1
     for i in range(n_b):
         if bass_root_pc[i] >= 0:
             if last_root < 0 or bass_root_pc[i] != last_root:
                 feats[i, 30] = 1.0
+            if want_v4 and last_root >= 0:
+                diff_pc = (last_root - int(bass_root_pc[i])) % 12
+                if diff_pc == 7:
+                    feats[i, 66] = 1.0  # V -> I descending-5th bass resolution
+                elif diff_pc == 5:
+                    feats[i, 67] = 1.0  # ascending-5th / descending-4th (I -> V or IV -> I)
+                if last_bass_p >= 0 and bass_min_pitch[i] >= 0:
+                    if last_bass_p - int(bass_min_pitch[i]) >= 5:
+                        feats[i, 68] = 1.0  # strong bass register drop onto structural beat
+                    feats[i, 69] = float(np.clip((bass_min_pitch[i] - last_bass_p) / 24.0, -1.0, 1.0))
             last_root = int(bass_root_pc[i])
+            if bass_min_pitch[i] >= 0:
+                last_bass_p = int(bass_min_pitch[i])
 
-    # Optional Model 1 pooled summary features (channels 32..47)
+    # Expanded v4 beat-synchronous symbolic features (channels 48..89)
+    if want_v4:
+        assert accomp_vec is not None and rhythm_vec is not None and ioi_hist is not None
+        assert distinct_on_cnt is not None and pre_gap_sec is not None and offbeat_frac is not None
+        lags_v4 = (1, 2, 3, 4, 6, 8, 12, 16)
+        # 48..55: Accompaniment-contour lag similarity (centered per-piece for texture contrast)
+        acc_c = accomp_vec - np.mean(accomp_vec, axis=0, keepdims=True)
+        feats[:, 48:56] = _bidirectional_lag_cosine(acc_c, lags_v4)
+        # 56..63: Rhythm-histogram lag similarity
+        feats[:, 56:64] = _bidirectional_lag_cosine(rhythm_vec, lags_v4)
+        # 64..65: Extended chroma cosine similarity at lags 12, 16
+        feats[:, 64:66] = _bidirectional_lag_cosine(chroma, (12, 16))
+
+        # 70..73: Pre-beat rest / gap / pickup flags & opening decay
+        gap_ratio = pre_gap_sec / np.maximum(0.08, ibis)
+        feats[:, 70] = (gap_ratio >= 0.45).astype(np.float32)
+        feats[:, 71] = np.clip(gap_ratio / 2.0, 0.0, 1.0).astype(np.float32)
+        for i in range(min(4, n_b - 1)):
+            # Opening pickup candidate: lighter texture/velocity than immediately following beat
+            if feats[i, 9] < feats[i + 1, 9] - 0.08 or (feats[i, 5] < 0.05 and feats[i + 1, 5] > 0.20):
+                feats[i, 72] = 1.0
+        feats[:, 73] = np.exp(-np.arange(n_b, dtype=np.float64) / 4.0).astype(np.float32)
+
+        # 74..81: Quantized IOI entropy x absolute log(IBI) percentiles & density interaction
+        log_ibi_abs = np.clip(np.log2(ibis / 0.625) / 2.5, -1.2, 1.2)
+        p10, p50, p90 = np.percentile(log_ibi_abs, [10, 50, 90])
+        inv_log8 = 1.0 / math.log(8.0)
+
+        cs_ioi = np.zeros((n_b + 1, 8), dtype=np.float64)
+        np.cumsum(ioi_hist, axis=0, out=cs_ioi[1:])
+        idx_b = np.arange(n_b)
+        lo_e = np.maximum(0, idx_b - 2)
+        hi_e = np.minimum(n_b, idx_b + 3)
+        win_h = cs_ioi[hi_e] - cs_ioi[lo_e]
+        win_tot = np.maximum(1.0, np.sum(win_h, axis=1, keepdims=True))
+        wp = win_h / win_tot
+        loc_ent = -np.sum(np.where(wp > 1e-9, wp * np.log(np.maximum(1e-9, wp)), 0.0), axis=1) * inv_log8
+
+        piece_h = np.sum(ioi_hist, axis=0)
+        piece_p = piece_h / max(1.0, float(np.sum(piece_h)))
+        piece_ent = float(-np.sum(np.where(piece_p > 1e-9, piece_p * np.log(np.maximum(1e-9, piece_p)), 0.0)) * inv_log8)
+        mean_d_on = float(np.mean(distinct_on_cnt))
+
+        feats[:, 74] = np.clip(loc_ent, 0.0, 1.0).astype(np.float32)
+        feats[:, 75] = float(np.clip(piece_ent, 0.0, 1.0))
+        feats[:, 76] = float(p10)
+        feats[:, 77] = float(p50)
+        feats[:, 78] = float(p90)
+        feats[:, 79] = np.clip(loc_ent * p50, -1.5, 1.5).astype(np.float32)
+        feats[:, 80] = float(np.clip(piece_ent * p50, -1.5, 1.5))
+        feats[:, 81] = float(np.clip(math.log2(med_ibi / 0.625) * (mean_d_on - 2.0) / 4.0, -1.5, 1.5))
+
+        # 82..89: Multi-beat neighbor salience contrasts, harmonic novelty, syncopation & melody delta
+        def _nb_contrast(arr_1d: np.ndarray) -> np.ndarray:
+            if n_b < 2:
+                return np.zeros(n_b, dtype=np.float32)
+            left = np.concatenate(([arr_1d[0]], arr_1d[:-1]))
+            right = np.concatenate((arr_1d[1:], [arr_1d[-1]]))
+            return np.clip(arr_1d - 0.5 * (left + right), -1.5, 1.5).astype(np.float32)
+
+        feats[:, 82] = _nb_contrast(feats[:, 4].astype(np.float64))
+        feats[:, 83] = _nb_contrast(feats[:, 8].astype(np.float64))
+        feats[:, 84] = _nb_contrast(feats[:, 10].astype(np.float64))
+        feats[:, 85] = _nb_contrast(feats[:, 13].astype(np.float64))
+        if n_b >= 2:
+            c1 = np.sum(chroma_u[1:] * chroma_u[:-1], axis=1)
+            feats[1:, 86] = np.clip(1.0 - c1, 0.0, 1.0).astype(np.float32)
+        if n_b >= 4:
+            ch_prev2 = chroma[:-3] + chroma[1:-2]
+            ch_next2 = chroma[2:-1] + chroma[3:]
+            pn2 = np.linalg.norm(ch_prev2, axis=1)
+            nn2 = np.linalg.norm(ch_next2, axis=1)
+            ok2 = (pn2 > 1e-4) & (nn2 > 1e-4)
+            c2 = np.ones(n_b - 3, dtype=np.float64)
+            c2[ok2] = np.sum(ch_prev2[ok2] * ch_next2[ok2], axis=1) / (pn2[ok2] * nn2[ok2])
+            feats[2:-1, 87] = np.clip(1.0 - c2, 0.0, 1.0).astype(np.float32)
+        feats[:, 88] = np.clip(offbeat_frac, 0.0, 1.0).astype(np.float32)
+        last_tp = -1
+        for i in range(n_b):
+            if treb_max_pitch[i] >= 0:
+                if last_tp >= 0:
+                    feats[i, 89] = float(np.clip((treb_max_pitch[i] - last_tp) / 12.0, -1.0, 1.0))
+                last_tp = int(treb_max_pitch[i])
+
+    # Optional Model 1 pooled summary features (channels 32..47, + 90..95 when feature_dim >= 96)
     if m1_preds is not None:
         _fill_m1_summary_features(feats, b_arr, m1_preds)
 
@@ -395,7 +582,7 @@ def _fill_m1_summary_features(
     beats_sec: np.ndarray,
     m1_preds: Dict[str, np.ndarray],
 ) -> None:
-    """Populate channels `32..47` of `[N_beats, 48]` from Model 1 frame/token predictions."""
+    """Populate channels `32..47` (+ `90..95` for 96-dim v4) from Model 1 frame/token predictions."""
     n_b = len(beats_sec)
     if n_b == 0:
         return
@@ -442,6 +629,39 @@ def _fill_m1_summary_features(
                 valid_ids = [idx for idx in bucket if idx < n_c]
                 feats[i, 45 + b_i] = float(np.sum(mp[valid_ids])) if valid_ids else 0.0
 
+    # Extended v4 Model 1 octave/subbeat cues (channels 90..95)
+    if feats.shape[1] >= BM_FEATURE_DIM_V4:
+        sb_p = m1_preds.get("subbeat_probs")
+        if sb_p is not None and len(sb_p) > 0:
+            n_sb = len(sb_p)
+            for i in range(n_b):
+                bt = float(b_arr[i])
+                d_s = float(ibis[i])
+                f_on = max(0, min(n_sb - 1, int(round(bt * FRAME_RATE_HZ))))
+                f_mid = max(0, min(n_sb - 1, int(round((bt + 0.5 * d_s) * FRAME_RATE_HZ))))
+                f_13 = max(0, min(n_sb - 1, int(round((bt + d_s / 3.0) * FRAME_RATE_HZ))))
+                f_23 = max(0, min(n_sb - 1, int(round((bt + 2.0 * d_s / 3.0) * FRAME_RATE_HZ))))
+                feats[i, 90] = float(np.clip(sb_p[f_mid], 0.0, 1.0))
+                feats[i, 91] = float(0.5 * (np.clip(sb_p[f_13], 0.0, 1.0) + np.clip(sb_p[f_23], 0.0, 1.0)))
+                feats[i, 92] = float(np.clip(sb_p[f_on], 0.0, 1.0))
+
+        ibi_p = m1_preds.get("ibi_probs")
+        if ibi_p is not None and len(ibi_p) > 0 and ibi_p.shape[-1] == NUM_IBI_BINS and n_b >= 2:
+            n_ib = len(ibi_p)
+            # Model 1 `ibi_probs[f_i]` predicts the IBI *ending* at beat `i` (incoming interval);
+            # beat 0 has no incoming interval and explicitly stays 0.0 (missing-evidence convention).
+            for i in range(1, n_b):
+                f_c = max(0, min(n_ib - 1, int(round(float(b_arr[i]) * FRAME_RATE_HZ))))
+                row_p = ibi_p[f_c]
+                in_ibi = float(raw_ibis[i - 1])
+                k_1x = ibi_sec_to_bin(in_ibi)
+                k_half = max(0, k_1x - 12)
+                k_dbl = min(NUM_IBI_BINS - 1, k_1x + 12)
+                for col_off, k_c in ((93, k_1x), (94, k_half), (95, k_dbl)):
+                    lo_k = max(0, k_c - 1)
+                    hi_k = min(NUM_IBI_BINS, k_c + 2)
+                    feats[i, col_off] = float(np.clip(np.sum(row_p[lo_k:hi_k]), 0.0, 1.0))
+
 
 # ---------------------------------------------------------------------------
 # Inference & Bar-Phase Viterbi Refinement
@@ -476,7 +696,12 @@ def _predict_beat_metre_from_feats(
         }
 
     max_b = int(model.config.max_beats)
+    feat_dim = int(model.config.feature_dim)
     hop = max(1, max_b // 2)
+    if feats.shape[1] < feat_dim:
+        raise ValueError(f"BeatMetreTransformerNNX expects {feat_dim} features, got {feats.shape[1]}")
+    if feats.shape[1] > feat_dim:
+        feats = feats[:, :feat_dim]
 
     if n_b <= max_b:
         starts = [0]
@@ -499,7 +724,7 @@ def _predict_beat_metre_from_feats(
         for s in chunk:
             e = min(n_b, s + max_b)
             ln = e - s
-            xw = np.zeros((max_b, BM_FEATURE_DIM), dtype=np.float32)
+            xw = np.zeros((max_b, feat_dim), dtype=np.float32)
             mw = np.zeros((max_b,), dtype=np.float32)
             xw[:ln] = feats[s:e]
             mw[:ln] = 1.0
@@ -556,9 +781,10 @@ def predict_beat_metre(
     batch_size: int = 4,
 ) -> Dict[str, np.ndarray]:
     """Run BeatMetreTransformerNNX over a full beat sequence (single pass <=1024 beats, Hann stitch if longer)."""
+    feat_dim = int(model.config.feature_dim)
     if len(beats_sec) == 0:
-        return _predict_beat_metre_from_feats(model, np.zeros((0, BM_FEATURE_DIM), dtype=np.float32), batch_size=batch_size)
-    feats = extract_beat_sync_features(notes, pedals, beats_sec, m1_preds=m1_preds)
+        return _predict_beat_metre_from_feats(model, np.zeros((0, feat_dim), dtype=np.float32), batch_size=batch_size)
+    feats = extract_beat_sync_features(notes, pedals, beats_sec, m1_preds=m1_preds, feature_dim=feat_dim)
     return _predict_beat_metre_from_feats(model, feats, batch_size=batch_size)
 
 
@@ -663,6 +889,285 @@ def _extract_beat_ts_change_peaks(
         else:
             peaks[i] = 0.01
     return peaks
+
+
+def decode_octave_viterbi_and_locks(
+    beats_sec: Sequence[float],
+    octave_logits: np.ndarray,
+    *,
+    min_dwell_beats: int = 4,
+    switch_cost: float = 1.5,
+    non_1x_prior_penalty: float = 0.0,
+    min_span_conf: float = 0.50,
+    span_pad_sec: float = 0.10,
+) -> Tuple[List[int], List[UserOverrideLock]]:
+    """Decode a 3-state (`0.5x, 1x, 2x`, `min_dwell >= 4` beats) Viterbi path over BeatMetre `octave_logits`.
+
+    Returns `(oct_path, tempo_scale_locks)` where any decoded `0.5x` (too slow) span emits
+    `tempo_scale = 2.0` (double beat density / halve IBI) and any decoded `2x` (too fast) span
+    emits `tempo_scale = 0.5` (halve beat density / double IBI).
+    """
+    n_b = len(beats_sec)
+    dwell = max(1, int(min_dwell_beats))
+    if n_b == 0 or octave_logits is None or len(octave_logits) != n_b:
+        return [OCTAVE_ONE] * n_b, []
+    if n_b < dwell:
+        return [OCTAVE_ONE] * n_b, []
+
+    lg = np.asarray(octave_logits, dtype=np.float64)
+    if lg.ndim != 2 or lg.shape[1] < 3:
+        return [OCTAVE_ONE] * n_b, []
+    lg = lg[:, :3] - np.max(lg[:, :3], axis=-1, keepdims=True)
+    lp = lg - np.log(np.sum(np.exp(lg), axis=-1, keepdims=True))
+    probs = np.exp(lp)
+
+    em = lp.copy()
+    em[:, OCTAVE_HALF] -= float(non_1x_prior_penalty)
+    em[:, OCTAVE_DOUBLE] -= float(non_1x_prior_penalty)
+
+    neg_inf = -1e18
+    dp_prev = np.full((3, dwell), neg_inf, dtype=np.float64)
+    bp = np.zeros((n_b, 3, dwell), dtype=np.int32)
+    dp_prev[:, 0] = em[0]
+
+    for i in range(1, n_b):
+        dp_cur = np.full((3, dwell), neg_inf, dtype=np.float64)
+        rem = n_b - i
+        # Stay in same octave state
+        for s in range(3):
+            e_v = float(em[i, s])
+            if dwell >= 2:
+                for d in range(1, dwell - 1):
+                    dp_cur[s, d] = dp_prev[s, d - 1] + e_v
+                    bp[i, s, d] = s * dwell + (d - 1)
+                s_dm1 = float(dp_prev[s, dwell - 2])
+                s_d = float(dp_prev[s, dwell - 1])
+                if s_d >= s_dm1:
+                    dp_cur[s, dwell - 1] = s_d + e_v
+                    bp[i, s, dwell - 1] = s * dwell + (dwell - 1)
+                else:
+                    dp_cur[s, dwell - 1] = s_dm1 + e_v
+                    bp[i, s, dwell - 1] = s * dwell + (dwell - 2)
+            else:
+                dp_cur[s, 0] = dp_prev[s, 0] + e_v
+                bp[i, s, 0] = s
+
+        # Switch state only after min_dwell beats AND with >= min_dwell beats remaining
+        if rem >= dwell:
+            for s_new in range(3):
+                e_v = float(em[i, s_new])
+                best_sc = neg_inf
+                best_prev = 0
+                for s_old in range(3):
+                    if s_old == s_new:
+                        continue
+                    cand = float(dp_prev[s_old, dwell - 1]) - float(switch_cost)
+                    if cand > best_sc:
+                        best_sc = cand
+                        best_prev = s_old * dwell + (dwell - 1)
+                tot = best_sc + e_v
+                if tot > float(dp_cur[s_new, 0]):
+                    dp_cur[s_new, 0] = tot
+                    bp[i, s_new, 0] = best_prev
+        dp_prev = dp_cur
+
+    # End in a fully-dwelled state so every segment has length >= dwell
+    end_scores = dp_prev[:, dwell - 1]
+    best_s = int(np.argmax(end_scores))
+    path = [OCTAVE_ONE] * n_b
+    cur_flat = best_s * dwell + (dwell - 1)
+    for i in range(n_b - 1, -1, -1):
+        s_i = cur_flat // dwell
+        path[i] = int(s_i)
+        if i > 0:
+            cur_flat = int(bp[i, s_i, cur_flat % dwell])
+
+    # Convert decoded non-1x spans (>= dwell beats & confident) into non-overlapping tempo_scale locks
+    raw_spans: List[Tuple[int, int, float]] = []
+    i = 0
+    while i < n_b:
+        cls = path[i]
+        if cls == OCTAVE_ONE:
+            i += 1
+            continue
+        j = i + 1
+        while j < n_b and path[j] == cls:
+            j += 1
+        if (j - i) >= dwell:
+            mean_conf = float(np.mean(probs[i:j, cls]))
+            if mean_conf >= float(min_span_conf):
+                scale = 2.0 if cls == OCTAVE_HALF else 0.5
+                raw_spans.append((i, j, scale))
+        i = j
+
+    locks: List[UserOverrideLock] = []
+    for sp_idx, (sp_i, sp_j, scale) in enumerate(raw_spans):
+        if sp_i == 0 and sp_j == n_b:
+            locks.append(UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=None, value=scale))
+            continue
+        t_start = max(0.0, float(beats_sec[sp_i]) - float(span_pad_sec))
+        t_end: Optional[float] = None if sp_j == n_b else (float(beats_sec[sp_j - 1]) + float(span_pad_sec))
+        # Clamp adjacent non-1x spans at their exact beat-time midpoint so opposite locks NEVER overlap
+        if sp_idx > 0:
+            prev_j = raw_spans[sp_idx - 1][1]
+            mid_prev = 0.5 * (float(beats_sec[prev_j - 1]) + float(beats_sec[sp_i]))
+            if t_start < mid_prev:
+                t_start = mid_prev
+        if sp_idx + 1 < len(raw_spans) and t_end is not None:
+            next_i = raw_spans[sp_idx + 1][0]
+            mid_next = 0.5 * (float(beats_sec[sp_j - 1]) + float(beats_sec[next_i]))
+            if t_end > mid_next:
+                t_end = mid_next
+        if t_end is None or t_end > t_start + 1e-4:
+            locks.append(UserOverrideLock(kind="tempo_scale", time_sec=t_start, end_time_sec=t_end, value=scale))
+
+    return path, locks
+
+
+def repair_grid_local_octaves_two_pass(
+    grid: BeatGridV2,
+    bm_preds: Dict[str, np.ndarray],
+    emissions: Dict[str, np.ndarray],
+    work_notes: Sequence[NoteEvent],
+    work_pedals: Sequence[PedalInterval],
+    beat_metre_model: BeatMetreTransformerNNX,
+    reconciler_cfg,
+    *,
+    locks: Sequence[UserOverrideLock] = (),
+    min_dwell_beats: int = 4,
+    switch_cost: float = 1.5,
+    non_1x_prior_penalty: float = 0.0,
+    min_span_conf: float = 0.50,
+    min_p1x_gain: float = 0.005,
+    use_rust: bool = True,
+) -> Tuple[BeatGridV2, Dict[str, np.ndarray], bool]:
+    """Closed-loop 2-pass local octave repair using BeatMetre `octave_logits` -> Rust DP `tempo_scale` locks."""
+    from dataclasses import replace as _dc_replace
+
+    from .reconciler import prepend_opening_beats_for_notes, reconcile_beats_semi_markov
+    from .vocab import NUM_IBI_BINS, ibi_sec_to_bin
+
+    if not grid.beats_sec or "octave_logits" not in bm_preds:
+        return grid, bm_preds, False
+    # Never interfere with explicit user tempo/beat/downbeat locks
+    if any(lk.kind in ("tempo_scale", "downbeat", "beat") for lk in locks):
+        return grid, bm_preds, False
+
+    _oct_path, local_locks = decode_octave_viterbi_and_locks(
+        grid.beats_sec,
+        bm_preds["octave_logits"],
+        min_dwell_beats=min_dwell_beats,
+        switch_cost=switch_cost,
+        non_1x_prior_penalty=non_1x_prior_penalty,
+        min_span_conf=min_span_conf,
+    )
+    if not local_locks:
+        return grid, bm_preds, False
+
+    pass2_cfg = reconciler_cfg
+    # When a single lock covers the entire piece, also intersect the tempo band with caller's band
+    if len(local_locks) == 1 and local_locks[0].time_sec <= 0.01 and local_locks[0].end_time_sec is None:
+        primary_ibi = 60.0 / max(grid.tempo_bpm_median, 1e-3)
+        primary_bin = ibi_sec_to_bin(primary_ibi)
+        sc = float(local_locks[0].value or 1.0)
+        cfg_lo = max(0, int(getattr(reconciler_cfg, "tempo_band_min_bin", 0)))
+        cfg_hi = min(NUM_IBI_BINS - 1, int(getattr(reconciler_cfg, "tempo_band_max_bin", NUM_IBI_BINS - 1)))
+        if sc < 0.75 and primary_bin + 6 <= NUM_IBI_BINS - 1:
+            new_lo = max(cfg_lo, min(NUM_IBI_BINS - 1, primary_bin + 6))
+            new_hi = cfg_hi
+            if new_lo > new_hi:
+                return grid, bm_preds, False
+            pass2_cfg = _dc_replace(
+                reconciler_cfg,
+                tempo_band_min_bin=new_lo,
+                tempo_band_max_bin=new_hi,
+            )
+        elif sc > 1.35 and primary_bin >= 6:
+            new_lo = cfg_lo
+            new_hi = min(cfg_hi, max(0, primary_bin - 6))
+            if new_lo > new_hi:
+                return grid, bm_preds, False
+            pass2_cfg = _dc_replace(
+                reconciler_cfg,
+                tempo_band_min_bin=new_lo,
+                tempo_band_max_bin=new_hi,
+            )
+
+    try:
+        g2 = reconcile_beats_semi_markov(
+            emissions,
+            locks=list(locks) + local_locks,
+            config=pass2_cfg,
+            use_rust=use_rust,
+        )
+    except ValueError:
+        return grid, bm_preds, False
+
+    if len(g2.beats_sec) < 2:
+        return grid, bm_preds, False
+
+    g2 = prepend_opening_beats_for_notes(g2, work_notes, locks=locks)
+    g2.locks = list(locks)
+    bm_preds2 = predict_beat_metre(beat_metre_model, work_notes, work_pedals, g2.beats_sec, m1_preds=emissions)
+
+    # Strict acceptance on common time samples: require finite octave_probs, density move in requested
+    # direction inside proposed spans, span-level p_1x gain >= min_p1x_gain, and no outside regression.
+    oct_p1 = bm_preds.get("octave_probs")
+    oct_p2 = bm_preds2.get("octave_probs")
+    if oct_p1 is None or oct_p2 is None:
+        return grid, bm_preds, False
+    op1 = np.asarray(oct_p1, dtype=np.float64)
+    op2 = np.asarray(oct_p2, dtype=np.float64)
+    b1 = np.asarray(grid.beats_sec, dtype=np.float64)
+    b2 = np.asarray(g2.beats_sec, dtype=np.float64)
+    if (
+        op1.ndim != 2
+        or op2.ndim != 2
+        or op1.shape[1] < 3
+        or op2.shape[1] < 3
+        or len(op1) != len(b1)
+        or len(op2) != len(b2)
+        or not (np.all(np.isfinite(op1[:, OCTAVE_ONE])) and np.all(np.isfinite(op2[:, OCTAVE_ONE])))
+    ):
+        return grid, bm_preds, False
+
+    t_max_all = max(float(b1[-1]), float(b2[-1]))
+    span_gains: List[float] = []
+    span_weights: List[float] = []
+    any_requested_density_move = False
+    for lk in local_locks:
+        lo_t = float(lk.time_sec)
+        hi_t = float(lk.end_time_sec) if lk.end_time_sec is not None else t_max_all
+        if hi_t <= lo_t + 0.05:
+            continue
+        sc_req = float(lk.value or 1.0)
+        n1_in = int(np.count_nonzero((b1 >= lo_t) & (b1 <= hi_t)))
+        n2_in = int(np.count_nonzero((b2 >= lo_t) & (b2 <= hi_t)))
+        if (sc_req > 1.25 and n2_in > n1_in) or (sc_req < 0.80 and n2_in < n1_in):
+            any_requested_density_move = True
+        n_grid = max(4, int(round((hi_t - lo_t) / 0.10)) + 1)
+        t_eval = np.linspace(lo_t, hi_t, n_grid)
+        p1_eval = np.interp(t_eval, b1, op1[:, OCTAVE_ONE])
+        p2_eval = np.interp(t_eval, b2, op2[:, OCTAVE_ONE])
+        span_gains.append(float(np.mean(p2_eval - p1_eval)))
+        span_weights.append(float(hi_t - lo_t))
+
+    if not span_gains or not any_requested_density_move:
+        return grid, bm_preds, False
+    mean_span_gain = float(np.average(span_gains, weights=span_weights))
+    if not math.isfinite(mean_span_gain) or mean_span_gain < float(min_p1x_gain):
+        return grid, bm_preds, False
+
+    # Also verify time-weighted whole-piece p_1x did not regress outside the repaired spans
+    t_piece = np.linspace(min(float(b1[0]), float(b2[0])), t_max_all, max(16, int(round(t_max_all / 0.25)) + 1))
+    p1_whole = float(np.mean(np.interp(t_piece, b1, op1[:, OCTAVE_ONE])))
+    p2_whole = float(np.mean(np.interp(t_piece, b2, op2[:, OCTAVE_ONE])))
+    if not (math.isfinite(p1_whole) and math.isfinite(p2_whole)) or p2_whole < p1_whole - 0.005:
+        return grid, bm_preds, False
+
+    g2.debug["local_octave_repaired"] = 1.0
+    g2.debug["local_octave_locks_count"] = float(len(local_locks))
+    return g2, bm_preds2, True
 
 
 def refine_grid_with_beat_metre(
@@ -1319,9 +1824,9 @@ def _align_predicted_grid_targets(
     return db_tgt, grp_tgt, wts_tgt, metre_mask, oct_tgt, oct_mask
 
 
-def _empty_bm_example(max_beats: int = BM_MAX_BEATS) -> Dict[str, np.ndarray]:
+def _empty_bm_example(max_beats: int = BM_MAX_BEATS, feature_dim: int = BM_FEATURE_DIM) -> Dict[str, np.ndarray]:
     return {
-        "x_beats": np.zeros((max_beats, BM_FEATURE_DIM), dtype=np.float32),
+        "x_beats": np.zeros((max_beats, feature_dim), dtype=np.float32),
         "valid_mask": np.zeros((max_beats,), dtype=np.float32),
         "metre_mask": np.zeros((max_beats,), dtype=np.float32),
         "octave_mask": np.zeros((max_beats,), dtype=np.float32),
@@ -1343,20 +1848,23 @@ def _build_augmented_bm_example(
     m1_preds: Optional[Dict[str, np.ndarray]] = None,
     m1_dropout: float = 0.30,
     max_beats: int = BM_MAX_BEATS,
+    feature_dim: int = BM_FEATURE_DIM,
     augment: bool = True,
 ) -> Dict[str, np.ndarray]:
-    """Build one padded `[max_beats, 48]` BeatMetre training/eval example with 0.5x/2x & real/sim M1 summaries."""
+    """Build one padded `[max_beats, feature_dim]` BeatMetre training/eval example with whole & local 0.5x/2x augs."""
     b_arr = np.asarray(beats_sec, dtype=np.float64)
     if len(b_arr) < 4:
-        return _empty_bm_example(max_beats)
+        return _empty_bm_example(max_beats, feature_dim)
 
     db_true, grp_true, wts_true = _align_beat_targets(b_arr, downbeats_sec, time_signatures)
 
-    # Decide tempo-octave resampling mode during training: 65% true 1x, 17.5% 0.5x (too slow), 17.5% 2x (too fast)
+    # Tempo-octave augmentation: whole-piece 0.5x/2x, local mid-piece 0.5x/2x flip spans (for 2-pass repair!), & 1x
+    oct_arr: Optional[np.ndarray] = None
+    m_mask_arr: Optional[np.ndarray] = None
     oct_cls = OCTAVE_ONE
     if augment:
         r_oct = float(rng.random())
-        if r_oct < 0.175 and len(b_arr) >= 12:
+        if r_oct < 0.16 and len(b_arr) >= 12:
             oct_cls = OCTAVE_HALF
             off = int(rng.integers(0, 2))
             b_use = b_arr[off::2].copy()
@@ -1364,7 +1872,7 @@ def _build_augmented_bm_example(
             grp_use = np.zeros((len(b_use),), dtype=np.int32)
             wts_use = np.zeros((len(b_use),), dtype=np.int32)
             m_valid = False
-        elif r_oct < 0.35 and len(b_arr) >= 6:
+        elif r_oct < 0.32 and len(b_arr) >= 6:
             oct_cls = OCTAVE_DOUBLE
             mids = 0.5 * (b_arr[:-1] + b_arr[1:])
             b_use = np.empty((2 * len(b_arr) - 1,), dtype=np.float64)
@@ -1374,6 +1882,43 @@ def _build_augmented_bm_example(
             grp_use = np.zeros((len(b_use),), dtype=np.int32)
             wts_use = np.zeros((len(b_use),), dtype=np.int32)
             m_valid = False
+        elif r_oct < 0.44 and len(b_arr) >= 24:
+            # Local mid-piece octave-flip span (teaches BeatMetre sharp local 0.5x/2x span boundaries!)
+            span_len = int(rng.integers(6, min(28, len(b_arr) // 2) + 1))
+            s0 = int(rng.integers(4, max(5, len(b_arr) - span_len - 4)))
+            e0 = min(len(b_arr) - 2, s0 + span_len)
+            pre_b, mid_b, post_b = b_arr[:s0], b_arr[s0:e0], b_arr[e0:]
+            if rng.random() < 0.5 and len(mid_b) >= 8:
+                # Local 0.5x (too slow) span: keep even beats only (ensure even length so exit interval is clean 2x)
+                even_len = (len(mid_b) // 2) * 2
+                mid_sub = mid_b[:even_len:2]
+                post_b = b_arr[s0 + even_len :]
+                e0 = s0 + even_len
+                mid_cls = OCTAVE_HALF
+            else:
+                # Local 2.0x (too fast) span: subdivide every interval including the exit interval to post_b[0]
+                m_mids = 0.5 * (mid_b[:-1] + mid_b[1:])
+                exit_mid = np.array([0.5 * (mid_b[-1] + post_b[0])], dtype=np.float64)
+                mid_sub = np.empty((2 * len(mid_b),), dtype=np.float64)
+                mid_sub[0::2] = mid_b
+                mid_sub[1:-1:2] = m_mids
+                mid_sub[-1] = exit_mid[0]
+                mid_cls = OCTAVE_DOUBLE
+            b_use = np.concatenate([pre_b, mid_sub, post_b])
+            db_use = np.concatenate([db_true[:s0], np.zeros(len(mid_sub), dtype=np.float32), db_true[e0:]])
+            grp_use = np.concatenate([grp_true[:s0], np.zeros(len(mid_sub), dtype=np.int32), grp_true[e0:]])
+            wts_use = np.concatenate([wts_true[:s0], np.zeros(len(mid_sub), dtype=np.int32), wts_true[e0:]])
+            m_mask_arr = np.concatenate([
+                np.ones(len(pre_b), dtype=np.float32),
+                np.zeros(len(mid_sub), dtype=np.float32),
+                np.ones(len(post_b), dtype=np.float32),
+            ])
+            oct_arr = np.concatenate([
+                np.full(len(pre_b), OCTAVE_ONE, dtype=np.int32),
+                np.full(len(mid_sub), mid_cls, dtype=np.int32),
+                np.full(len(post_b), OCTAVE_ONE, dtype=np.int32),
+            ])
+            m_valid = True
         else:
             b_use = b_arr.copy()
             db_use, grp_use, wts_use = db_true, grp_true, wts_true
@@ -1399,6 +1944,10 @@ def _build_augmented_bm_example(
     db_use = db_use[s_i:e_i]
     grp_use = grp_use[s_i:e_i]
     wts_use = wts_use[s_i:e_i]
+    if oct_arr is not None:
+        oct_arr = oct_arr[s_i:e_i]
+    if m_mask_arr is not None:
+        m_mask_arr = m_mask_arr[s_i:e_i]
 
     # Mild time-stretch + beat-jitter + pitch-transposition augmentation so model generalizes to Model 1 grids
     if augment:
@@ -1432,7 +1981,7 @@ def _build_augmented_bm_example(
         aug_peds = list(pedals)
         b_jit = b_use
 
-    feats = extract_beat_sync_features(aug_notes, aug_peds, b_jit, m1_preds=None)
+    feats = extract_beat_sync_features(aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim)
 
     if m1_preds is not None:
         # Use REAL Model 1 emissions indexed at aligned pre-stretch timestamps `b_use`
@@ -1444,7 +1993,7 @@ def _build_augmented_bm_example(
         # never leaks the 1x label!), synthesize realistic noisy Model 1 summary channels (32..47).
         n_cur = len(b_jit)
         feats[:, 32] = 1.0
-        if m_valid:
+        if m_valid and oct_arr is None:
             noise_db = np.clip(db_use * rng.uniform(0.55, 0.90) + rng.uniform(0.02, 0.20, size=n_cur), 0.0, 1.0)
             g_oh = np.eye(NUM_PULSE_GROUPINGS, dtype=np.float32)[grp_use]
             g_noisy = g_oh * float(rng.uniform(0.45, 0.85)) + rng.uniform(0.0, 0.12, size=(n_cur, NUM_PULSE_GROUPINGS))
@@ -1464,7 +2013,7 @@ def _build_augmented_bm_example(
             feats[:, 45 + b_i] = np.sum(w_noisy[:, list(bucket)], axis=-1).astype(np.float32)
 
     ln = len(b_jit)
-    x_pad = np.zeros((max_beats, BM_FEATURE_DIM), dtype=np.float32)
+    x_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
     v_pad = np.zeros((max_beats,), dtype=np.float32)
     m_pad = np.zeros((max_beats,), dtype=np.float32)
     o_pad = np.zeros((max_beats,), dtype=np.float32)
@@ -1477,11 +2026,11 @@ def _build_augmented_bm_example(
     v_pad[:ln] = 1.0
     o_pad[:ln] = 1.0
     if m_valid:
-        m_pad[:ln] = 1.0
+        m_pad[:ln] = m_mask_arr if m_mask_arr is not None else 1.0
         db_pad[:ln] = db_use
         grp_pad[:ln] = grp_use
         wts_pad[:ln] = wts_use
-    oct_pad[:ln] = oct_cls
+    oct_pad[:ln] = oct_arr if oct_arr is not None else oct_cls
     return {
         "x_beats": x_pad,
         "valid_mask": v_pad,
@@ -1499,6 +2048,7 @@ def _build_real_grid_bm_example(
     rng: np.random.Generator,
     *,
     max_beats: int = BM_MAX_BEATS,
+    feature_dim: int = BM_FEATURE_DIM,
     m1_dropout: float = 0.15,
     tol_sec: float = 0.070,
 ) -> Dict[str, np.ndarray]:
@@ -1516,6 +2066,7 @@ def _build_real_grid_bm_example(
             m1_preds=m1_preds,
             m1_dropout=0.30,
             max_beats=max_beats,
+            feature_dim=feature_dim,
             augment=True,
         )
 
@@ -1586,12 +2137,12 @@ def _build_real_grid_bm_example(
     jitter = rng.normal(0.0, 0.004, size=len(b_scaled))
     b_jit = np.maximum.accumulate(b_scaled + jitter)
 
-    feats = extract_beat_sync_features(aug_notes, aug_peds, b_jit, m1_preds=None)
+    feats = extract_beat_sync_features(aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim)
     if m1_preds is not None and rng.random() >= m1_dropout:
         _fill_m1_summary_features(feats, b_use, m1_preds)
 
     ln = len(b_jit)
-    x_pad = np.zeros((max_beats, BM_FEATURE_DIM), dtype=np.float32)
+    x_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
     v_pad = np.zeros((max_beats,), dtype=np.float32)
     m_pad = np.zeros((max_beats,), dtype=np.float32)
     o_pad = np.zeros((max_beats,), dtype=np.float32)
@@ -1649,11 +2200,12 @@ def _precompute_m1_subprocess(model1_ckpt_str: str, in_path_str: str, out_path_s
         flush=True,
     )
     t0 = time.perf_counter()
+    use_cp = int(model1.config.input_dim) >= 284
     raw_results: List[Tuple[Tuple[str, str], Dict[str, np.ndarray]]] = []
     for idx, (key, notes, pedals, offset_sem) in enumerate(specs, start=1):
         if not notes:
             continue
-        x_full = encode_piece_frames(notes, pedals, offset_semantics=offset_sem)
+        x_full = encode_piece_frames(notes, pedals, offset_semantics=offset_sem, include_cluster_periodicity=use_cp)
         em = predict_piece_model1(model1, x_full, batch_size=8, event_temp=ev_temp, event_bias=ev_bias)
         raw_results.append((key, em))
         if idx % 200 == 0 or idx == len(specs):
@@ -1671,6 +2223,10 @@ def _precompute_m1_subprocess(model1_ckpt_str: str, in_path_str: str, out_path_s
             "written_ts_logits": em["written_ts_logits"].astype(np.float16),
             "ts_change_probs": em["ts_change_probs"].astype(np.float16),
         }
+        if "subbeat_probs" in em:
+            compact["subbeat_probs"] = em["subbeat_probs"].astype(np.float16)
+        if "ibi_probs" in em:
+            compact["ibi_probs"] = em["ibi_probs"].astype(np.float16)
         return key, {"m1_preds": compact, "pred_grid": grid}
 
     out_map: Dict[Tuple[str, str], dict] = {}
@@ -1698,7 +2254,12 @@ def _precompute_or_load_m1_cache(
 
     model1_ckpt = Path(model1_ckpt).resolve()
     st = model1_ckpt.stat()
-    fingerprint = {"ckpt": str(model1_ckpt), "mtime": float(st.st_mtime), "size": int(st.st_size)}
+    fingerprint = {
+        "schema_version": 2,
+        "ckpt": str(model1_ckpt),
+        "mtime": float(st.st_mtime),
+        "size": int(st.st_size),
+    }
 
     cached_items: Dict[Tuple[str, str], dict] = {}
     if cache_path.is_file():
@@ -1782,9 +2343,17 @@ def _sample_bm_batch(
     *,
     mix_weights: Tuple[float, float, float],
     pdmx_window_sec: float = 240.0,
+    feature_dim: int = BM_FEATURE_DIM,
+    pdmx_rare_indices: Optional[Sequence[int]] = None,
+    pdmx_common_indices: Optional[Sequence[int]] = None,
+    rare_metre_prob: float = 0.48,
 ) -> Dict[str, np.ndarray]:
-    """Sample one work-balanced `[B, 1024, 48]` batch mixing real predicted grids, ASAP oracle+M1, and PDMX."""
+    """Sample one work-balanced `[B, 1024, feature_dim]` batch mixing real predicted grids, ASAP oracle+M1, and PDMX."""
     from .synth import synthesize_expressive_performance
+
+    if pdmx_scores and (pdmx_rare_indices is None or pdmx_common_indices is None):
+        pdmx_rare_indices = [i for i, sc in enumerate(pdmx_scores) if sc[2]]
+        pdmx_common_indices = [i for i, sc in enumerate(pdmx_scores) if not sc[2]]
 
     w_real, w_ora, w_pdmx = mix_weights
     avail = [
@@ -1804,9 +2373,18 @@ def _sample_bm_batch(
         if src == "real_grid":
             bkt = real_grid_work_buckets[int(rng.integers(0, len(real_grid_work_buckets)))]
             it = bkt[int(rng.integers(0, len(bkt)))]
-            ex = _build_real_grid_bm_example(it, rng, m1_dropout=0.15)
+            ex = _build_real_grid_bm_example(it, rng, feature_dim=feature_dim, m1_dropout=0.15)
         elif src == "pdmx":
-            bars, snotes, _ = pdmx_scores[int(rng.integers(0, len(pdmx_scores)))]
+            if pdmx_rare_indices and pdmx_common_indices:
+                if rng.random() < float(rare_metre_prob):
+                    p_idx = int(pdmx_rare_indices[int(rng.integers(0, len(pdmx_rare_indices)))])
+                else:
+                    p_idx = int(pdmx_common_indices[int(rng.integers(0, len(pdmx_common_indices)))])
+            elif pdmx_rare_indices:
+                p_idx = int(pdmx_rare_indices[int(rng.integers(0, len(pdmx_rare_indices)))])
+            else:
+                p_idx = int(rng.integers(0, len(pdmx_scores)))
+            bars, snotes, _ = pdmx_scores[p_idx]
             perf = synthesize_expressive_performance(
                 bars, snotes, rng, rubato_bank=rubato_bank, target_window_sec=pdmx_window_sec
             )
@@ -1818,6 +2396,7 @@ def _sample_bm_batch(
                 perf.time_signatures,
                 rng,
                 m1_preds=None,
+                feature_dim=feature_dim,
                 augment=True,
             )
         else:
@@ -1832,14 +2411,15 @@ def _sample_bm_batch(
                 rng,
                 m1_preds=it.get("m1_preds"),
                 m1_dropout=0.30,
+                feature_dim=feature_dim,
                 augment=True,
             )
         exs.append(ex)
     return {k: np.stack([e[k] for e in exs], axis=0) for k in exs[0]}
 
 
-def _bm_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float], float]) -> Dict[str, np.ndarray]:
-    step_idx, seed, batch_size, mix_weights, pdmx_window_sec = args_tuple
+def _bm_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float], float, int]) -> Dict[str, np.ndarray]:
+    step_idx, seed, batch_size, mix_weights, pdmx_window_sec, feature_dim = args_tuple
     local_rng = np.random.default_rng(seed * 1000003 + step_idx)
     return _sample_bm_batch(
         _BM_FORK_CTX["oracle_work_buckets"],  # type: ignore[arg-type]
@@ -1850,6 +2430,9 @@ def _bm_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float],
         local_rng,
         mix_weights=mix_weights,
         pdmx_window_sec=pdmx_window_sec,
+        feature_dim=feature_dim,
+        pdmx_rare_indices=_BM_FORK_CTX.get("pdmx_rare_indices"),  # type: ignore[arg-type]
+        pdmx_common_indices=_BM_FORK_CTX.get("pdmx_common_indices"),  # type: ignore[arg-type]
     )
 
 
@@ -1881,6 +2464,7 @@ def train_beat_metre(
     pdmx_mix: float = 0.35,
     max_pdmx_scores: int = 12000,
     pdmx_window_sec: float = 240.0,
+    feature_dim: int = BM_FEATURE_DIM,
     seed: int = 42,
 ) -> Path:
     """Fast GPU training for `BeatMetreTransformerNNX` on real Model 1 grids + `(n)ASAP` + PDMX.
@@ -2036,6 +2620,8 @@ def train_beat_metre(
         if (pdmx_clean_dir is not None and Path(pdmx_clean_dir).is_dir())
         else []
     )
+    pdmx_rare_indices = [i for i, (_, _, is_rare) in enumerate(pdmx_scores) if is_rare]
+    pdmx_common_indices = [i for i, (_, _, is_rare) in enumerate(pdmx_scores) if not is_rare]
 
     if real_grid_work_buckets:
         w_pdmx = float(max(0.0, min(0.90, pdmx_mix))) if pdmx_scores else 0.0
@@ -2050,7 +2636,8 @@ def train_beat_metre(
     print(
         f"BeatMetre train pool: {len(oracle_work_buckets)} ASAP works ({len(train_items)} views), "
         f"{len(real_grid_work_buckets)} real-M1-grid works, {len(dev_primary_items)} dev pieces "
-        f"({dev_primary_tag}), {len(pdmx_scores)} PDMX scores | "
+        f"({dev_primary_tag}), {len(pdmx_scores)} PDMX scores ({len(pdmx_rare_indices)} rare) | "
+        f"feature_dim={int(feature_dim)} | "
         f"mix(real/ora/pdmx)=({mix_weights[0]:.2f}/{mix_weights[1]:.2f}/{mix_weights[2]:.2f})",
         flush=True,
     )
@@ -2067,9 +2654,13 @@ def train_beat_metre(
         m1_p = it.get("m1_preds")
         b_ref = np.asarray(it["beats_sec"], dtype=np.float64)
         db_t, grp_t, wts_t = _align_beat_targets(b_ref, it["downbeats_sec"], it["time_signatures"])
-        f_1x = extract_beat_sync_features(it["notes"], it["pedals"], b_ref, m1_preds=m1_p)
+        f_1x = extract_beat_sync_features(
+            it["notes"], it["pedals"], b_ref, m1_preds=m1_p, feature_dim=int(feature_dim)
+        )
         f_half = (
-            extract_beat_sync_features(it["notes"], it["pedals"], b_ref[::2], m1_preds=m1_p)
+            extract_beat_sync_features(
+                it["notes"], it["pedals"], b_ref[::2], m1_preds=m1_p, feature_dim=int(feature_dim)
+            )
             if len(b_ref) >= 12
             else None
         )
@@ -2078,7 +2669,9 @@ def train_beat_metre(
             b_dbl = np.empty((2 * len(b_ref) - 1,), dtype=np.float64)
             b_dbl[0::2] = b_ref
             b_dbl[1::2] = mids
-            f_dbl = extract_beat_sync_features(it["notes"], it["pedals"], b_dbl, m1_preds=m1_p)
+            f_dbl = extract_beat_sync_features(
+                it["notes"], it["pedals"], b_dbl, m1_preds=m1_p, feature_dim=int(feature_dim)
+            )
         else:
             f_dbl = None
 
@@ -2097,9 +2690,13 @@ def train_beat_metre(
         pg: Optional[BeatGridV2] = it.get("pred_grid")
         if pg is not None and len(pg.beats_sec) >= 4:
             est_b = np.asarray(pg.beats_sec, dtype=np.float64)
-            f_pg = extract_beat_sync_features(it["notes"], it["pedals"], est_b, m1_preds=m1_p)
+            f_pg = extract_beat_sync_features(
+                it["notes"], it["pedals"], est_b, m1_preds=m1_p, feature_dim=int(feature_dim)
+            )
             f_pg_half = (
-                extract_beat_sync_features(it["notes"], it["pedals"], est_b[::2], m1_preds=m1_p)
+                extract_beat_sync_features(
+                    it["notes"], it["pedals"], est_b[::2], m1_preds=m1_p, feature_dim=int(feature_dim)
+                )
                 if len(est_b) >= 12
                 else None
             )
@@ -2108,7 +2705,9 @@ def train_beat_metre(
                 est_dbl = np.empty((2 * len(est_b) - 1,), dtype=np.float64)
                 est_dbl[0::2] = est_b
                 est_dbl[1::2] = pg_mids
-                f_pg_dbl = extract_beat_sync_features(it["notes"], it["pedals"], est_dbl, m1_preds=m1_p)
+                f_pg_dbl = extract_beat_sync_features(
+                    it["notes"], it["pedals"], est_dbl, m1_preds=m1_p, feature_dim=int(feature_dim)
+                )
                 _, _, _, _, pg_dbl_oct_t, pg_dbl_oct_m = _align_predicted_grid_targets(
                     est_dbl, it["beats_sec"], it["downbeats_sec"], it["time_signatures"], tol_sec=0.070
                 )
@@ -2173,6 +2772,8 @@ def train_beat_metre(
     _BM_FORK_CTX["oracle_work_buckets"] = oracle_work_buckets
     _BM_FORK_CTX["real_grid_work_buckets"] = real_grid_work_buckets
     _BM_FORK_CTX["pdmx_scores"] = pdmx_scores
+    _BM_FORK_CTX["pdmx_rare_indices"] = pdmx_rare_indices
+    _BM_FORK_CTX["pdmx_common_indices"] = pdmx_common_indices
     _BM_FORK_CTX["rubato_bank"] = rubato_bank
 
     num_workers = max(0, int(num_workers))
@@ -2181,8 +2782,8 @@ def train_beat_metre(
     # 5. Initialize JAX GPU model, optimizer, EMA & optional gradient accumulation
     if use_bf16:
         jax.config.update("jax_default_matmul_precision", "bfloat16")
-    train_cfg = BeatMetreConfig(compute_dtype="bfloat16" if use_bf16 else "float32")
-    eval_cfg = BeatMetreConfig(compute_dtype="float32")
+    train_cfg = BeatMetreConfig(feature_dim=int(feature_dim), compute_dtype="bfloat16" if use_bf16 else "float32")
+    eval_cfg = BeatMetreConfig(feature_dim=int(feature_dim), compute_dtype="float32")
     model = BeatMetreTransformerNNX(train_cfg, rngs=nnx.Rngs(seed))
     print(
         f"Initialized BeatMetreTransformerNNX ({'BF16' if use_bf16 else 'FP32'}+Muon, "
@@ -2337,7 +2938,10 @@ def train_beat_metre(
     # 6. Bounded asynchronous batch prefetch stream
     cpu_q: Optional["queue.Queue[Tuple[Optional[Dict[str, np.ndarray]], Optional[BaseException]]]"] = None
     if proc_pool is not None:
-        task_args = [(s, seed, batch_size, mix_weights, float(pdmx_window_sec)) for s in range(1, num_steps + 1)]
+        task_args = [
+            (s, seed, batch_size, mix_weights, float(pdmx_window_sec), int(feature_dim))
+            for s in range(1, num_steps + 1)
+        ]
         cpu_q = queue.Queue(maxsize=4)
         max_in_flight = max(4, num_workers + 4)
 
@@ -2389,6 +2993,9 @@ def train_beat_metre(
                     sync_rng,
                     mix_weights=mix_weights,
                     pdmx_window_sec=pdmx_window_sec,
+                    feature_dim=int(feature_dim),
+                    pdmx_rare_indices=pdmx_rare_indices,
+                    pdmx_common_indices=pdmx_common_indices,
                 )
 
             step_key = jax.random.fold_in(base_key, step)
@@ -2478,6 +3085,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--pdmx-mix", type=float, default=0.35)
     p.add_argument("--max-pdmx-scores", type=int, default=12000)
     p.add_argument("--pdmx-window-sec", type=float, default=240.0)
+    p.add_argument(
+        "--feature-dim",
+        type=int,
+        default=BM_FEATURE_DIM,
+        choices=(BM_FEATURE_DIM, BM_FEATURE_DIM_V4),
+        help="Beat-synchronous feature dimension (48=v3 legacy, 96=v4 with lag contour/rhythm/V->I/entropy).",
+    )
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -2503,6 +3117,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             pdmx_mix=args.pdmx_mix,
             max_pdmx_scores=args.max_pdmx_scores,
             pdmx_window_sec=args.pdmx_window_sec,
+            feature_dim=int(args.feature_dim),
             seed=args.seed,
         )
         print(f"Saved best BeatMetreTransformerNNX checkpoint to {ckpt}", flush=True)

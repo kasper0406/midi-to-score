@@ -44,6 +44,7 @@ from .vocab import (
     M1_GLOBAL_TOKENS,
     M1_HOP_FRAMES,
     M1_INPUT_DIM,
+    M1_INPUT_DIM_V7,
     M1_STRIDE,
     M1_TOKENS,
     M1_WINDOW_FRAMES,
@@ -85,6 +86,7 @@ def _pack_piece_for_ram(
     steadiness: str,
     offset_semantics: float,
     precompute_frames: bool = False,
+    include_cluster_periodicity: bool = False,
 ) -> CachedPieceData:
     dur_sec = max(
         float(piece.duration_sec),
@@ -100,6 +102,7 @@ def _pack_piece_for_ram(
             offset_semantics=offset_semantics,
             has_pedal_channel=True,
             total_duration_sec=dur_sec,
+            include_cluster_periodicity=include_cluster_periodicity,
         )
         targets = build_model1_targets(
             x_f32.shape[0],
@@ -144,6 +147,7 @@ def load_asap_training_pool(
     v050_checkpoint_dir: Optional[Path] = None,
     *,
     splits: Sequence[str] = ("train", "internal_dev"),
+    include_cluster_periodicity: bool = False,
 ) -> Dict[str, List[CachedPieceData]]:
     """Load pre-encoded 50 Hz tensors for `(n)ASAP` train & internal_dev (clean + cached v0.5.0/v0.4.0 + degraded)."""
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
@@ -202,6 +206,7 @@ def load_asap_training_pool(
             steadiness=row["steadiness_bucket"],
             offset_semantics=0.0,
             precompute_frames=(sp != "train"),
+            include_cluster_periodicity=include_cluster_periodicity,
         )
         pools["train_clean" if sp == "train" else "dev_clean"].append(clean_item)
 
@@ -219,6 +224,7 @@ def load_asap_training_pool(
                     steadiness=row["steadiness_bucket"],
                     offset_semantics=0.0,
                     precompute_frames=(sp != "train"),
+                    include_cluster_periodicity=include_cluster_periodicity,
                 )
                 pools["train_v050" if sp == "train" else "dev_v050"].append(v050_item)
 
@@ -236,6 +242,7 @@ def load_asap_training_pool(
                     steadiness=row["steadiness_bucket"],
                     offset_semantics=1.0,
                     precompute_frames=(sp != "train"),
+                    include_cluster_periodicity=include_cluster_periodicity,
                 )
                 pools["train_v040" if sp == "train" else "dev_v040"].append(v040_item)
 
@@ -387,6 +394,7 @@ def _encode_and_slice_model1_window(
     rng: np.random.Generator,
     global_tokens: int = 0,
     crop_prob: float = 0.20,
+    include_cluster_periodicity: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
     """Encode local + optional global Model 1 window, applying standalone-consistent clip cropping BEFORE encoding."""
     start_f = int(local_start_frame) - (int(local_start_frame) % M1_STRIDE)
@@ -454,6 +462,7 @@ def _encode_and_slice_model1_window(
         offset_semantics=offset_semantics,
         has_pedal_channel=True,
         total_duration_sec=enc_dur,
+        include_cluster_periodicity=include_cluster_periodicity,
     )
     if keep_len_f is not None and x_full.shape[0] > keep_len_f:
         x_full = x_full[:keep_len_f]
@@ -479,6 +488,7 @@ def _sample_window_from_cached(
     rng: np.random.Generator,
     *,
     global_tokens: int = 0,
+    include_cluster_periodicity: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
     """Sample a 30.72 s training window (plus optional ~123 s centered global context) with online augmentations."""
     win_sec = M1_WINDOW_FRAMES * FRAME_HOP_SEC  # 30.72 s
@@ -664,6 +674,7 @@ def _sample_window_from_cached(
         local_start_frame=lead_frames,
         rng=rng,
         global_tokens=global_tokens,
+        include_cluster_periodicity=include_cluster_periodicity,
     )
 
 
@@ -673,9 +684,29 @@ def _sample_window_from_pdmx(
     rubato_bank: Optional[Sequence[np.ndarray]] = None,
     *,
     global_tokens: int = 0,
+    pdmx_rare_indices: Optional[Sequence[int]] = None,
+    pdmx_common_indices: Optional[Sequence[int]] = None,
+    rare_metre_prob: float = 0.48,
+    include_cluster_periodicity: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
-    idx = int(rng.integers(0, len(pdmx_scores)))
-    bars, notes, _ = pdmx_scores[idx]
+    # Sample 45-50% rare/compound/non-4/4 metres from PDMX instead of discarding `is_rare`!
+    if pdmx_rare_indices is None or pdmx_common_indices is None:
+        rare_idx = [i for i, sc in enumerate(pdmx_scores) if sc[2]]
+        common_idx = [i for i, sc in enumerate(pdmx_scores) if not sc[2]]
+    else:
+        rare_idx = pdmx_rare_indices
+        common_idx = pdmx_common_indices
+
+    if rare_idx and common_idx:
+        if rng.random() < float(rare_metre_prob):
+            idx = int(rare_idx[int(rng.integers(0, len(rare_idx)))])
+        else:
+            idx = int(common_idx[int(rng.integers(0, len(common_idx)))])
+    elif rare_idx:
+        idx = int(rare_idx[int(rng.integers(0, len(rare_idx)))])
+    else:
+        idx = int(rng.integers(0, len(pdmx_scores)))
+    bars, notes, _is_rare = pdmx_scores[idx]
     tgt_sec = (global_tokens * M1_GLOBAL_STRIDE * FRAME_HOP_SEC + 2.0) if global_tokens > 0 else (M1_WINDOW_FRAMES * FRAME_HOP_SEC)
     perf = synthesize_expressive_performance(
         bars, notes, rng, rubato_bank=rubato_bank, target_window_sec=tgt_sec
@@ -700,6 +731,7 @@ def _sample_window_from_pdmx(
         local_start_frame=start,
         rng=rng,
         global_tokens=global_tokens,
+        include_cluster_periodicity=include_cluster_periodicity,
     )
 
 
@@ -721,8 +753,15 @@ def sample_training_batch(
     rubato_bank: Optional[Sequence[np.ndarray]] = None,
     global_tokens: int = 0,
     global_dropout_prob: float = 0.40,
+    pdmx_rare_indices: Optional[Sequence[int]] = None,
+    pdmx_common_indices: Optional[Sequence[int]] = None,
+    rare_metre_prob: float = 0.48,
+    include_cluster_periodicity: bool = False,
 ) -> Dict[str, np.ndarray]:
-    """Sample a work-balanced batch of `[B, 1536, 272]` windows (plus optional global context with 40% dropout)."""
+    """Sample a work-balanced batch of `[B, 1536, 272/284]` windows (plus optional global context with 40% dropout)."""
+    if pdmx_scores and (pdmx_rare_indices is None or pdmx_common_indices is None):
+        pdmx_rare_indices = [i for i, sc in enumerate(pdmx_scores) if sc[2]]
+        pdmx_common_indices = [i for i, sc in enumerate(pdmx_scores) if not sc[2]]
     w_pdmx, w_clean, w_audio, w_deg = mix_weights
     has_v050 = len(pools.get("train_v050", ())) > 0
     has_v040 = len(pools.get("train_v040", ())) > 0
@@ -749,7 +788,14 @@ def sample_training_batch(
         src = str(rng.choice(names, p=probs))
         if src == "pdmx":
             xw, mw, tw, xg, gm = _sample_window_from_pdmx(
-                pdmx_scores, rng, rubato_bank=rubato_bank, global_tokens=global_tokens
+                pdmx_scores,
+                rng,
+                rubato_bank=rubato_bank,
+                global_tokens=global_tokens,
+                pdmx_rare_indices=pdmx_rare_indices,
+                pdmx_common_indices=pdmx_common_indices,
+                rare_metre_prob=rare_metre_prob,
+                include_cluster_periodicity=include_cluster_periodicity,
             )
         else:
             if work_buckets is not None and src in work_buckets and work_buckets[src]:
@@ -759,7 +805,12 @@ def sample_training_batch(
             else:
                 pool = pools[src]
                 item = pool[int(rng.integers(0, len(pool)))]
-            xw, mw, tw, xg, gm = _sample_window_from_cached(item, rng, global_tokens=global_tokens)
+            xw, mw, tw, xg, gm = _sample_window_from_cached(
+                item,
+                rng,
+                global_tokens=global_tokens,
+                include_cluster_periodicity=include_cluster_periodicity,
+            )
         xs.append(xw)
         masks.append(mw)
         if xg is not None and gm is not None:
@@ -788,8 +839,10 @@ def sample_training_batch(
 _M1_FORK_CTX: Dict[str, object] = {}
 
 
-def _m1_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float, float], int]) -> Dict[str, np.ndarray]:
-    step_idx, seed, batch_size, mix, global_tokens = args_tuple
+def _m1_fork_worker(
+    args_tuple: Tuple[int, int, int, Tuple[float, float, float, float], int, bool]
+) -> Dict[str, np.ndarray]:
+    step_idx, seed, batch_size, mix, global_tokens, include_cluster_periodicity = args_tuple
     local_rng = np.random.default_rng(seed * 1000003 + step_idx)
     return sample_training_batch(
         _M1_FORK_CTX["pools"],  # type: ignore[arg-type]
@@ -800,6 +853,9 @@ def _m1_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float, 
         work_buckets=_M1_FORK_CTX["work_buckets"],  # type: ignore[arg-type]
         rubato_bank=_M1_FORK_CTX.get("rubato_bank"),  # type: ignore[arg-type]
         global_tokens=global_tokens,
+        pdmx_rare_indices=_M1_FORK_CTX.get("pdmx_rare_indices"),  # type: ignore[arg-type]
+        pdmx_common_indices=_M1_FORK_CTX.get("pdmx_common_indices"),  # type: ignore[arg-type]
+        include_cluster_periodicity=include_cluster_periodicity,
     )
 
 
@@ -1239,9 +1295,14 @@ def evaluate_model1_dev(
     items_slice = list(dev_items[:max_items])
 
     preds = []
+    use_cp = int(model.config.input_dim) >= M1_INPUT_DIM_V7
     for item in items_slice:
-        x_in = item.x if item.x is not None else encode_piece_frames(
-            item.notes, item.pedals, offset_semantics=item.offset_semantics, total_duration_sec=item.duration_sec
+        x_in = item.x if (item.x is not None and item.x.shape[1] >= int(model.config.input_dim)) else encode_piece_frames(
+            item.notes,
+            item.pedals,
+            offset_semantics=item.offset_semantics,
+            total_duration_sec=item.duration_sec,
+            include_cluster_periodicity=use_cp,
         )
         preds.append(predict_piece_model1(model, x_in, batch_size=2, event_temp=event_temp, event_bias=bias_arr))
 
@@ -1302,9 +1363,14 @@ def fit_reconciler_calibration(
     from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
 
     cached = []
+    use_cp = int(model.config.input_dim) >= M1_INPUT_DIM_V7
     for item in dev_items[:max_items]:
-        x_in = item.x if item.x is not None else encode_piece_frames(
-            item.notes, item.pedals, offset_semantics=item.offset_semantics, total_duration_sec=item.duration_sec
+        x_in = item.x if (item.x is not None and item.x.shape[1] >= int(model.config.input_dim)) else encode_piece_frames(
+            item.notes,
+            item.pedals,
+            offset_semantics=item.offset_semantics,
+            total_duration_sec=item.duration_sec,
+            include_cluster_periodicity=use_cp,
         )
         em = predict_piece_model1(model, x_in, batch_size=2)
         cached.append((item, em))
@@ -1423,6 +1489,7 @@ def train_model1(
     dropout_rate: float = 0.15,
     pdmx_mix: float = 0.50,
     global_tokens: int = M1_GLOBAL_TOKENS,
+    include_cluster_periodicity: bool = False,
     grad_accum: int = 1,
     num_workers: int = 12,
     seed: int = 42,
@@ -1436,6 +1503,27 @@ def train_model1(
     if init_ckpt is not None and not Path(init_ckpt).is_file():
         raise FileNotFoundError(f"Initial Model 1 checkpoint not found: {init_ckpt}")
 
+    # Resolve and validate input_dim BEFORE building CPU feature pools so conflicts fail loudly!
+    init_payload = None
+    in_dim = M1_INPUT_DIM_V7 if include_cluster_periodicity else M1_INPUT_DIM
+    if init_ckpt is not None:
+        with Path(init_ckpt).open("rb") as f:
+            init_payload = pickle.load(f)
+        saved_cfg = init_payload.get("config", {})
+        if isinstance(saved_cfg, dict):
+            saved_in_dim = int(saved_cfg.get("input_dim", M1_INPUT_DIM))
+            if saved_in_dim != in_dim:
+                raise ValueError(
+                    f"--init-ckpt has input_dim={saved_in_dim}, which conflicts with "
+                    f"include_cluster_periodicity={include_cluster_periodicity} (expected input_dim={in_dim}). "
+                    f"Match --include-cluster-periodicity to the checkpoint or train without --init-ckpt."
+                )
+            d_model = int(saved_cfg.get("d_model", d_model))
+            num_heads = int(saved_cfg.get("num_heads", num_heads))
+            num_layers = int(saved_cfg.get("num_layers", num_layers))
+            ffn_mult = int(saved_cfg.get("ffn_mult", ffn_mult))
+            global_tokens = int(saved_cfg.get("global_tokens", global_tokens))
+
     # 1. Load CPU datasets & fork worker pool BEFORE initializing any JAX GPU context!
     pools = load_asap_training_pool(
         manifest_path,
@@ -1446,6 +1534,7 @@ def train_model1(
         checkpoint_dir=checkpoint_dir,
         v050_cache_dir=v050_cache_dir,
         v050_checkpoint_dir=v050_checkpoint_dir,
+        include_cluster_periodicity=include_cluster_periodicity,
     )
     work_buckets = {
         k: _group_pool_by_work(pools[k])
@@ -1458,15 +1547,20 @@ def train_model1(
         flush=True,
     )
     pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path) if pdmx_clean_dir else []
+    pdmx_rare_indices = [i for i, sc in enumerate(pdmx_scores) if sc[2]]
+    pdmx_common_indices = [i for i, sc in enumerate(pdmx_scores) if not sc[2]]
     rubato_bank = extract_rubato_bank([it.beats_sec for it in pools["train_clean"]])
     print(
-        f"Loaded {len(pdmx_scores)} clean PDMX scores + {len(rubato_bank)} real human rubato trajectories from train split.",
+        f"Loaded {len(pdmx_scores)} clean PDMX scores ({len(pdmx_rare_indices)} rare/compound/multi-metre, "
+        f"{len(pdmx_common_indices)} common) + {len(rubato_bank)} real human rubato trajectories from train split.",
         flush=True,
     )
 
     _M1_FORK_CTX["pools"] = pools
     _M1_FORK_CTX["work_buckets"] = work_buckets
     _M1_FORK_CTX["pdmx_scores"] = pdmx_scores
+    _M1_FORK_CTX["pdmx_rare_indices"] = pdmx_rare_indices
+    _M1_FORK_CTX["pdmx_common_indices"] = pdmx_common_indices
     _M1_FORK_CTX["rubato_bank"] = rubato_bank
 
     mp_ctx = mp.get_context("fork")
@@ -1474,19 +1568,9 @@ def train_model1(
 
     # 2. Now initialize JAX GPU (true BF16 Tensor Cores + pure @jax.jit + on-GPU EMA + Muon!)
     jax.config.update("jax_default_matmul_precision", "bfloat16")
-    init_payload = None
-    if init_ckpt is not None:
-        with Path(init_ckpt).open("rb") as f:
-            init_payload = pickle.load(f)
-        saved_cfg = init_payload.get("config", {})
-        if isinstance(saved_cfg, dict):
-            d_model = int(saved_cfg.get("d_model", d_model))
-            num_heads = int(saved_cfg.get("num_heads", num_heads))
-            num_layers = int(saved_cfg.get("num_layers", num_layers))
-            ffn_mult = int(saved_cfg.get("ffn_mult", ffn_mult))
-            global_tokens = int(saved_cfg.get("global_tokens", global_tokens))
 
     train_cfg = Model1Config(
+        input_dim=in_dim,
         d_model=d_model,
         num_heads=num_heads,
         num_layers=num_layers,
@@ -1496,6 +1580,7 @@ def train_model1(
         global_tokens=global_tokens,
     )
     eval_cfg = Model1Config(
+        input_dim=in_dim,
         d_model=d_model,
         num_heads=num_heads,
         num_layers=num_layers,
@@ -1574,7 +1659,14 @@ def train_model1(
     main_mix = (pdmx_mix, rem * 0.44, rem * 0.42, rem * 0.14)
 
     task_args = [
-        (s, seed, batch_size, (0.65, 0.18, 0.13, 0.04) if s <= warmup_stage_end else main_mix, global_tokens)
+        (
+            s,
+            seed,
+            batch_size,
+            (0.65, 0.18, 0.13, 0.04) if s <= warmup_stage_end else main_mix,
+            global_tokens,
+            bool(in_dim >= M1_INPUT_DIM_V7),
+        )
         for s in range(1, num_steps + 1)
     ]
 
@@ -1736,6 +1828,7 @@ def main() -> None:
     p.add_argument("--dropout", type=float, default=0.15)
     p.add_argument("--pdmx-mix", type=float, default=0.45)
     p.add_argument("--global-tokens", type=int, default=M1_GLOBAL_TOKENS)
+    p.add_argument("--include-cluster-periodicity", action="store_true", help="Enable 12-lag rubato-invariant onset-cluster periodicity (284-dim Model 1 v7).")
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--num-workers", type=int, default=12)
     args = p.parse_args()
@@ -1764,6 +1857,7 @@ def main() -> None:
         dropout_rate=args.dropout,
         pdmx_mix=args.pdmx_mix,
         global_tokens=args.global_tokens,
+        include_cluster_periodicity=bool(args.include_cluster_periodicity),
         grad_accum=args.grad_accum,
         num_workers=args.num_workers,
     )

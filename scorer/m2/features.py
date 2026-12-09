@@ -16,10 +16,12 @@ from .vocab import (
     FRAME_HOP_SEC,
     FRAME_RATE_HZ,
     IBI_BIN_CENTERS_SEC,
+    M1_CLUSTER_PERIODICITY_LAGS,
     M1_GLOBAL_DIM,
     M1_GLOBAL_STRIDE,
     M1_GLOBAL_TOKENS,
     M1_INPUT_DIM,
+    M1_INPUT_DIM_V7,
     M1_STRIDE,
     M1_TOKENS,
     M1_WINDOW_FRAMES,
@@ -129,8 +131,96 @@ def _compute_stream_ioi_and_bt(
     return loc_ioi, loc_bt
 
 
+def _compute_cluster_index_periodicity(
+    g_t: np.ndarray,
+    g_max_vel: np.ndarray,
+    g_lo_pit: np.ndarray,
+    next_ioi: np.ndarray,
+    med_g_ioi: np.ndarray,
+    frame_times: np.ndarray,
+    num_lags: int = M1_CLUSTER_PERIODICITY_LAGS,
+) -> np.ndarray:
+    """Compute rubato-invariant onset-cluster-index periodicity (lags 1..num_lags) projected to 50 Hz frames.
+
+    Operates strictly in distinct-onset-cluster index space over `[velocity, bass pitch delta,
+    locally-normalized log-next-IOI]` so rhythmic/metrical periodicity (e.g. 2, 3, 4, 6, 8, 12
+    subdivisions per beat/bar) remains invariant even under extreme 2-3x Chopin/Scriabin rubato!
+    """
+    num_frames = len(frame_times)
+    out = np.zeros((num_frames, num_lags), dtype=np.float32)
+    n_g = len(g_t)
+    if n_g < 4 or num_frames == 0:
+        return out
+
+    # 3-dim rubato-invariant cluster descriptor: [velocity, bass pitch delta, relative log-next-IOI]
+    c_vel = g_max_vel.astype(np.float64)
+    c_dp = np.zeros(n_g, dtype=np.float64)
+    raw_dp = np.clip((g_lo_pit[1:] - g_lo_pit[:-1]) / 12.0, -2.0, 2.0)
+    bass_w = np.where(g_lo_pit[1:] < 55.0, 1.4, 0.7)
+    c_dp[1:] = raw_dp * bass_w
+    c_lioi = np.clip(
+        np.log2(np.maximum(0.03, next_ioi) / np.maximum(0.03, med_g_ioi)),
+        -2.0,
+        2.0,
+    ).astype(np.float64)
+
+    sig = np.stack([c_vel, c_dp, c_lioi], axis=1)  # [n_g, 3]
+    idx_g = np.arange(n_g)
+
+    # Local +/-12 cluster centering & RMS normalization via cumsum (O(n_g))
+    w_norm = 12
+    lo_n = np.maximum(0, idx_g - w_norm)
+    hi_n = np.minimum(n_g, idx_g + w_norm + 1)
+    cnt_n = np.maximum(1.0, (hi_n - lo_n).astype(np.float64))[:, None]
+
+    cs_s = np.zeros((n_g + 1, 3), dtype=np.float64)
+    np.cumsum(sig, axis=0, out=cs_s[1:])
+    sig_c = sig - (cs_s[hi_n] - cs_s[lo_n]) / cnt_n
+
+    cs_s2 = np.zeros((n_g + 1, 3), dtype=np.float64)
+    np.cumsum(sig_c * sig_c, axis=0, out=cs_s2[1:])
+    rms = np.sqrt(np.maximum(1e-6, (cs_s2[hi_n] - cs_s2[lo_n]) / cnt_n))
+    sig_n = np.where(rms > 1e-3, sig_c / np.maximum(1e-3, rms), 0.0) / math.sqrt(3.0)
+
+    # Local +/-6 cluster smoothing window for each cluster lag L in 1..num_lags
+    w_sm = 6
+    lo_s = np.maximum(0, idx_g - w_sm)
+    hi_s = np.minimum(n_g, idx_g + w_sm + 1)
+    cnt_s = np.maximum(1.0, (hi_s - lo_s).astype(np.float64))
+
+    cs_prod = np.zeros(n_g + 1, dtype=np.float64)
+    # Mask out leading/trailing silence AND long internal rests (> 2.0 s between consecutive clusters)
+    # so periodicity evidence never smears across silent breaks between contrasting phrases.
+    ins_f = np.searchsorted(g_t, frame_times)
+    d_left = np.where(ins_f > 0, np.abs(frame_times - g_t[np.maximum(0, ins_f - 1)]), 1e9)
+    d_right = np.where(ins_f < n_g, np.abs(g_t[np.minimum(n_g - 1, ins_f)] - frame_times), 1e9)
+    in_active = (
+        (frame_times >= float(g_t[0]) - 0.5)
+        & (frame_times <= float(g_t[-1]) + 0.5)
+        & (np.minimum(d_left, d_right) <= 1.0)
+    )
+
+    for lag in range(1, num_lags + 1):
+        if lag >= n_g:
+            continue
+        dot = np.sum(sig_n[lag:] * sig_n[:-lag], axis=1)
+        sim_sum = np.zeros(n_g, dtype=np.float64)
+        sim_cnt = np.zeros(n_g, dtype=np.float64)
+        sim_sum[lag:] += dot
+        sim_cnt[lag:] += 1.0
+        sim_sum[:-lag] += dot
+        sim_cnt[:-lag] += 1.0
+        raw_lag = np.where(sim_cnt > 0.0, sim_sum / np.maximum(1.0, sim_cnt), 0.0)
+        np.cumsum(raw_lag, out=cs_prod[1:])
+        sm_lag = np.clip((cs_prod[hi_s] - cs_prod[lo_s]) / cnt_s, -1.0, 1.0)
+        proj = np.interp(frame_times, g_t, sm_lag)
+        out[:, lag - 1] = np.where(in_active, proj, 0.0).astype(np.float32)
+
+    return out
+
+
 # ---------------------------------------------------------------------------
-# Model 1: 50 Hz Symbolic Frame Encoder (`notes, pedals -> X[T, 272]`)
+# Model 1: 50 Hz Symbolic Frame Encoder (`notes, pedals -> X[T, 272 or 284]`)
 # ---------------------------------------------------------------------------
 def encode_piece_frames(
     notes: Sequence[NoteEvent],
@@ -139,10 +229,11 @@ def encode_piece_frames(
     offset_semantics: float = 0.0,  # 0.0 = MIDI key-release, 1.0 = acoustic/sustain-extended v0.4.0
     has_pedal_channel: bool = True,
     total_duration_sec: Optional[float] = None,
+    include_cluster_periodicity: bool = False,
 ) -> np.ndarray:
-    """Encode a full piece of notes + pedals into a 50 Hz symbolic piano-roll tensor `[T, 272]`.
+    """Encode a full piece of notes + pedals into a 50 Hz symbolic piano-roll tensor `[T, 272]` (or `[T, 284]`).
 
-    Channels (272):
+    Channels (272 base, +12 optional when `include_cluster_periodicity=True`):
       - 0..87   : per-key onset velocity in [0, 1]
       - 88..175 : per-key observed active occupancy in [0, 1]
       - 176     : frame validity flag (1.0 for real frames; 0.0 for padding)
@@ -159,6 +250,7 @@ def encode_piece_frames(
       - 257..262: 6 sub-harmonic/metrical ratio periodicity summaries (2x, 3x, 4x, 1/2x, 1/3x, 2/3x over 1x peak)
       - 263..268: 6 register-separated (bass <55, mid 55..72, treble >=72) local IOI & binary-vs-ternary salience
       - 269..271: 3 tempo-adaptive chroma self-similarity lags (1x, 2x, 4x local median distinct-onset IOI)
+      - 272..283 (optional): 12 rubato-invariant onset-cluster-index periodicity lags (1..12 clusters)
     """
     n_notes_raw = len(notes)
     if n_notes_raw > 0:
@@ -194,7 +286,8 @@ def encode_piece_frames(
         max_t = max(max_t, float(total_duration_sec))
 
     num_frames = max(16, int(math.ceil((max_t + 0.5) * FRAME_RATE_HZ)))
-    x = np.zeros((num_frames, M1_INPUT_DIM), dtype=np.float32)
+    out_dim = M1_INPUT_DIM_V7 if include_cluster_periodicity else M1_INPUT_DIM
+    x = np.zeros((num_frames, out_dim), dtype=np.float32)
 
     # Scalar flags
     x[:, 176] = 1.0  # valid frame
@@ -371,6 +464,19 @@ def encode_piece_frames(
                 med_g_ioi = median_filter(next_ioi, size=min(9, max(1, n_g)), mode="nearest")
                 frame_times = idx_all.astype(np.float64) * FRAME_HOP_SEC
                 loc_ioi_sec = np.clip(np.interp(frame_times, g_t, med_g_ioi), 0.12, 1.5).astype(np.float32)
+
+                # Optional rubato-invariant onset-cluster-index periodicity (channels 272..283)
+                if include_cluster_periodicity:
+                    g_lo_pit = np.minimum.reduceat(pit_s, grp_starts).astype(np.float64)
+                    x[:, M1_INPUT_DIM : M1_INPUT_DIM_V7] = _compute_cluster_index_periodicity(
+                        g_t,
+                        g_max_vel,
+                        g_lo_pit,
+                        next_ioi,
+                        med_g_ioi,
+                        frame_times,
+                        num_lags=M1_CLUSTER_PERIODICITY_LAGS,
+                    )
 
             # 2. Bass-voice (pitch < 55) IOIs and bass-pitch root-change arrivals
             bass_mask = pit_s < 55
