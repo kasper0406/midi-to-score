@@ -642,13 +642,12 @@ def decode_staves_viterbi(
 
 
 # ---------------------------------------------------------------------------
-# 3. Structured Duration Decoding (duration_logits + duration_log_q fusion)
+# 3. Structured & Coupled Duration Decoding (duration_logits + duration_log_q)
 # ---------------------------------------------------------------------------
-def decode_durations_structured(
+def compute_duration_candidates(
     notes: Sequence[NoteEvent],
     grid: BeatGridV2,
     onset_beats: np.ndarray,
-    staff_ids: np.ndarray,
     duration_logits: np.ndarray,
     duration_log_q: np.ndarray,
     is_grace: np.ndarray,
@@ -657,26 +656,44 @@ def decode_durations_structured(
     offset_semantics: float = 0.0,
     reg_weight: float = 0.60,
     reg_sigma: float = 0.35,
-    next_onset_bonus: float = 0.32,
-    bar_fill_bonus: float = 0.22,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Fuse `duration_logits` + `duration_log_q` with same-pitch cap and pedal-aware next-onset / bar-fill bonuses.
+    top_k: int = 3,
+) -> Dict[str, np.ndarray]:
+    """Compute base neural + same-pitch-capped duration scores & top-K candidates per note.
 
-    Returns:
-        `(dur_quarters, is_grace_out, dur_classes)` aligned with `notes`.
+    Returns a dict with:
+      - `base_scores`: `(N, 24)` float64 scores over non-grace duration classes
+      - `top_k_classes`: `(N, K)` int32 top-K class indices (best first)
+      - `top_k_durs`: `(N, K)` float64 top-K durations in quarters
+      - `top_k_scores`: `(N, K)` float64 top-K scores
+      - `is_grace_out`: `(N,)` bool
+      - `eff_sound_dur_sec`: `(N,)` float64 pedal-aware effective sounding duration
+      - `onset_q`: `(N,)` float64 quantized onset in quarters
+      - `ob_key`: `(N,)` int64 quantized onset key (`round(onset_beats * 48)`)
+      - `bar_rem_q`: `(N,)` float64 remaining quarters to current barline
+      - `under_pedal`: `(N,)` bool whether release falls inside a sustain pedal interval
+      - `on_sec`: `(N,)` float64 note onset seconds
     """
     n = len(notes)
-    if n == 0:
-        return (
-            np.empty(0, dtype=np.float64),
-            np.empty(0, dtype=bool),
-            np.empty(0, dtype=np.int32),
-        )
-
     n_valid_dur = NUM_DURATION_CLASSES - 1  # 24 non-grace duration classes
+    k_use = max(1, min(int(top_k), n_valid_dur))
     dur_vocab = np.asarray(DURATION_QUARTERS_VOCAB[:n_valid_dur], dtype=np.float64)
-    log_p = _log_softmax_np(duration_logits, axis=-1)  # [N, 25]
 
+    if n == 0:
+        return {
+            "base_scores": np.empty((0, n_valid_dur), dtype=np.float64),
+            "top_k_classes": np.empty((0, k_use), dtype=np.int32),
+            "top_k_durs": np.empty((0, k_use), dtype=np.float64),
+            "top_k_scores": np.empty((0, k_use), dtype=np.float64),
+            "is_grace_out": np.empty((0,), dtype=bool),
+            "eff_sound_dur_sec": np.empty((0,), dtype=np.float64),
+            "onset_q": np.empty((0,), dtype=np.float64),
+            "ob_key": np.empty((0,), dtype=np.int64),
+            "bar_rem_q": np.empty((0,), dtype=np.float64),
+            "under_pedal": np.empty((0,), dtype=bool),
+            "on_sec": np.empty((0,), dtype=np.float64),
+        }
+
+    log_p = _log_softmax_np(duration_logits, axis=-1)  # [N, 25]
     pitches = np.array([nt.pitch for nt in notes], dtype=np.int32)
     on_sec = np.array([nt.onset_sec for nt in notes], dtype=np.float64)
     off_sec = np.array([nt.offset_sec for nt in notes], dtype=np.float64)
@@ -713,32 +730,111 @@ def decode_durations_structured(
         pos = lo - 1
 
     # Pedal-aware effective sounding duration for key-held / finger-release inputs (`offset_semantics < 0.5`)
-    # so early finger lifts under active sustain pedal (e.g., pedaled bass leaps) aren't misclassified as staccato.
     eff_sound_dur_sec = sound_dur_sec.copy()
-    if pedals and float(offset_semantics) < 0.5:
-        ped_iv = sorted(
+    under_pedal = np.zeros(n, dtype=bool)
+    if pedals:
+        raw_iv = sorted(
             (float(p.onset_sec), float(p.offset_sec))
             for p in pedals
             if float(p.offset_sec) > float(p.onset_sec) + 1e-3
         )
-        if ped_iv:
+        if raw_iv:
+            # Merge overlapping/adjacent pedal intervals so binary search is exact even on raw MIDI
+            ped_iv: List[Tuple[float, float]] = [raw_iv[0]]
+            for ps, pe in raw_iv[1:]:
+                if ps <= ped_iv[-1][1]:
+                    if pe > ped_iv[-1][1]:
+                        ped_iv[-1] = (ped_iv[-1][0], pe)
+                else:
+                    ped_iv.append((ps, pe))
             p_starts = np.array([iv[0] for iv in ped_iv], dtype=np.float64)
             p_ends = np.array([iv[1] for iv in ped_iv], dtype=np.float64)
-            # For each note release, check the latest pedal interval starting at or before offset_sec + 40 ms
-            idx_p = np.searchsorted(p_starts, off_sec + 0.04, side="right") - 1
+            # Mark notes whose release falls inside a sustain pedal interval (±70 ms matches eval_m2)
+            idx_up = np.searchsorted(p_starts, off_sec + 0.07, side="right") - 1
             for i in range(n):
-                pi = int(idx_p[i])
-                if pi >= 0 and p_ends[pi] > off_sec[i]:
-                    # Pedal is down across the finger release -> cap sustained sound at pedal-up or same-pitch restrike
-                    eff_off = min(float(p_ends[pi]), float(next_same_pitch_sec[i]))
-                    if eff_off > off_sec[i]:
-                        eff_sound_dur_sec[i] = max(float(sound_dur_sec[i]), eff_off - float(on_sec[i]))
+                pi = int(idx_up[i])
+                if pi >= 0 and off_sec[i] <= p_ends[pi] + 0.07:
+                    under_pedal[i] = True
+            if float(offset_semantics) < 0.5:
+                idx_p = np.searchsorted(p_starts, off_sec + 0.04, side="right") - 1
+                for i in range(n):
+                    pi = int(idx_p[i])
+                    if pi >= 0 and p_ends[pi] > off_sec[i]:
+                        eff_off = min(float(p_ends[pi]), float(next_same_pitch_sec[i]))
+                        if eff_off > off_sec[i]:
+                            eff_sound_dur_sec[i] = max(float(sound_dur_sec[i]), eff_off - float(on_sec[i]))
 
-    # Next distinct quantized onset on same staff (quarters + seconds)
-    next_staff_q = np.full(n, 16.0, dtype=np.float64)
-    next_staff_sec = np.full(n, 4.0, dtype=np.float64)
-    for s_id in (0, 1):
-        s_idx = np.flatnonzero(staff_ids == s_id)
+    # Remaining quarters to current barline (using actual first downbeat for pickup measure 0)
+    bar_rem_q = np.empty(n, dtype=np.float64)
+    db0 = float(grid.downbeat_indices[0]) if grid.downbeat_indices else 0.0
+    for i in range(n):
+        m_bar, bib, seg = grid.beat_to_bar_and_beat(float(onset_beats[i]))
+        if m_bar == 0 and db0 > 0.0:
+            rem_b = max(0.0, db0 - float(onset_beats[i]))
+        else:
+            bpb = float(max(1, seg.beats_per_bar))
+            rem_b = max(0.0, bpb - float(bib))
+        bar_rem_q[i] = rem_b * max(0.0625, float(seg.quarters_per_beat))
+
+    is_grace_out = np.asarray(is_grace, dtype=bool).copy()
+    inv_2sig2 = 0.5 / max(1e-4, reg_sigma * reg_sigma)
+    base_scores = np.empty((n, n_valid_dur), dtype=np.float64)
+    top_k_classes = np.zeros((n, k_use), dtype=np.int32)
+    top_k_durs = np.full((n, k_use), 0.125, dtype=np.float64)
+    top_k_scores = np.full((n, k_use), -1e9, dtype=np.float64)
+
+    for i in range(n):
+        if is_grace_out[i] or (int(np.argmax(log_p[i])) == NUM_DURATION_CLASSES - 1 and math.exp(log_p[i, -1]) > 0.60):
+            is_grace_out[i] = True
+            base_scores[i] = -1e9
+            top_k_classes[i] = NUM_DURATION_CLASSES - 1
+            continue
+
+        reg_diff = DURATION_LOG2_ARR - float(duration_log_q[i])
+        sc = log_p[i, :n_valid_dur] - reg_weight * inv_2sig2 * (reg_diff * reg_diff)
+
+        # Same-pitch next-onset cap (never overlap own re-strike)
+        sp_cap = float(same_pitch_gap_q[i])
+        if sp_cap < 15.0:
+            over = dur_vocab > (sp_cap * 1.05 + 1e-3)
+            if np.any(over) and not np.all(over):
+                sc[over] -= 4.0 + 2.0 * (dur_vocab[over] - sp_cap)
+
+        base_scores[i] = sc
+        order = np.argsort(sc)[::-1][:k_use]
+        top_k_classes[i] = order.astype(np.int32)
+        top_k_durs[i] = dur_vocab[order]
+        top_k_scores[i] = sc[order]
+
+    return {
+        "base_scores": base_scores,
+        "top_k_classes": top_k_classes,
+        "top_k_durs": top_k_durs,
+        "top_k_scores": top_k_scores,
+        "is_grace_out": is_grace_out,
+        "eff_sound_dur_sec": eff_sound_dur_sec,
+        "onset_q": onset_q,
+        "ob_key": ob_key,
+        "bar_rem_q": bar_rem_q,
+        "under_pedal": under_pedal,
+        "on_sec": on_sec,
+    }
+
+
+def _compute_next_group_gaps(
+    group_keys: np.ndarray,
+    ob_key: np.ndarray,
+    onset_q: np.ndarray,
+    on_sec: np.ndarray,
+    ignore_mask: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """For each unique value in `group_keys`, compute `(next_q, next_sec)` to next distinct principal `ob_key`."""
+    n = len(ob_key)
+    next_q = np.full(n, 16.0, dtype=np.float64)
+    next_sec = np.full(n, 4.0, dtype=np.float64)
+    active = (~np.asarray(ignore_mask, dtype=bool)) if ignore_mask is not None else np.ones(n, dtype=bool)
+    for g_val in np.unique(group_keys):
+        s_idx = np.flatnonzero((group_keys == g_val) & active)
         if s_idx.size == 0:
             continue
         s_ord = s_idx[np.argsort(ob_key[s_idx], kind="mergesort")]
@@ -751,66 +847,249 @@ def decode_durations_structured(
             nxt_gi = s_ord[starts[g + 1] : ends[g + 1]]
             nxt_q_val = float(np.mean(onset_q[nxt_gi]))
             nxt_s_val = float(np.min(on_sec[nxt_gi]))
-            next_staff_q[cur_gi] = np.maximum(0.0625, nxt_q_val - onset_q[cur_gi])
-            next_staff_sec[cur_gi] = np.maximum(0.02, nxt_s_val - on_sec[cur_gi])
+            next_q[cur_gi] = np.maximum(0.0625, nxt_q_val - onset_q[cur_gi])
+            next_sec[cur_gi] = np.maximum(0.02, nxt_s_val - on_sec[cur_gi])
+    return next_q, next_sec
 
-    # Remaining quarters to current barline
-    bar_rem_q = np.empty(n, dtype=np.float64)
+
+def refine_durations_by_voice_lane(
+    cand_info: Dict[str, np.ndarray],
+    staff_ids: np.ndarray,
+    voice_ids: np.ndarray,
+    *,
+    lane_next_onset_bonus: float = 2.20,
+    pedal_lane_next_onset_bonus: Optional[float] = 2.90,
+    bar_fill_bonus: float = 0.50,
+    lane_overlap_pen: float = 1.40,
+    chord_dur_pool_w: float = 0.0,
+    staccato_frac: float = 0.25,
+    max_lane_match_q: float = 8.05,
+    restrict_to_top_k: bool = True,
+    pedal_only_lane: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Re-score duration candidates against the assigned `(staff, voice)` lane's next onset & barline.
+
+    Preserves barline fill and same-voice chord consistency without truncating held multi-voice notes
+    against attacks in a different voice lane on the same staff.
+    """
+    base_scores = cand_info["base_scores"]
+    is_grace_out = cand_info["is_grace_out"]
+    eff_sound_dur_sec = cand_info["eff_sound_dur_sec"]
+    onset_q = cand_info["onset_q"]
+    ob_key = cand_info["ob_key"]
+    bar_rem_q = cand_info["bar_rem_q"]
+    under_pedal = cand_info["under_pedal"]
+    on_sec = cand_info["on_sec"]
+    top_k_classes = cand_info["top_k_classes"]
+
+    n = base_scores.shape[0]
+    n_valid_dur = NUM_DURATION_CLASSES - 1
+    dur_vocab = np.asarray(DURATION_QUARTERS_VOCAB[:n_valid_dur], dtype=np.float64)
+    if n == 0:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=bool),
+            np.empty(0, dtype=np.int32),
+        )
+
+    st_arr = np.asarray(staff_ids, dtype=np.int64)
+    v_arr = np.asarray(voice_ids, dtype=np.int64)
+    lane_keys = st_arr * 16 + v_arr
+    next_lane_q, next_lane_sec = _compute_next_group_gaps(
+        lane_keys, ob_key, onset_q, on_sec, ignore_mask=is_grace_out
+    )
+
+    if pedal_only_lane:
+        next_staff_q, next_staff_sec = _compute_next_group_gaps(
+            st_arr, ob_key, onset_q, on_sec, ignore_mask=is_grace_out
+        )
+        use_q = np.where(under_pedal, next_lane_q, next_staff_q)
+        use_sec = np.where(under_pedal, next_lane_sec, next_staff_sec)
+    else:
+        use_q = next_lane_q
+        use_sec = next_lane_sec
+
+    # Compute per-note lane-adjusted candidate scores
+    adj_scores = np.full((n, n_valid_dur), -1e9, dtype=np.float64)
     for i in range(n):
-        _m, bib, seg = grid.beat_to_bar_and_beat(float(onset_beats[i]))
-        bpb = float(max(1, seg.beats_per_bar))
-        rem_b = max(0.0, bpb - float(bib))
-        bar_rem_q[i] = rem_b * max(0.0625, float(seg.quarters_per_beat))
-
-    dur_quarters = np.empty(n, dtype=np.float64)
-    is_grace_out = np.asarray(is_grace, dtype=bool).copy()
-    dur_classes = np.empty(n, dtype=np.int32)
-    inv_2sig2 = 0.5 / max(1e-4, reg_sigma * reg_sigma)
-
-    for i in range(n):
-        if is_grace_out[i] or (int(np.argmax(log_p[i])) == NUM_DURATION_CLASSES - 1 and math.exp(log_p[i, -1]) > 0.60):
-            is_grace_out[i] = True
-            dur_quarters[i] = 0.125
-            dur_classes[i] = NUM_DURATION_CLASSES - 1
+        if is_grace_out[i]:
             continue
+        if restrict_to_top_k:
+            sc = np.full(n_valid_dur, -1e9, dtype=np.float64)
+            tk = top_k_classes[i]
+            sc[tk] = base_scores[i, tk]
+            cand_mask = np.zeros(n_valid_dur, dtype=bool)
+            cand_mask[tk] = True
+        else:
+            sc = base_scores[i].copy()
+            cand_mask = np.ones(n_valid_dur, dtype=bool)
 
-        # Base neural log-prob + Gaussian consistency with continuous duration_log_q
-        reg_diff = DURATION_LOG2_ARR - float(duration_log_q[i])
-        sc = log_p[i, :n_valid_dur] - reg_weight * inv_2sig2 * (reg_diff * reg_diff)
+        nl_q = float(use_q[i])
+        nl_s = float(use_sec[i])
+        not_staccato = float(eff_sound_dur_sec[i]) >= staccato_frac * nl_s
+        eff_lnb = (
+            float(pedal_lane_next_onset_bonus)
+            if (pedal_lane_next_onset_bonus is not None and bool(under_pedal[i]))
+            else float(lane_next_onset_bonus)
+        )
 
-        # Same-pitch next-onset cap (never overlap own re-strike)
-        sp_cap = float(same_pitch_gap_q[i])
-        if sp_cap < 15.0:
-            over = dur_vocab > (sp_cap * 1.05 + 1e-3)
-            if np.any(over) and not np.all(over):
-                sc[over] -= 4.0 + 2.0 * (dur_vocab[over] - sp_cap)
+        if eff_lnb != 0.0 and nl_q <= max_lane_match_q and not_staccato:
+            match_nl = cand_mask & (np.abs(dur_vocab - nl_q) <= max(0.02, 0.03 * nl_q))
+            if np.any(match_nl):
+                sc[match_nl] += eff_lnb
 
-        # Gentle next-same-staff-onset bonus (cures ref=1.0 -> est=0.5 detachment)
-        ns_q = float(next_staff_q[i])
-        ns_s = float(next_staff_sec[i])
-        not_staccato = float(eff_sound_dur_sec[i]) >= 0.25 * ns_s
-        if ns_q <= 4.05 and not_staccato:
-            match_ns = np.abs(dur_vocab - ns_q) <= max(0.02, 0.03 * ns_q)
-            if np.any(match_ns):
-                sc[match_ns] += next_onset_bonus
-
-        # Gentle bar-fill bonus when duration cleanly fills to barline without crossing next same-staff attack
         br_q = float(bar_rem_q[i])
-        if 0.24 <= br_q <= 8.05 and ns_q >= br_q - 0.02 and not_staccato:
-            match_bar = np.abs(dur_vocab - br_q) <= max(0.02, 0.03 * br_q)
+        if bar_fill_bonus != 0.0 and 0.24 <= br_q <= 8.05 and nl_q >= br_q - 0.02 and not_staccato:
+            match_bar = cand_mask & (np.abs(dur_vocab - br_q) <= max(0.02, 0.03 * br_q))
             if np.any(match_bar):
                 sc[match_bar] += bar_fill_bonus
 
-        best_c = int(np.argmax(sc))
-        dur_classes[i] = best_c
-        dur_quarters[i] = float(dur_vocab[best_c])
+        if lane_overlap_pen > 0.0 and nl_q < 15.0:
+            over = cand_mask & (dur_vocab > (nl_q * 1.05 + 1e-3))
+            if np.any(over) and not np.all(over[cand_mask]):
+                sc[over] -= lane_overlap_pen
 
-    return dur_quarters, is_grace_out, dur_classes
+        adj_scores[i] = sc
+
+    # Optional gentle chord-mate duration pooling within identical (staff, voice, onset_key) chords
+    if chord_dur_pool_w > 0.0:
+        by_chord: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for i in range(n):
+            if not is_grace_out[i]:
+                by_chord[(int(lane_keys[i]), int(ob_key[i]))].append(i)
+        for idxs in by_chord.values():
+            if len(idxs) > 1:
+                # Pool full base_scores + bonuses so chord mates reinforce shared plausible durations
+                chord_mean = np.mean(base_scores[idxs], axis=0)
+                for ni in idxs:
+                    valid_c = adj_scores[ni] > -1e8
+                    adj_scores[ni, valid_c] += chord_dur_pool_w * chord_mean[valid_c]
+
+    dur_quarters = np.empty(n, dtype=np.float64)
+    dur_classes = np.empty(n, dtype=np.int32)
+    for i in range(n):
+        if is_grace_out[i]:
+            dur_quarters[i] = 0.125
+            dur_classes[i] = NUM_DURATION_CLASSES - 1
+        else:
+            best_c = int(np.argmax(adj_scores[i]))
+            dur_classes[i] = best_c
+            dur_quarters[i] = float(dur_vocab[best_c])
+    return dur_quarters, is_grace_out.copy(), dur_classes
+
+
+def decode_durations_structured(
+    notes: Sequence[NoteEvent],
+    grid: BeatGridV2,
+    onset_beats: np.ndarray,
+    staff_ids: np.ndarray,
+    duration_logits: np.ndarray,
+    duration_log_q: np.ndarray,
+    is_grace: np.ndarray,
+    *,
+    pedals: Optional[Sequence[PedalInterval]] = None,
+    offset_semantics: float = 0.0,
+    reg_weight: float = 0.60,
+    reg_sigma: float = 0.35,
+    next_onset_bonus: float = 0.32,
+    bar_fill_bonus: float = 0.22,
+    voice_ids: Optional[np.ndarray] = None,
+    lane_overlap_pen: float = 0.0,
+    chord_dur_pool_w: float = 0.0,
+    restrict_to_top_k: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fuse `duration_logits` + `duration_log_q` with same-pitch cap and pedal-aware next-onset / bar-fill bonuses.
+
+    When `voice_ids` is provided, next-onset and bar-fill bonuses are evaluated against the note's
+    assigned `(staff, voice)` lane rather than the whole staff.
+
+    Returns:
+        `(dur_quarters, is_grace_out, dur_classes)` aligned with `notes`.
+    """
+    n = len(notes)
+    if n == 0:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=bool),
+            np.empty(0, dtype=np.int32),
+        )
+
+    cand_info = compute_duration_candidates(
+        notes,
+        grid,
+        onset_beats,
+        duration_logits,
+        duration_log_q,
+        is_grace,
+        pedals=pedals,
+        offset_semantics=offset_semantics,
+        reg_weight=reg_weight,
+        reg_sigma=reg_sigma,
+        top_k=3,
+    )
+    v_use = np.asarray(voice_ids, dtype=np.int64) if voice_ids is not None else np.ones(n, dtype=np.int64)
+    return refine_durations_by_voice_lane(
+        cand_info,
+        staff_ids,
+        v_use,
+        lane_next_onset_bonus=next_onset_bonus,
+        pedal_lane_next_onset_bonus=None,
+        bar_fill_bonus=bar_fill_bonus,
+        lane_overlap_pen=lane_overlap_pen,
+        chord_dur_pool_w=chord_dur_pool_w,
+        max_lane_match_q=4.05,
+        restrict_to_top_k=restrict_to_top_k,
+    )
 
 
 # ---------------------------------------------------------------------------
-# 4. Fast Per-Staff Beam Voice Assignment (exact held-note state + generative scoring)
+# 4. Fast 3-Lane Per-Staff Beam Voice Assignment (34-class & 514-class logits)
 # ---------------------------------------------------------------------------
+def _unpack_voice_logits_to_lag_probs(
+    voice_logits: np.ndarray,
+    n: int,
+    *,
+    full_window_pointer: Optional[bool] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Convert raw `(N, 34)` or `(N, 514)` / `(N, W+2)` voice logits to `(lag_logp, spec_logp)`.
+
+    Returns:
+        `(lag_logp, spec_logp)` where `spec_logp` has shape `(N, 2)` (`[new_voice, chord_mate]`) and
+        `lag_logp` has shape `(N, L)` with entry `(i, d - 1)` equal to `log P(pred = i - d | i)` for
+        lags `d = 1..L` (and `-1e9` where undefined).
+    """
+    v_lp = _log_softmax_np(np.asarray(voice_logits[:n], dtype=np.float64), axis=-1)
+    dim = int(v_lp.shape[1])
+    if dim < 3:
+        raise ValueError(f"voice_logits last dim must be >= 3, got {dim}")
+    spec_logp = v_lp[:, -2:].astype(np.float32)
+    n_pred = dim - 2
+
+    if full_window_pointer is None:
+        # 34-class models have n_pred == 32; full-window pointer models have n_pred == 512 (or == n)
+        is_full = (n_pred == M2_WINDOW_NOTES) or (n_pred == n and n_pred != M2_VOICE_LOOKBACK)
+    else:
+        is_full = bool(full_window_pointer)
+
+    if not is_full:
+        lag_logp = v_lp[:, :n_pred].astype(np.float32)
+        # Mask invalid lags d > i
+        invalid = np.arange(n, dtype=np.int32)[:, None] < np.arange(1, n_pred + 1, dtype=np.int32)[None, :]
+        lag_logp = np.where(invalid, np.float32(-1e9), lag_logp)
+        return lag_logp, spec_logp
+
+    # Full-window absolute predecessor indexing: col j < i maps to lag d = i - j (index d - 1)
+    max_lb = max(1, min(n - 1, n_pred - 1)) if n > 1 else 1
+    lag_logp = np.full((n, max_lb), -1e9, dtype=np.float32)
+    if n > 1:
+        m_valid = min(n, n_pred)
+        li, lj = np.tril_indices(m_valid, k=-1)
+        d_idx = li - lj - 1
+        keep = d_idx < max_lb
+        lag_logp[li[keep], d_idx[keep]] = v_lp[li[keep], lj[keep]].astype(np.float32)
+    return lag_logp, spec_logp
+
+
 def assign_voices_structured(
     qnotes: List[QuantizedNote],
     edge_sum: Optional[Dict[Tuple[int, int], float]] = None,
@@ -818,23 +1097,37 @@ def assign_voices_structured(
     acc_v_spec: Optional[np.ndarray] = None,
     *,
     voice_lookback_logp: Optional[np.ndarray] = None,
-    beam_width: int = 6,
+    voice_logits: Optional[np.ndarray] = None,
+    full_window_pointer: Optional[bool] = None,
+    beam_width: int = 8,
+    max_voices_per_staff: int = 3,
+    open_voice3_penalty: float = 1.35,
+    l3_idle_pen: float = 0.25,
+    l3_homophony_pen: float = 0.40,
 ) -> None:
-    """Assign 1-or-2 voice lanes per staff via fast per-staff beam search with exact held-note tracking.
+    """Assign up to 3 voice lanes per staff (`{1, 2, 3}`) via fast per-staff beam search.
 
     Key properties:
       - Exact active-note tracking per lane (`active_notes = [(pitch, end_q), ...]`, pruned as
         `onset_q >= end_q - 0.05`) and monotonic `lane_end_q = max(lane_end_q, cur_end)` so a
         shorter overlapping note never forgets a still-sounding longer held note.
-      - Per-staff beam search (`beam_width = 6`) evaluating unified chords, contiguous & crossed
-        pitch splits, and duration/subset splits for simultaneous chords.
-      - Generative log-likelihood scoring over frozen Model 2 voice logits: sums predecessor
-        probabilities over lane history + intra-chord mates + `chord_mate`, adds a softmax-invariant
-        `logit(chord_mate) - logit(new_voice)` margin, and regularizes held-note overlap, voice
-        crossing, and melodic pitch jumps.
+      - Supports both legacy 34-class (`voice_lookback=32`) and full-window 514-class
+        (`full_window_voice_pointer=True`) voice affinity logits (either pre-stitched via
+        `voice_lookback_logp` + `acc_v_spec`, or passed directly via `voice_logits`).
+      - Per-staff beam search (`beam_width = 6`) supporting up to `max_voices_per_staff` (`{1, 2, 3}`)
+        lanes with tunable `open_voice3_penalty` so 3-voice fugues separate cleanly without
+        fragmenting homophonic arpeggios.
     """
     n = len(qnotes)
     if n == 0:
+        return
+
+    max_v = int(max_voices_per_staff)
+    if max_v < 1:
+        raise ValueError(f"max_voices_per_staff must be >= 1, got {max_voices_per_staff}")
+    if max_v == 1:
+        for qn in qnotes:
+            qn.voice = 1
         return
 
     _exp = math.exp
@@ -843,35 +1136,50 @@ def assign_voices_structured(
     lb = M2_VOICE_LOOKBACK
     bw = max(1, int(beam_width))
     beam_margin = 5.0
+    use_lane3 = max_v >= 3
 
-    # Tuned scoring hyperparameters (verified on internal_dev v040_audio oracle-grid)
+    # Tuned scoring hyperparameters (verified on internal_dev)
     overlap_pen_w = 1.05
     open_l2_pen = 0.20
     l2_idle_pen = 0.15
     l2_homophony_pen = 0.04
+    open_l3_pen = float(open_voice3_penalty)
+    l3_idle_p = float(l3_idle_pen)
+    l3_homo_p = float(l3_homophony_pen)
     pitch_jump_w = 0.030
     cross_pen_w = 0.35
     cm_margin_w = 0.08
     cm_margin_center = 4.2
     dur_sep_w = 0.45
 
+    if voice_logits is not None and voice_lookback_logp is None:
+        voice_lookback_logp, spec_from_logits = _unpack_voice_logits_to_lag_probs(
+            voice_logits, n, full_window_pointer=full_window_pointer
+        )
+        if acc_v_spec is None:
+            acc_v_spec = spec_from_logits
+
+    vp_rows: Optional[List[List[float]]] = None
+    vp_arr: Optional[np.ndarray] = None
+    ep_cache: Dict[Tuple[int, int], float] = {}
+    ew_get = edge_w.get if edge_w is not None else (lambda _k: None)
+    es_map = edge_sum if edge_sum is not None else {}
+
     if voice_lookback_logp is not None:
         v_arr = np.asarray(voice_lookback_logp, dtype=np.float32)
         lb = int(v_arr.shape[1])
         valid_e = v_arr > -1e5
-        vp_rows: Optional[List[List[float]]] = np.where(
-            valid_e, np.exp(np.minimum(0.0, v_arr)), -1.0
-        ).astype(np.float64).tolist()
-    else:
-        vp_rows = None
-        ep_cache: Dict[Tuple[int, int], float] = {}
-        ew_get = edge_w.get if edge_w is not None else (lambda _k: None)
-        es_map = edge_sum if edge_sum is not None else {}
+        v_prob = np.where(valid_e, np.exp(np.minimum(0.0, v_arr)), -1.0)
+        if lb <= 64:
+            vp_rows = v_prob.astype(np.float64).tolist()
+        else:
+            vp_arr = v_prob.astype(np.float32)
 
     pitches = [int(qn.pitch) for qn in qnotes]
     on_qs = [float(qn.onset_quarter) for qn in qnotes]
     dur_qs = [max(0.0625, float(qn.duration_quarter)) for qn in qnotes]
-    end_qs = [on_qs[i] + dur_qs[i] for i in range(n)]
+    # Grace notes carry zero metrical occupancy so they never trigger spurious held-note lane splits
+    end_qs = [on_qs[i] if bool(qn.is_grace) else (on_qs[i] + dur_qs[i]) for i, qn in enumerate(qnotes)]
     staves = [int(qn.staff) for qn in qnotes]
 
     if acc_v_spec is not None:
@@ -884,8 +1192,20 @@ def assign_voices_structured(
         cm_lps = [-1.0] * n
         cm_probs = [_exp(-1.0)] * n
 
-    def _dict_edge_prob(gi: int, gj: int) -> float:
+    def _edge_prob(gi: int, gj: int) -> float:
         d = gi - gj
+        if vp_rows is not None:
+            if 0 < d <= lb:
+                return vp_rows[gi][d - 1]
+            if 0 < -d <= lb:
+                return vp_rows[gj][-d - 1]
+            return -1.0
+        if vp_arr is not None:
+            if 0 < d <= lb:
+                return float(vp_arr[gi, d - 1])
+            if 0 < -d <= lb:
+                return float(vp_arr[gj, -d - 1])
+            return -1.0
         if d <= 0 or d > lb:
             if d < 0 and -d <= lb:
                 gi, gj = gj, gi
@@ -904,6 +1224,51 @@ def assign_voices_structured(
         ep_cache[key] = -1.0
         return -1.0
 
+    def _lane_hist_score(gi: int, lg: Tuple[int, ...], rec: Tuple[int, ...], far_bias: float) -> Tuple[float, float]:
+        s_p = 0.0
+        found = False
+        if vp_rows is not None:
+            vp_gi = vp_rows[gi]
+            for lj in lg:
+                d = gi - lj
+                if 0 < d <= lb:
+                    v = vp_gi[d - 1]
+                elif 0 < -d <= lb:
+                    v = vp_rows[lj][-d - 1]
+                else:
+                    v = -1.0
+                if v >= 0.0:
+                    s_p += v
+                    found = True
+            if not found:
+                for lj in rec:
+                    d = gi - lj
+                    if 0 < d <= lb:
+                        v = vp_gi[d - 1]
+                    elif 0 < -d <= lb:
+                        v = vp_rows[lj][-d - 1]
+                    else:
+                        v = -1.0
+                    if v >= 0.0:
+                        s_p += 0.7 * v
+                        found = True
+        else:
+            for lj in lg:
+                v = _edge_prob(gi, lj)
+                if v >= 0.0:
+                    s_p += v
+                    found = True
+            if not found:
+                for lj in rec:
+                    v = _edge_prob(gi, lj)
+                    if v >= 0.0:
+                        s_p += 0.7 * v
+                        found = True
+        if found:
+            return s_p, _log(s_p if s_p > min_prob else min_prob)
+        nv = nv_lps[gi]
+        return 0.0, far_bias + 0.15 * (nv if nv > -4.0 else -4.0)
+
     for staff in (1, 2):
         idxs = [i for i in range(n) if staves[i] == staff]
         if not idxs:
@@ -920,16 +1285,19 @@ def assign_voices_structured(
 
         init_ema1 = 72.0 if staff == 1 else 52.0
         init_ema2 = 64.0 if staff == 1 else 44.0
+        init_ema3 = 58.0 if staff == 1 else 38.0
 
         # Beam state tuple:
         # (score,
         #  a1, lg1, rec1, act1, end1, lon1, ema1,
         #  a2, lg2, rec2, act2, end2, lon2, ema2,
+        #  a3, lg3, rec3, act3, end3, lon3, ema3,
         #  back_ptr)
         beam = [(
             0.0,
             False, (), (), (), -1e9, -1e9, init_ema1,
             False, (), (), (), -1e9, -1e9, init_ema2,
+            False, (), (), (), -1e9, -1e9, init_ema3,
             None,
         )]
 
@@ -945,11 +1313,9 @@ def assign_voices_structured(
                 gp = pitches[gi]
                 ge = end_qs[gi]
                 nv_gi = nv_lps[gi]
-                nv_c4 = nv_gi if nv_gi > -4.0 else -4.0
-                nv_far1 = -1.0 + 0.15 * nv_c4
-                nv_open2 = 0.25 * (nv_gi if nv_gi > -6.0 else -6.0) - open_l2_pen
-                nv_far2 = -1.2 + 0.15 * nv_c4
-                vp_gi = vp_rows[gi] if vp_rows is not None else None
+                nv_cl6 = nv_gi if nv_gi > -6.0 else -6.0
+                nv_open2 = 0.25 * nv_cl6 - open_l2_pen
+                nv_open3 = 0.25 * nv_cl6 - open_l3_pen
 
                 next_cands = []
                 for st_idx, st in enumerate(beam):
@@ -957,11 +1323,13 @@ def assign_voices_structured(
                         sc0,
                         a1, lg1, rec1, act1, end1, lon1, ema1,
                         a2, lg2, rec2, act2, end2, lon2, ema2,
+                        a3, lg3, rec3, act3, end3, lon3, ema3,
                         _hp,
                     ) = st
 
                     still1 = () if (not act1 or end1 <= t_ov_thr) else tuple(x for x in act1 if x[1] > t_ov_thr)
                     still2 = () if (not act2 or end2 <= t_ov_thr) else tuple(x for x in act2 if x[1] > t_ov_thr)
+                    still3 = () if (not act3 or end3 <= t_ov_thr) else tuple(x for x in act3 if x[1] > t_ov_thr)
 
                     # Option 1: assign to lane 1
                     sc1 = sc0
@@ -971,52 +1339,15 @@ def assign_voices_structured(
                                 sc1 -= overlap_pen_w
                                 break
                     if a1:
-                        s_p = 0.0
-                        found = False
-                        if vp_gi is not None:
-                            for lj in lg1:
-                                d = gi - lj
-                                if 0 < d <= lb:
-                                    v = vp_gi[d - 1]
-                                elif 0 < -d <= lb:
-                                    v = vp_rows[lj][-d - 1]
-                                else:
-                                    v = -1.0
-                                if v >= 0.0:
-                                    s_p += v
-                                    found = True
-                            if not found:
-                                for lj in rec1:
-                                    d = gi - lj
-                                    if 0 < d <= lb:
-                                        v = vp_gi[d - 1]
-                                    elif 0 < -d <= lb:
-                                        v = vp_rows[lj][-d - 1]
-                                    else:
-                                        v = -1.0
-                                    if v >= 0.0:
-                                        s_p += 0.7 * v
-                                        found = True
-                        else:
-                            for lj in lg1:
-                                v = _dict_edge_prob(gi, lj)
-                                if v >= 0.0:
-                                    s_p += v
-                                    found = True
-                            if not found:
-                                for lj in rec1:
-                                    v = _dict_edge_prob(gi, lj)
-                                    if v >= 0.0:
-                                        s_p += 0.7 * v
-                                        found = True
-                        sc1 += _log(s_p if s_p > min_prob else min_prob) if found else nv_far1
-                        dp1 = gp - ema1
-                        if dp1 < 0.0:
-                            dp1 = -dp1
+                        _, l_h1 = _lane_hist_score(gi, lg1, rec1, -1.0)
+                        sc1 += l_h1
+                        dp1 = abs(gp - ema1)
                         sc1 -= pitch_jump_w * (dp1 if dp1 < 30.0 else 30.0)
                         if a2 and gp < ema2 - 2.0:
                             sc1 -= 0.15
-                    next_cands.append((sc1, st_idx, 1, still1, still2))
+                        if a3 and gp < ema3 - 2.0:
+                            sc1 -= 0.15
+                    next_cands.append((sc1, st_idx, 1, still1, still2, still3))
 
                     # Option 2: assign to lane 2 (symmetry break when both lanes inactive)
                     if a1 or a2:
@@ -1031,54 +1362,43 @@ def assign_voices_structured(
                         else:
                             if (t_on - lon2) > 4.0:
                                 sc2 -= l2_idle_pen
-                            elif not still1 and not still2:
+                            elif not still1 and not still2 and not still3:
                                 sc2 -= l2_homophony_pen
-                            s_p = 0.0
-                            found = False
-                            if vp_gi is not None:
-                                for lj in lg2:
-                                    d = gi - lj
-                                    if 0 < d <= lb:
-                                        v = vp_gi[d - 1]
-                                    elif 0 < -d <= lb:
-                                        v = vp_rows[lj][-d - 1]
-                                    else:
-                                        v = -1.0
-                                    if v >= 0.0:
-                                        s_p += v
-                                        found = True
-                                if not found:
-                                    for lj in rec2:
-                                        d = gi - lj
-                                        if 0 < d <= lb:
-                                            v = vp_gi[d - 1]
-                                        elif 0 < -d <= lb:
-                                            v = vp_rows[lj][-d - 1]
-                                        else:
-                                            v = -1.0
-                                        if v >= 0.0:
-                                            s_p += 0.7 * v
-                                            found = True
-                            else:
-                                for lj in lg2:
-                                    v = _dict_edge_prob(gi, lj)
-                                    if v >= 0.0:
-                                        s_p += v
-                                        found = True
-                                if not found:
-                                    for lj in rec2:
-                                        v = _dict_edge_prob(gi, lj)
-                                        if v >= 0.0:
-                                            s_p += 0.7 * v
-                                            found = True
-                            sc2 += _log(s_p if s_p > min_prob else min_prob) if found else nv_far2
-                            dp2 = gp - ema2
-                            if dp2 < 0.0:
-                                dp2 = -dp2
+                            _, l_h2 = _lane_hist_score(gi, lg2, rec2, -1.2)
+                            sc2 += l_h2
+                            dp2 = abs(gp - ema2)
                             sc2 -= pitch_jump_w * (dp2 if dp2 < 30.0 else 30.0)
                             if a1 and gp > ema1 + 2.0:
                                 sc2 -= 0.15
-                        next_cands.append((sc2, st_idx, 2, still1, still2))
+                            if a3 and gp < ema3 - 2.0:
+                                sc2 -= 0.15
+                        next_cands.append((sc2, st_idx, 2, still1, still2, still3))
+
+                    # Option 3: assign to lane 3 (only if lane 1 & 2 are already active;
+                    # only open a brand-new lane 3 on a single note when BOTH lanes 1 & 2 are held!)
+                    if use_lane3 and a1 and a2 and (a3 or (still1 and still2)):
+                        sc3 = sc0
+                        if still3:
+                            for sp, _eq in still3:
+                                if sp != gp:
+                                    sc3 -= overlap_pen_w
+                                    break
+                        if not a3:
+                            sc3 += nv_open3
+                        else:
+                            if (t_on - lon3) > 4.0:
+                                sc3 -= max(l3_idle_p, open_l3_pen)
+                            elif not (still1 and still2):
+                                sc3 -= l3_homo_p
+                            _, l_h3 = _lane_hist_score(gi, lg3, rec3, -1.3)
+                            sc3 += l_h3
+                            dp3 = abs(gp - ema3)
+                            sc3 -= pitch_jump_w * (dp3 if dp3 < 30.0 else 30.0)
+                            if gp > ema2 + 2.0:
+                                sc3 -= 0.15
+                            if gp > ema1 + 2.0:
+                                sc3 -= 0.15
+                        next_cands.append((sc3, st_idx, 3, still1, still2, still3))
 
                 if len(next_cands) > 1:
                     next_cands.sort(key=lambda x: x[0], reverse=True)
@@ -1088,13 +1408,14 @@ def assign_voices_structured(
                 gi_tup = (gi,)
                 gi_lb = gi - lb
 
-                for sc, st_idx, lane_pick, still1, still2 in next_cands:
+                for sc, st_idx, lane_pick, still1, still2, still3 in next_cands:
                     if sc < thr_sc:
                         break
                     (
                         _sc0,
                         a1, lg1, rec1, _act1, end1, lon1, ema1,
                         a2, lg2, rec2, _act2, end2, lon2, ema2,
+                        a3, lg3, rec3, _act3, end3, lon3, ema3,
                         hptr,
                     ) = beam[st_idx]
                     if lane_pick == 1:
@@ -1102,7 +1423,13 @@ def assign_voices_structured(
                         nend1 = ge if len(nact1) == 1 else max(x[1] for x in nact1)
                         nema1 = float(gp) if not a1 else (0.65 * ema1 + 0.35 * gp)
                         lg2_s = lg2 if (lg2 and lg2[-1] >= gi_lb) else ()
-                        sig = (True, a2, gi_tup, lg2_s, int(nend1 * 8.0), int(end2 * 8.0) if still2 else -1)
+                        lg3_s = lg3 if (lg3 and lg3[-1] >= gi_lb) else ()
+                        sig = (
+                            True, a2, a3, gi_tup, lg2_s, lg3_s,
+                            int(nend1 * 8.0),
+                            int(end2 * 8.0) if still2 else -1,
+                            int(end3 * 8.0) if still3 else -1,
+                        )
                         if sig in seen_sigs:
                             continue
                         seen_sigs.add(sig)
@@ -1110,14 +1437,21 @@ def assign_voices_structured(
                             sc,
                             True, gi_tup, (rec1 + gi_tup)[-8:], nact1, nend1, t_on, nema1,
                             a2, lg2, rec2, still2, end2, lon2, ema2,
-                            (hptr, gi_tup, ()),
+                            a3, lg3, rec3, still3, end3, lon3, ema3,
+                            (hptr, gi_tup, (), ()),
                         ))
-                    else:
+                    elif lane_pick == 2:
                         nact2 = (tuple(x for x in still2 if x[0] != gp) + ((gp, ge),)) if still2 else ((gp, ge),)
                         nend2 = ge if len(nact2) == 1 else max(x[1] for x in nact2)
                         nema2 = float(gp) if not a2 else (0.65 * ema2 + 0.35 * gp)
                         lg1_s = lg1 if (lg1 and lg1[-1] >= gi_lb) else ()
-                        sig = (a1, True, lg1_s, gi_tup, int(end1 * 8.0) if still1 else -1, int(nend2 * 8.0))
+                        lg3_s = lg3 if (lg3 and lg3[-1] >= gi_lb) else ()
+                        sig = (
+                            a1, True, a3, lg1_s, gi_tup, lg3_s,
+                            int(end1 * 8.0) if still1 else -1,
+                            int(nend2 * 8.0),
+                            int(end3 * 8.0) if still3 else -1,
+                        )
                         if sig in seen_sigs:
                             continue
                         seen_sigs.add(sig)
@@ -1125,7 +1459,30 @@ def assign_voices_structured(
                             sc,
                             a1, lg1, rec1, still1, end1, lon1, ema1,
                             True, gi_tup, (rec2 + gi_tup)[-8:], nact2, nend2, t_on, nema2,
-                            (hptr, (), gi_tup),
+                            a3, lg3, rec3, still3, end3, lon3, ema3,
+                            (hptr, (), gi_tup, ()),
+                        ))
+                    else:
+                        nact3 = (tuple(x for x in still3 if x[0] != gp) + ((gp, ge),)) if still3 else ((gp, ge),)
+                        nend3 = ge if len(nact3) == 1 else max(x[1] for x in nact3)
+                        nema3 = float(gp) if not a3 else (0.65 * ema3 + 0.35 * gp)
+                        lg1_s = lg1 if (lg1 and lg1[-1] >= gi_lb) else ()
+                        lg2_s = lg2 if (lg2 and lg2[-1] >= gi_lb) else ()
+                        sig = (
+                            a1, a2, True, lg1_s, lg2_s, gi_tup,
+                            int(end1 * 8.0) if still1 else -1,
+                            int(end2 * 8.0) if still2 else -1,
+                            int(nend3 * 8.0),
+                        )
+                        if sig in seen_sigs:
+                            continue
+                        seen_sigs.add(sig)
+                        new_beam.append((
+                            sc,
+                            a1, lg1, rec1, still1, end1, lon1, ema1,
+                            a2, lg2, rec2, still2, end2, lon2, ema2,
+                            True, gi_tup, (rec3 + gi_tup)[-8:], nact3, nend3, t_on, nema3,
+                            (hptr, (), (), gi_tup),
                         ))
                     if len(new_beam) >= bw:
                         break
@@ -1144,7 +1501,6 @@ def assign_voices_structured(
             g_pitches = [pitches[gi] for gi in group]
             g_durs = [dur_qs[gi] for gi in group]
             g_ends = [end_qs[gi] for gi in group]
-            g_vp = [vp_rows[gi] for gi in group] if vp_rows is not None else None
             gi_lb = max(group) - lb
             order_by_gi = sorted(range(k_len), key=lambda r: group[r])
 
@@ -1152,81 +1508,105 @@ def assign_voices_structured(
             intra_p = [[0.0] * k_len for _ in range(k_len)]
             for r in range(k_len):
                 gir = group[r]
-                vpr = g_vp[r] if g_vp is not None else None
                 for q in range(k_len):
                     giq = group[q]
                     if gir > giq:
-                        d = gir - giq
-                        if d <= lb:
-                            v = vpr[d - 1] if vpr is not None else _dict_edge_prob(gir, giq)
-                            if v >= 0.0:
-                                intra_p[r][q] = v
+                        v = _edge_prob(gir, giq)
+                        if v >= 0.0:
+                            intra_p[r][q] = v
 
-            # Build candidate 1-or-2-lane partitions
+            # Build candidate 1-, 2-, or 3-lane partitions `(g1, g2, g3)`
+            all_locs = tuple(range(k_len))
+            cands_l: List[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]] = []
+            seen_p = set()
+
+            def _add_cand(c1: Tuple[int, ...], c2: Tuple[int, ...], c3: Tuple[int, ...]) -> None:
+                key = (c1, c2, c3)
+                if key not in seen_p:
+                    seen_p.add(key)
+                    cands_l.append(key)
+
+            # 1-lane & 2-lane partitions on (lane 1, lane 2)
+            _add_cand(all_locs, (), ())
+            _add_cand((), all_locs, ())
             if k_len == 2:
-                cands: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...] = (
-                    ((0, 1), ()),
-                    ((), (0, 1)),
-                    ((0,), (1,)),
-                    ((1,), (0,)),
-                )
+                _add_cand((0,), (1,), ())
+                _add_cand((1,), (0,), ())
             elif k_len == 3:
-                cands = (
-                    ((0, 1, 2), ()),
-                    ((), (0, 1, 2)),
-                    ((0,), (1, 2)),
-                    ((1, 2), (0,)),
-                    ((0, 1), (2,)),
-                    ((2,), (0, 1)),
-                    ((0, 2), (1,)),
-                    ((1,), (0, 2)),
-                )
+                for p1, p2 in (
+                    ((0,), (1, 2)), ((1, 2), (0,)),
+                    ((0, 1), (2,)), ((2,), (0, 1)),
+                    ((0, 2), (1,)), ((1,), (0, 2)),
+                ):
+                    _add_cand(p1, p2, ())
             else:
-                all_locs = tuple(range(k_len))
-                cands_l: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = [(all_locs, ()), ((), all_locs)]
-                seen_p = set(cands_l)
-                # All contiguous pitch splits (normal and crossed when k_len <= 6)
                 for split_k in range(1, k_len):
                     g_hi = all_locs[:split_k]
                     g_lo = all_locs[split_k:]
-                    if (g_hi, g_lo) not in seen_p:
-                        seen_p.add((g_hi, g_lo))
-                        cands_l.append((g_hi, g_lo))
-                    if k_len <= 6 and (g_lo, g_hi) not in seen_p:
-                        seen_p.add((g_lo, g_hi))
-                        cands_l.append((g_lo, g_hi))
-                # Duration-consistent split when chord contains genuine held-note contrast (>= 1.8x)
+                    _add_cand(g_hi, g_lo, ())
+                    if k_len <= 6:
+                        _add_cand(g_lo, g_hi, ())
                 if max(g_durs) / min(g_durs) >= 1.8:
                     med_d = sorted(g_durs)[k_len // 2]
                     g_long = tuple(r for r in range(k_len) if g_durs[r] > med_d * 1.3)
                     g_short = tuple(r for r in range(k_len) if r not in g_long)
                     if g_long and g_short:
-                        for pair in ((g_long, g_short), (g_short, g_long)):
-                            if pair not in seen_p:
-                                seen_p.add(pair)
-                                cands_l.append(pair)
-                cands = tuple(cands_l)
+                        _add_cand(g_long, g_short, ())
+                        _add_cand(g_short, g_long, ())
+
+            # 3-lane additions when `use_lane3` is enabled
+            if use_lane3:
+                _add_cand((), (), all_locs)
+                if k_len == 2:
+                    _add_cand((0,), (), (1,))
+                    _add_cand((), (0,), (1,))
+                    _add_cand((1,), (), (0,))
+                    _add_cand((), (1,), (0,))
+                elif k_len == 3:
+                    # 2-lane splits using lane 3
+                    _add_cand((0,), (), (1, 2))
+                    _add_cand((0, 1), (), (2,))
+                    _add_cand((), (0,), (1, 2))
+                    _add_cand((), (0, 1), (2,))
+                    # 3-lane splits (ordered + adjacent crossing)
+                    _add_cand((0,), (1,), (2,))
+                    _add_cand((0,), (2,), (1,))
+                    _add_cand((1,), (0,), (2,))
+                else:
+                    for split_k in range(1, k_len):
+                        g_hi = all_locs[:split_k]
+                        g_lo = all_locs[split_k:]
+                        _add_cand(g_hi, (), g_lo)
+                        _add_cand((), g_hi, g_lo)
+                    if k_len <= 6:
+                        for s1 in range(1, k_len - 1):
+                            for s2 in range(s1 + 1, k_len):
+                                _add_cand(all_locs[:s1], all_locs[s1:s2], all_locs[s2:])
+                    else:
+                        _add_cand(all_locs[:1], all_locs[1:-1], all_locs[-1:])
+                        t1 = k_len // 3
+                        t2 = (2 * k_len) // 3
+                        _add_cand(all_locs[:t1], all_locs[t1:t2], all_locs[t2:])
 
             # Precompute state-independent per-candidate intra-chord scores
             cand_info = []
-            for g1, g2 in cands:
+            for g1, g2, g3 in cands_l:
                 intra_bonus = 0.0
-                if g1 and g2:
-                    if len(g1) > 1:
-                        r1 = max(g_durs[r] for r in g1) / min(g_durs[r] for r in g1)
-                        if r1 >= 1.8:
-                            intra_bonus -= 0.35 * _log(r1)
-                        m1 = sum(g_durs[r] for r in g1) / len(g1)
-                    else:
-                        m1 = g_durs[g1[0]]
-                    if len(g2) > 1:
-                        r2 = max(g_durs[r] for r in g2) / min(g_durs[r] for r in g2)
-                        if r2 >= 1.8:
-                            intra_bonus -= 0.35 * _log(r2)
-                        m2 = sum(g_durs[r] for r in g2) / len(g2)
-                    else:
-                        m2 = g_durs[g2[0]]
-                    dr = (m1 / m2) if m1 >= m2 else (m2 / m1)
+                active_gs = [g for g in (g1, g2, g3) if g]
+                if len(active_gs) > 1:
+                    means = []
+                    for gx in active_gs:
+                        if len(gx) > 1:
+                            rx = max(g_durs[r] for r in gx) / min(g_durs[r] for r in gx)
+                            if rx >= 1.8:
+                                intra_bonus -= 0.35 * _log(rx)
+                            means.append(sum(g_durs[r] for r in gx) / len(gx))
+                        else:
+                            means.append(g_durs[gx[0]])
+                    # Duration separation bonus between distinct voice lanes
+                    max_m = max(means)
+                    min_m = min(means)
+                    dr = max_m / max(1e-6, min_m)
                     if dr >= 1.8:
                         intra_bonus += dur_sep_w * _log(dr)
                 else:
@@ -1234,51 +1614,44 @@ def assign_voices_structured(
                     if dr >= 1.8:
                         intra_bonus -= 0.35 * _log(dr)
 
-                g1_meta = []
-                if g1:
-                    g1_ord = g1 if len(g1) == 1 else tuple(r for r in order_by_gi if r in g1)
-                    for pos_k, r in enumerate(g1_ord):
-                        if pos_k == 0:
-                            g1_meta.append((r, False, 0.0))
-                        else:
-                            gi = group[r]
-                            p_intra = cm_probs[gi]
-                            ip_r = intra_p[r]
-                            for prev_r in g1_ord[:pos_k]:
-                                p_intra += ip_r[prev_r]
-                            g1_meta.append((r, True, p_intra))
-                            margin = cm_lps[gi] - nv_lps[gi]
-                            margin = 6.0 if margin > 6.0 else (-2.0 if margin < -2.0 else margin)
-                            intra_bonus += cm_margin_w * (margin - cm_margin_center)
-
-                g2_meta = []
-                if g2:
-                    g2_ord = g2 if len(g2) == 1 else tuple(r for r in order_by_gi if r in g2)
-                    for pos_k, r in enumerate(g2_ord):
-                        if pos_k == 0:
-                            g2_meta.append((r, False, 0.0))
-                        else:
-                            gi = group[r]
-                            p_intra = cm_probs[gi]
-                            ip_r = intra_p[r]
-                            for prev_r in g2_ord[:pos_k]:
-                                p_intra += ip_r[prev_r]
-                            g2_meta.append((r, True, p_intra))
-                            margin = cm_lps[gi] - nv_lps[gi]
-                            margin = 6.0 if margin > 6.0 else (-2.0 if margin < -2.0 else margin)
-                            intra_bonus += cm_margin_w * (margin - cm_margin_center)
+                metas = []
+                for gx in (g1, g2, g3):
+                    gx_meta = []
+                    if gx:
+                        gx_ord = gx if len(gx) == 1 else tuple(r for r in order_by_gi if r in gx)
+                        for pos_k, r in enumerate(gx_ord):
+                            if pos_k == 0:
+                                gx_meta.append((r, False, 0.0))
+                            else:
+                                gi = group[r]
+                                p_intra = cm_probs[gi]
+                                ip_r = intra_p[r]
+                                for prev_r in gx_ord[:pos_k]:
+                                    p_intra += ip_r[prev_r]
+                                gx_meta.append((r, True, p_intra))
+                                margin = cm_lps[gi] - nv_lps[gi]
+                                margin = 6.0 if margin > 6.0 else (-2.0 if margin < -2.0 else margin)
+                                intra_bonus += cm_margin_w * (margin - cm_margin_center)
+                    metas.append(tuple(gx_meta))
 
                 p1_pts = tuple(g_pitches[r] for r in g1) if g1 else ()
                 p2_pts = tuple(g_pitches[r] for r in g2) if g2 else ()
+                p3_pts = tuple(g_pitches[r] for r in g3) if g3 else ()
                 p1_mean = (sum(p1_pts) / len(p1_pts)) if g1 else 0.0
                 p2_mean = (sum(p2_pts) / len(p2_pts)) if g2 else 0.0
-                # Voice crossing penalty (group sorted high->low, so p2_pts[0] is max and p1_pts[-1] is min)
+                p3_mean = (sum(p3_pts) / len(p3_pts)) if g3 else 0.0
+
+                # Pairwise voice crossing penalties (group sorted high->low)
                 if g1 and g2 and p2_pts[0] > p1_pts[-1]:
                     intra_bonus -= cross_pen_w + 0.04 * float(p2_pts[0] - p1_pts[-1])
+                if g1 and g3 and p3_pts[0] > p1_pts[-1]:
+                    intra_bonus -= cross_pen_w + 0.04 * float(p3_pts[0] - p1_pts[-1])
+                if g2 and g3 and p3_pts[0] > p2_pts[-1]:
+                    intra_bonus -= cross_pen_w + 0.04 * float(p3_pts[0] - p2_pts[-1])
 
                 cand_info.append((
-                    g1, g2, tuple(g1_meta), tuple(g2_meta), intra_bonus,
-                    p1_mean, p2_mean, p1_pts, p2_pts,
+                    g1, g2, g3, metas[0], metas[1], metas[2], intra_bonus,
+                    p1_mean, p2_mean, p3_mean, p1_pts, p2_pts, p3_pts,
                 ))
 
             next_cands = []
@@ -1287,66 +1660,23 @@ def assign_voices_structured(
                     sc0,
                     a1, lg1, rec1, act1, end1, lon1, ema1,
                     a2, lg2, rec2, act2, end2, lon2, ema2,
+                    a3, lg3, rec3, act3, end3, lon3, ema3,
                     _hp,
                 ) = st
 
                 still1 = () if (not act1 or end1 <= t_ov_thr) else tuple(x for x in act1 if x[1] > t_ov_thr)
                 still2 = () if (not act2 or end2 <= t_ov_thr) else tuple(x for x in act2 if x[1] > t_ov_thr)
+                still3 = () if (not act3 or end3 <= t_ov_thr) else tuple(x for x in act3 if x[1] > t_ov_thr)
 
                 p_hist1 = [0.0] * k_len
                 l_first1 = [0.0] * k_len
                 pj1 = [0.0] * k_len
                 if a1:
                     for r in range(k_len):
-                        gi = group[r]
-                        s_p = 0.0
-                        found = False
-                        if g_vp is not None:
-                            vpr = g_vp[r]
-                            for lj in lg1:
-                                d = gi - lj
-                                if 0 < d <= lb:
-                                    v = vpr[d - 1]
-                                elif 0 < -d <= lb:
-                                    v = vp_rows[lj][-d - 1]
-                                else:
-                                    v = -1.0
-                                if v >= 0.0:
-                                    s_p += v
-                                    found = True
-                            if not found:
-                                for lj in rec1:
-                                    d = gi - lj
-                                    if 0 < d <= lb:
-                                        v = vpr[d - 1]
-                                    elif 0 < -d <= lb:
-                                        v = vp_rows[lj][-d - 1]
-                                    else:
-                                        v = -1.0
-                                    if v >= 0.0:
-                                        s_p += 0.7 * v
-                                        found = True
-                        else:
-                            for lj in lg1:
-                                v = _dict_edge_prob(gi, lj)
-                                if v >= 0.0:
-                                    s_p += v
-                                    found = True
-                            if not found:
-                                for lj in rec1:
-                                    v = _dict_edge_prob(gi, lj)
-                                    if v >= 0.0:
-                                        s_p += 0.7 * v
-                                        found = True
+                        s_p, l_f = _lane_hist_score(group[r], lg1, rec1, -1.0)
                         p_hist1[r] = s_p
-                        if found:
-                            l_first1[r] = _log(s_p if s_p > min_prob else min_prob)
-                        else:
-                            nv = nv_lps[gi]
-                            l_first1[r] = -1.0 + 0.15 * (nv if nv > -4.0 else -4.0)
-                        dp1 = g_pitches[r] - ema1
-                        if dp1 < 0.0:
-                            dp1 = -dp1
+                        l_first1[r] = l_f
+                        dp1 = abs(g_pitches[r] - ema1)
                         pj1[r] = -pitch_jump_w * (dp1 if dp1 < 30.0 else 30.0)
 
                 p_hist2 = [0.0] * k_len
@@ -1354,68 +1684,63 @@ def assign_voices_structured(
                 pj2 = [0.0] * k_len
                 if a2:
                     for r in range(k_len):
-                        gi = group[r]
-                        s_p = 0.0
-                        found = False
-                        if g_vp is not None:
-                            vpr = g_vp[r]
-                            for lj in lg2:
-                                d = gi - lj
-                                if 0 < d <= lb:
-                                    v = vpr[d - 1]
-                                elif 0 < -d <= lb:
-                                    v = vp_rows[lj][-d - 1]
-                                else:
-                                    v = -1.0
-                                if v >= 0.0:
-                                    s_p += v
-                                    found = True
-                            if not found:
-                                for lj in rec2:
-                                    d = gi - lj
-                                    if 0 < d <= lb:
-                                        v = vpr[d - 1]
-                                    elif 0 < -d <= lb:
-                                        v = vp_rows[lj][-d - 1]
-                                    else:
-                                        v = -1.0
-                                    if v >= 0.0:
-                                        s_p += 0.7 * v
-                                        found = True
-                        else:
-                            for lj in lg2:
-                                v = _dict_edge_prob(gi, lj)
-                                if v >= 0.0:
-                                    s_p += v
-                                    found = True
-                            if not found:
-                                for lj in rec2:
-                                    v = _dict_edge_prob(gi, lj)
-                                    if v >= 0.0:
-                                        s_p += 0.7 * v
-                                        found = True
+                        s_p, l_f = _lane_hist_score(group[r], lg2, rec2, -1.2)
                         p_hist2[r] = s_p
-                        if found:
-                            l_first2[r] = _log(s_p if s_p > min_prob else min_prob)
-                        else:
-                            nv = nv_lps[gi]
-                            l_first2[r] = -1.2 + 0.15 * (nv if nv > -4.0 else -4.0)
-                        dp2 = g_pitches[r] - ema2
-                        if dp2 < 0.0:
-                            dp2 = -dp2
+                        l_first2[r] = l_f
+                        dp2 = abs(g_pitches[r] - ema2)
                         pj2[r] = -pitch_jump_w * (dp2 if dp2 < 30.0 else 30.0)
                 else:
                     for r in range(k_len):
                         nv = nv_lps[group[r]]
                         l_first2[r] = 0.25 * (nv if nv > -6.0 else -6.0)
 
-                l2_idle = a2 and ((t_on - lon2) > 4.0)
+                p_hist3 = [0.0] * k_len
+                l_first3 = [0.0] * k_len
+                pj3 = [0.0] * k_len
+                if use_lane3:
+                    if a3:
+                        for r in range(k_len):
+                            s_p, l_f = _lane_hist_score(group[r], lg3, rec3, -1.3)
+                            p_hist3[r] = s_p
+                            l_first3[r] = l_f
+                            dp3 = abs(g_pitches[r] - ema3)
+                            pj3[r] = -pitch_jump_w * (dp3 if dp3 < 30.0 else 30.0)
+                    else:
+                        for r in range(k_len):
+                            nv = nv_lps[group[r]]
+                            l_first3[r] = 0.25 * (nv if nv > -6.0 else -6.0)
 
-                for ci, (g1, g2, g1_meta, g2_meta, intra_bonus, p1_mean, p2_mean, p1_pts, p2_pts) in enumerate(cand_info):
-                    if not a1 and not a2:
+                l2_idle = a2 and ((t_on - lon2) > 4.0)
+                l3_idle = a3 and ((t_on - lon3) > 4.0)
+                any_still = bool(still1 or still2 or still3)
+                both_12_held = bool(still1 and still2)
+                n_distinct_durs = len({round(d * 16.0) for d in g_durs})
+                chord_has_2_durs = k_len >= 2 and n_distinct_durs >= 2
+                chord_has_3_durs = k_len >= 3 and n_distinct_durs >= 3
+
+                for ci, (
+                    g1, g2, g3, g1_meta, g2_meta, g3_meta, intra_bonus,
+                    p1_mean, p2_mean, p3_mean, p1_pts, p2_pts, p3_pts,
+                ) in enumerate(cand_info):
+                    # Symmetry breaking on unopened lanes
+                    if not a1 and not a2 and not a3:
                         if not g1:
                             continue
                         if g2 and p2_mean > p1_mean:
+                            continue
+                        if g3:
+                            if not g2 or p3_mean > p2_mean or not chord_has_3_durs:
+                                continue
+                    elif g3 and not a3:
+                        # Open lane 3 when lanes 1 & 2 are both held, OR 1 lane is held + 2 distinct-duration
+                        # voices enter together, OR incoming chord has 3 distinct durations across all 3 lanes
+                        if not ((a1 or g1) and (a2 or g2)):
+                            continue
+                        held_plus_two_enter = (
+                            (bool(still1) and bool(g2) and chord_has_2_durs)
+                            or (bool(still2) and bool(g1) and chord_has_2_durs)
+                        )
+                        if not (both_12_held or held_plus_two_enter or (g1 and g2 and chord_has_3_durs)):
                             continue
 
                     sc = sc0 + intra_bonus
@@ -1453,7 +1778,7 @@ def assign_voices_structured(
                         else:
                             if l2_idle:
                                 sc -= l2_idle_pen
-                            elif not g1 and not still1 and not still2:
+                            elif not g1 and not g3 and not any_still:
                                 sc -= l2_homophony_pen
                             for r, is_mate, p_intra in g2_meta:
                                 if is_mate:
@@ -1462,29 +1787,69 @@ def assign_voices_structured(
                                 else:
                                     sc += l_first2[r] + pj2[r]
 
+                    if g3:
+                        if still3:
+                            for sp, _eq in still3:
+                                if sp not in p3_pts:
+                                    sc -= overlap_pen_w
+                                    break
+                        held_plus_two = (
+                            (bool(still1) and bool(g2) and chord_has_2_durs)
+                            or (bool(still2) and bool(g1) and chord_has_2_durs)
+                        )
+                        three_way_need = bool(both_12_held or held_plus_two or (g1 and g2 and chord_has_3_durs))
+                        if not a3:
+                            sc -= open_l3_pen
+                            for r, is_mate, p_intra in g3_meta:
+                                if is_mate:
+                                    sc += _log(p_intra if p_intra > min_prob else min_prob)
+                                else:
+                                    sc += l_first3[r]
+                        else:
+                            if l3_idle:
+                                sc -= max(l3_idle_p, open_l3_pen)
+                            elif not three_way_need:
+                                sc -= l3_homo_p
+                            for r, is_mate, p_intra in g3_meta:
+                                if is_mate:
+                                    pt = p_intra + p_hist3[r]
+                                    sc += _log(pt if pt > min_prob else min_prob) + pj3[r]
+                                else:
+                                    sc += l_first3[r] + pj3[r]
+
                     if a1 and a2:
                         if g1 and not g2 and p1_mean < ema2 - 2.0:
                             sc -= 0.15
                         elif g2 and not g1 and p2_mean > ema1 + 2.0:
                             sc -= 0.15
+                    if a3:
+                        if g1 and not g3 and p1_mean < ema3 - 2.0:
+                            sc -= 0.15
+                        if g2 and not g3 and p2_mean < ema3 - 2.0:
+                            sc -= 0.15
+                        if g3 and not g2 and a2 and p3_mean > ema2 + 2.0:
+                            sc -= 0.15
+                        if g3 and not g1 and a1 and p3_mean > ema1 + 2.0:
+                            sc -= 0.15
 
-                    next_cands.append((sc, st_idx, ci, still1, still2))
+                    next_cands.append((sc, st_idx, ci, still1, still2, still3))
 
             next_cands.sort(key=lambda x: x[0], reverse=True)
             thr_sc = next_cands[0][0] - beam_margin
             new_beam = []
             seen_sigs = set()
 
-            for sc, st_idx, ci, still1, still2 in next_cands:
+            for sc, st_idx, ci, still1, still2, still3 in next_cands:
                 if sc < thr_sc:
                     break
                 (
                     _sc0,
                     a1, lg1, rec1, _act1, end1, lon1, ema1,
                     a2, lg2, rec2, _act2, end2, lon2, ema2,
+                    a3, lg3, rec3, _act3, end3, lon3, ema3,
                     hptr,
                 ) = beam[st_idx]
-                g1, g2, _g1m, _g2m, _ib, p1_mean, p2_mean, p1_pts, p2_pts = cand_info[ci]
+                g1, g2, g3, _m1, _m2, _m3, _ib, p1_mean, p2_mean, p3_mean, p1_pts, p2_pts, p3_pts = cand_info[ci]
 
                 if g1:
                     g1_gi = tuple(group[r] for r in g1)
@@ -1514,9 +1879,29 @@ def assign_voices_structured(
                     g2_gi = ()
                     na2, nlg2, nrec2, nact2, nend2, nlon2, nema2 = a2, lg2, rec2, still2, end2, lon2, ema2
 
+                if g3:
+                    g3_gi = tuple(group[r] for r in g3)
+                    na3 = True
+                    nlg3 = g3_gi
+                    nrec3 = (rec3 + g3_gi)[-8:]
+                    new_a3 = tuple((g_pitches[r], g_ends[r]) for r in g3)
+                    nact3 = (tuple(x for x in still3 if x[0] not in p3_pts) + new_a3) if still3 else new_a3
+                    nend3 = max(x[1] for x in nact3)
+                    nlon3 = t_on
+                    nema3 = p3_mean if not a3 else (0.65 * ema3 + 0.35 * p3_mean)
+                else:
+                    g3_gi = ()
+                    na3, nlg3, nrec3, nact3, nend3, nlon3, nema3 = a3, lg3, rec3, still3, end3, lon3, ema3
+
                 lg1_s = nlg1 if (nlg1 and nlg1[-1] >= gi_lb) else ()
                 lg2_s = nlg2 if (nlg2 and nlg2[-1] >= gi_lb) else ()
-                sig = (na1, na2, lg1_s, lg2_s, int(nend1 * 8.0) if nact1 else -1, int(nend2 * 8.0) if nact2 else -1)
+                lg3_s = nlg3 if (nlg3 and nlg3[-1] >= gi_lb) else ()
+                sig = (
+                    na1, na2, na3, lg1_s, lg2_s, lg3_s,
+                    int(nend1 * 8.0) if nact1 else -1,
+                    int(nend2 * 8.0) if nact2 else -1,
+                    int(nend3 * 8.0) if nact3 else -1,
+                )
                 if sig in seen_sigs:
                     continue
                 seen_sigs.add(sig)
@@ -1524,7 +1909,8 @@ def assign_voices_structured(
                     sc,
                     na1, nlg1, nrec1, nact1, nend1, nlon1, nema1,
                     na2, nlg2, nrec2, nact2, nend2, nlon2, nema2,
-                    (hptr, g1_gi, g2_gi),
+                    na3, nlg3, nrec3, nact3, nend3, nlon3, nema3,
+                    (hptr, g1_gi, g2_gi, g3_gi),
                 ))
                 if len(new_beam) >= bw:
                     break
@@ -1533,12 +1919,154 @@ def assign_voices_structured(
         # Backtrack optimal voice path
         best_ptr = beam[0][-1]
         while best_ptr is not None:
-            prev_ptr, g1_gi, g2_gi = best_ptr
+            prev_ptr, g1_gi, g2_gi, g3_gi = best_ptr
             for gi in g1_gi:
                 qnotes[gi].voice = 1
             for gi in g2_gi:
                 qnotes[gi].voice = 2
+            for gi in g3_gi:
+                qnotes[gi].voice = 3
             best_ptr = prev_ptr
+
+
+def decode_durations_and_voices_coupled(
+    notes: Sequence[NoteEvent],
+    grid: BeatGridV2,
+    onset_beats: np.ndarray,
+    staff_ids: np.ndarray,
+    duration_logits: np.ndarray,
+    duration_log_q: np.ndarray,
+    is_grace: np.ndarray,
+    qnotes: List[QuantizedNote],
+    *,
+    acc_v_spec: Optional[np.ndarray] = None,
+    voice_lookback_logp: Optional[np.ndarray] = None,
+    voice_logits: Optional[np.ndarray] = None,
+    full_window_pointer: Optional[bool] = None,
+    pedals: Optional[Sequence[PedalInterval]] = None,
+    offset_semantics: float = 0.0,
+    top_k: int = 3,
+    reg_weight: float = 0.60,
+    reg_sigma: float = 0.35,
+    lane_next_onset_bonus: float = 2.20,
+    pedal_lane_next_onset_bonus: Optional[float] = 2.90,
+    bar_fill_bonus: float = 0.50,
+    lane_overlap_pen: float = 1.40,
+    chord_dur_pool_w: float = 0.0,
+    max_lane_match_q: float = 8.05,
+    restrict_to_top_k: bool = True,
+    pedal_only_lane: bool = False,
+    max_voices_per_staff: int = 3,
+    open_voice3_penalty: float = 1.35,
+    l3_homophony_pen: float = 0.40,
+    beam_width: int = 8,
+    second_voice_pass: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Coupled Voice-Duration Pedal Decoding: top-K durations -> 3-lane voice beam -> lane-aware duration refinement.
+
+    Mutates `qnotes` in-place with assigned `voice` (`{1, 2, 3}`), refined `duration_quarter`,
+    `duration_beat`, and `is_grace`, and returns `(dur_quarters, is_grace_out, dur_classes)`.
+    """
+    n = len(notes)
+    if n == 0:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=bool),
+            np.empty(0, dtype=np.int32),
+        )
+
+    # Stage 1: Compute base neural + same-pitch-capped top-K duration candidates (no premature staff truncation!)
+    cand_info = compute_duration_candidates(
+        notes,
+        grid,
+        onset_beats,
+        duration_logits,
+        duration_log_q,
+        is_grace,
+        pedals=pedals,
+        offset_semantics=offset_semantics,
+        reg_weight=reg_weight,
+        reg_sigma=reg_sigma,
+        top_k=top_k,
+    )
+    init_durs = cand_info["top_k_durs"][:, 0]
+    is_grace_out = cand_info["is_grace_out"]
+
+    qpbs = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        _, _, q_seg = grid.beat_to_bar_and_beat(float(onset_beats[i]))
+        qpbs[i] = max(0.0625, float(q_seg.quarters_per_beat))
+        qnotes[i].duration_quarter = float(init_durs[i])
+        qnotes[i].duration_beat = float(init_durs[i] / qpbs[i])
+        qnotes[i].is_grace = bool(is_grace_out[i])
+
+    # Stage 2: 3-lane per-staff voice beam (scoring voice continuity + lane non-overlap)
+    assign_voices_structured(
+        qnotes,
+        acc_v_spec=acc_v_spec,
+        voice_lookback_logp=voice_lookback_logp,
+        voice_logits=voice_logits,
+        full_window_pointer=full_window_pointer,
+        beam_width=beam_width,
+        max_voices_per_staff=max_voices_per_staff,
+        open_voice3_penalty=open_voice3_penalty,
+        l3_homophony_pen=l3_homophony_pen,
+    )
+    voice_ids = np.array([int(qn.voice) for qn in qnotes], dtype=np.int64)
+
+    # Stage 3: Re-score durations against each note's assigned `(staff, voice)` lane next onset & barline
+    dur_quarters, is_grace_final, dur_classes = refine_durations_by_voice_lane(
+        cand_info,
+        staff_ids,
+        voice_ids,
+        lane_next_onset_bonus=lane_next_onset_bonus,
+        pedal_lane_next_onset_bonus=pedal_lane_next_onset_bonus,
+        bar_fill_bonus=bar_fill_bonus,
+        lane_overlap_pen=lane_overlap_pen,
+        chord_dur_pool_w=chord_dur_pool_w,
+        max_lane_match_q=max_lane_match_q,
+        restrict_to_top_k=restrict_to_top_k,
+        pedal_only_lane=pedal_only_lane,
+    )
+
+    for i in range(n):
+        qnotes[i].duration_quarter = float(dur_quarters[i])
+        qnotes[i].duration_beat = float(dur_quarters[i] / qpbs[i])
+        qnotes[i].is_grace = bool(is_grace_final[i])
+
+    if second_voice_pass:
+        assign_voices_structured(
+            qnotes,
+            acc_v_spec=acc_v_spec,
+            voice_lookback_logp=voice_lookback_logp,
+            voice_logits=voice_logits,
+            full_window_pointer=full_window_pointer,
+            beam_width=beam_width,
+            max_voices_per_staff=max_voices_per_staff,
+            open_voice3_penalty=open_voice3_penalty,
+            l3_homophony_pen=l3_homophony_pen,
+        )
+        new_voice_ids = np.array([int(qn.voice) for qn in qnotes], dtype=np.int64)
+        if not np.array_equal(new_voice_ids, voice_ids):
+            dur_quarters, is_grace_final, dur_classes = refine_durations_by_voice_lane(
+                cand_info,
+                staff_ids,
+                new_voice_ids,
+                lane_next_onset_bonus=lane_next_onset_bonus,
+                pedal_lane_next_onset_bonus=pedal_lane_next_onset_bonus,
+                bar_fill_bonus=bar_fill_bonus,
+                lane_overlap_pen=lane_overlap_pen,
+                chord_dur_pool_w=chord_dur_pool_w,
+                max_lane_match_q=max_lane_match_q,
+                restrict_to_top_k=restrict_to_top_k,
+                pedal_only_lane=pedal_only_lane,
+            )
+            for i in range(n):
+                qnotes[i].duration_quarter = float(dur_quarters[i])
+                qnotes[i].duration_beat = float(dur_quarters[i] / qpbs[i])
+                qnotes[i].is_grace = bool(is_grace_final[i])
+
+    return dur_quarters, is_grace_final, dur_classes
 
 
 # ---------------------------------------------------------------------------
