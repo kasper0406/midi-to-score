@@ -491,7 +491,7 @@ def build_muon_optimizer(
             if getattr(leaf, "ndim", 0) != 2:
                 return None
             path_str = "/".join(str(getattr(k, "key", k)) for k in path)
-            if "_head/" in path_str or path_str.endswith("_head"):
+            if "_head/" in path_str or path_str.endswith("_head") or "_emb/" in path_str or path_str.endswith("_emb"):
                 return None
             return dim_nums_2d
 

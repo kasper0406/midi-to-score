@@ -34,6 +34,7 @@ from .beatgrid_v2 import BeatGridV2, MetreSegment
 from .features import encode_note_window_features
 from .m2_decode import (
     assign_voices_structured,
+    decode_durations_and_voices_coupled,
     decode_durations_structured,
     decode_onsets_structured,
     decode_pitch_spelling_neural,
@@ -252,13 +253,17 @@ def build_oracle_beatgrid_v2(piece: AsapPiece) -> BeatGridV2:
     segments = _segments_from_time_signatures(beats, db_indices, piece.time_signatures)
 
     ibis = np.diff(np.asarray(beats, dtype=np.float64)) if len(beats) > 1 else np.array([0.5])
+    beat_confs = [
+        0.0 if (i < len(piece.beat_types) and piece.beat_types[i] == "bR") else 1.0
+        for i in range(len(beats))
+    ]
     return BeatGridV2(
         beats_sec=beats,
         downbeat_indices=db_indices,
         metre_segments=segments,
         pickup_beats=db_indices[0],
         tempo_bpm_median=60.0 / max(float(np.median(ibis)), 1e-3),
-        beat_confidences=[1.0] * len(beats),
+        beat_confidences=beat_confs,
     )
 
 
@@ -441,6 +446,8 @@ def build_model2_window_targets(
     dur_scale_factor: float = 1.0,
     scale_tgt: int = 1,
     window_size: int = M2_WINDOW_NOTES,
+    voice_lookback: int = M2_VOICE_LOOKBACK,
+    full_window_voice_pointer: bool = False,
 ) -> Dict[str, np.ndarray]:
     """Build Two-Pass Model 2 training targets for one `[window_size]` note window."""
     n = min(len(notes_win), window_size)
@@ -450,7 +457,10 @@ def build_model2_window_targets(
     staff_tgt = np.zeros((window_size,), dtype=np.int32)  # 0=RH(treble), 1=LH(bass)
     note_mask = np.zeros((window_size,), dtype=np.float32)
 
-    voice_pos = np.zeros((window_size, M2_VOICE_LOGITS), dtype=np.float32)
+    n_voice_logits = (window_size + 2) if full_window_voice_pointer else (int(voice_lookback) + 2)
+    nv_idx = window_size if full_window_voice_pointer else int(voice_lookback)
+    cm_idx = nv_idx + 1
+    voice_pos = np.zeros((window_size, n_voice_logits), dtype=np.float32)
     voice_mask = np.zeros((window_size,), dtype=np.float32)
 
     spelling_tgt = np.zeros((window_size,), dtype=np.int32)
@@ -508,6 +518,7 @@ def build_model2_window_targets(
 
     # O(N) hash-table multi-positive voice affinity tracking per (staff, voice)
     voice_state: Dict[Tuple[int, int], Tuple[float, List[int], float, List[int]]] = {}
+    max_lb = int(voice_lookback)
     for i in valid_idx:
         ref = score_refs_win[i]
         assert ref is not None
@@ -515,7 +526,7 @@ def build_model2_window_targets(
         cur_q = ref.onset_quarter
         st = voice_state.get(key)
         if st is None:
-            voice_pos[i, M2_VOICE_LOOKBACK] = 1.0  # new_voice
+            voice_pos[i, nv_idx] = 1.0  # new_voice
             voice_mask[i] = 1.0
             voice_state[key] = (cur_q, [i], -1e9, [])
             continue
@@ -526,16 +537,24 @@ def build_model2_window_targets(
             found_sv = False
             for j in last_idxs:
                 r = i - j
-                if 1 <= r <= M2_VOICE_LOOKBACK:
+                if full_window_voice_pointer:
+                    if 0 <= j < i:
+                        voice_pos[i, j] = 1.0
+                        found_cm = True
+                elif 1 <= r <= max_lb:
                     voice_pos[i, r - 1] = 1.0
                     found_cm = True
             for j in prev_idxs:
                 r = i - j
-                if 1 <= r <= M2_VOICE_LOOKBACK:
+                if full_window_voice_pointer:
+                    if 0 <= j < i:
+                        voice_pos[i, j] = 1.0
+                        found_sv = True
+                elif 1 <= r <= max_lb:
                     voice_pos[i, r - 1] = 1.0
                     found_sv = True
             if found_cm:
-                voice_pos[i, M2_VOICE_LOOKBACK + 1] = 1.0  # chord_mate
+                voice_pos[i, cm_idx] = 1.0  # chord_mate
                 voice_mask[i] = 1.0
             elif found_sv:
                 voice_mask[i] = 1.0
@@ -544,7 +563,11 @@ def build_model2_window_targets(
             found_sv = False
             for j in last_idxs:
                 r = i - j
-                if 1 <= r <= M2_VOICE_LOOKBACK:
+                if full_window_voice_pointer:
+                    if 0 <= j < i:
+                        voice_pos[i, j] = 1.0
+                        found_sv = True
+                elif 1 <= r <= max_lb:
                     voice_pos[i, r - 1] = 1.0
                     found_sv = True
             if found_sv:
@@ -616,11 +639,12 @@ def compute_model2_loss(
             ) * nmask
         ) / n_denom
 
-        loss_scale = jnp.mean(
+        win_has_sup = (jnp.sum(nmask, axis=1) > 0.5).astype(jnp.float32)
+        loss_scale = jnp.sum(
             optax.softmax_cross_entropy_with_integer_labels(
                 out["scale_logits"].astype(jnp.float32), batch["scale_tgt"]
-            )
-        )
+            ) * win_has_sup
+        ) / jnp.maximum(1.0, jnp.sum(win_has_sup))
 
     # Pass 2 losses: duration CE + Huber log_q, multi-positive voice affinity, neural pitch spelling
     loss_dur_ce = jnp.sum(
@@ -683,6 +707,91 @@ def predict_batch_pass2(
     valid_mask: jax.Array,
 ) -> Dict[str, jax.Array]:
     return pass2(x2.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+
+
+def _finalize_stitched_voice_log_probs(
+    acc_v_lb: np.ndarray,
+    w_v_lb: np.ndarray,
+    acc_v_spec: np.ndarray,
+    w_node: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Normalize stitched relative voice logits (anchored to `new_voice`) once per note over legal classes.
+
+    Prevents window-boundary inflation of `new_voice` / `chord_mate` when a note sits near the start of
+    one overlapping window (few legal predecessors) and deep inside another (many legal predecessors).
+    """
+    n_total, v_lb_dim = acc_v_lb.shape
+    w_safe = np.maximum(w_node, 1e-6)
+    rel_spec = acc_v_spec / w_safe[:, None]  # [N, 2]
+    has_lag = w_v_lb > 0.0
+    rel_lb = np.where(has_lag, acc_v_lb / np.maximum(1e-6, w_v_lb), -1e9)  # [N, v_lb_dim]
+
+    combined = np.concatenate([rel_lb, rel_spec], axis=-1)  # [N, v_lb_dim + 2]
+    valid_comb = np.concatenate([has_lag, np.ones((n_total, 2), dtype=bool)], axis=-1)
+    row_max = np.max(np.where(valid_comb, combined, -1e9), axis=-1, keepdims=True)
+    exp_v = np.where(valid_comb, np.exp(np.clip(combined - row_max, -80.0, 0.0)), 0.0)
+    log_z = row_max + np.log(np.maximum(1e-30, np.sum(exp_v, axis=-1, keepdims=True)))
+    log_p = combined - log_z
+
+    stitched_v_lb = np.where(has_lag, log_p[:, :v_lb_dim], -1e9).astype(np.float32)
+    stitched_v_spec = log_p[:, v_lb_dim:].astype(np.float32)
+    return stitched_v_lb, stitched_v_spec
+
+
+def merge_model2_init_params(
+    cur_pure: dict,
+    src_pure: dict,
+    *,
+    allow_voice_pointer_migration: bool = False,
+    allow_voice_head_resize: bool = False,
+) -> Tuple[dict, List[str]]:
+    """Strictly merge checkpoint params into a target Model 2 param tree, allowing only explicit voice-head migrations."""
+    allowed_keys: set[str] = set()
+    if allow_voice_pointer_migration:
+        allowed_keys.update({"pass2.voice_dist_bias", "pass2.voice_rel_bias"})
+    if allow_voice_head_resize:
+        allowed_keys.update(
+            {
+                "pass2.voice_q.kernel",
+                "pass2.voice_q.bias",
+                "pass2.voice_k.kernel",
+                "pass2.voice_k.bias",
+            }
+        )
+
+    skipped_keys: List[str] = []
+
+    def _merge(cur_node, src_node, prefix: str = ""):
+        if isinstance(cur_node, dict):
+            if not isinstance(src_node, dict):
+                raise ValueError(f"Checkpoint param structure mismatch at '{prefix}': expected dict.")
+            out = {}
+            for k, v in cur_node.items():
+                kp = f"{prefix}.{k}" if prefix else str(k)
+                if k in src_node:
+                    out[k] = _merge(v, src_node[k], kp)
+                elif kp in allowed_keys:
+                    skipped_keys.append(kp)
+                    out[k] = v
+                else:
+                    raise ValueError(
+                        f"Missing required parameter '{kp}' in init checkpoint "
+                        f"(allow_voice_pointer_migration={allow_voice_pointer_migration}, "
+                        f"allow_voice_head_resize={allow_voice_head_resize})."
+                    )
+            return out
+        src_arr = jnp.asarray(src_node, dtype=jnp.float32)
+        if tuple(src_arr.shape) == tuple(cur_node.shape):
+            return src_arr
+        if prefix in allowed_keys:
+            skipped_keys.append(f"{prefix}({tuple(src_arr.shape)}->{tuple(cur_node.shape)})")
+            return cur_node
+        raise ValueError(
+            f"Incompatible parameter shape at '{prefix}': checkpoint has {tuple(src_arr.shape)}, "
+            f"target expects {tuple(cur_node.shape)}."
+        )
+
+    return _merge(cur_pure, src_pure), skipped_keys
 
 
 # ---------------------------------------------------------------------------
@@ -867,17 +976,26 @@ def predict_piece_model2(
     )
 
     # ---- PASS 2: duration_logits, duration_log_q, voice_logits, spelling_logits ----
+    full_vptr = bool(getattr(model2.pass2.config, "full_window_voice_pointer", False))
+    v_lb_dim = (M2_WINDOW_NOTES - 1) if full_vptr else int(getattr(model2.pass2.config, "voice_lookback", M2_VOICE_LOOKBACK))
+    v_spec_off = M2_WINDOW_NOTES if full_vptr else v_lb_dim
+
     acc_dur = np.zeros((n_total, NUM_DURATION_CLASSES), dtype=np.float64)
     acc_dur_log = np.zeros((n_total,), dtype=np.float64)
     acc_spell = np.zeros((n_total, NUM_SPELLING_STEPS), dtype=np.float64)
     acc_v_spec = np.zeros((n_total, 2), dtype=np.float64)
-    acc_v_lb = np.zeros((n_total, M2_VOICE_LOOKBACK), dtype=np.float64)
-    w_v_lb = np.zeros((n_total, M2_VOICE_LOOKBACK), dtype=np.float64)
+    acc_v_lb = np.zeros((n_total, v_lb_dim), dtype=np.float64)
+    w_v_lb = np.zeros((n_total, v_lb_dim), dtype=np.float64)
     w_node2 = np.zeros((n_total,), dtype=np.float64)
-    valid_lag_mask = (
-        np.arange(M2_WINDOW_NOTES, dtype=np.int32)[:, None]
-        >= np.arange(1, M2_VOICE_LOOKBACK + 1, dtype=np.int32)[None, :]
-    )
+    if full_vptr:
+        full_li_512, full_lj_512 = np.tril_indices(M2_WINDOW_NOTES, k=-1)
+        full_didx_512 = full_li_512 - full_lj_512 - 1
+        valid_lag_mask = None
+    else:
+        valid_lag_mask = (
+            np.arange(M2_WINDOW_NOTES, dtype=np.int32)[:, None]
+            >= np.arange(1, v_lb_dim + 1, dtype=np.int32)[None, :]
+        )
 
     for b0 in range(0, len(starts), batch_size):
         b1 = min(len(starts), b0 + batch_size)
@@ -898,7 +1016,9 @@ def predict_piece_model2(
         du_np = np.asarray(out2["duration_logits"][:real_n], dtype=np.float32)
         dl_np = np.asarray(out2["duration_log_q"][:real_n], dtype=np.float32)
         sp_np = np.asarray(out2["spelling_logits"][:real_n], dtype=np.float32)
-        vo_np = np.asarray(jax.nn.log_softmax(out2["voice_logits"][:real_n], axis=-1), dtype=np.float32)
+        vo_raw = np.asarray(out2["voice_logits"][:real_n], dtype=np.float64)
+        # Anchor logits to `new_voice` so overlapping windows share an identical additive log-odds scale
+        vo_rel = vo_raw - vo_raw[..., v_spec_off : v_spec_off + 1]
 
         for idx_c, s in enumerate(starts[b0:b1]):
             cnt = min(M2_WINDOW_NOTES, n_total - s)
@@ -910,41 +1030,39 @@ def predict_piece_model2(
             acc_dur[s : s + cnt] += du_np[idx_c, :cnt] * ww[:, None]
             acc_dur_log[s : s + cnt] += dl_np[idx_c, :cnt] * ww
             acc_spell[s : s + cnt] += sp_np[idx_c, :cnt] * ww[:, None]
-            acc_v_spec[s : s + cnt] += vo_np[idx_c, :cnt, M2_VOICE_LOOKBACK:] * ww[:, None]
+            acc_v_spec[s : s + cnt] += vo_rel[idx_c, :cnt, v_spec_off : v_spec_off + 2] * ww[:, None]
             w_node2[s : s + cnt] += ww
 
-            w_lag = np.where(valid_lag_mask[:cnt], ww[:, None], 0.0)
-            acc_v_lb[s : s + cnt] += vo_np[idx_c, :cnt, :M2_VOICE_LOOKBACK] * w_lag
-            w_v_lb[s : s + cnt] += w_lag
+            if full_vptr:
+                if cnt > 1:
+                    if cnt == M2_WINDOW_NOTES:
+                        li, lj, d_idx = full_li_512, full_lj_512, full_didx_512
+                    else:
+                        li, lj = np.tril_indices(cnt, k=-1)
+                        d_idx = li - lj - 1
+                    w_edge = np.minimum(ww[li], ww[lj])
+                    acc_v_lb[s + li, d_idx] += vo_rel[idx_c, li, lj] * w_edge
+                    w_v_lb[s + li, d_idx] += w_edge
+            else:
+                assert valid_lag_mask is not None
+                w_lag = np.where(valid_lag_mask[:cnt], ww[:, None], 0.0)
+                acc_v_lb[s : s + cnt] += vo_rel[idx_c, :cnt, :v_lb_dim] * w_lag
+                w_v_lb[s : s + cnt] += w_lag
 
     w_node2 = np.maximum(w_node2, 1e-6)
     stitched_dur = acc_dur / w_node2[:, None]
     stitched_dur_log = acc_dur_log / w_node2
     stitched_spell = acc_spell / w_node2[:, None]
-    stitched_v_spec = acc_v_spec / w_node2[:, None]
-    stitched_v_lb = np.where(w_v_lb > 0.0, acc_v_lb / np.maximum(1e-6, w_v_lb), -1e9).astype(np.float32)
-
-    # Structured Pass-2 decoding: duration fusion + beam voices + key-aware ps13 (or opt-in neural spelling)
-    dur_quarters, is_grace_final, _dur_classes = decode_durations_structured(
-        ordered,
-        eff_grid,
-        onset_beats,
-        staff_ids,
-        stitched_dur,
-        stitched_dur_log,
-        is_grace_p1,
-        pedals=pedals,
-        offset_semantics=offset_semantics,
+    stitched_v_lb, stitched_v_spec = _finalize_stitched_voice_log_probs(
+        acc_v_lb, w_v_lb, acc_v_spec, w_node2
     )
 
+    # Coupled Pass-2 decoding: top-3 duration candidates -> 3-lane voice beam -> lane-aware pedal duration refinement
     qnotes: List[QuantizedNote] = []
     for i, nt in enumerate(ordered):
         q_on_b = float(onset_beats[i])
-        q_dur_q = float(dur_quarters[i])
         meas, b_in_m, q_seg = eff_grid.beat_to_bar_and_beat(q_on_b)
-        qpb = max(0.0625, float(q_seg.quarters_per_beat))
         q_on_q = eff_grid.beat_to_quarter(q_on_b)
-        q_dur_b = q_dur_q / qpb
         b_mode = beat_modes.get(int(math.floor(q_on_b)), "binary")
         subdiv = 3 if b_mode == "ternary" else 4
         under_ped = any(p.onset_sec - 0.07 <= nt.offset_sec <= p.offset_sec + 0.07 for p in pedals)
@@ -957,20 +1075,33 @@ def predict_piece_model2(
                 offset_sec=nt.offset_sec,
                 velocity=nt.velocity,
                 onset_beat=q_on_b,
-                duration_beat=float(q_dur_b),
+                duration_beat=1.0,
                 onset_quarter=float(q_on_q),
-                duration_quarter=q_dur_q,
+                duration_quarter=1.0,
                 measure=int(meas),
                 beat_in_measure=float(b_in_m),
                 subdivision=subdiv,
                 staff=int(staff_ids[i]) + 1,  # 1 = treble (RH), 2 = bass (LH)
                 voice=1,
                 under_pedal=under_ped,
-                is_grace=bool(is_grace_final[i]),
+                is_grace=bool(is_grace_p1[i]),
             )
         )
 
-    assign_voices_structured(qnotes, acc_v_spec=stitched_v_spec, voice_lookback_logp=stitched_v_lb)
+    _dur_quarters, is_grace_final, _dur_classes = decode_durations_and_voices_coupled(
+        ordered,
+        eff_grid,
+        onset_beats,
+        staff_ids,
+        stitched_dur,
+        stitched_dur_log,
+        is_grace_p1,
+        qnotes,
+        acc_v_spec=stitched_v_spec,
+        voice_lookback_logp=stitched_v_lb,
+        pedals=pedals,
+        offset_semantics=offset_semantics,
+    )
 
     key_segments = estimate_key_segments(qnotes, initial_key=(kf, km))
     open_kf, open_km = (key_segments[0][2], key_segments[0][3]) if key_segments else (kf, km)
@@ -1098,6 +1229,7 @@ def save_model2_checkpoint(path: Path, model: TwoPassNoteRefinerNNX, config: Mod
         ffn_mult=config.ffn_mult,
         voice_dim=config.voice_dim,
         voice_lookback=config.voice_lookback,
+        full_window_voice_pointer=config.full_window_voice_pointer,
         dropout_rate=config.dropout_rate,
         base_rope_theta=config.base_rope_theta,
         compute_dtype="float32",
@@ -1172,8 +1304,10 @@ def _precompute_m1_grids_worker(
     from .features import encode_piece_frames
     from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
     from .train_model1 import load_model1_checkpoint, predict_piece_model1
+    from .vocab import M1_INPUT_DIM, M1_INPUT_DIM_V7
 
     m1_model, m1_extra = load_model1_checkpoint(Path(model1_ckpt_str))
+    use_cluster_per = bool(getattr(m1_model.config, "input_dim", M1_INPUT_DIM) >= M1_INPUT_DIM_V7)
     cal = m1_extra.get("calibration", {})
     ev_t = float(cal.get("event_temp", 1.0))
     ev_b = np.asarray(cal["event_bias"], dtype=np.float32) if cal.get("event_bias") else None
@@ -1182,12 +1316,16 @@ def _precompute_m1_grids_worker(
 
     ems = []
     for pid, skind, sem, nts, pds in payload_items:
-        try:
-            xf = encode_piece_frames(nts, pds, offset_semantics=sem)
-            em = predict_piece_model1(m1_model, xf, batch_size=4, event_temp=ev_t, event_bias=ev_b)
-            ems.append((pid, skind, em))
-        except Exception:
-            pass
+        xf = encode_piece_frames(
+            nts, pds, offset_semantics=sem, include_cluster_periodicity=use_cluster_per
+        )
+        if xf.shape[1] < int(m1_model.config.input_dim):
+            raise ValueError(
+                f"Model 1 input_dim mismatch in Model 2 precompute: encoded {xf.shape[1]} < "
+                f"checkpoint {m1_model.config.input_dim} (piece={pid})"
+            )
+        em = predict_piece_model1(m1_model, xf, batch_size=4, event_temp=ev_t, event_bias=ev_b)
+        ems.append((pid, skind, em))
 
     def _dec(row):
         pid, skind, em = row
@@ -1401,7 +1539,9 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
     train_clean = _M2_FORK_CTX["train_clean"]
     train_v050 = _M2_FORK_CTX.get("train_v050", [])
     train_v040 = _M2_FORK_CTX["train_v040"]
+    train_ext_buckets = _M2_FORK_CTX.get("train_ext_buckets", [])
     pass1_oof_mix = float(_M2_FORK_CTX.get("pass1_oof_mix", 0.0))
+    full_window_voice_pointer = bool(_M2_FORK_CTX.get("full_window_voice_pointer", False))
     oof_pair: Optional[Tuple[np.ndarray, np.ndarray]] = None
 
     if src == "pdmx" and pdmx_scores:
@@ -1431,13 +1571,15 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
         nts, pds, refs, sem = perf.notes, perf.pedals, srefs, perf.offset_semantics
         kf, km = estimate_key_signature(nts)
     else:
-        if src == "v050" and train_v050:
-            pool = train_v050
+        if src == "external" and train_ext_buckets:
+            bkt = train_ext_buckets[int(local_rng.integers(0, len(train_ext_buckets)))]
+            item = bkt[int(local_rng.integers(0, len(bkt)))]
+        elif src == "v050" and train_v050:
+            item = train_v050[int(local_rng.integers(0, len(train_v050)))]
         elif src == "v040" and train_v040:
-            pool = train_v040
+            item = train_v040[int(local_rng.integers(0, len(train_v040)))]
         else:
-            pool = train_clean
-        item = pool[int(local_rng.integers(0, len(pool)))]
+            item = train_clean[int(local_rng.integers(0, len(train_clean)))]
         oracle_grid = item.oracle_grid
         r_g = float(local_rng.random())
         if item.pred_grid is not None and r_g < 0.50:
@@ -1464,8 +1606,8 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
     sub_rp = align_oracle_pulses_to_grid_time_domain(sub_rp, oracle_grid, grid)
     scale_tgt, dur_scale = compute_grid_scale_relation(sub_n, pds, oracle_grid, grid, offset_semantics=sem)
 
-    # Sustain-extension augmentation on 35% of clean MIDI windows
-    if src == "clean" and local_rng.random() < 0.35:
+    # Sustain-extension augmentation on 35% of clean/external MIDI windows
+    if src in ("clean", "external") and local_rng.random() < 0.35:
         sub_n = _simulate_sustain_extension_notes(sub_n, pds, local_rng)
         sem = 1.0
 
@@ -1479,6 +1621,7 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
         ref_pulses_win=sub_rp,
         dur_scale_factor=dur_scale,
         scale_tgt=scale_tgt,
+        full_window_voice_pointer=full_window_voice_pointer,
     )
     if oof_pair is not None and pass1_oof_mix > 0.0 and local_rng.random() < pass1_oof_mix:
         oof_ob = oof_pair[0][s:e].astype(np.float64)
@@ -1655,6 +1798,10 @@ def train_model2(
     output_dir: Path,
     v050_cache_dir: Optional[Path] = None,
     v050_checkpoint_dir: Optional[Path] = None,
+    external_dir: Optional[Path] = None,
+    external_mix: float = 0.25,
+    external_license: str = "all",
+    external_max_perfs_per_work: int = 6,
     model1_ckpt: Optional[Path] = None,
     init_ckpt: Optional[Path] = None,
     oof_pass1_ckpt: Optional[Path] = None,
@@ -1671,6 +1818,8 @@ def train_model2(
     pass1_layers: int = 3,
     pass2_layers: int = 4,
     ffn_mult: int = 4,
+    voice_dim: Optional[int] = None,
+    full_window_voice_pointer: bool = False,
     shared_encoder: bool = False,
     dropout_rate: float = 0.12,
     num_workers: int = 12,
@@ -1776,10 +1925,43 @@ def train_model2(
     dev_audio = dev_v050 if dev_v050 else dev_v040
     dev_audio_tag = "v050" if dev_v050 else "v040"
 
+    train_ext_by_work: Dict[str, List[_M2CachedPiece]] = defaultdict(list)
+    if external_dir is not None and Path(external_dir).is_dir():
+        from .external_corpus import iter_external_asap_pieces
+        from .splits import canonical_work_id as _canon_wid
+
+        for ep in iter_external_asap_pieces(
+            Path(external_dir),
+            manifest_path=manifest_path,
+            license_filter=external_license,
+            max_perfs_per_work=external_max_perfs_per_work,
+            load_score_alignment=True,
+        ):
+            if not ep.score_notes or not ep.perf_to_score_id or len(ep.beats_sec) < 8:
+                continue
+            oracle_e = build_oracle_beatgrid_v2(ep)
+            ord_e = sorted(ep.notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
+            refs_e = [ep.score_notes.get(ep.perf_to_score_id.get(n.note_id, "")) for n in ord_e]
+            if sum(1 for r in refs_e if r is not None) < 16:
+                continue
+            rp_e, _ = compute_piece_ref_pulses(ord_e, refs_e, oracle_e)
+            ekf, ekm = estimate_key_signature(ord_e)
+            e_item = _M2CachedPiece(
+                ep.piece_id, "train", ord_e, ep.pedals, refs_e, rp_e, oracle_e, None, 0.0, ekf, ekm, f"ext_{ep.corpus_source}"
+            )
+            train_ext_by_work[_canon_wid(ep.composer, ep.title)].append(e_item)
+        print(
+            f"Loaded {sum(len(v) for v in train_ext_by_work.values())} verified external pieces across "
+            f"{len(train_ext_by_work)} works for Model 2 (license={external_license}).",
+            flush=True,
+        )
+    train_ext_buckets = list(train_ext_by_work.values())
+    train_ext_flat = [it for bkt in train_ext_buckets for it in bkt]
+
     # Precompute real Model 1 + Rust predicted grids in isolated `spawn` child BEFORE `fork`
     if model1_ckpt is not None and Path(model1_ckpt).is_file():
         t_p0 = time.perf_counter()
-        all_m1_items = train_clean + train_v050 + train_v040 + dev_audio
+        all_m1_items = train_clean + train_v050 + train_v040 + train_ext_flat + dev_audio
         payload_items = [(it.piece_id, it.source_kind, it.offset_semantics, it.notes, it.pedals) for it in all_m1_items]
         spawn_ctx = mp.get_context("spawn")
         with spawn_ctx.Pool(processes=1) as sp_pool:
@@ -1803,7 +1985,7 @@ def train_model2(
         if not eff_oof_path.is_file():
             raise FileNotFoundError(f"OOF Pass-1 checkpoint not found: {eff_oof_path}")
         t_o0 = time.perf_counter()
-        oof_items = train_clean + train_v050 + train_v040
+        oof_items = train_clean + train_v050 + train_v040 + train_ext_flat
         oof_payload: List[Tuple[str, str, float, str, List[NoteEvent], List[PedalInterval], BeatGridV2]] = []
         for it in oof_items:
             oof_payload.append((it.piece_id, it.source_kind, it.offset_semantics, "oracle", it.notes, it.pedals, it.oracle_grid))
@@ -1854,21 +2036,10 @@ def train_model2(
         else _prebuild_static_m2_dev(pred_cohort, max_n=len(pred_cohort), use_pred_grid=False)
     )
 
-    # Fork CPU workers BEFORE any JAX GPU initialization
-    _M2_FORK_CTX["pdmx_scores"] = pdmx_scores
-    _M2_FORK_CTX["train_clean"] = train_clean
-    _M2_FORK_CTX["train_v050"] = train_v050
-    _M2_FORK_CTX["train_v040"] = train_v040
-    _M2_FORK_CTX["pass1_oof_mix"] = pass1_oof_mix
-    mp_ctx = mp.get_context("fork")
-    proc_pool = mp_ctx.Pool(processes=max(1, num_workers))
-
-    # Initialize JAX GPU (BF16 Tensor Cores + pure @jax.jit + grad_accum scan + on-GPU EMA + Muon)
-    jax.config.update("jax_default_matmul_precision", "bfloat16")
-    if freeze_pass1 and init_ckpt is None:
-        raise ValueError("--freeze-pass1 requires --init-ckpt so Pass 1 has trained weights.")
-
+    # Resolve init_ckpt config BEFORE forking CPU workers so target shapes match `full_window_voice_pointer`
     init_payload = None
+    saved_vptr = False
+    saved_vdim = 32
     if init_ckpt is not None:
         init_path = Path(init_ckpt)
         if not init_path.is_file():
@@ -1883,6 +2054,28 @@ def train_model2(
             pass2_layers = int(saved_cfg.get("pass2_layers", pass2_layers))
             ffn_mult = int(saved_cfg.get("ffn_mult", ffn_mult))
             shared_encoder = bool(saved_cfg.get("shared_encoder", shared_encoder))
+            saved_vdim = int(saved_cfg.get("voice_dim", 32))
+            saved_vptr = bool(saved_cfg.get("full_window_voice_pointer", False))
+            if not full_window_voice_pointer and saved_vptr:
+                full_window_voice_pointer = True
+
+    eff_voice_dim = saved_vdim if (init_payload is not None and voice_dim is None) else (32 if voice_dim is None else int(voice_dim))
+
+    # Fork CPU workers BEFORE any JAX GPU initialization
+    _M2_FORK_CTX["pdmx_scores"] = pdmx_scores
+    _M2_FORK_CTX["train_clean"] = train_clean
+    _M2_FORK_CTX["train_v050"] = train_v050
+    _M2_FORK_CTX["train_v040"] = train_v040
+    _M2_FORK_CTX["train_ext_buckets"] = train_ext_buckets
+    _M2_FORK_CTX["pass1_oof_mix"] = pass1_oof_mix
+    _M2_FORK_CTX["full_window_voice_pointer"] = bool(full_window_voice_pointer)
+    mp_ctx = mp.get_context("fork")
+    proc_pool = mp_ctx.Pool(processes=max(1, num_workers))
+
+    # Initialize JAX GPU (BF16 Tensor Cores + pure @jax.jit + grad_accum scan + on-GPU EMA + Muon)
+    jax.config.update("jax_default_matmul_precision", "bfloat16")
+    if freeze_pass1 and init_ckpt is None:
+        raise ValueError("--freeze-pass1 requires --init-ckpt so Pass 1 has trained weights.")
 
     train_cfg = Model2Config(
         d_model=d_model,
@@ -1890,6 +2083,8 @@ def train_model2(
         pass1_layers=pass1_layers,
         pass2_layers=pass2_layers,
         ffn_mult=ffn_mult,
+        voice_dim=eff_voice_dim,
+        full_window_voice_pointer=full_window_voice_pointer,
         shared_encoder=shared_encoder,
         dropout_rate=dropout_rate,
         compute_dtype="bfloat16",
@@ -1900,6 +2095,8 @@ def train_model2(
         pass1_layers=pass1_layers,
         pass2_layers=pass2_layers,
         ffn_mult=ffn_mult,
+        voice_dim=eff_voice_dim,
+        full_window_voice_pointer=full_window_voice_pointer,
         shared_encoder=shared_encoder,
         dropout_rate=dropout_rate,
         compute_dtype="float32",
@@ -1907,14 +2104,21 @@ def train_model2(
     model = TwoPassNoteRefinerNNX(train_cfg, rngs=nnx.Rngs(seed))
     if init_payload is not None:
         gd_init, p_init, rest_init = nnx.split(model, nnx.Param, ...)
-        loaded_p = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), init_payload["params"])
-        nnx.replace_by_pure_dict(p_init, loaded_p)
+        merged_p, skipped_keys = merge_model2_init_params(
+            nnx.to_pure_dict(p_init),
+            init_payload["params"],
+            allow_voice_pointer_migration=(bool(full_window_voice_pointer) != saved_vptr),
+            allow_voice_head_resize=(eff_voice_dim != saved_vdim),
+        )
+        nnx.replace_by_pure_dict(p_init, merged_p)
         model = nnx.merge(gd_init, p_init, rest_init)
-        print(f"Initialized Model 2 weights from {init_ckpt} (freeze_pass1={freeze_pass1}).", flush=True)
+        skip_note = f", newly initialized={skipped_keys}" if skipped_keys else ""
+        print(f"Initialized Model 2 weights from {init_ckpt} (freeze_pass1={freeze_pass1}{skip_note}).", flush=True)
 
     print(
         f"Initialized TwoPassNoteRefinerNNX (d={d_model}, h={num_heads}, L1={pass1_layers}, L2={pass2_layers}, "
-        f"ffn={ffn_mult}x, shared={shared_encoder}, BS={batch_size}, accum={grad_accum}x{micro_bs}, BF16+Muon, "
+        f"ffn={ffn_mult}x, vd={eff_voice_dim}, full_vptr={full_window_voice_pointer}, shared={shared_encoder}, "
+        f"BS={batch_size}, accum={grad_accum}x{micro_bs}, BF16+Muon, "
         f"freeze_p1={freeze_pass1}, oof_mix={pass1_oof_mix:.2f}): "
         f"{count_parameters(model):,} params (P1={count_parameters(model.pass1):,}, P2={count_parameters(model.pass2):,})",
         flush=True,
@@ -2045,6 +2249,7 @@ def train_model2(
             out2 = pure_eval_pass2(p_state, jnp.asarray(np.stack(x2_list)), jnp.asarray(mb))
             du_logits_b = np.asarray(out2["duration_logits"][:real], dtype=np.float32)
             dl_b = np.asarray(out2["duration_log_q"][:real], dtype=np.float32)
+            vo_logits_b = np.asarray(out2["voice_logits"][:real], dtype=np.float32)
             pred_sp = np.asarray(jnp.argmax(out2["spelling_logits"][:real], axis=-1))
 
             for loc_i in range(real):
@@ -2057,8 +2262,34 @@ def train_model2(
                 if not np.any(vm_c):
                     continue
 
-                # Production fused duration decoding (`duration_logits + duration_log_q` + structural priors)
-                pd_q, _, _ = decode_durations_structured(
+                # Production coupled voice-duration decoding (matches predict_piece_model2!)
+                qnotes_w: List[QuantizedNote] = []
+                up_c = sdev["under_pedal"][b0 + loc_i, :cnt]
+                for idx_q, nt_q in enumerate(sub_n):
+                    q_on_b = float(ob_pred[idx_q])
+                    meas_q, bib_q, _seg_q = g_use.beat_to_bar_and_beat(q_on_b)
+                    q_on_q = g_use.beat_to_quarter(q_on_b)
+                    qnotes_w.append(
+                        QuantizedNote(
+                            note_id=nt_q.note_id,
+                            pitch=nt_q.pitch,
+                            onset_sec=nt_q.onset_sec,
+                            offset_sec=nt_q.offset_sec,
+                            velocity=nt_q.velocity,
+                            onset_beat=q_on_b,
+                            duration_beat=1.0,
+                            onset_quarter=float(q_on_q),
+                            duration_quarter=1.0,
+                            measure=int(meas_q),
+                            beat_in_measure=float(bib_q),
+                            subdivision=4,
+                            staff=int(st01_w[idx_q]) + 1,
+                            voice=1,
+                            under_pedal=bool(up_c[idx_q]),
+                            is_grace=bool(is_grace_p1[idx_q]),
+                        )
+                    )
+                pd_q, _, _ = decode_durations_and_voices_coupled(
                     sub_n,
                     g_use,
                     ob_pred,
@@ -2066,6 +2297,9 @@ def train_model2(
                     du_logits_b[loc_i, :cnt],
                     dl_b[loc_i, :cnt],
                     is_grace_p1,
+                    qnotes_w,
+                    voice_logits=vo_logits_b[loc_i, :cnt],
+                    full_window_pointer=eval_cfg.full_window_voice_pointer,
                     pedals=sub_peds,
                     offset_semantics=sub_sem,
                 )
@@ -2075,7 +2309,6 @@ def train_model2(
                 tot += int(np.sum(vm_c))
                 dur_hits += int(np.sum(dur_ok & vm_c))
 
-                up_c = sdev["under_pedal"][b0 + loc_i, :cnt]
                 ped_m = vm_c & up_c
                 dry_m = vm_c & (~up_c)
                 if np.any(ped_m):
@@ -2120,14 +2353,25 @@ def train_model2(
             return dur_comb
         return 0.45 * dur_comb + 0.30 * d["subbeat"] + 0.25 * d["staff"]
 
+    has_ext_m2 = len(train_ext_buckets) > 0 and external_mix > 0.0
+    w_ext_m2 = float(max(0.0, min(0.75, external_mix))) if has_ext_m2 else 0.0
     if train_v050:
-        src_names = ("pdmx", "clean", "v050", "v040")
-        w_raw = [0.36 if pdmx_scores else 0.0, 0.24, 0.28, 0.12 if train_v040 else 0.0]
+        base_names = ("pdmx", "clean", "v050", "v040")
+        base_raw = [0.36 if pdmx_scores else 0.0, 0.24, 0.28, 0.12 if train_v040 else 0.0]
     else:
-        src_names = ("pdmx", "clean", "v040")
-        w_raw = [0.40 if pdmx_scores else 0.0, 0.30, 0.30 if train_v040 else 0.0]
-    w_tot = sum(w_raw)
-    src_probs = tuple(w / w_tot for w in w_raw)
+        base_names = ("pdmx", "clean", "v040")
+        base_raw = [0.40 if pdmx_scores else 0.0, 0.30, 0.30 if train_v040 else 0.0]
+    base_tot = sum(base_raw)
+    if has_ext_m2 and base_tot > 0.0:
+        src_names = base_names + ("external",)
+        scale_base = (1.0 - w_ext_m2) / base_tot
+        src_probs = tuple(w * scale_base for w in base_raw) + (w_ext_m2,)
+    elif has_ext_m2:
+        src_names = ("external",)
+        src_probs = (1.0,)
+    else:
+        src_names = base_names
+        src_probs = tuple(w / max(1e-9, base_tot) for w in base_raw)
     task_args = [(s, seed, batch_size, src_names, src_probs) for s in range(1, num_steps + 1)]
 
     cpu_q: "queue.Queue[Tuple[Optional[Dict[str, np.ndarray]], Optional[BaseException]]]" = queue.Queue(maxsize=4)
@@ -2249,6 +2493,10 @@ def main() -> None:
     p.add_argument("--v050-cache", type=Path, default=None, help="Optional v0.5.0 --finger-release cached transcription directory.")
     p.add_argument("--v050-checkpoint", type=Path, default=None, help="Optional v0.5.0 audio-to-MIDI checkpoint directory.")
     p.add_argument("--pdmx-dir", type=Path, default=Path("scorer/results/m2/pdmx_clean"))
+    p.add_argument("--external-dir", type=Path, default=None, help="Optional compiled external aligned corpus directory.")
+    p.add_argument("--external-mix", type=float, default=0.25, help="Sampling fraction for external real aligned corpus.")
+    p.add_argument("--external-license", type=str, default="all", choices=["all", "cc_by", "nc"], help="License filter for external corpus.")
+    p.add_argument("--external-max-perfs-per-work", type=int, default=6, help="Max performances loaded per external canonical work.")
     p.add_argument("--model1-ckpt", type=Path, default=None)
     p.add_argument("--init-ckpt", type=Path, default=None, help="Optional Model 2 checkpoint to initialize weights from.")
     p.add_argument(
@@ -2281,6 +2529,17 @@ def main() -> None:
     p.add_argument("--pass2-layers", type=int, default=4)
     p.add_argument("--ffn-mult", type=int, default=4)
     p.add_argument(
+        "--voice-dim",
+        type=int,
+        default=None,
+        help="Voice pointer projection dim (inherits from --init-ckpt if unset, else defaults to 32).",
+    )
+    p.add_argument(
+        "--full-window-voice-pointer",
+        action="store_true",
+        help="Use full-window causal [B, 512, 514] bilinear voice pointer head with learned distance-bucket bias.",
+    )
+    p.add_argument(
         "--shared-encoder",
         action="store_true",
         help="Share Pass-1 hidden states into Pass-2 refinement (`[hidden, extra_20]` instead of re-encoding x1).",
@@ -2297,6 +2556,10 @@ def main() -> None:
         checkpoint_dir=args.checkpoint,
         v050_cache_dir=args.v050_cache,
         v050_checkpoint_dir=args.v050_checkpoint,
+        external_dir=args.external_dir,
+        external_mix=args.external_mix,
+        external_license=args.external_license,
+        external_max_perfs_per_work=args.external_max_perfs_per_work,
         pdmx_clean_dir=args.pdmx_dir if args.pdmx_dir.is_dir() else None,
         model1_ckpt=args.model1_ckpt,
         init_ckpt=args.init_ckpt,
@@ -2315,6 +2578,8 @@ def main() -> None:
         pass1_layers=args.pass1_layers,
         pass2_layers=args.pass2_layers,
         ffn_mult=args.ffn_mult,
+        voice_dim=args.voice_dim,
+        full_window_voice_pointer=args.full_window_voice_pointer,
         shared_encoder=args.shared_encoder,
         dropout_rate=args.dropout,
         num_workers=args.num_workers,

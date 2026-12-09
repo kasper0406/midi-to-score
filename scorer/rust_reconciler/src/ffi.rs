@@ -1,4 +1,4 @@
-//! C ABI v4 wrapper for iOS / Swift integration (`scorer_reconcile_v4`).
+//! C ABI v4 & v5 wrappers for iOS / Swift integration (`scorer_reconcile_v4`, `scorer_reconcile_v5`).
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
@@ -8,7 +8,7 @@ use crate::core::{
     NUM_PULSE_GROUPINGS,
 };
 
-pub const SCORER_RECONCILE_ABI_VERSION: u32 = 4;
+pub const SCORER_RECONCILE_ABI_VERSION: u32 = 5;
 
 pub const SCORER_STATUS_OK: i32 = 0;
 pub const SCORER_STATUS_INVALID_ARGS: i32 = 1;
@@ -42,6 +42,17 @@ pub struct ScorerReconcileConfigV4 {
     pub max_ibi_delta_bins: u32,
     pub rubato_extra_cost: f64,
     pub subbeat_weight: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ScorerReconcileConfigV5 {
+    pub v4: ScorerReconcileConfigV4,
+    pub duration_normalize: u8,
+    pub missed_beat_weight: f64,
+    pub anchor_tempo: u8,
+    pub anchor_max_drift_bins: u32,
+    pub anchor_barline_drift_bins: u32,
 }
 
 #[repr(C)]
@@ -99,6 +110,54 @@ pub extern "C" fn scorer_reconcile_default_config_v4() -> ScorerReconcileConfigV
     }
 }
 
+#[no_mangle]
+pub extern "C" fn scorer_reconcile_default_config_v5() -> ScorerReconcileConfigV5 {
+    let d = ReconcilerConfig::default();
+    ScorerReconcileConfigV5 {
+        v4: scorer_reconcile_default_config_v4(),
+        duration_normalize: if d.duration_normalize { 1 } else { 0 },
+        missed_beat_weight: d.missed_beat_weight,
+        anchor_tempo: if d.anchor_tempo { 1 } else { 0 },
+        anchor_max_drift_bins: d.anchor_max_drift_bins as u32,
+        anchor_barline_drift_bins: d.anchor_barline_drift_bins as u32,
+    }
+}
+
+fn config_from_v4(c: ScorerReconcileConfigV4) -> ReconcilerConfig {
+    ReconcilerConfig {
+        max_candidates_per_5min: c.max_candidates_per_5min as usize,
+        candidate_block_size: (c.candidate_block_size as usize).max(1),
+        beam_width: (c.beam_width as usize).max(1),
+        ibi_weight: c.ibi_weight,
+        grouping_weight: c.grouping_weight,
+        huber_weight: c.huber_weight,
+        huber_delta_bins: c.huber_delta_bins,
+        fermata_cost: c.fermata_cost,
+        metre_change_cost: c.metre_change_cost,
+        event_logodds_scale: c.event_logodds_scale,
+        downbeat_bonus: c.downbeat_bonus,
+        phase_weight: c.phase_weight,
+        phase_resync_cost: c.phase_resync_cost,
+        tempo_band_min_bin: c.tempo_band_min_bin as usize,
+        tempo_band_max_bin: c.tempo_band_max_bin as usize,
+        global_phase_align: c.global_phase_align != 0,
+        max_ibi_delta_bins: (c.max_ibi_delta_bins as usize).clamp(1, NUM_IBI_BINS - 1),
+        rubato_extra_cost: c.rubato_extra_cost,
+        subbeat_weight: c.subbeat_weight,
+        ..ReconcilerConfig::default()
+    }
+}
+
+fn config_from_v5(c: ScorerReconcileConfigV5) -> ReconcilerConfig {
+    let mut cfg = config_from_v4(c.v4);
+    cfg.duration_normalize = c.duration_normalize != 0;
+    cfg.missed_beat_weight = c.missed_beat_weight;
+    cfg.anchor_tempo = c.anchor_tempo != 0;
+    cfg.anchor_max_drift_bins = (c.anchor_max_drift_bins as usize).min(NUM_IBI_BINS - 1);
+    cfg.anchor_barline_drift_bins = (c.anchor_barline_drift_bins as usize).min(NUM_IBI_BINS - 1);
+    cfg
+}
+
 fn boxed_slice_ptr<T>(mut v: Vec<T>) -> (*mut T, usize) {
     v.shrink_to_fit();
     let len = v.len();
@@ -144,9 +203,8 @@ fn error_result(status_code: i32) -> *mut ScorerReconcileResultV4 {
 /// - `locks_ptr` may be null if `num_locks == 0`, else points to `num_locks` `ScorerLockV4`s.
 /// - `cfg_ptr` may be null (uses defaults).
 /// - The returned pointer must be released with `scorer_reconcile_free_v4`.
-#[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn scorer_reconcile_v4(
+unsafe fn reconcile_ffi_impl(
     event_probs_ptr: *const f32,
     ibi_probs_ptr: *const f32,
     subframe_ptr: *const f32,
@@ -159,7 +217,7 @@ pub unsafe extern "C" fn scorer_reconcile_v4(
     ibi_prior_ptr: *const f32,
     locks_ptr: *const ScorerLockV4,
     num_locks: usize,
-    cfg_ptr: *const ScorerReconcileConfigV4,
+    cfg: ReconcilerConfig,
 ) -> *mut ScorerReconcileResultV4 {
     let res = catch_unwind(AssertUnwindSafe(|| {
         if n_frames == 0
@@ -195,33 +253,6 @@ pub unsafe extern "C" fn scorer_reconcile_v4(
             None
         } else {
             Some(slice::from_raw_parts(ibi_prior_ptr, NUM_IBI_BINS))
-        };
-
-        let cfg = if cfg_ptr.is_null() {
-            ReconcilerConfig::default()
-        } else {
-            let c = *cfg_ptr;
-            ReconcilerConfig {
-                max_candidates_per_5min: c.max_candidates_per_5min as usize,
-                candidate_block_size: (c.candidate_block_size as usize).max(1),
-                beam_width: (c.beam_width as usize).max(1),
-                ibi_weight: c.ibi_weight,
-                grouping_weight: c.grouping_weight,
-                huber_weight: c.huber_weight,
-                huber_delta_bins: c.huber_delta_bins,
-                fermata_cost: c.fermata_cost,
-                metre_change_cost: c.metre_change_cost,
-                event_logodds_scale: c.event_logodds_scale,
-                downbeat_bonus: c.downbeat_bonus,
-                phase_weight: c.phase_weight,
-                phase_resync_cost: c.phase_resync_cost,
-                tempo_band_min_bin: c.tempo_band_min_bin as usize,
-                tempo_band_max_bin: c.tempo_band_max_bin as usize,
-                global_phase_align: c.global_phase_align != 0,
-                max_ibi_delta_bins: (c.max_ibi_delta_bins as usize).clamp(1, NUM_IBI_BINS - 1),
-                rubato_extra_cost: c.rubato_extra_cost,
-                subbeat_weight: c.subbeat_weight,
-            }
         };
 
         let mut locked_db_frames = Vec::new();
@@ -312,6 +343,88 @@ pub unsafe extern "C" fn scorer_reconcile_v4(
     }
 }
 
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn scorer_reconcile_v4(
+    event_probs_ptr: *const f32,
+    ibi_probs_ptr: *const f32,
+    subframe_ptr: *const f32,
+    grp_logits_ptr: *const f32,
+    chg_probs_ptr: *const f32,
+    phase_sc_ptr: *const f32,
+    subbeat_probs_ptr: *const f32,
+    n_frames: usize,
+    n_tok: usize,
+    ibi_prior_ptr: *const f32,
+    locks_ptr: *const ScorerLockV4,
+    num_locks: usize,
+    cfg_ptr: *const ScorerReconcileConfigV4,
+) -> *mut ScorerReconcileResultV4 {
+    let cfg = if cfg_ptr.is_null() {
+        ReconcilerConfig::default()
+    } else {
+        config_from_v4(*cfg_ptr)
+    };
+    reconcile_ffi_impl(
+        event_probs_ptr,
+        ibi_probs_ptr,
+        subframe_ptr,
+        grp_logits_ptr,
+        chg_probs_ptr,
+        phase_sc_ptr,
+        subbeat_probs_ptr,
+        n_frames,
+        n_tok,
+        ibi_prior_ptr,
+        locks_ptr,
+        num_locks,
+        cfg,
+    )
+}
+
+/// C ABI v5 reconciler exposing Wave-3 `duration_normalize`, `missed_beat_weight`, and `anchor_tempo`.
+///
+/// # Safety
+/// Same pointer/length contracts as `scorer_reconcile_v4`; release result with `scorer_reconcile_free_v4`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn scorer_reconcile_v5(
+    event_probs_ptr: *const f32,
+    ibi_probs_ptr: *const f32,
+    subframe_ptr: *const f32,
+    grp_logits_ptr: *const f32,
+    chg_probs_ptr: *const f32,
+    phase_sc_ptr: *const f32,
+    subbeat_probs_ptr: *const f32,
+    n_frames: usize,
+    n_tok: usize,
+    ibi_prior_ptr: *const f32,
+    locks_ptr: *const ScorerLockV4,
+    num_locks: usize,
+    cfg_ptr: *const ScorerReconcileConfigV5,
+) -> *mut ScorerReconcileResultV4 {
+    let cfg = if cfg_ptr.is_null() {
+        ReconcilerConfig::default()
+    } else {
+        config_from_v5(*cfg_ptr)
+    };
+    reconcile_ffi_impl(
+        event_probs_ptr,
+        ibi_probs_ptr,
+        subframe_ptr,
+        grp_logits_ptr,
+        chg_probs_ptr,
+        phase_sc_ptr,
+        subbeat_probs_ptr,
+        n_frames,
+        n_tok,
+        ibi_prior_ptr,
+        locks_ptr,
+        num_locks,
+        cfg,
+    )
+}
+
 /// Release a `ScorerReconcileResultV4` allocated by `scorer_reconcile_v4`.
 ///
 /// # Safety
@@ -335,8 +448,14 @@ mod tests {
 
     #[test]
     fn test_ffi_v4_roundtrip_null_guard_and_subbeat() {
-        assert_eq!(scorer_reconcile_abi_version(), 4);
+        assert_eq!(scorer_reconcile_abi_version(), 5);
         let cfg = scorer_reconcile_default_config_v4();
+        let cfg5 = scorer_reconcile_default_config_v5();
+        assert_eq!(cfg5.anchor_tempo, 0);
+        assert_eq!(cfg5.duration_normalize, 0);
+        assert!((cfg5.missed_beat_weight - 0.0).abs() < 1e-12);
+        assert_eq!(cfg5.anchor_max_drift_bins, 1);
+        assert_eq!(cfg5.anchor_barline_drift_bins, 2);
         assert_eq!(cfg.beam_width, 32);
         assert_eq!(cfg.candidate_block_size, 4);
         assert_eq!(cfg.global_phase_align, 1);
@@ -463,6 +582,35 @@ mod tests {
             );
             scorer_reconcile_free_v4(out_null_sb);
             scorer_reconcile_free_v4(out_with_sb);
+        }
+
+        // Verify C ABI v5 with anchor_tempo=1 and missed_beat_weight=0.5 matches v0.4.0 runtime_config
+        let mut cfg5 = scorer_reconcile_default_config_v5();
+        cfg5.anchor_tempo = 1;
+        cfg5.missed_beat_weight = 0.5;
+        let out_v5 = unsafe {
+            scorer_reconcile_v5(
+                ev.as_ptr(),
+                ibi.as_ptr(),
+                sub.as_ptr(),
+                grp.as_ptr(),
+                chg.as_ptr(),
+                phase_sc.as_ptr(),
+                sb.as_ptr(),
+                n_f,
+                n_tok,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &cfg5,
+            )
+        };
+        assert!(!out_v5.is_null());
+        unsafe {
+            assert_eq!((*out_v5).status_code, SCORER_STATUS_OK);
+            assert!((*out_v5).num_beats >= 20);
+            assert!((*out_v5).num_bars >= 5);
+            scorer_reconcile_free_v4(out_v5);
         }
     }
 }

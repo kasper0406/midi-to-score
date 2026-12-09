@@ -35,7 +35,7 @@ from .vocab import (
 )
 
 RUNTIME_CONFIG_SCHEMA_VERSION = "1.0"
-RUNTIME_CONFIG_MODEL_VERSION = "v0.3.0"
+RUNTIME_CONFIG_MODEL_VERSION = "v0.4.0"
 
 
 def _to_jsonable(obj: Any) -> Any:
@@ -163,6 +163,12 @@ def build_ios_runtime_config(
             "x_shape": [1, int(M2_WINDOW_NOTES), int(m2.pass2.config.input_dim)],
             "mask_shape": [1, int(M2_WINDOW_NOTES)],
             "shared_encoder": bool(getattr(m2.config, "shared_encoder", False)),
+            "full_window_voice_pointer": bool(getattr(m2.pass2.config, "full_window_voice_pointer", False)),
+            "voice_logits_dim": (
+                int(m2.pass2.config.window_notes) + 2
+                if bool(getattr(m2.pass2.config, "full_window_voice_pointer", False))
+                else int(m2.pass2.config.voice_lookback) + 2
+            ),
             "checkpoint_step": _to_jsonable(m2_extra.get("step")) if isinstance(m2_extra, Mapping) else None,
         },
     }
@@ -250,6 +256,10 @@ def export_nnx_to_stablehlo(
 
         exported = jax.export.export(forward_fn, platforms=(platform,))(x_spec, m_spec)
     mlir_text = exported.mlir_module()
+    # Strip build-machine absolute directory prefixes from MLIR `#loc` debug entries
+    import re
+
+    mlir_text = re.sub(r'loc\("(/[^"]+/)([^"/]+)"', r'loc("\2"', mlir_text)
     return exported, mlir_text
 
 
@@ -331,12 +341,19 @@ def check_fp16_parity(
     return errs
 
 
-def run_phase20_smoke_check(save_mlir_dir: Path | None = None) -> dict:
-    """Smoke-test all 4 v0.1.0 NNX graphs: param counts, StableHLO export, op audit, FP16 parity, & 2-phase skip impulse."""
+def run_phase20_smoke_check(
+    save_mlir_dir: Path | None = None,
+    *,
+    full_window_voice_pointer: bool = False,
+) -> dict:
+    """Smoke-test all 4 NNX graphs: param counts, StableHLO export, op audit, FP16 parity, & 2-phase skip impulse."""
     rngs = nnx.Rngs(0)
     m1 = SymbolicBeatTrackerNNX(Model1Config(global_tokens=M1_GLOBAL_TOKENS, global_dim=M1_GLOBAL_DIM), rngs=rngs)
     bm = BeatMetreTransformerNNX(BeatMetreConfig(), rngs=rngs)
-    m2 = TwoPassNoteRefinerNNX(Model2Config(), rngs=rngs)
+    m2 = TwoPassNoteRefinerNNX(
+        Model2Config(full_window_voice_pointer=full_window_voice_pointer),
+        rngs=rngs,
+    )
 
     _, mlir1 = export_nnx_to_stablehlo(
         m1,
