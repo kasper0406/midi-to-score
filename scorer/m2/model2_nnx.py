@@ -44,6 +44,27 @@ from .vocab import (
 
 NUM_SCALE_CLASSES: int = 3  # 0 = 0.5x, 1 = 1.0x, 2 = 2.0x
 
+# Log-spaced causal distance buckets `d = i - j >= 1` for full-window `[B, 512, 514]` voice pointer
+VOICE_DIST_BUCKETS: tuple[tuple[int, int], ...] = (
+    (1, 1),
+    (2, 2),
+    (3, 3),
+    (4, 4),
+    (5, 6),
+    (7, 8),
+    (9, 12),
+    (13, 16),
+    (17, 24),
+    (25, 32),
+    (33, 48),
+    (49, 64),
+    (65, 96),
+    (97, 128),
+    (129, 256),
+    (257, 1 << 20),
+)
+NUM_VOICE_DIST_BUCKETS: int = len(VOICE_DIST_BUCKETS)
+
 
 @dataclass(frozen=True)
 class Model2Pass1Config:
@@ -69,6 +90,7 @@ class Model2Pass2Config:
     ffn_mult: int = 4
     voice_dim: int = 32
     voice_lookback: int = M2_VOICE_LOOKBACK  # 32
+    full_window_voice_pointer: bool = False
     dropout_rate: float = 0.12
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
@@ -88,6 +110,7 @@ class Model2Config:
     ffn_mult: int = 4
     voice_dim: int = 32
     voice_lookback: int = M2_VOICE_LOOKBACK  # 32
+    full_window_voice_pointer: bool = False
     dropout_rate: float = 0.12
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
@@ -120,6 +143,7 @@ class Model2Config:
             ffn_mult=self.ffn_mult,
             voice_dim=self.voice_dim,
             voice_lookback=self.voice_lookback,
+            full_window_voice_pointer=self.full_window_voice_pointer,
             dropout_rate=self.dropout_rate,
             base_rope_theta=self.base_rope_theta,
             compute_dtype=self.compute_dtype,
@@ -233,11 +257,14 @@ class NoteRefinerPass2NNX(nnx.Module):
         self.duration_log_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.spelling_head = nnx.Linear(d, NUM_SPELLING_STEPS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
 
-        # Static constant-slice bilinear voice affinity head (zero dynamic gathers!)
+        # Bilinear voice affinity head (zero dynamic gathers!)
         vd = config.voice_dim
         self.voice_q = nnx.Linear(d, vd, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.voice_k = nnx.Linear(d, vd, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
-        self.voice_rel_bias = nnx.Param(jnp.zeros((config.voice_lookback,), dtype=jnp.float32))
+        if config.full_window_voice_pointer:
+            self.voice_dist_bias = nnx.Param(jnp.zeros((NUM_VOICE_DIST_BUCKETS,), dtype=jnp.float32))
+        else:
+            self.voice_rel_bias = nnx.Param(jnp.zeros((config.voice_lookback,), dtype=jnp.float32))
         self.voice_special_head = nnx.Linear(d, 2, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)  # [new_voice, chord_mate]
 
         cos, sin = precompute_rope_cos_sin(
@@ -270,36 +297,51 @@ class NoteRefinerPass2NNX(nnx.Module):
 
         h = self.out_norm(h).astype(x_dt) * mask_f[:, :, None]
 
-        # Static shifted bilinear voice affinity: `[B, N, 32]` + `[B, N, 2]` -> `[B, N, 34]`
-        lb = self.config.voice_lookback
         vd = self.config.voice_dim
         scale = jnp.asarray(float(vd) ** -0.5, dtype=h.dtype)
 
         vq = self.voice_q(h)
         vk = self.voice_k(h)
-        vk_pad = jnp.pad(vk, ((0, 0), (lb, 0), (0, 0)), mode="constant")
-        vm_pad = jnp.pad(mask_b, ((0, 0), (lb, 0)), mode="constant", constant_values=False)
-
-        bias = self.voice_rel_bias[...].astype(h.dtype)
         neg_val = jnp.asarray(-1e4, dtype=h.dtype)
+        aff_special = self.voice_special_head(h)  # [B, N, 2] -> [new_voice, chord_mate]
 
-        aff_slices = []
-        for r in range(1, lb + 1):
-            start = lb - r
-            k_shift = vk_pad[:, start : start + n, :]
-            m_shift = vm_pad[:, start : start + n]
-            score_r = jnp.sum(vq * k_shift, axis=-1) * scale + bias[r - 1]
-            score_r = jnp.where(m_shift, score_r, neg_val)
-            aff_slices.append(score_r)
+        if self.config.full_window_voice_pointer:
+            # Causal full-window bilinear voice pointer: `[B, N, N]` + `[B, N, 2]` -> `[B, N, N + 2]`
+            # Uses pure einsum + static distance-bucket broadcast (zero while/gather/scatter/custom_call!).
+            raw_aff = jnp.einsum("bid,bjd->bij", vq, vk) * scale
+            idx = jnp.arange(n, dtype=jnp.int32)
+            diff = idx[:, None] - idx[None, :]  # [N, N], > 0 iff j < i
+            dbias = self.voice_dist_bias[...].astype(h.dtype)
+            rel_bias = jnp.zeros((n, n), dtype=h.dtype)
+            for b_i, (lo, hi) in enumerate(VOICE_DIST_BUCKETS):
+                rel_bias = jnp.where((diff >= lo) & (diff <= hi), dbias[b_i], rel_bias)
+            causal_valid = (diff[None, :, :] > 0) & mask_b[:, None, :]
+            aff_ptr = jnp.where(causal_valid, raw_aff + rel_bias[None, :, :], neg_val)
+            voice_logits = jnp.concatenate([aff_ptr, aff_special], axis=-1)  # [B, 512, 514]
+        else:
+            # Static shifted bilinear voice affinity: `[B, N, 32]` + `[B, N, 2]` -> `[B, N, 34]`
+            lb = self.config.voice_lookback
+            vk_pad = jnp.pad(vk, ((0, 0), (lb, 0), (0, 0)), mode="constant")
+            vm_pad = jnp.pad(mask_b, ((0, 0), (lb, 0)), mode="constant", constant_values=False)
 
-        aff_lookback = jnp.stack(aff_slices, axis=-1)  # [B, N, 32]
-        aff_special = self.voice_special_head(h)       # [B, N, 2] -> [new_voice, chord_mate]
-        voice_logits = jnp.concatenate([aff_lookback, aff_special], axis=-1)  # [B, N, 34]
+            bias = self.voice_rel_bias[...].astype(h.dtype)
+
+            aff_slices = []
+            for r in range(1, lb + 1):
+                start = lb - r
+                k_shift = vk_pad[:, start : start + n, :]
+                m_shift = vm_pad[:, start : start + n]
+                score_r = jnp.sum(vq * k_shift, axis=-1) * scale + bias[r - 1]
+                score_r = jnp.where(m_shift, score_r, neg_val)
+                aff_slices.append(score_r)
+
+            aff_lookback = jnp.stack(aff_slices, axis=-1)  # [B, N, 32]
+            voice_logits = jnp.concatenate([aff_lookback, aff_special], axis=-1)  # [B, N, 34]
 
         return {
             "duration_logits": self.duration_head(h),             # [B, 512, 25]
             "duration_log_q": self.duration_log_head(h)[..., 0],  # [B, 512]
-            "voice_logits": voice_logits,                         # [B, 512, 34]
+            "voice_logits": voice_logits,                         # [B, 512, 34] or [B, 512, 514]
             "spelling_logits": self.spelling_head(h),             # [B, 512, 7]
         }
 
