@@ -24,13 +24,16 @@ M1_TOKENS: int = M1_WINDOW_FRAMES // M1_STRIDE  # 768
 # + 6 register-separated (bass/mid/treble) IOI & binary-vs-ternary salience channels
 # + 3 tempo-adaptive chroma self-similarity lags (1x, 2x, 4x local IOI)
 M1_INPUT_DIM: int = 272
+M1_CLUSTER_PERIODICITY_LAGS: int = 12  # lags 1..12 distinct onset clusters (rubato-invariant)
+M1_INPUT_DIM_V7: int = M1_INPUT_DIM + M1_CLUSTER_PERIODICITY_LAGS  # 284
 M1_GLOBAL_STRIDE: int = 32  # 32 frames @ 50 Hz = 0.64 s per coarse global token (~1.56 Hz)
 M1_GLOBAL_TOKENS: int = 192  # 192 * 0.64 s = 122.88 s centered global phrase context
 M1_GLOBAL_DIM: int = 64  # max+mean pooled global phrase summary (preserves impulse events)
 
 # Beat-Synchronous Global Metre, Phase & Written-Scale Transformer constants
 BM_MAX_BEATS: int = 1024  # Static Core ML length (~8-15 min piece in one pass)
-BM_FEATURE_DIM: int = 48  # Per-beat IBI, chroma self-sim (lags 1..8), bass/density/pedal + M1 summaries
+BM_FEATURE_DIM: int = 48  # v3 default: per-beat IBI, chroma self-sim (lags 1..8), bass/density/pedal + M1 summaries
+BM_FEATURE_DIM_V4: int = 96  # v4 expanded: + accompaniment/rhythm lags (1..16), V->I, pickups, IOI entropy x IBI, M1 subbeat/IBI
 
 # 3-way frame event classes: guarantees downbeat subset of beat
 EVENT_NO_EVENT: int = 0

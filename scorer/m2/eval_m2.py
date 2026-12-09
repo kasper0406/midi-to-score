@@ -55,6 +55,7 @@ from .beat_metre_nnx import (
     load_beat_metre_checkpoint,
     predict_beat_metre,
     refine_grid_with_beat_metre,
+    repair_grid_local_octaves_two_pass,
     score_candidate_grid_with_beat_metre,
 )
 from .beatgrid_v2 import BeatGridV2, MetreSegment, UserOverrideLock, shift_user_locks
@@ -86,7 +87,7 @@ from .train_model2 import (
     decode_piece_with_model2,
     load_model2_checkpoint,
 )
-from .vocab import FRAME_HOP_SEC
+from .vocab import FRAME_HOP_SEC, M1_INPUT_DIM_V7
 
 
 def score_piece_m2(
@@ -99,6 +100,7 @@ def score_piece_m2(
     beat_metre_model=None,
     topk_rerank: int = 1,
     written_scale_check: bool = False,
+    local_octave_repair: bool = True,
     rerank_cfg: Optional[RerankConfig] = None,
     offset_semantics: float = 0.0,
     reconciler_cfg: Optional[ReconcilerConfig] = None,
@@ -168,7 +170,15 @@ def score_piece_m2(
         else:
             reconciler_cfg = ReconcilerConfig()
 
-    x_full = encode_piece_frames(work_notes, work_pedals, offset_semantics=offset_semantics)
+    use_cluster_per = bool(
+        model1 is not None and int(getattr(getattr(model1, "config", None), "input_dim", 0)) >= M1_INPUT_DIM_V7
+    )
+    x_full = encode_piece_frames(
+        work_notes,
+        work_pedals,
+        offset_semantics=offset_semantics,
+        include_cluster_periodicity=use_cluster_per,
+    )
     trimmed_horizon_sec = float(len(x_full)) * FRAME_HOP_SEC
     if locks:
         work_locks: Sequence[UserOverrideLock] = shift_user_locks(
@@ -216,15 +226,33 @@ def score_piece_m2(
             if has_metre_or_phase_lock or hyp.startswith("written_ts_") or hyp.startswith("grouping_"):
                 g_ref = g
             else:
-                g_ref = refine_grid_with_beat_metre(g, bm_preds, m1_preds=emissions)
-                g_ref.debug["dp_score"] = g.debug.get("dp_score", 0.0)
-                if "dp_score_per_beat" in g.debug:
-                    g_ref.debug["dp_score_per_beat"] = g.debug["dp_score_per_beat"]
+                g_cur = g
+                bm_cur = bm_preds
+                if local_octave_repair and hyp == "primary":
+                    g_rep, bm_rep, did_repair = repair_grid_local_octaves_two_pass(
+                        g_cur,
+                        bm_cur,
+                        emissions,
+                        work_notes,
+                        work_pedals,
+                        beat_metre_model,
+                        reconciler_cfg,
+                        locks=work_locks,
+                    )
+                    if did_repair:
+                        g_cur = g_rep
+                        bm_cur = bm_rep
+                        bm_cache[beat_sequence_key(g_cur.beats_sec)] = bm_cur
+                g_ref = refine_grid_with_beat_metre(g_cur, bm_cur, m1_preds=emissions)
+                g_ref.debug["dp_score"] = g_cur.debug.get("dp_score", 0.0)
+                if "dp_score_per_beat" in g_cur.debug:
+                    g_ref.debug["dp_score_per_beat"] = g_cur.debug["dp_score_per_beat"]
                 g_ref.debug["hypothesis_kind"] = hyp
                 if len(cand_grids) > 1:
                     comp_tot, comp_pb = score_beatgrid_under_emissions(g_ref, emissions, reconciler_cfg)
                     g_ref.debug["comparable_dp_score"] = comp_tot
                     g_ref.debug["comparable_dp_score_per_beat"] = comp_pb
+                bm_preds = bm_cur
             # Score the candidate's ACTUAL assigned phase, grouping, written TS, and 1x octave!
             bm_scores.append(score_candidate_grid_with_beat_metre(g_ref, bm_preds))
             refined_cands.append(g_ref)

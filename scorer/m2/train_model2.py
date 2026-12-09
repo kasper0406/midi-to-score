@@ -1177,8 +1177,10 @@ def _precompute_m1_grids_worker(
     from .features import encode_piece_frames
     from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
     from .train_model1 import load_model1_checkpoint, predict_piece_model1
+    from .vocab import M1_INPUT_DIM, M1_INPUT_DIM_V7
 
     m1_model, m1_extra = load_model1_checkpoint(Path(model1_ckpt_str))
+    use_cluster_per = bool(getattr(m1_model.config, "input_dim", M1_INPUT_DIM) >= M1_INPUT_DIM_V7)
     cal = m1_extra.get("calibration", {})
     ev_t = float(cal.get("event_temp", 1.0))
     ev_b = np.asarray(cal["event_bias"], dtype=np.float32) if cal.get("event_bias") else None
@@ -1187,12 +1189,16 @@ def _precompute_m1_grids_worker(
 
     ems = []
     for pid, skind, sem, nts, pds in payload_items:
-        try:
-            xf = encode_piece_frames(nts, pds, offset_semantics=sem)
-            em = predict_piece_model1(m1_model, xf, batch_size=4, event_temp=ev_t, event_bias=ev_b)
-            ems.append((pid, skind, em))
-        except Exception:
-            pass
+        xf = encode_piece_frames(
+            nts, pds, offset_semantics=sem, include_cluster_periodicity=use_cluster_per
+        )
+        if xf.shape[1] != int(m1_model.config.input_dim):
+            raise ValueError(
+                f"Model 1 input_dim mismatch in Model 2 precompute: encoded {xf.shape[1]} vs "
+                f"checkpoint {m1_model.config.input_dim} (piece={pid})"
+            )
+        em = predict_piece_model1(m1_model, xf, batch_size=4, event_temp=ev_t, event_bias=ev_b)
+        ems.append((pid, skind, em))
 
     def _dec(row):
         pid, skind, em = row

@@ -58,10 +58,13 @@ try:
         _reconcile_dp_rust = (
             _reconcile_dp_rust_candidate if "max_ibi_delta_bins" in _sig_params else None
         )
+        _rust_supports_v4_next = "anchor_tempo" in _sig_params
     except (TypeError, ValueError):
         _reconcile_dp_rust = _reconcile_dp_rust_candidate
+        _rust_supports_v4_next = False
 except ImportError:
     _reconcile_dp_rust = None
+    _rust_supports_v4_next = False
 
 # Active pulse groupings explored in the main semi-Markov DP (covers >99% of piano repertoire)
 DP_GROUPINGS: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7)  # 2-sim, 3-sim, 4-sim, 2-cmp, 3-cmp, 4-cmp, 5-sim
@@ -106,6 +109,11 @@ class ReconcilerConfig:
     max_ibi_delta_bins: int = 5
     rubato_extra_cost: float = 1.0
     subbeat_weight: float = 0.35
+    duration_normalize: bool = False
+    missed_beat_weight: float = 0.0
+    anchor_tempo: bool = False
+    anchor_max_drift_bins: int = 1
+    anchor_barline_drift_bins: int = 2
 
 
 def _huber(x: float, delta: float) -> float:
@@ -194,6 +202,28 @@ def _select_candidates(
     cand_frames = np.array(sorted(chosen), dtype=np.int32)
     cand_times = (cand_frames.astype(np.float64) + subframe[cand_frames].astype(np.float64)) * FRAME_HOP_SEC
     return cand_frames, cand_times
+
+
+def _build_missed_beat_prefix(p_ev_arr: np.ndarray, subbeat: Optional[np.ndarray]) -> np.ndarray:
+    """Shared O(1)-query prefix sum of clear interior beat peaks (`p_ev > 0.50`, subbeat-discounted)."""
+    n_f = len(p_ev_arr)
+    cs = np.zeros(n_f + 1, dtype=np.float64)
+    acc = 0.0
+    for f_m in range(n_f):
+        v_m = 0.0
+        if (
+            1 <= f_m < n_f - 1
+            and p_ev_arr[f_m] >= p_ev_arr[f_m - 1]
+            and p_ev_arr[f_m] > p_ev_arr[f_m + 1]
+            and p_ev_arr[f_m] > 0.50
+        ):
+            sb_v = min(1.0, max(0.0, float(subbeat[f_m]))) if subbeat is not None else 0.0
+            p_eff = min(0.98, max(0.0, float(p_ev_arr[f_m]) - 0.5 * sb_v))
+            if p_eff > 0.50:
+                v_m = -math.log(1.0 - p_eff) - math.log(2.0)
+        acc += v_m
+        cs[f_m + 1] = acc
+    return cs
 
 
 def _align_global_bar_phase(
@@ -575,7 +605,23 @@ def reconcile_beats_semi_markov(
 
     max_delta = max(1, min(NUM_IBI_BINS - 1, int(config.max_ibi_delta_bins)))
 
-    if use_rust and _reconcile_dp_rust is not None:
+    has_non_unit_tempo_lock = any(abs(sc - 1.0) > 1e-6 for _, _, sc in tempo_scale_locks)
+    needs_v4_next = bool(
+        config.duration_normalize
+        or config.missed_beat_weight > 0.0
+        or config.anchor_tempo
+        or has_non_unit_tempo_lock
+    )
+    if use_rust and _reconcile_dp_rust is not None and (not needs_v4_next or _rust_supports_v4_next):
+        extra_kwargs = {}
+        if _rust_supports_v4_next:
+            extra_kwargs = {
+                "duration_normalize": config.duration_normalize,
+                "missed_beat_weight": config.missed_beat_weight,
+                "anchor_tempo": config.anchor_tempo,
+                "anchor_max_drift_bins": max(0, int(config.anchor_max_drift_bins)),
+                "anchor_barline_drift_bins": max(0, int(config.anchor_barline_drift_bins)),
+            }
         beats_sec, downbeat_indices, bar_groupings, beat_confs, best_end_sc, num_c = _reconcile_dp_rust(
             np.ascontiguousarray(emissions["event_probs"]),
             np.ascontiguousarray(emissions["ibi_probs"]),
@@ -610,6 +656,7 @@ def reconcile_beats_semi_markov(
             max_ibi_delta_bins=max_delta,
             rubato_extra_cost=config.rubato_extra_cost,
             subbeat_weight=config.subbeat_weight,
+            **extra_kwargs,
         )
         if num_c < 2:
             return BeatGridV2([], [], [MetreSegment(0, 1, 2, 0, 1.0)])
@@ -717,6 +764,15 @@ def reconcile_beats_semi_markov(
             p_b = min(1.0, max(0.0, cand_p_ev[ci_r]))
             cand_rubato_scale[ci_r] = config.rubato_extra_cost * (1.0 - p_b)
 
+    use_missed_beat = config.missed_beat_weight > 0.0
+    cs_miss = (
+        _build_missed_beat_prefix(event_probs[:, 1] + event_probs[:, 2], subbeat)
+        if use_missed_beat
+        else np.zeros(1, dtype=np.float64)
+    )
+    anchor_max_drift = min(max_delta, max(0, int(config.anchor_max_drift_bins)))
+    anchor_barline_drift = max(anchor_max_drift, min(max_delta, max(0, int(config.anchor_barline_drift_bins))))
+
     def allowed_groupings_at(frame_idx: int) -> List[int]:
         for lo_f, hi_f, g_id in grouping_locks:
             if lo_f <= frame_idx < hi_f:
@@ -737,16 +793,19 @@ def reconcile_beats_semi_markov(
     # Nominal opening tempo bins from first 30 s IBI mass (respecting tempo-band constraints)
     init_window = min(n_frames, int(30.0 * FRAME_RATE_HZ))
     init_ibi = np.mean(ibi_probs[:init_window], axis=0)
-    if has_tempo_band:
-        t_sc0 = tempo_scale_at(int(cand_frames[0]))
-        shift = int(round(IBI_BINS_PER_OCTAVE * math.log2(t_sc0))) if (abs(t_sc0 - 1.0) > 1e-12 and t_sc0 > 0.0) else 0
-        lo_s = max(0, min(NUM_IBI_BINS - 1, tb_min + shift))
-        hi_s = max(0, min(NUM_IBI_BINS - 1, tb_max + shift))
-        seed_k_lo, seed_k_hi = min(lo_s, hi_s), max(lo_s, hi_s)
-    else:
-        seed_k_lo, seed_k_hi = 0, NUM_IBI_BINS - 1
+    seed_k_lo, seed_k_hi = (tb_min, tb_max) if has_tempo_band else (0, NUM_IBI_BINS - 1)
+    t_sc0 = tempo_scale_at(int(cand_frames[0]))
+    seed_ibi_shift = (
+        int(round(IBI_BINS_PER_OCTAVE * math.log2(t_sc0)))
+        if (abs(t_sc0 - 1.0) > 1e-12 and t_sc0 > 0.0)
+        else 0
+    )
 
-    bin_order = sorted(range(seed_k_lo, seed_k_hi + 1), key=lambda b: (float(init_ibi[b]), b))
+    def _init_ibi_phys(b: int) -> float:
+        k_ibi = max(0, min(NUM_IBI_BINS - 1, b + seed_ibi_shift))
+        return float(init_ibi[k_ibi])
+
+    bin_order = sorted(range(seed_k_lo, seed_k_hi + 1), key=lambda b: (_init_ibi_phys(b), b))
     seed_bins = sorted(
         set(
             b
@@ -772,6 +831,12 @@ def reconcile_beats_semi_markov(
         f = int(cand_frames[ci])
         allowed_g = allowed_groupings_at(f)
         tok = min(n_tok - 1, f // tok_stride)
+        t_sci = tempo_scale_at(f)
+        seed_rebase = (
+            int(round(IBI_BINS_PER_OCTAVE * math.log2(t_sc0 / t_sci)))
+            if (abs(t_sci - t_sc0) > 1e-6 and t_sc0 > 0.0 and t_sci > 0.0)
+            else 0
+        )
         time_pen = 0.02 * (f / FRAME_RATE_HZ)
         for m in allowed_g:
             if m >= NUM_PULSE_GROUPINGS:
@@ -783,7 +848,8 @@ def reconcile_beats_semi_markov(
                     continue
                 ev_sc = lo_db_cand[ci] if phi == 0 else lo_beat_cand[ci]
                 base_sc = ev_sc + g_score - time_pen - cand_sb_end_pen[ci]
-                for k in seed_bins:
+                for k_raw in seed_bins:
+                    k = max(0, min(NUM_IBI_BINS - 1, k_raw + seed_rebase)) if seed_rebase != 0 else k_raw
                     st = (k, m, phi, 0)
                     prev = dp[ci].get(st)
                     if prev is None or base_sc > prev[0]:
@@ -898,8 +964,8 @@ def reconcile_beats_semi_markov(
         is_unit_scale = abs(t_scale - 1.0) < 1e-12
 
         max_cj = min(num_c - 1, next_mandatory_ci)
-        dest_by_bin: Dict[int, List[Tuple[float, int, int, float, float, float]]] = {}
-        fermata_dests: List[Tuple[float, int, int]] = []
+        dest_by_bin: Dict[int, List[Tuple[float, int, int, float, float, float, float, float]]] = {}
+        fermata_dests: List[Tuple[float, int, int, float]] = []
 
         cj = ci + 1
         while cj <= max_cj:
@@ -908,15 +974,29 @@ def reconcile_beats_semi_markov(
             if d > MAX_FERMATA_FRAMES:
                 break
             if d >= MIN_IBI_FRAMES:
+                suppress_miss = (not is_unit_scale) and t_scale < 0.75
+                if use_missed_beat and not suppress_miss:
+                    margin = min(3, d // 3)
+                    lo_m = f_s + margin
+                    hi_m = max(0, f_t - margin)
+                    miss_pen = (
+                        config.missed_beat_weight * float(cs_miss[hi_m + 1] - cs_miss[lo_m])
+                        if hi_m >= lo_m
+                        else 0.0
+                    )
+                else:
+                    miss_pen = 0.0
                 if d <= MAX_IBI_FRAMES:
                     raw_bin = coarse_bin_lut[d]
                     if has_tempo_band and (raw_bin < tb_min or raw_bin > tb_max):
                         cj += 1
                         continue
-                    kp = raw_bin if is_unit_scale else _frames_to_coarse_bin(int(round(d * t_scale)))
+                    kp = raw_bin
+                    kp_ibi = raw_bin if is_unit_scale else _frames_to_coarse_bin(int(round(d * t_scale)))
+                    dur_scale = (float(d) * FRAME_HOP_SEC) if config.duration_normalize else 1.0
                     ev_max = max(lo_beat_cand[cj], lo_db_cand[cj])
-                    ibi_sc = config.ibi_weight * float(log_ibi_ratio[f_t, kp])
-                    if phase_sc is not None and config.phase_weight > 0.0:
+                    ibi_sc = config.ibi_weight * float(log_ibi_ratio[f_t, kp_ibi]) * dur_scale
+                    if phase_sc is not None and config.phase_weight > 0.0 and is_unit_scale:
                         f14 = f_s + d // 4
                         f12 = f_s + d // 2
                         f34 = f_s + (3 * d) // 4
@@ -928,27 +1008,27 @@ def reconcile_beats_semi_markov(
                         cos_mid = float(phase_sc[f12, 1])
                         ep_mid = 0.5 * (cos_u + cos_v) - cos_mid
                         sub_pen = min(cos_u, cos_v, 0.0)
-                        ph_term = config.phase_weight * (interior + 0.5 * ep_mid + 0.5 * sub_pen)
+                        ph_term = config.phase_weight * (interior + 0.5 * ep_mid + 0.5 * sub_pen) * dur_scale
                     else:
                         ph_term = 0.0
-                    if use_subbeat and subbeat is not None:
+                    if use_subbeat and subbeat is not None and is_unit_scale:
                         sb_mid_sim = min(1.0, max(0.0, float(subbeat[f_s + d // 2])))
                         sb_mid_cmp = 0.5 * (
                             min(1.0, max(0.0, float(subbeat[f_s + d // 3])))
                             + min(1.0, max(0.0, float(subbeat[f_s + (2 * d) // 3])))
                         )
                         end_pen = cand_sb_end_pen[cj]
-                        sb_sim_term = config.subbeat_weight * sb_mid_sim - end_pen
-                        sb_cmp_term = config.subbeat_weight * sb_mid_cmp - end_pen
+                        sb_sim_term = config.subbeat_weight * sb_mid_sim * dur_scale - end_pen
+                        sb_cmp_term = config.subbeat_weight * sb_mid_cmp * dur_scale - end_pen
                     else:
                         sb_sim_term = 0.0
                         sb_cmp_term = 0.0
-                    rank_sc = ev_max + ibi_sc + ph_term + max(sb_sim_term, sb_cmp_term)
+                    rank_sc = ev_max + ibi_sc + ph_term + max(sb_sim_term, sb_cmp_term) - miss_pen
                     lst = dest_by_bin.setdefault(kp, [])
-                    lst.append((rank_sc, cj, d, ph_term, sb_sim_term, sb_cmp_term))
+                    lst.append((rank_sc, cj, d, ibi_sc, ph_term, sb_sim_term, sb_cmp_term, miss_pen))
                 else:
-                    ev_max = max(lo_beat_cand[cj], lo_db_cand[cj])
-                    fermata_dests.append((ev_max, cj, d))
+                    ev_max = max(lo_beat_cand[cj], lo_db_cand[cj]) - miss_pen
+                    fermata_dests.append((ev_max, cj, d, miss_pen))
             cj += 1
 
         # Keep top-2 destinations per neighbor bin (plus always keep mandatory lock if in range)
@@ -963,7 +1043,7 @@ def reconcile_beats_semi_markov(
                             break
                 dest_by_bin[kp] = top2
         if len(fermata_dests) > 2:
-            fermata_dests.sort(reverse=True)
+            fermata_dests.sort(key=lambda x: (-x[0], -x[1], -x[2]))
             top_f = fermata_dests[:2]
             if next_mandatory_ci <= max_cj:
                 for item in fermata_dests[2:]:
@@ -985,14 +1065,49 @@ def reconcile_beats_semi_markov(
                     continue
                 dk = abs(kp - k)
                 norm_sc = cur_sc - smooth_lut[dk]
-                for _rank, cj_idx, d, ph_term, sb_sim_term, sb_cmp_term in dests:
+                for _rank, cj_idx, d, ibi_sc, ph_term, sb_sim_term, sb_cmp_term, miss_pen in dests:
                     f_t = int(cand_frames[cj_idx])
+                    t_scale_t = tempo_scale_at(f_t)
+                    k_rebase_shift = (
+                        int(round(IBI_BINS_PER_OCTAVE * math.log2(t_scale / t_scale_t)))
+                        if (abs(t_scale_t - t_scale) > 1e-6 and t_scale > 0.0 and t_scale_t > 0.0)
+                        else 0
+                    )
+
+                    def _rebase_k(k_in: int) -> int:
+                        if k_rebase_shift == 0:
+                            return k_in
+                        return max(0, min(NUM_IBI_BINS - 1, k_in + k_rebase_shift))
+
+                    kp_stored = _rebase_k(kp)
                     tok_t = min(n_tok - 1, f_t // tok_stride)
-                    ibi_plus_ph = config.ibi_weight * float(log_ibi_ratio[f_t, kp]) + ph_term
-                    d_sec_grp = config.grouping_weight * float(d) * FRAME_HOP_SEC
+                    d_sec = float(d) * FRAME_HOP_SEC
+                    ibi_plus_ph = ibi_sc + ph_term - miss_pen
+                    d_sec_grp = config.grouping_weight * d_sec
                     rub_pen = cand_rubato_scale[cj_idx] * float(dk - 3) if dk > 3 else 0.0
                     sb_term = sb_cmp_term if is_cmp_m else sb_sim_term
                     base_sc = (norm_sc - rub_pen) + ibi_plus_ph + sb_term
+
+                    if config.anchor_tempo:
+                        def _drift_for(max_step: int) -> Tuple[int, ...]:
+                            if kp > k:
+                                k_drifted = min(kp, k + max_step)
+                            else:
+                                k_drifted = max(kp, k - max_step)
+                            k_d_st = _rebase_k(k_drifted)
+                            k_h_st = _rebase_k(k)
+                            return (k_d_st,) if k_d_st == k_h_st else (k_d_st, k_h_st)
+
+                        kt_db = _drift_for(anchor_barline_drift)
+                        is_cadence_non_db = (
+                            fermata_flag != 0
+                            or float(chg_probs[tok_t]) >= 0.20
+                            or float(d) >= 1.25 * (float(IBI_BIN_CENTERS_SEC[k]) * FRAME_RATE_HZ)
+                        )
+                        kt_nb = kt_db if is_cadence_non_db else _drift_for(anchor_max_drift)
+                    else:
+                        kt_db = (kp_stored,)
+                        kt_nb = (kp_stored,)
 
                     if next_phi == 0:
                         cand_ms = allowed_groupings_at(f_t)
@@ -1009,18 +1124,20 @@ def reconcile_beats_semi_markov(
                             else:
                                 chg_pen = 0.0
                             new_sc = base_db + grp_term - chg_pen
-                            new_st = (kp, m_next, 0, 0)
-                            prev = dp[cj_idx].get(new_st)
-                            if prev is None or new_sc > prev[0]:
-                                dp[cj_idx][new_st] = (new_sc, ci, st)
+                            for k_next in kt_db:
+                                new_st = (k_next, m_next, 0, 0)
+                                prev = dp[cj_idx].get(new_st)
+                                if prev is None or new_sc > prev[0]:
+                                    dp[cj_idx][new_st] = (new_sc, ci, st)
                     else:
                         if not cand_is_locked_db[cj_idx]:
                             grp_term = float(grp_lp[tok_t, m]) * d_sec_grp
                             new_sc = base_sc + lo_beat_cand[cj_idx] + grp_term
-                            new_st = (kp, m, next_phi, 0)
-                            prev = dp[cj_idx].get(new_st)
-                            if prev is None or new_sc > prev[0]:
-                                dp[cj_idx][new_st] = (new_sc, ci, st)
+                            for k_next in kt_nb:
+                                new_st = (k_next, m, next_phi, 0)
+                                prev = dp[cj_idx].get(new_st)
+                                if prev is None or new_sc > prev[0]:
+                                    dp[cj_idx][new_st] = (new_sc, ci, st)
                         if phi >= 1 and config.phase_resync_cost < 1e8:
                             m_resync = m
                             for lo_f, hi_f, lg in grouping_locks:
@@ -1029,26 +1146,33 @@ def reconcile_beats_semi_markov(
                                     break
                             grp_term = float(grp_lp[tok_t, m_resync]) * d_sec_grp
                             new_sc = base_sc + lo_db_cand[cj_idx] + grp_term - config.phase_resync_cost
-                            new_st = (kp, m_resync, 0, 0)
-                            prev = dp[cj_idx].get(new_st)
-                            if prev is None or new_sc > prev[0]:
-                                dp[cj_idx][new_st] = (new_sc, ci, st)
+                            for k_next in kt_db:
+                                new_st = (k_next, m_resync, 0, 0)
+                                prev = dp[cj_idx].get(new_st)
+                                if prev is None or new_sc > prev[0]:
+                                    dp[cj_idx][new_st] = (new_sc, ci, st)
 
             # Non-consecutive fermata edges (1.25x..2.55x nominal IBI)
             if fermata_flag == 0:
-                nom_d = float(IBI_BIN_CENTERS_SEC[k]) * FRAME_RATE_HZ / max(t_scale, 0.25)
+                nom_d = float(IBI_BIN_CENTERS_SEC[k]) * FRAME_RATE_HZ
                 d_lo = 1.25 * nom_d
                 d_hi = 2.55 * nom_d
                 for kp_f in range(min(NUM_IBI_BINS, k + 4), min(NUM_IBI_BINS, k + 18)):
                     f_dests_k = dest_by_bin.get(kp_f)
                     if not f_dests_k:
                         continue
-                    for _rank, cj_idx, d, _ph, _sbs, _sbc in f_dests_k:
+                    for _rank, cj_idx, d, _ibis, _ph, _sbs, _sbc, miss_pen in f_dests_k:
                         if not (d_lo <= d <= d_hi):
                             continue
                         f_t = int(cand_frames[cj_idx])
                         if cand_is_locked_db[cj_idx] and next_phi != 0:
                             continue
+                        t_scale_t = tempo_scale_at(f_t)
+                        if abs(t_scale_t - t_scale) > 1e-6 and t_scale > 0.0 and t_scale_t > 0.0:
+                            sh = int(round(IBI_BINS_PER_OCTAVE * math.log2(t_scale / t_scale_t)))
+                            k_f_st = max(0, min(NUM_IBI_BINS - 1, k + sh))
+                        else:
+                            k_f_st = k
                         m_next_f = m
                         if next_phi == 0 and grouping_locks:
                             for lo_f, hi_f, lg in grouping_locks:
@@ -1056,17 +1180,23 @@ def reconcile_beats_semi_markov(
                                     m_next_f = lg
                                     break
                         ev_term = lo_db_cand[cj_idx] if next_phi == 0 else lo_beat_cand[cj_idx]
-                        new_sc = cur_sc + ev_term - config.fermata_cost
-                        new_st = (k, m_next_f, next_phi, 1)
+                        new_sc = (cur_sc + ev_term) - config.fermata_cost - miss_pen
+                        new_st = (k_f_st, m_next_f, next_phi, 1)
                         prev = dp[cj_idx].get(new_st)
                         if prev is None or new_sc > prev[0]:
                             dp[cj_idx][new_st] = (new_sc, ci, st)
-                for _ev_m, cj_idx, d in fermata_dests:
+                for _ev_m, cj_idx, d, miss_pen in fermata_dests:
                     if not (d_lo <= d <= d_hi):
                         continue
                     f_t = int(cand_frames[cj_idx])
                     if cand_is_locked_db[cj_idx] and next_phi != 0:
                         continue
+                    t_scale_t = tempo_scale_at(f_t)
+                    if abs(t_scale_t - t_scale) > 1e-6 and t_scale > 0.0 and t_scale_t > 0.0:
+                        sh = int(round(IBI_BINS_PER_OCTAVE * math.log2(t_scale / t_scale_t)))
+                        k_f_st = max(0, min(NUM_IBI_BINS - 1, k + sh))
+                    else:
+                        k_f_st = k
                     m_next_f = m
                     if next_phi == 0 and grouping_locks:
                         for lo_f, hi_f, lg in grouping_locks:
@@ -1074,8 +1204,8 @@ def reconcile_beats_semi_markov(
                                 m_next_f = lg
                                 break
                     ev_term = lo_db_cand[cj_idx] if next_phi == 0 else lo_beat_cand[cj_idx]
-                    new_sc = cur_sc + ev_term - config.fermata_cost
-                    new_st = (k, m_next_f, next_phi, 1)
+                    new_sc = (cur_sc + ev_term) - config.fermata_cost - miss_pen
+                    new_st = (k_f_st, m_next_f, next_phi, 1)
                     prev = dp[cj_idx].get(new_st)
                     if prev is None or new_sc > prev[0]:
                         dp[cj_idx][new_st] = (new_sc, ci, st)
@@ -1245,6 +1375,13 @@ def score_beatgrid_under_emissions(
         for b in range(n_beats)
     ]
 
+    use_missed_beat = config.missed_beat_weight > 0.0
+    cs_miss = (
+        _build_missed_beat_prefix(event_probs[:, 1] + event_probs[:, 2], subbeat)
+        if use_missed_beat
+        else np.zeros((1,), dtype=np.float64)
+    )
+
     def _sb_end_pen(f_idx: int) -> float:
         if subbeat is None:
             return 0.0
@@ -1255,12 +1392,20 @@ def score_beatgrid_under_emissions(
     m0 = beat_grps[0]
     tok0 = min(n_tok - 1, f0 // tok_stride)
     ev0 = float(lo_db[f0]) if (0 in db_set) else float(lo_beat[f0])
-    total = ev0 + config.grouping_weight * float(grp_lp[tok0, m0]) - 0.02 * (f0 / FRAME_RATE_HZ) - _sb_end_pen(f0)
+    seed_sc = ev0 + config.grouping_weight * float(grp_lp[tok0, m0]) - 0.02 * (f0 / FRAME_RATE_HZ) - _sb_end_pen(f0)
 
-    # Forward transitions along the candidate path
-    prev_k: Optional[int] = None
-    prev_ff = 0
-    beats_since_db = 0 if (0 in db_set) else 1
+    # Fixed-beat DP over `(k_state, fermata_flag)` so anchor-tempo & fermata transitions score consistently
+    anchor_max_drift = min(max_delta, max(0, int(config.anchor_max_drift_bins)))
+    anchor_barline_drift = max(anchor_max_drift, min(max_delta, max(0, int(config.anchor_barline_drift_bins))))
+    smooth_lut = [config.huber_weight * _huber(float(dk), config.huber_delta_bins) for dk in range(NUM_IBI_BINS)]
+    d0 = max(1, beat_frames[1] - beat_frames[0]) if n_beats >= 2 else 25
+    k_init = _frames_to_coarse_bin(min(d0, MAX_IBI_FRAMES))
+    dp_st: Dict[Tuple[int, int], float] = {(k_init, 0): seed_sc}
+    if config.anchor_tempo:
+        for k_s in range(max(0, k_init - max_delta), min(NUM_IBI_BINS, k_init + max_delta + 1)):
+            dp_st[(k_s, 0)] = seed_sc
+
+    prev_db_idx = 0 if (0 in db_set) else -1
 
     for b in range(1, n_beats):
         f_s = beat_frames[b - 1]
@@ -1271,98 +1416,118 @@ def score_beatgrid_under_emissions(
         is_db = b in db_set
         tok_t = min(n_tok - 1, f_t // tok_stride)
         ev_term = float(lo_db[f_t]) if is_db else float(lo_beat[f_t])
-
         d_eff = max(1, d)
         kp = _frames_to_coarse_bin(min(d_eff, MAX_IBI_FRAMES))
-        if prev_k is None:
-            prev_k = kp
-        dk = abs(kp - prev_k)
 
-        def _normal_edge_score(d_frames: int, k_bin: int, delta_k: int) -> float:
-            ibi_term = config.ibi_weight * float(log_ibi_ratio[f_t, k_bin])
-            grp_term = config.grouping_weight * float(grp_lp[tok_t, m_cur]) * (float(d_frames) * FRAME_HOP_SEC)
-            if phase_sc is not None and d_frames > 0:
-                f14 = min(n_frames - 1, f_s + d_frames // 4)
-                f12 = min(n_frames - 1, f_s + d_frames // 2)
-                f34 = min(n_frames - 1, f_s + (3 * d_frames) // 4)
-                interior = (
-                    float(phase_sc[f14, 0]) - float(phase_sc[f12, 1]) - float(phase_sc[f34, 0])
-                ) / 3.0
-                cos_u = float(phase_sc[f_s, 1])
-                cos_v = float(phase_sc[f_t, 1])
-                cos_mid = float(phase_sc[f12, 1])
-                ep_mid = 0.5 * (cos_u + cos_v) - cos_mid
-                sub_pen = min(cos_u, cos_v, 0.0)
-                ph_term = config.phase_weight * (interior + 0.5 * ep_mid + 0.5 * sub_pen)
-            else:
-                ph_term = 0.0
-            if subbeat is not None and d_frames > 0:
-                if PULSE_GROUPING_IS_COMPOUND[m_prev]:
-                    f13 = min(n_frames - 1, f_s + d_frames // 3)
-                    f23 = min(n_frames - 1, f_s + (2 * d_frames) // 3)
-                    sb_mid = 0.5 * (float(subbeat[f13]) + float(subbeat[f23]))
-                else:
-                    f12 = min(n_frames - 1, f_s + d_frames // 2)
-                    sb_mid = float(subbeat[f12])
-                sb_term = config.subbeat_weight * sb_mid - _sb_end_pen(f_t)
-            else:
-                sb_term = 0.0
-            smooth_pen = config.huber_weight * _huber(float(delta_k), config.huber_delta_bins)
-            rub_pen = (
-                config.rubato_extra_cost * float(delta_k - 3) * (1.0 - float(p_ev_all[f_t]))
-                if (delta_k > 3 and config.rubato_extra_cost > 0.0)
-                else 0.0
-            )
-            return ev_term + ibi_term + grp_term + ph_term + sb_term - smooth_pen - rub_pen
-
+        # Exact bar-length check using downbeat-index difference (no off-by-one on opening bar!)
+        bar_len = (b - prev_db_idx) if prev_db_idx >= 0 else -1
         is_resync = bool(
-            is_db and b > first_db and beats_since_db != PULSE_GROUPING_BEATS_PER_BAR[m_prev]
+            is_db and prev_db_idx >= 0 and bar_len != PULSE_GROUPING_BEATS_PER_BAR[m_prev]
         )
-        normal_valid = (MIN_IBI_FRAMES <= d <= MAX_IBI_FRAMES) and (dk <= max_delta)
-        nom_d = float(IBI_BIN_CENTERS_SEC[prev_k]) * FRAME_RATE_HZ
-        ferm_valid = (
-            prev_ff == 0
-            and not is_resync
-            and MIN_IBI_FRAMES <= d <= MAX_FERMATA_FRAMES
-            and (1.25 * nom_d <= d <= 2.55 * nom_d)
-        )
-
-        if normal_valid:
-            norm_sc = _normal_edge_score(d, kp, dk)
-            if ferm_valid:
-                ferm_sc = ev_term - config.fermata_cost
-                if ferm_sc > norm_sc:
-                    total += ferm_sc
-                    prev_ff = 1
-                else:
-                    total += norm_sc
-                    prev_k = kp
-                    prev_ff = 0
-            else:
-                total += norm_sc
-                prev_k = kp
-                prev_ff = 0
-        elif ferm_valid:
-            total += ev_term - config.fermata_cost
-            prev_ff = 1
-        else:
-            # Smooth out-of-band fallback (never returns -inf for perturbed / external grids)
-            total += _normal_edge_score(min(d_eff, MAX_IBI_FRAMES), kp, dk)
-            prev_k = kp
-            prev_ff = 0
-
-        # Metre-change & phase-resync penalties
+        bar_pen = 0.0
         if is_db:
             if m_cur != m_prev:
                 chg_p = float(chg_probs[tok_t])
-                total -= config.metre_change_cost * (1.0 - 0.20 * chg_p)
-            if b > first_db:
-                bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[m_prev]
-                if beats_since_db != bpb_prev:
-                    total -= config.phase_resync_cost if config.phase_resync_cost < 1e8 else 9.0
-            beats_since_db = 1
+                bar_pen += config.metre_change_cost * (1.0 - 0.20 * chg_p)
+            if is_resync:
+                bar_pen += config.phase_resync_cost if config.phase_resync_cost < 1e8 else 9.0
+            prev_db_idx = b
+
+        if use_missed_beat and d > 0:
+            margin = min(3, d // 3)
+            lo_m = min(n_frames, max(0, f_s + margin))
+            hi_m = min(n_frames - 1, max(0, f_t - margin))
+            miss_pen = (
+                config.missed_beat_weight * float(cs_miss[hi_m + 1] - cs_miss[lo_m])
+                if hi_m >= lo_m
+                else 0.0
+            )
         else:
-            beats_since_db += 1
+            miss_pen = 0.0
+
+        d_clamp = min(d_eff, MAX_IBI_FRAMES)
+        dur_scale = (float(d_clamp) * FRAME_HOP_SEC) if config.duration_normalize else 1.0
+        ibi_term = config.ibi_weight * float(log_ibi_ratio[f_t, kp]) * dur_scale
+        grp_term = config.grouping_weight * float(grp_lp[tok_t, m_cur]) * (float(d_clamp) * FRAME_HOP_SEC)
+        if phase_sc is not None and d_clamp > 0:
+            f14 = min(n_frames - 1, f_s + d_clamp // 4)
+            f12 = min(n_frames - 1, f_s + d_clamp // 2)
+            f34 = min(n_frames - 1, f_s + (3 * d_clamp) // 4)
+            interior = (
+                float(phase_sc[f14, 0]) - float(phase_sc[f12, 1]) - float(phase_sc[f34, 0])
+            ) / 3.0
+            cos_u = float(phase_sc[f_s, 1])
+            cos_v = float(phase_sc[f_t, 1])
+            cos_mid = float(phase_sc[f12, 1])
+            ep_mid = 0.5 * (cos_u + cos_v) - cos_mid
+            sub_pen = min(cos_u, cos_v, 0.0)
+            ph_term = config.phase_weight * (interior + 0.5 * ep_mid + 0.5 * sub_pen) * dur_scale
+        else:
+            ph_term = 0.0
+        if subbeat is not None and d_clamp > 0:
+            if PULSE_GROUPING_IS_COMPOUND[m_prev]:
+                f13 = min(n_frames - 1, f_s + d_clamp // 3)
+                f23 = min(n_frames - 1, f_s + (2 * d_clamp) // 3)
+                sb_mid = 0.5 * (float(subbeat[f13]) + float(subbeat[f23]))
+            else:
+                f12 = min(n_frames - 1, f_s + d_clamp // 2)
+                sb_mid = float(subbeat[f12])
+            sb_term = config.subbeat_weight * sb_mid * dur_scale - _sb_end_pen(f_t)
+        else:
+            sb_term = 0.0
+
+        edge_emit_base = ev_term + ibi_term + grp_term + ph_term + sb_term - miss_pen - bar_pen
+        ferm_emit = ev_term - config.fermata_cost - miss_pen - bar_pen
+        rub_scale_t = config.rubato_extra_cost * (1.0 - float(p_ev_all[f_t])) if config.rubato_extra_cost > 0.0 else 0.0
+        in_norm_range = MIN_IBI_FRAMES <= d <= MAX_IBI_FRAMES
+        in_ferm_range = (not is_resync) and (MIN_IBI_FRAMES <= d <= MAX_FERMATA_FRAMES)
+        chg_p_t = float(chg_probs[tok_t])
+
+        next_dp: Dict[Tuple[int, int], float] = {}
+        for (k_prev, ff_prev), cur_sc in dp_st.items():
+            dk = abs(kp - k_prev)
+            if in_norm_range and dk <= max_delta:
+                rub_pen = rub_scale_t * float(dk - 3) if dk > 3 else 0.0
+                n_sc = cur_sc + edge_emit_base - smooth_lut[dk] - rub_pen
+                if config.anchor_tempo:
+                    is_cad = (
+                        is_db
+                        or ff_prev != 0
+                        or chg_p_t >= 0.20
+                        or float(d) >= 1.25 * (float(IBI_BIN_CENTERS_SEC[k_prev]) * FRAME_RATE_HZ)
+                    )
+                    m_step = anchor_barline_drift if is_cad else anchor_max_drift
+                    k_dr = min(kp, k_prev + m_step) if kp > k_prev else max(kp, k_prev - m_step)
+                    for k_nxt in ((k_dr,) if k_dr == k_prev else (k_dr, k_prev)):
+                        prev_v = next_dp.get((k_nxt, 0))
+                        if prev_v is None or n_sc > prev_v:
+                            next_dp[(k_nxt, 0)] = n_sc
+                else:
+                    prev_v = next_dp.get((kp, 0))
+                    if prev_v is None or n_sc > prev_v:
+                        next_dp[(kp, 0)] = n_sc
+
+            if ff_prev == 0 and in_ferm_range:
+                nom_d = float(IBI_BIN_CENTERS_SEC[k_prev]) * FRAME_RATE_HZ
+                if 1.25 * nom_d <= d <= 2.55 * nom_d:
+                    f_sc = cur_sc + ferm_emit
+                    prev_v = next_dp.get((k_prev, 1))
+                    if prev_v is None or f_sc > prev_v:
+                        next_dp[(k_prev, 1)] = f_sc
+
+        if not next_dp:
+            # Smooth out-of-band fallback (never returns -inf for perturbed / external grids)
+            best_sc_fb = -1e18
+            for (k_prev, _ff_prev), cur_sc in dp_st.items():
+                dk = abs(kp - k_prev)
+                rub_pen = rub_scale_t * float(dk - 3) if dk > 3 else 0.0
+                cand_fb = cur_sc + edge_emit_base - smooth_lut[dk] - rub_pen
+                if cand_fb > best_sc_fb:
+                    best_sc_fb = cand_fb
+            next_dp[(kp, 0)] = best_sc_fb
+        dp_st = next_dp
+
+    total = max(dp_st.values()) if dp_st else seed_sc
 
     # Tail penalty
     total -= 0.02 * ((n_frames - beat_frames[-1]) / FRAME_RATE_HZ)

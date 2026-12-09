@@ -221,6 +221,7 @@ pub unsafe extern "C" fn scorer_reconcile_v4(
                 max_ibi_delta_bins: (c.max_ibi_delta_bins as usize).clamp(1, NUM_IBI_BINS - 1),
                 rubato_extra_cost: c.rubato_extra_cost,
                 subbeat_weight: c.subbeat_weight,
+                ..ReconcilerConfig::default()
             }
         };
 

@@ -302,6 +302,11 @@ fn run_reconcile_py<'py>(
     max_ibi_delta_bins = 5,
     rubato_extra_cost = 1.0,
     subbeat_weight = 0.35,
+    duration_normalize = false,
+    missed_beat_weight = 0.0,
+    anchor_tempo = false,
+    anchor_max_drift_bins = 1,
+    anchor_barline_drift_bins = 2,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_beats_v2<'py>(
@@ -339,6 +344,11 @@ pub fn reconcile_beats_v2<'py>(
     max_ibi_delta_bins: usize,
     rubato_extra_cost: f64,
     subbeat_weight: f64,
+    duration_normalize: bool,
+    missed_beat_weight: f64,
+    anchor_tempo: bool,
+    anchor_max_drift_bins: usize,
+    anchor_barline_drift_bins: usize,
 ) -> PyResult<(Vec<f64>, Vec<usize>, Vec<usize>, Vec<f64>, f64, usize)> {
     let cfg = ReconcilerConfig {
         max_candidates_per_5min,
@@ -360,6 +370,11 @@ pub fn reconcile_beats_v2<'py>(
         max_ibi_delta_bins: max_ibi_delta_bins.clamp(1, NUM_IBI_BINS - 1),
         rubato_extra_cost,
         subbeat_weight,
+        duration_normalize,
+        missed_beat_weight,
+        anchor_tempo,
+        anchor_max_drift_bins: anchor_max_drift_bins.max(1),
+        anchor_barline_drift_bins: anchor_barline_drift_bins.max(1),
     };
     run_reconcile_py(
         py,
@@ -416,6 +431,11 @@ pub fn reconcile_beats_v2<'py>(
     max_ibi_delta_bins = 5,
     rubato_extra_cost = 1.0,
     subbeat_weight = 0.35,
+    duration_normalize = false,
+    missed_beat_weight = 0.0,
+    anchor_tempo = false,
+    anchor_max_drift_bins = 1,
+    anchor_barline_drift_bins = 2,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_dp_rust<'py>(
@@ -453,6 +473,11 @@ pub fn reconcile_dp_rust<'py>(
     max_ibi_delta_bins: usize,
     rubato_extra_cost: f64,
     subbeat_weight: f64,
+    duration_normalize: bool,
+    missed_beat_weight: f64,
+    anchor_tempo: bool,
+    anchor_max_drift_bins: usize,
+    anchor_barline_drift_bins: usize,
 ) -> PyResult<(Vec<f64>, Vec<usize>, Vec<usize>, Vec<f64>, f64, usize)> {
     reconcile_beats_v2(
         py,
@@ -489,5 +514,10 @@ pub fn reconcile_dp_rust<'py>(
         max_ibi_delta_bins,
         rubato_extra_cost,
         subbeat_weight,
+        duration_normalize,
+        missed_beat_weight,
+        anchor_tempo,
+        anchor_max_drift_bins,
+        anchor_barline_drift_bins,
     )
 }

@@ -1012,3 +1012,313 @@ def test_silence_trimming_m2_invariance_pickup_locks_and_empty(tmp_path, monkeyp
     assert g_short.sec_to_beat(12.5) == pytest.approx(res_short.notes[0].onset_beat, abs=1e-6)
     assert res_short.beat_grid.sec_to_beat(12.5) == pytest.approx(res_short.notes[0].onset_beat, abs=1e-6)
 
+
+def test_bet_b_cluster_periodicity_features_and_rubato_invariance():
+    """Rubato-invariant onset-cluster-index periodicity (272 -> 284 dims) stays backward-compatible & detects lag-3 under warp."""
+    from scorer.m2.features import encode_piece_frames
+    from scorer.m2.vocab import M1_INPUT_DIM, M1_INPUT_DIM_V7
+    from scorer.types import NoteEvent
+
+    # Construct a 3-beat waltz-like pattern (bass accent -> chord -> chord) both steady and strongly rubato-warped
+    def _make_waltz(warped: bool) -> list[NoteEvent]:
+        notes: list[NoteEvent] = []
+        t = 0.25
+        for i in range(48):
+            step = i % 3
+            if step == 0:
+                notes.append(NoteEvent(t, t + 0.35, 43, 98, f"b{i}"))
+                notes.append(NoteEvent(t + 0.005, t + 0.35, 67, 88, f"m{i}"))
+            elif step == 1:
+                notes.append(NoteEvent(t, t + 0.20, 60, 62, f"c1_{i}"))
+                notes.append(NoteEvent(t + 0.004, t + 0.20, 64, 60, f"c1b_{i}"))
+            else:
+                notes.append(NoteEvent(t, t + 0.20, 60, 58, f"c2_{i}"))
+                notes.append(NoteEvent(t + 0.004, t + 0.20, 64, 56, f"c2b_{i}"))
+            dt = 0.40 * (1.0 + 0.45 * np.sin(2.0 * np.pi * i / 11.0)) if warped else 0.40
+            t += float(dt)
+        return notes
+
+    notes_steady = _make_waltz(warped=False)
+    notes_warped = _make_waltz(warped=True)
+
+    x272 = encode_piece_frames(notes_steady, [], include_cluster_periodicity=False)
+    x284_s = encode_piece_frames(notes_steady, [], include_cluster_periodicity=True)
+    x284_w = encode_piece_frames(notes_warped, [], include_cluster_periodicity=True)
+
+    assert x272.shape[1] == M1_INPUT_DIM == 272
+    assert x284_s.shape == (x272.shape[0], M1_INPUT_DIM_V7) and M1_INPUT_DIM_V7 == 284
+    assert np.all(np.isfinite(x284_s)) and np.all(np.isfinite(x284_w))
+    np.testing.assert_allclose(x284_s[:, :M1_INPUT_DIM], x272, atol=1e-7)
+
+    # Lag-3 (index 2 in 272..283) must outscore lag-1, lag-2, lag-4 in BOTH steady and heavily warped performances!
+    per_s = np.mean(x284_s[100:-100, M1_INPUT_DIM:], axis=0)
+    per_w = np.mean(x284_w[100:-100, M1_INPUT_DIM:], axis=0)
+    assert float(per_s[2]) > float(per_s[0]) and float(per_s[2]) > float(per_s[1]) and float(per_s[2]) > float(per_s[3])
+    assert float(per_w[2]) > float(per_w[0]) and float(per_w[2]) > float(per_w[1]) and float(per_w[2]) > float(per_w[3])
+
+
+def test_bet_b_beat_metre_v4_96dim_features_and_local_octave_viterbi():
+    """BeatMetre v4 96-dim features preserve 48-dim prefix, detect V->I & pickup, and decode min_dwell=4 octave locks."""
+    from scorer.m2.beat_metre_nnx import (
+        OCTAVE_DOUBLE,
+        OCTAVE_HALF,
+        OCTAVE_ONE,
+        decode_octave_viterbi_and_locks,
+        extract_beat_sync_features,
+    )
+    from scorer.m2.vocab import BM_FEATURE_DIM, BM_FEATURE_DIM_V4
+    from scorer.types import NoteEvent
+
+    beats = np.array([0.5 * i for i in range(24)], dtype=np.float64)
+    # Build a 4/4 piece with a pickup at beat 0 (preceded by rest), V->I bass jump (G2=43 -> C2=36) at beat 4 & 8
+    notes = [NoteEvent(0.0, 0.35, 67, 72, "pickup")]
+    for b in range(1, 24):
+        t = 0.5 * b
+        if b % 4 == 3:
+            bass = 43  # G2 (dominant)
+        elif b % 4 == 0:
+            bass = 36  # C2 (tonic)
+        else:
+            bass = 48
+        notes.append(NoteEvent(t, t + 0.35, bass, 90 if (b % 4 == 0) else 72, f"b{b}"))
+        notes.append(NoteEvent(t + 0.01, t + 0.25, 64 + (b % 4) * 2, 75, f"rh{b}"))
+
+    f48 = extract_beat_sync_features(notes, [], beats, feature_dim=BM_FEATURE_DIM)
+    f96 = extract_beat_sync_features(notes, [], beats, feature_dim=BM_FEATURE_DIM_V4)
+    assert f48.shape == (24, 48) and f96.shape == (24, 96)
+    assert np.all(np.isfinite(f48)) and np.all(np.isfinite(f96))
+    np.testing.assert_allclose(f96[:, :48], f48, atol=1e-7)
+    # V->I dominant-to-tonic bass arrival at beat 4 & 8 (col 66)
+    assert float(f96[4, 66]) == 1.0 and float(f96[8, 66]) == 1.0
+    # Lag-4 contour/rhythm similarity (cols 51, 59) should be strongly positive on regular 4/4 bars
+    assert float(np.mean(f96[8:, 51])) > 0.3
+    # Pickup candidate flag at beat 0 (col 72)
+    assert float(f96[0, 72]) == 1.0
+
+    # 3-state octave Viterbi with min_dwell=4
+    n_b = 24
+    oct_logits = np.tile(np.array([-2.5, 3.0, -2.5], dtype=np.float32), (n_b, 1))
+    # 2-beat blip (beats 2..3) must be ignored (< min_dwell=4)
+    oct_logits[2:4] = np.array([3.0, -2.0, -2.0], dtype=np.float32)
+    # 6-beat 0.5x half-rate span (beats 6..11) -> tempo_scale=2.0
+    oct_logits[6:12] = np.array([3.5, -2.5, -2.5], dtype=np.float32)
+    # 6-beat 2x double-rate span (beats 16..21) -> tempo_scale=0.5
+    oct_logits[16:22] = np.array([-2.5, -2.5, 3.5], dtype=np.float32)
+
+    states, locks = decode_octave_viterbi_and_locks(
+        beats, oct_logits, min_dwell_beats=4, switch_cost=1.5, non_1x_prior_penalty=0.0, min_span_conf=0.50
+    )
+    states_arr = np.asarray(states)
+    assert int(states_arr[2]) == OCTAVE_ONE and int(states_arr[3]) == OCTAVE_ONE
+    assert np.all(states_arr[6:12] == OCTAVE_HALF)
+    assert np.all(states_arr[16:22] == OCTAVE_DOUBLE)
+    assert len(locks) == 2
+    assert locks[0].kind == "tempo_scale" and float(locks[0].value) == pytest.approx(2.0)
+    assert locks[1].kind == "tempo_scale" and float(locks[1].value) == pytest.approx(0.5)
+
+    # Adjacent opposite locks at fast 160ms IBI must share midpoint boundary and NEVER overlap
+    fast_beats = np.array([0.16 * i for i in range(12)], dtype=np.float64)
+    adj_logits = np.zeros((12, 3), dtype=np.float32)
+    adj_logits[:6] = np.array([3.5, -2.5, -2.5], dtype=np.float32)
+    adj_logits[6:] = np.array([-2.5, -2.5, 3.5], dtype=np.float32)
+    _, adj_locks = decode_octave_viterbi_and_locks(
+        fast_beats, adj_logits, min_dwell_beats=4, switch_cost=1.5, non_1x_prior_penalty=0.0, min_span_conf=0.50
+    )
+    assert len(adj_locks) == 2
+    assert adj_locks[0].end_time_sec is not None and adj_locks[0].end_time_sec <= adj_locks[1].time_sec + 1e-9
+
+
+def test_bet_b_reconciler_v4_next_parity_and_local_tempo_scale():
+    """Duration-normalized DP + missed-beat penalty + anchor-tempo state: Python/Rust parity & local tempo_scale lock."""
+    from scorer.m2.reconciler import (
+        ReconcilerConfig,
+        _rust_supports_v4_next,
+        score_beatgrid_under_emissions,
+    )
+
+    em = _make_synthetic_emissions(num_beats=28, ibi_sec=0.50, bpb=4, grouping_id=2, written_ts_id=0)
+    n_f = len(em["event_probs"])
+    t = np.arange(n_f, dtype=np.float32) * 0.02
+    em["phase_sc"] = np.stack([np.sin(2 * np.pi * t / 0.50), np.cos(2 * np.pi * t / 0.50)], axis=-1)
+    em["subbeat_probs"] = (0.5 - 0.45 * np.cos(2 * np.pi * t / 0.50)).astype(np.float32)
+
+    cfg = ReconcilerConfig(
+        duration_normalize=True,
+        ibi_weight=1.0,
+        phase_weight=1.2,
+        subbeat_weight=0.5,
+        missed_beat_weight=1.5,
+        anchor_tempo=True,
+        anchor_max_drift_bins=1,
+        anchor_barline_drift_bins=2,
+    )
+    g_py = reconcile_beats_semi_markov(em, config=cfg, use_rust=False)
+    assert len(g_py.beats_sec) >= 20
+    assert float(np.median(np.diff(g_py.beats_sec))) == pytest.approx(0.50, abs=0.04)
+
+    tot_sc, mean_sc = score_beatgrid_under_emissions(g_py, em, config=cfg)
+    assert np.isfinite(tot_sc) and np.isfinite(mean_sc)
+
+    if _rust_supports_v4_next:
+        g_rs = reconcile_beats_semi_markov(em, config=cfg, use_rust=True)
+        assert g_rs.beats_sec == g_py.beats_sec
+        assert g_rs.downbeat_indices == g_py.downbeat_indices
+        assert g_rs.debug["dp_score"] == pytest.approx(g_py.debug["dp_score"], abs=1e-11)
+
+    # Mid-piece off-grid local tempo_scale=0.5 lock ([4.0s, 8.0s]) must actually double IBIs inside [4.0, 8.0]
+    # and cleanly return to 0.50s afterward with bit-exact Rust/Python parity!
+    local_lock = [UserOverrideLock(kind="tempo_scale", time_sec=4.0, end_time_sec=8.0, value=0.5)]
+    g_loc_py = reconcile_beats_semi_markov(em, locks=local_lock, config=cfg, use_rust=False)
+    b_arr = np.asarray(g_loc_py.beats_sec, dtype=np.float64)
+    ibis_loc = np.diff(b_arr)
+    pre_ibis = ibis_loc[b_arr[:-1] < 3.8]
+    in_ibis = ibis_loc[(b_arr[:-1] >= 4.0) & (b_arr[:-1] < 7.8)]
+    post_ibis = ibis_loc[b_arr[:-1] >= 8.2]
+    assert len(pre_ibis) >= 3 and float(np.median(pre_ibis)) == pytest.approx(0.50, abs=0.05)
+    assert len(in_ibis) >= 2 and float(np.median(in_ibis)) == pytest.approx(1.00, abs=0.08)
+    assert len(post_ibis) >= 3 and float(np.median(post_ibis)) == pytest.approx(0.50, abs=0.05)
+    if _rust_supports_v4_next:
+        g_loc_rs = reconcile_beats_semi_markov(em, locks=local_lock, config=cfg, use_rust=True)
+        assert g_loc_rs.beats_sec == g_loc_py.beats_sec
+        assert g_loc_rs.downbeat_indices == g_loc_py.downbeat_indices
+        assert g_loc_rs.debug["dp_score"] == pytest.approx(g_loc_py.debug["dp_score"], abs=1e-11)
+
+
+def test_bet_b_synth_forward_rubato_syncopated_pedal_and_pdmx_rare_sampling():
+    """Forward-only rubato tiling, harmony-driven syncopated pedaling, and ~48% rare PDMX sampling."""
+    from scorer.m2.synth import (
+        ScoreBar,
+        ScoreNote,
+        _synthesize_syncopated_pedals,
+        _tile_rubato_forward_only,
+        synthesize_expressive_performance,
+    )
+    from scorer.m2.train_model1 import _sample_window_from_pdmx
+
+    # 1. Forward-only rubato tiling must NOT mirror-reverse a monotonically decreasing ritardando curve,
+    #    and must terminate cleanly on short curves (len <= crossfade) and empty banks.
+    curve = np.linspace(1.0, 0.5, 16, dtype=np.float64)
+    tiled = _tile_rubato_forward_only([curve], 32, np.random.default_rng(7))
+    assert tiled.shape == (32,)
+    # Mirror reversal would make tiled[16:32] strongly increasing; forward-only tiling stays decreasing!
+    assert float(tiled[16]) > float(tiled[31])
+    assert _tile_rubato_forward_only([np.array([0.1, 0.2, 0.3, 0.4])], 16, np.random.default_rng(3), crossfade_beats=4).shape == (16,)
+    assert np.all(_tile_rubato_forward_only([], 8, np.random.default_rng(3)) == 0.0)
+
+    # 2. Harmony-driven syncopated pedaling places post-chord resets 30-70ms after bass changes
+    #    and cropped windows NEVER emit invalid/negative-release pedal intervals!
+    bars = [ScoreBar(i * 4.0, 4.0, 4, 4) for i in range(24)]
+    s_notes: list[ScoreNote] = []
+    for bar_i in range(24):
+        bass_p = 48 if (bar_i % 2 == 0) else 43
+        for b in range(4):
+            q = bar_i * 4.0 + b
+            s_notes.append(ScoreNote(q, 0.9, bass_p, 2, 1))
+            s_notes.append(ScoreNote(q, 0.5, 64 + (b % 3) * 2, 1, 1))
+    for s_i in range(10):
+        perf = synthesize_expressive_performance(bars, s_notes, np.random.default_rng(12 + s_i), target_window_sec=10.0)
+        assert np.all(np.diff(np.asarray(perf.beats_sec)) > 0.0)
+        assert all(n.offset_sec >= n.onset_sec + 0.02 for n in perf.notes)
+        assert all(0.0 <= p.onset_sec and p.offset_sec > p.onset_sec + 0.05 for p in perf.pedals)
+    q_ons = np.array([n.onset_q for n in s_notes], dtype=np.float64)
+    pitches = np.array([n.pitch for n in s_notes], dtype=np.int32)
+    t_ons_nom = np.array([0.5 * q for q in q_ons], dtype=np.float64)
+    beat_qs = np.arange(32, dtype=np.float64)
+    beats_s = 0.5 * beat_qs
+    is_db = [i % 4 == 0 for i in range(32)]
+    peds = _synthesize_syncopated_pedals(q_ons, pitches, t_ons_nom, beat_qs, beats_s, is_db, np.random.default_rng(99))
+    assert len(peds) >= 2
+    assert all(p.offset_sec > p.onset_sec for p in peds)
+    # Every post-chord pedal onset should occur ~30-70ms after a bass/harmonic beat attack (not before!)
+    delays_ms = [min(abs(p.onset_sec - bt) * 1000.0 for bt in beats_s if p.onset_sec >= bt - 1e-6) for p in peds]
+    assert all(15.0 <= d <= 90.0 for d in delays_ms), f"Unexpected syncopated pedal delays: {delays_ms}"
+
+    # 3. PDMX rare-metre sampling (~48% is_rare, no longer discarding is_rare!)
+    bars_44 = [ScoreBar(i * 4.0, 4.0, 4, 4) for i in range(12)]
+    notes_44 = [ScoreNote(i * 0.5, 0.5, 60 + (i % 5), 1, 1) for i in range(96)]
+    bars_68 = [ScoreBar(i * 3.0, 3.0, 6, 8) for i in range(16)]
+    notes_68 = [ScoreNote(i * 0.5, 0.5, 62 + (i % 5), 1, 1) for i in range(96)]
+    pdmx_pool = [(bars_44, notes_44, False)] * 9 + [(bars_68, notes_68, True)]
+    rare_idx = [9]
+    common_idx = list(range(9))
+    rng = np.random.default_rng(123)
+    rare_hits = 0
+    for _ in range(40):
+        _x, _m, t_dict, _xg, _gm = _sample_window_from_pdmx(
+            pdmx_pool,
+            rng,
+            None,
+            include_cluster_periodicity=True,
+            pdmx_rare_indices=rare_idx,
+            pdmx_common_indices=common_idx,
+        )
+        assert _x.shape[1] == 284
+        # 2-cmp grouping id is 5
+        if int(np.bincount(t_dict["grouping"]).argmax()) == PULSE_GROUPING_TO_ID["2-cmp"]:
+            rare_hits += 1
+    assert 10 <= rare_hits <= 32, f"Expected ~48% rare sampling (19/40), got {rare_hits}/40"
+
+
+def test_bet_b_stablehlo_mlir_op_audit_m1_284_and_bm_96(tmp_path):
+    """Static Core ML StableHLO op audit (0 while/gather/scatter/custom_call) + FP16 parity for M1 v7 (284) & BM v4 (96)."""
+    import jax
+    import jax.export as jexport
+    import jax.numpy as jnp
+    from flax import nnx
+    from scorer.m2.beat_metre_nnx import (
+        BeatMetreConfig,
+        BeatMetreTransformerNNX,
+        load_beat_metre_checkpoint,
+        save_beat_metre_checkpoint,
+    )
+    from scorer.m2.export_nnx import audit_stablehlo_mlir, check_fp16_parity, export_nnx_to_stablehlo
+    from scorer.m2.model1_nnx import Model1Config, SymbolicBeatTrackerNNX
+    from scorer.m2.vocab import BM_FEATURE_DIM_V4, M1_GLOBAL_DIM, M1_GLOBAL_TOKENS, M1_INPUT_DIM_V7
+
+    # 1. Model 1 v7 (284-dim + two-scale 192 global tokens)
+    m1_cfg = Model1Config(
+        input_dim=M1_INPUT_DIM_V7,
+        d_model=32,
+        num_heads=2,
+        num_layers=2,
+        dropout_rate=0.0,
+        global_tokens=M1_GLOBAL_TOKENS,
+    )
+    m1 = SymbolicBeatTrackerNNX(m1_cfg, rngs=nnx.Rngs(0))
+    _exp1, mlir1 = export_nnx_to_stablehlo(
+        m1, (1, 1536, M1_INPUT_DIM_V7), (1, 1536), dtype=jnp.float32, platform="cpu"
+    )
+    a1 = audit_stablehlo_mlir(mlir1)
+    assert a1["while_ops"] == 0 and a1["dynamic_gather_ops"] == 0 and a1["scatter_ops"] == 0 and a1["custom_call_ops"] == 0
+
+    rng = np.random.default_rng(11)
+    x1 = rng.uniform(0.0, 1.0, size=(1, 1536, M1_INPUT_DIM_V7)).astype(np.float32)
+    mk1 = np.ones((1, 1536), dtype=np.float32)
+    xg = rng.uniform(0.0, 1.0, size=(1, M1_GLOBAL_TOKENS, M1_GLOBAL_DIM)).astype(np.float32)
+    gm = np.ones((1, M1_GLOBAL_TOKENS), dtype=np.float32)
+    errs1 = check_fp16_parity(m1, x1, mk1, x_global_np=xg, global_mask_np=gm)
+    assert all(v < 0.05 for v in errs1.values())
+
+    # 2. BeatMetre v4 (96-dim) StableHLO MLIR op audit + checkpoint round-trip
+    bm_cfg = BeatMetreConfig(feature_dim=BM_FEATURE_DIM_V4, d_model=32, num_heads=2, num_layers=2, dropout_rate=0.0)
+    bm = BeatMetreTransformerNNX(bm_cfg, rngs=nnx.Rngs(1))
+    bm_path = tmp_path / "bm_v4.pkl"
+    save_beat_metre_checkpoint(bm_path, bm, bm_cfg, {"version": "v4"})
+    bm_loaded, bm_meta = load_beat_metre_checkpoint(bm_path)
+    assert bm_loaded.config.feature_dim == BM_FEATURE_DIM_V4 and bm_meta["version"] == "v4"
+
+    gd, st = nnx.split(bm_loaded)
+
+    @jax.jit
+    def _bm_fwd(x, mask):
+        m = nnx.merge(gd, st)
+        return m(x, mask, deterministic=True)
+
+    bm_exp = jexport.export(_bm_fwd, platforms=("cpu",))(
+        jax.ShapeDtypeStruct((1, bm_cfg.max_beats, BM_FEATURE_DIM_V4), jnp.float32),
+        jax.ShapeDtypeStruct((1, bm_cfg.max_beats), jnp.float32),
+    )
+    a_bm = audit_stablehlo_mlir(bm_exp.mlir_module())
+    assert a_bm["while_ops"] == 0 and a_bm["dynamic_gather_ops"] == 0 and a_bm["scatter_ops"] == 0 and a_bm["custom_call_ops"] == 0
+
+
