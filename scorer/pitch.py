@@ -173,6 +173,94 @@ def _resolve_written_fifths(
     return _SIG_CLASS_TO_FIFTHS_STD[sig_class]
 
 
+def _key_sig_pc_set(fifths: int) -> set[int]:
+    """Return the 7 diatonic pitch classes for key signature `fifths in [-7, +7]`."""
+    f = max(-7, min(7, int(fifths)))
+    return {((7 * t) % 12) for t in range(f - 1, f + 6)}
+
+
+def _key_sig_alters_dict(fifths: int) -> Dict[str, int]:
+    """Return active key-signature alteration per diatonic step for `fifths in [-7, +7]`."""
+    alters = {s: 0 for s in _MORPH_TO_STEP}
+    f = max(-7, min(7, int(fifths)))
+    sharp_order = ("F", "C", "G", "D", "A", "E", "B")
+    flat_order = ("B", "E", "A", "D", "G", "C", "F")
+    if f > 0:
+        for s in sharp_order[:f]:
+            alters[s] = 1
+    elif f < 0:
+        for s in flat_order[:-f]:
+            alters[s] = -1
+    return alters
+
+
+def _is_clear_short_post_silence_key(
+    notes: Sequence[QuantizedNote],
+    cand_kf: int,
+    cand_km: str,
+    prev_kf: int,
+) -> bool:
+    """Verify a short (< min_segment_bars) post-silence coda truly establishes a distinct non-chromatic key."""
+    if not notes or (cand_kf % 12) == (prev_kf % 12):
+        return False
+
+    pc_w = np.zeros(12, dtype=np.float64)
+    for nt in notes:
+        dur = min(max(float(nt.duration_quarter), 0.125), 4.0)
+        vel = max(1, min(127, int(getattr(nt, "velocity", 64))))
+        vel_w = 0.5 + 0.5 * (vel / 127.0)
+        bass_w = 1.25 if int(nt.pitch) < 52 else 1.0
+        grace_w = 0.25 if bool(getattr(nt, "is_grace", False)) else 1.0
+        pc_w[int(nt.pitch) % 12] += dur * vel_w * bass_w * grace_w
+
+    total_w = float(pc_w.sum())
+    if total_w <= 1e-6:
+        return False
+
+    centered = pc_w - pc_w.mean()
+    std = float(np.linalg.norm(centered))
+    if std <= 1e-12:
+        return False
+
+    # Match (cand_kf, cand_km) against the 24 normalized Temperley profiles
+    cand_sig = cand_kf % 12
+    cand_indices = [
+        k for k, (_t, m, f) in enumerate(_KEY_STATES)
+        if (f % 12) == cand_sig and m == cand_km
+    ]
+    if not cand_indices:
+        cand_indices = [k for k, (_t, _m, f) in enumerate(_KEY_STATES) if (f % 12) == cand_sig]
+    if not cand_indices:
+        return False
+
+    corrs = _NORM_KEY_PROFILES @ (centered / std)
+    best_k = max(cand_indices, key=lambda k: float(corrs[k]))
+    corr = float(corrs[best_k])
+    tonic_pc = _KEY_STATES[best_k][0]
+
+    dia_pcs = _key_sig_pc_set(cand_kf)
+    scale_pcs = set(dia_pcs)
+    if cand_km == "minor":
+        # Allow harmonic-minor raised 7th (leading tone, e.g. G# in A minor V7 -> i)
+        scale_pcs.add((tonic_pc + 11) % 12)
+    dia_frac = float(pc_w[sorted(scale_pcs)].sum()) / total_w
+    td_frac = float(pc_w[tonic_pc] + pc_w[(tonic_pc + 7) % 12]) / total_w
+
+    if corr < 0.60 or dia_frac < 0.92 or td_frac < 0.30:
+        return False
+
+    if cand_kf != 0:
+        natural_pcs = {0, 2, 4, 5, 7, 9, 11}
+        sig_accs = dia_pcs - natural_pcs
+        if cand_km == "minor" and float(pc_w[(tonic_pc + 11) % 12]) >= 0.02 * total_w:
+            # In harmonic minor V7 -> i cadences (e.g. A7 -> Dm), scale degrees b6/b7 may be omitted
+            sig_accs = sig_accs - {(tonic_pc + 8) % 12, (tonic_pc + 10) % 12}
+        if sig_accs and float(pc_w[list(sig_accs)].sum()) < 0.02 * total_w:
+            return False
+
+    return True
+
+
 def estimate_key_segments(
     notes: Sequence[QuantizedNote],
     *,
@@ -196,7 +284,8 @@ def estimate_key_segments(
     When consecutive active bars are separated by at least one completely empty bar AND a
     real-time silence gap `>= silence_break_sec`, key segmentation resets cleanly across
     the silence boundary so appended outros or separate movements never leak backward into
-    the preceding cadence.
+    the preceding cadence — while guarding short post-silence chromatic codas (`< min_segment_bars`)
+    against spurious distant key changes unless strongly diatonically confirmed.
     """
     init_kf = max(-7, min(7, int(initial_key[0]))) if initial_key is not None else 0
     init_km = str(initial_key[1]) if initial_key is not None else "major"
@@ -248,6 +337,30 @@ def estimate_key_segments(
                     global_prior_weight=global_prior_weight if sec_idx == 0 else 0.0,
                     silence_break_sec=0.0,
                 )
+                active_sec_bars = len(
+                    {
+                        max(0, min((e_b - s_b) - 1, int(nt.measure) - 1))
+                        for nt in sec_notes
+                        if not bool(getattr(nt, "is_grace", False))
+                    }
+                )
+                if active_sec_bars == 0 and sec_notes:
+                    active_sec_bars = len(
+                        {max(0, min((e_b - s_b) - 1, int(nt.measure) - 1)) for nt in sec_notes}
+                    )
+                if (
+                    sec_idx > 0
+                    and combined
+                    and min(e_b - s_b, active_sec_bars) < max(1, int(min_segment_bars))
+                    and len(sec_segs) == 1
+                    and (sec_segs[0][2] % 12) != (combined[-1][2] % 12)
+                    and not _is_clear_short_post_silence_key(
+                        sec_notes, sec_segs[0][2], sec_segs[0][3], combined[-1][2]
+                    )
+                ):
+                    prev_a, _prev_z, prev_kf, prev_km = combined[-1]
+                    combined[-1] = (prev_a, e_b, prev_kf, prev_km)
+                    continue
                 for a_b, z_b, kf_s, km_s in sec_segs:
                     abs_a, abs_z = s_b + a_b, s_b + z_b
                     if combined and (combined[-1][2] % 12) == (kf_s % 12):
@@ -602,3 +715,178 @@ def spell_pitches_ps13(
                     chosen_morphs[i] = cand_m
 
     return [_morph_to_spelling(int(pitches[i]), int(chosen_morphs[i])) for i in range(n)]
+
+
+_STEP_TO_MORPH_ID: Dict[str, int] = {s: idx for idx, s in enumerate(_MORPH_TO_STEP)}
+
+
+def _morph_to_exact_spelling(midi_pitch: int, morph: int) -> Optional[Tuple[str, int, int]]:
+    """Convert `(midi_pitch, morph in 0..6)` to `(step, alter, octave)` if `|alter| <= 2`, else None."""
+    pc = int(midi_pitch) % 12
+    nat_pc = _MORPH_TO_NATURAL_PC[morph]
+    diff = (pc - nat_pc) % 12
+    if diff > 6:
+        diff -= 12
+    if abs(diff) > 2:
+        return None
+    step = _MORPH_TO_STEP[morph]
+    alter = int(diff)
+    octave = (int(midi_pitch) - alter) // 12 - 1
+    return step, alter, int(octave)
+
+
+def resolve_chord_augmented_unison_spellings(
+    pitches: Sequence[int],
+    spellings: Sequence[Tuple[str, int, int]],
+    *,
+    key_fifths: int = 0,
+    mutable_mask: Optional[Sequence[bool]] = None,
+) -> List[Tuple[str, int, int]]:
+    """Respell simultaneous augmented unisons (e.g. E5 + E#5) in a chord into minor 2nds.
+
+    Two pitches 1 semitone apart in the same chord sharing `(step, octave)` are respelled to
+    adjacent diatonic letter names (e.g. `E5 + F5` or `B4 + C5`), skipping pitches inside a
+    3+ note consecutive chromatic cluster where staff collision is unavoidable.
+    """
+    n = len(pitches)
+    if n < 2:
+        return list(spellings)
+    if len(spellings) != n:
+        raise ValueError(f"spellings length ({len(spellings)}) != pitches length ({n})")
+    mut = list(mutable_mask) if mutable_mask is not None else [True] * n
+    out = [tuple(sp) for sp in spellings]
+
+    # Identify pitches belonging to >=3-note consecutive chromatic clusters
+    uniq_p = sorted({int(p) for p in pitches})
+    cluster_pitches: set[int] = set()
+    run_start = 0
+    while run_start < len(uniq_p):
+        run_end = run_start + 1
+        while run_end < len(uniq_p) and uniq_p[run_end] == uniq_p[run_end - 1] + 1:
+            run_end += 1
+        if run_end - run_start >= 3:
+            cluster_pitches.update(uniq_p[run_start:run_end])
+        run_start = run_end
+
+    ks_alters = _key_sig_alters_dict(key_fifths)
+    kf = int(key_fifths)
+
+    # Check all pairs (i, j) 1 semitone apart sharing identical (step, octave)
+    order = sorted(range(n), key=lambda idx: int(pitches[idx]))
+    for pos_a in range(n):
+        ia = order[pos_a]
+        pa = int(pitches[ia])
+        if pa in cluster_pitches:
+            continue
+        for pos_b in range(pos_a + 1, n):
+            ib = order[pos_b]
+            pb = int(pitches[ib])
+            if pb - pa > 1:
+                break
+            if pb == pa or pb in cluster_pitches:
+                continue
+            # pb == pa + 1
+            sa, aa, oa = out[ia]
+            sb, ab, ob = out[ib]
+            if sa != sb or oa != ob:
+                continue
+            if not mut[ia] and not mut[ib]:
+                continue
+
+            cur_m = _STEP_TO_MORPH_ID.get(sa)
+            if cur_m is None:
+                continue
+
+            candidates: List[Tuple[float, int, int, Tuple[str, int, int]]] = []
+            for idx_chg, p_chg, target_m, kept_step, kept_alt in (
+                (ib, pb, (cur_m + 1) % 7, sa, aa),
+                (ia, pa, (cur_m - 1) % 7, sb, ab),
+            ):
+                if not mut[idx_chg]:
+                    continue
+                cand_sp = _morph_to_exact_spelling(p_chg, target_m)
+                if cand_sp is None:
+                    continue
+                n_step, n_alt, n_oct = cand_sp
+                other_pos = {(out[k][0], out[k][2]) for k in range(n) if int(pitches[k]) != p_chg}
+                sc = 0.0
+                if (n_step, n_oct) in other_pos:
+                    sc -= 100.0
+                if abs(n_alt) > 1:
+                    sc -= 50.0
+                sc -= 2.0 * float(abs(n_alt))
+                if n_alt == ks_alters[n_step]:
+                    sc += 3.0
+                if kept_alt == ks_alters[kept_step]:
+                    sc += 0.5
+                if (kf > 0 and n_alt < 0) or (kf < 0 and n_alt > 0):
+                    sc -= 1.5
+                candidates.append((sc, idx_chg, p_chg, cand_sp))
+
+            if candidates:
+                best_sc, best_idx, best_p, best_sp = max(candidates, key=lambda c: c[0])
+                if best_sc > -40.0 or abs(out[best_idx][1]) > 1:
+                    for k in range(n):
+                        if int(pitches[k]) == best_p and mut[k]:
+                            out[k] = best_sp
+
+    return out
+
+
+def fix_simultaneous_augmented_unisons(
+    notes: Sequence[QuantizedNote],
+    *,
+    default_fifths: int = 0,
+    key_segments: Optional[Sequence[Tuple[int, int, int, str]]] = None,
+    divisions_per_quarter: int = 24,
+) -> int:
+    """Post-pass over simultaneous same-voice chords to eliminate augmented unisons (`E5 + E#5 -> E5 + F5`)."""
+    if len(notes) < 2:
+        return 0
+
+    buckets: Dict[Tuple[int, int, int, int, bool], List[int]] = {}
+    for idx, nt in enumerate(notes):
+        is_gr = bool(getattr(nt, "is_grace", False))
+        on_tick = int(round(float(nt.onset_quarter) * float(divisions_per_quarter)))
+        key = (int(nt.measure), int(nt.staff), int(nt.voice), on_tick, is_gr)
+        buckets.setdefault(key, []).append(idx)
+
+    changed = 0
+    for (meas, _st, _vo, _on_tick, is_gr), raw_idxs in buckets.items():
+        if len(raw_idxs) < 2:
+            continue
+        if is_gr:
+            ordered = sorted(raw_idxs, key=lambda i: (float(getattr(notes[i], "onset_sec", 0.0)), int(notes[i].pitch), i))
+            clusters: List[List[int]] = []
+            for i in ordered:
+                t_i = float(getattr(notes[i], "onset_sec", 0.0))
+                p_i = int(notes[i].pitch)
+                if clusters and abs(t_i - float(getattr(notes[clusters[-1][0]], "onset_sec", 0.0))) <= 0.030 and all(
+                    int(notes[k].pitch) != p_i for k in clusters[-1]
+                ):
+                    clusters[-1].append(i)
+                else:
+                    clusters.append([i])
+        else:
+            clusters = [raw_idxs]
+
+        kf = int(default_fifths)
+        if key_segments:
+            b0 = max(0, meas - 1)
+            kf = int(key_segments[-1][2])
+            for s_b, e_b, seg_f, _ in key_segments:
+                if s_b <= b0 < e_b:
+                    kf = int(seg_f)
+                    break
+
+        for idxs in clusters:
+            if len(idxs) < 2:
+                continue
+            pitches = [int(notes[i].pitch) for i in idxs]
+            spellings = [(str(notes[i].step), int(notes[i].alter), int(notes[i].octave)) for i in idxs]
+            resolved = resolve_chord_augmented_unison_spellings(pitches, spellings, key_fifths=kf)
+            for i, old_sp, new_sp in zip(idxs, spellings, resolved):
+                if new_sp != old_sp:
+                    notes[i].step, notes[i].alter, notes[i].octave = new_sp
+                    changed += 1
+    return changed

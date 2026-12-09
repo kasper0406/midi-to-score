@@ -37,7 +37,13 @@ from ..eval import (
     select_and_export_examples,
 )
 from ..musicxml import estimate_tempo_segments
-from ..pitch import estimate_key_segments, estimate_key_signature, key_fifths_for_notes, spell_pitches_ps13
+from ..pitch import (
+    estimate_key_segments,
+    estimate_key_signature,
+    fix_simultaneous_augmented_unisons,
+    key_fifths_for_notes,
+    spell_pitches_ps13,
+)
 from ..quantize import quantize_notes, simplify_pedals
 from ..silence import (
     DEFAULT_LEAD_MARGIN_SEC,
@@ -335,6 +341,7 @@ def score_piece_m2(
             qnotes, spell_pitches_ps13([n.pitch for n in qnotes], key_fifths=open_kf, note_key_fifths=note_kfs)
         ):
             qn.step, qn.alter, qn.octave = st, al, oc
+        fix_simultaneous_augmented_unisons(qnotes, default_fifths=open_kf, key_segments=key_segments)
         plines = simplify_pedals(work_pedals, grid_v2)
         tempo_segments = estimate_tempo_segments(grid_v2)
         metre_qpb_segments = [
