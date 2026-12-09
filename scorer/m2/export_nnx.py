@@ -35,7 +35,7 @@ from .vocab import (
 )
 
 RUNTIME_CONFIG_SCHEMA_VERSION = "1.0"
-RUNTIME_CONFIG_MODEL_VERSION = "v0.3.0"
+RUNTIME_CONFIG_MODEL_VERSION = "v0.4.0"
 
 
 def _to_jsonable(obj: Any) -> Any:
