@@ -621,19 +621,42 @@ def build_model1_targets(
     log2_base = math.log2(0.625)
 
     # 1. Event, subframe, incoming IBI, continuous beat phase, and sub-beat pulse targets
+    med_ibi_f = float(np.median(np.diff(beats_arr))) if n_b >= 2 else 0.5
+    med_ibi_f = max(0.15, min(2.0, med_ibi_f))
+    # Mask unannotated leading/trailing performance tails outside [first_beat - 0.75*IBI, last_beat + 0.75*IBI]
+    tail_lo_f = max(0, int(math.floor((float(beats_arr[0]) - 0.75 * med_ibi_f) * FRAME_RATE_HZ)))
+    tail_hi_f = min(num_frames, int(math.ceil((float(beats_arr[-1]) + 0.75 * med_ibi_f) * FRAME_RATE_HZ)) + 1)
+    if tail_lo_f > 0:
+        event_mask[:tail_lo_f] = 0.0
+    if tail_hi_f < num_frames:
+        event_mask[tail_hi_f:] = 0.0
+
+    br_intervals: List[Tuple[float, float]] = []
     for i in range(n_b):
         b_sec = float(beats_arr[i])
         btype = beat_types[i] if i < len(beat_types) else "b"
         reliable = btype != "bR"
         f_exact = b_sec * FRAME_RATE_HZ
         f_idx = int(round(f_exact))
-        if not (0 <= f_idx < num_frames):
-            continue
 
         if not reliable:
-            lo = max(0, f_idx - 2)
-            hi = min(num_frames, f_idx + 3)
-            event_mask[lo:hi] = 0.0
+            # Mask the entire interval touching an unreliable bR beat (prev_beat -> next_beat),
+            # keeping reliable endpoint beat frames intact while zeroing inter-beat negative evidence.
+            t_lo = float(beats_arr[i - 1]) if i > 0 else max(0.0, b_sec - med_ibi_f)
+            t_hi = float(beats_arr[i + 1]) if (i + 1) < n_b else (b_sec + med_ibi_f)
+            br_intervals.append((t_lo, t_hi))
+            prev_rel = (i > 0) and ((beat_types[i - 1] if (i - 1) < len(beat_types) else "b") != "bR")
+            next_rel = ((i + 1) < n_b) and ((beat_types[i + 1] if (i + 1) < len(beat_types) else "b") != "bR")
+            f_lo = int(round(t_lo * FRAME_RATE_HZ)) + (3 if prev_rel else 0)
+            f_hi = int(round(t_hi * FRAME_RATE_HZ)) - (2 if next_rel else 0)
+            f_lo = max(0, min(num_frames, f_lo))
+            f_hi = max(f_lo, min(num_frames, f_hi))
+            event_mask[f_lo:f_hi] = 0.0
+            if 0 <= f_idx < num_frames:
+                event_mask[max(0, f_idx - 2) : min(num_frames, f_idx + 3)] = 0.0
+            continue
+
+        if not (0 <= f_idx < num_frames):
             continue
 
         event[f_idx] = EVENT_DOWNBEAT if (btype == "db" or near_db[i]) else EVENT_OTHER_BEAT
@@ -708,6 +731,8 @@ def build_model1_targets(
                 ts_change = np.maximum(ts_change, gauss)
         metre_mask[:first_tok] = 0.0
         metre_mask[last_tok:] = 0.0
+        for t_lo, t_hi in br_intervals:
+            metre_mask[(tok_times >= t_lo) & (tok_times <= t_hi)] = 0.0
 
     out = {
         "event": event,

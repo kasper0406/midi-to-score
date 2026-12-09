@@ -252,13 +252,17 @@ def build_oracle_beatgrid_v2(piece: AsapPiece) -> BeatGridV2:
     segments = _segments_from_time_signatures(beats, db_indices, piece.time_signatures)
 
     ibis = np.diff(np.asarray(beats, dtype=np.float64)) if len(beats) > 1 else np.array([0.5])
+    beat_confs = [
+        0.0 if (i < len(piece.beat_types) and piece.beat_types[i] == "bR") else 1.0
+        for i in range(len(beats))
+    ]
     return BeatGridV2(
         beats_sec=beats,
         downbeat_indices=db_indices,
         metre_segments=segments,
         pickup_beats=db_indices[0],
         tempo_bpm_median=60.0 / max(float(np.median(ibis)), 1e-3),
-        beat_confidences=[1.0] * len(beats),
+        beat_confidences=beat_confs,
     )
 
 
@@ -616,11 +620,12 @@ def compute_model2_loss(
             ) * nmask
         ) / n_denom
 
-        loss_scale = jnp.mean(
+        win_has_sup = (jnp.sum(nmask, axis=1) > 0.5).astype(jnp.float32)
+        loss_scale = jnp.sum(
             optax.softmax_cross_entropy_with_integer_labels(
                 out["scale_logits"].astype(jnp.float32), batch["scale_tgt"]
-            )
-        )
+            ) * win_has_sup
+        ) / jnp.maximum(1.0, jnp.sum(win_has_sup))
 
     # Pass 2 losses: duration CE + Huber log_q, multi-positive voice affinity, neural pitch spelling
     loss_dur_ce = jnp.sum(
@@ -1401,6 +1406,7 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
     train_clean = _M2_FORK_CTX["train_clean"]
     train_v050 = _M2_FORK_CTX.get("train_v050", [])
     train_v040 = _M2_FORK_CTX["train_v040"]
+    train_ext_buckets = _M2_FORK_CTX.get("train_ext_buckets", [])
     pass1_oof_mix = float(_M2_FORK_CTX.get("pass1_oof_mix", 0.0))
     oof_pair: Optional[Tuple[np.ndarray, np.ndarray]] = None
 
@@ -1431,13 +1437,15 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
         nts, pds, refs, sem = perf.notes, perf.pedals, srefs, perf.offset_semantics
         kf, km = estimate_key_signature(nts)
     else:
-        if src == "v050" and train_v050:
-            pool = train_v050
+        if src == "external" and train_ext_buckets:
+            bkt = train_ext_buckets[int(local_rng.integers(0, len(train_ext_buckets)))]
+            item = bkt[int(local_rng.integers(0, len(bkt)))]
+        elif src == "v050" and train_v050:
+            item = train_v050[int(local_rng.integers(0, len(train_v050)))]
         elif src == "v040" and train_v040:
-            pool = train_v040
+            item = train_v040[int(local_rng.integers(0, len(train_v040)))]
         else:
-            pool = train_clean
-        item = pool[int(local_rng.integers(0, len(pool)))]
+            item = train_clean[int(local_rng.integers(0, len(train_clean)))]
         oracle_grid = item.oracle_grid
         r_g = float(local_rng.random())
         if item.pred_grid is not None and r_g < 0.50:
@@ -1464,8 +1472,8 @@ def _m2_sample_one_fork(src: str, local_rng: np.random.Generator) -> Dict[str, n
     sub_rp = align_oracle_pulses_to_grid_time_domain(sub_rp, oracle_grid, grid)
     scale_tgt, dur_scale = compute_grid_scale_relation(sub_n, pds, oracle_grid, grid, offset_semantics=sem)
 
-    # Sustain-extension augmentation on 35% of clean MIDI windows
-    if src == "clean" and local_rng.random() < 0.35:
+    # Sustain-extension augmentation on 35% of clean/external MIDI windows
+    if src in ("clean", "external") and local_rng.random() < 0.35:
         sub_n = _simulate_sustain_extension_notes(sub_n, pds, local_rng)
         sem = 1.0
 
@@ -1655,6 +1663,10 @@ def train_model2(
     output_dir: Path,
     v050_cache_dir: Optional[Path] = None,
     v050_checkpoint_dir: Optional[Path] = None,
+    external_dir: Optional[Path] = None,
+    external_mix: float = 0.25,
+    external_license: str = "all",
+    external_max_perfs_per_work: int = 6,
     model1_ckpt: Optional[Path] = None,
     init_ckpt: Optional[Path] = None,
     oof_pass1_ckpt: Optional[Path] = None,
@@ -1854,11 +1866,44 @@ def train_model2(
         else _prebuild_static_m2_dev(pred_cohort, max_n=len(pred_cohort), use_pred_grid=False)
     )
 
+    train_ext_by_work: Dict[str, List[_M2CachedPiece]] = defaultdict(list)
+    if external_dir is not None and Path(external_dir).is_dir():
+        from .external_corpus import iter_external_asap_pieces
+        from .splits import canonical_work_id as _canon_wid
+
+        for ep in iter_external_asap_pieces(
+            Path(external_dir),
+            manifest_path=manifest_path,
+            license_filter=external_license,
+            max_perfs_per_work=external_max_perfs_per_work,
+            load_score_alignment=True,
+        ):
+            if not ep.score_notes or not ep.perf_to_score_id or len(ep.beats_sec) < 8:
+                continue
+            oracle_e = build_oracle_beatgrid_v2(ep)
+            ord_e = sorted(ep.notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
+            refs_e = [ep.score_notes.get(ep.perf_to_score_id.get(n.note_id, "")) for n in ord_e]
+            if sum(1 for r in refs_e if r is not None) < 16:
+                continue
+            rp_e, _ = compute_piece_ref_pulses(ord_e, refs_e, oracle_e)
+            ekf, ekm = estimate_key_signature(ord_e)
+            e_item = _M2CachedPiece(
+                ep.piece_id, "train", ord_e, ep.pedals, refs_e, rp_e, oracle_e, None, 0.0, ekf, ekm, f"ext_{ep.corpus_source}"
+            )
+            train_ext_by_work[_canon_wid(ep.composer, ep.title)].append(e_item)
+        print(
+            f"Loaded {sum(len(v) for v in train_ext_by_work.values())} verified external pieces across "
+            f"{len(train_ext_by_work)} works for Model 2 (license={external_license}).",
+            flush=True,
+        )
+    train_ext_buckets = list(train_ext_by_work.values())
+
     # Fork CPU workers BEFORE any JAX GPU initialization
     _M2_FORK_CTX["pdmx_scores"] = pdmx_scores
     _M2_FORK_CTX["train_clean"] = train_clean
     _M2_FORK_CTX["train_v050"] = train_v050
     _M2_FORK_CTX["train_v040"] = train_v040
+    _M2_FORK_CTX["train_ext_buckets"] = train_ext_buckets
     _M2_FORK_CTX["pass1_oof_mix"] = pass1_oof_mix
     mp_ctx = mp.get_context("fork")
     proc_pool = mp_ctx.Pool(processes=max(1, num_workers))
@@ -2120,14 +2165,25 @@ def train_model2(
             return dur_comb
         return 0.45 * dur_comb + 0.30 * d["subbeat"] + 0.25 * d["staff"]
 
+    has_ext_m2 = len(train_ext_buckets) > 0 and external_mix > 0.0
+    w_ext_m2 = float(max(0.0, min(0.75, external_mix))) if has_ext_m2 else 0.0
     if train_v050:
-        src_names = ("pdmx", "clean", "v050", "v040")
-        w_raw = [0.36 if pdmx_scores else 0.0, 0.24, 0.28, 0.12 if train_v040 else 0.0]
+        base_names = ("pdmx", "clean", "v050", "v040")
+        base_raw = [0.36 if pdmx_scores else 0.0, 0.24, 0.28, 0.12 if train_v040 else 0.0]
     else:
-        src_names = ("pdmx", "clean", "v040")
-        w_raw = [0.40 if pdmx_scores else 0.0, 0.30, 0.30 if train_v040 else 0.0]
-    w_tot = sum(w_raw)
-    src_probs = tuple(w / w_tot for w in w_raw)
+        base_names = ("pdmx", "clean", "v040")
+        base_raw = [0.40 if pdmx_scores else 0.0, 0.30, 0.30 if train_v040 else 0.0]
+    base_tot = sum(base_raw)
+    if has_ext_m2 and base_tot > 0.0:
+        src_names = base_names + ("external",)
+        scale_base = (1.0 - w_ext_m2) / base_tot
+        src_probs = tuple(w * scale_base for w in base_raw) + (w_ext_m2,)
+    elif has_ext_m2:
+        src_names = ("external",)
+        src_probs = (1.0,)
+    else:
+        src_names = base_names
+        src_probs = tuple(w / max(1e-9, base_tot) for w in base_raw)
     task_args = [(s, seed, batch_size, src_names, src_probs) for s in range(1, num_steps + 1)]
 
     cpu_q: "queue.Queue[Tuple[Optional[Dict[str, np.ndarray]], Optional[BaseException]]]" = queue.Queue(maxsize=4)
@@ -2249,6 +2305,10 @@ def main() -> None:
     p.add_argument("--v050-cache", type=Path, default=None, help="Optional v0.5.0 --finger-release cached transcription directory.")
     p.add_argument("--v050-checkpoint", type=Path, default=None, help="Optional v0.5.0 audio-to-MIDI checkpoint directory.")
     p.add_argument("--pdmx-dir", type=Path, default=Path("scorer/results/m2/pdmx_clean"))
+    p.add_argument("--external-dir", type=Path, default=None, help="Optional compiled external aligned corpus directory.")
+    p.add_argument("--external-mix", type=float, default=0.25, help="Sampling fraction for external real aligned corpus.")
+    p.add_argument("--external-license", type=str, default="all", choices=["all", "cc_by", "nc"], help="License filter for external corpus.")
+    p.add_argument("--external-max-perfs-per-work", type=int, default=6, help="Max performances loaded per external canonical work.")
     p.add_argument("--model1-ckpt", type=Path, default=None)
     p.add_argument("--init-ckpt", type=Path, default=None, help="Optional Model 2 checkpoint to initialize weights from.")
     p.add_argument(
@@ -2297,6 +2357,10 @@ def main() -> None:
         checkpoint_dir=args.checkpoint,
         v050_cache_dir=args.v050_cache,
         v050_checkpoint_dir=args.v050_checkpoint,
+        external_dir=args.external_dir,
+        external_mix=args.external_mix,
+        external_license=args.external_license,
+        external_max_perfs_per_work=args.external_max_perfs_per_work,
         pdmx_clean_dir=args.pdmx_dir if args.pdmx_dir.is_dir() else None,
         model1_ckpt=args.model1_ckpt,
         init_ckpt=args.init_ckpt,

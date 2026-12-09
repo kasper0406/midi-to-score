@@ -1226,6 +1226,7 @@ def _align_predicted_grid_targets(
     ref_downbeats: Sequence[float],
     ref_time_signatures: Sequence[Tuple[float, TimeSignature, int]],
     *,
+    ref_beat_types: Optional[Sequence[str]] = None,
     tol_sec: float = 0.070,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Align predicted beats to reference beats within `±tol_sec` and assign local `0.5x/1x/2x` octave labels.
@@ -1282,6 +1283,22 @@ def _align_predicted_grid_targets(
             j = mi if abs(ref_mids[mi] - t_i) < abs(ref_mids[mi - 1] - t_i) else (mi - 1)
         r_lo = max(0, j - 1)
         r_hi = min(n_ref_i, j + 2)
+        # Mask out ALL heads (including 0.5x/2x octave) whenever the supporting reference interval
+        # or nearest reference beat is marked unreliable ("bR").
+        if ref_beat_types is not None:
+            ri_chk = int(ref_ins[i])
+            if ri_chk <= 0:
+                k_chk = 0
+            elif ri_chk >= n_ref:
+                k_chk = n_ref - 1
+            else:
+                k_chk = ri_chk if abs(ref_arr[ri_chk] - t_i) < abs(ref_arr[ri_chk - 1] - t_i) else (ri_chk - 1)
+            if k_chk < len(ref_beat_types) and ref_beat_types[k_chk] == "bR":
+                continue
+            b_lo = max(0, r_lo)
+            b_hi = min(len(ref_beat_types), r_hi + 1)
+            if any(ref_beat_types[bi] == "bR" for bi in range(b_lo, b_hi)):
+                continue
         ref_ibi_med = float(np.median(ref_ibis[r_lo:r_hi]))
         ratio = est_ibi_med / max(1e-4, ref_ibi_med)
 
@@ -1340,17 +1357,22 @@ def _build_augmented_bm_example(
     time_signatures: Sequence[Tuple[float, TimeSignature, int]],
     rng: np.random.Generator,
     *,
+    beat_types: Optional[Sequence[str]] = None,
     m1_preds: Optional[Dict[str, np.ndarray]] = None,
     m1_dropout: float = 0.30,
     max_beats: int = BM_MAX_BEATS,
     augment: bool = True,
 ) -> Dict[str, np.ndarray]:
-    """Build one padded `[max_beats, 48]` BeatMetre training/eval example with 0.5x/2x & real/sim M1 summaries."""
+    """Build one padded `[max_beats, 48]` BeatMetre training/eval example with 0.5x/2x, `bR` masking, & M1 summaries."""
     b_arr = np.asarray(beats_sec, dtype=np.float64)
     if len(b_arr) < 4:
         return _empty_bm_example(max_beats)
 
     db_true, grp_true, wts_true = _align_beat_targets(b_arr, downbeats_sec, time_signatures)
+    if beat_types is not None and len(beat_types) == len(b_arr):
+        rel_true = np.asarray([0.0 if bt == "bR" else 1.0 for bt in beat_types], dtype=np.float32)
+    else:
+        rel_true = np.ones((len(b_arr),), dtype=np.float32)
 
     # Decide tempo-octave resampling mode during training: 65% true 1x, 17.5% 0.5x (too slow), 17.5% 2x (too fast)
     oct_cls = OCTAVE_ONE
@@ -1360,6 +1382,7 @@ def _build_augmented_bm_example(
             oct_cls = OCTAVE_HALF
             off = int(rng.integers(0, 2))
             b_use = b_arr[off::2].copy()
+            rel_use = rel_true[off::2].copy()
             db_use = np.zeros((len(b_use),), dtype=np.float32)
             grp_use = np.zeros((len(b_use),), dtype=np.int32)
             wts_use = np.zeros((len(b_use),), dtype=np.int32)
@@ -1370,16 +1393,21 @@ def _build_augmented_bm_example(
             b_use = np.empty((2 * len(b_arr) - 1,), dtype=np.float64)
             b_use[0::2] = b_arr
             b_use[1::2] = mids
+            rel_use = np.empty((2 * len(b_arr) - 1,), dtype=np.float32)
+            rel_use[0::2] = rel_true
+            rel_use[1::2] = np.minimum(rel_true[:-1], rel_true[1:])
             db_use = np.zeros((len(b_use),), dtype=np.float32)
             grp_use = np.zeros((len(b_use),), dtype=np.int32)
             wts_use = np.zeros((len(b_use),), dtype=np.int32)
             m_valid = False
         else:
             b_use = b_arr.copy()
+            rel_use = rel_true.copy()
             db_use, grp_use, wts_use = db_true, grp_true, wts_true
             m_valid = True
     else:
         b_use = b_arr.copy()
+        rel_use = rel_true.copy()
         db_use, grp_use, wts_use = db_true, grp_true, wts_true
         m_valid = True
 
@@ -1396,6 +1424,7 @@ def _build_augmented_bm_example(
         s_i, e_i = 0, n_tot
 
     b_use = b_use[s_i:e_i].copy()
+    rel_use = rel_use[s_i:e_i]
     db_use = db_use[s_i:e_i]
     grp_use = grp_use[s_i:e_i]
     wts_use = wts_use[s_i:e_i]
@@ -1475,9 +1504,9 @@ def _build_augmented_bm_example(
 
     x_pad[:ln] = feats
     v_pad[:ln] = 1.0
-    o_pad[:ln] = 1.0
+    o_pad[:ln] = rel_use
     if m_valid:
-        m_pad[:ln] = 1.0
+        m_pad[:ln] = rel_use
         db_pad[:ln] = db_use
         grp_pad[:ln] = grp_use
         wts_pad[:ln] = wts_use
@@ -1513,6 +1542,7 @@ def _build_real_grid_bm_example(
             item["downbeats_sec"],
             item["time_signatures"],
             rng,
+            beat_types=item.get("beat_types"),
             m1_preds=m1_preds,
             m1_dropout=0.30,
             max_beats=max_beats,
@@ -1538,6 +1568,7 @@ def _build_real_grid_bm_example(
         item["beats_sec"],
         item["downbeats_sec"],
         item["time_signatures"],
+        ref_beat_types=item.get("beat_types"),
         tol_sec=tol_sec,
     )
 
@@ -1830,6 +1861,7 @@ def _sample_bm_batch(
                 it["downbeats_sec"],
                 it["time_signatures"],
                 rng,
+                beat_types=it.get("beat_types"),
                 m1_preds=it.get("m1_preds"),
                 m1_dropout=0.30,
                 augment=True,
@@ -1870,6 +1902,9 @@ def train_beat_metre(
     checkpoint_dir: Optional[Path] = None,
     v050_cache_dir: Optional[Path] = None,
     v050_checkpoint_dir: Optional[Path] = None,
+    external_dir: Optional[Path] = None,
+    external_license: str = "all",
+    external_max_perfs_per_work: int = 6,
     output_dir: Path = Path("scorer/results/m2/beat_metre_run"),
     num_steps: int = 4000,
     batch_size: int = 32,
@@ -1957,6 +1992,7 @@ def train_beat_metre(
             "pedals": piece.pedals,
             "beats_sec": piece.beats_sec,
             "downbeats_sec": piece.downbeats_sec,
+            "beat_types": piece.beat_types,
             "time_signatures": piece.time_signatures,
         }
         if row["split"] == "train":
@@ -1978,6 +2014,7 @@ def train_beat_metre(
                     "pedals": tx5_peds,
                     "beats_sec": piece.beats_sec,
                     "downbeats_sec": piece.downbeats_sec,
+                    "beat_types": piece.beat_types,
                     "time_signatures": piece.time_signatures,
                 }
                 if row["split"] == "train":
@@ -1998,12 +2035,49 @@ def train_beat_metre(
                     "pedals": tx_peds,
                     "beats_sec": piece.beats_sec,
                     "downbeats_sec": piece.downbeats_sec,
+                    "beat_types": piece.beat_types,
                     "time_signatures": piece.time_signatures,
                 }
                 if row["split"] == "train":
                     train_items.append(v040_it)
                 else:
                     dev_v040_items.append(v040_it)
+
+    ext_loaded = 0
+    if external_dir is not None and Path(external_dir).is_dir():
+        from .external_corpus import load_external_asap_pieces
+        from .splits import canonical_work_id as _canon_wid
+
+        ext_pieces = load_external_asap_pieces(
+            Path(external_dir),
+            manifest_path=manifest_path,
+            license_filter=external_license,
+            max_perfs_per_work=external_max_perfs_per_work,
+            load_score_alignment=False,
+        )
+        for ep in ext_pieces:
+            if len(ep.beats_sec) < 8:
+                continue
+            train_items.append(
+                {
+                    "piece_id": ep.piece_id,
+                    "work_id": _canon_wid(ep.composer, ep.title),
+                    "source_kind": f"ext_{ep.corpus_source}",
+                    "offset_semantics": 0.0,
+                    "notes": ep.notes,
+                    "pedals": ep.pedals,
+                    "beats_sec": ep.beats_sec,
+                    "downbeats_sec": ep.downbeats_sec,
+                    "beat_types": ep.beat_types,
+                    "time_signatures": ep.time_signatures,
+                    "license_tag": ep.license_tag,
+                }
+            )
+            ext_loaded += 1
+        print(
+            f"Loaded {ext_loaded} verified external pieces for BeatMetre (license={external_license}).",
+            flush=True,
+        )
 
     dev_primary_items = dev_v050_items if dev_v050_items else (dev_v040_items if dev_v040_items else dev_clean_items)
     dev_primary_tag = "v050" if dev_v050_items else ("v040" if dev_v040_items else "clean")
@@ -2462,6 +2536,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--asap-dir", type=Path, default=Path("./datasets/asap-dataset"))
     p.add_argument("--maestro-dir", type=Path, default=Path("./datasets/maestro-v3.0.0"))
     p.add_argument("--pdmx-dir", type=Path, default=Path("scorer/results/m2/pdmx_clean"))
+    p.add_argument("--external-dir", type=Path, default=None, help="Optional compiled external aligned corpus directory.")
+    p.add_argument("--external-license", type=str, default="all", choices=["all", "cc_by", "nc"], help="License filter for external corpus.")
+    p.add_argument("--external-max-perfs-per-work", type=int, default=6, help="Max performances loaded per external canonical work.")
     p.add_argument("--model1-ckpt", type=Path, default=None, help="Optional Model 1 checkpoint for real M1 grids/emissions.")
     p.add_argument("--v040-cache", type=Path, default=None, help="Optional v0.4.0 cached transcription directory.")
     p.add_argument("--checkpoint", type=Path, default=None, help="Optional v0.4.0 audio-to-MIDI checkpoint directory.")
@@ -2492,6 +2569,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             checkpoint_dir=args.checkpoint,
             v050_cache_dir=args.v050_cache,
             v050_checkpoint_dir=args.v050_checkpoint,
+            external_dir=args.external_dir,
+            external_license=args.external_license,
+            external_max_perfs_per_work=args.external_max_perfs_per_work,
             output_dir=args.output_dir,
             num_steps=args.steps,
             batch_size=args.batch_size,
