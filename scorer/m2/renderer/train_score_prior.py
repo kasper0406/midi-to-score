@@ -224,6 +224,8 @@ def train_score_prior(
     """Train `ScorePriorNNX` on `pdmx_clean` and save the best EMA checkpoint."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if compute_dtype == "bfloat16":
+        jax.config.update("jax_default_matmul_precision", "bfloat16")
 
     train_pool, val_pool = load_pdmx_for_score_prior(
         pdmx_clean_dir,

@@ -651,6 +651,13 @@ class CausalRoPETransformerBlock(nnx.Module):
         return x + self.ff_drop(h2, deterministic=deterministic, rngs=rngs)
 
 
+def _embed_one_hot(emb: nnx.Embed, idx: jax.Array, dtype) -> jax.Array:
+    """Gather/scatter-free one-hot matmul embedding (eliminates GPU atomicAdd contention on small tables)."""
+    w = emb.embedding[...].astype(dtype)
+    oh = jax.nn.one_hot(idx, w.shape[0], dtype=dtype)
+    return jnp.matmul(oh, w)
+
+
 class ScorePriorNNX(nnx.Module):
     """Causal autoregressive symbolic sheet-music prior `log p_score(S)`."""
 
@@ -720,17 +727,17 @@ class ScorePriorNNX(nnx.Module):
         b, w = ts_id.shape
         dt = self.compute_dtype or jnp.float32
 
-        # Embed every note token `0..W-1`, then shift right by 1 with learned BOS at t=0
+        # Embed every note token `0..W-1` via scatter-free one-hot GEMM, then shift right by 1 with learned BOS at t=0
         note_cat = jnp.concatenate(
             [
-                self.bib_emb(batch["beat_in_bar_int"]),
-                self.subdiv_emb(batch["onset_subdiv"]),
-                self.delta_emb(batch["delta_onset"]),
-                self.dur_emb(batch["duration_cls"]),
-                self.staff_emb(batch["staff_cls"]),
-                self.voice_emb(batch["voice_cls"]),
-                self.pitch_emb(batch["pitch_idx"]),
-                self.interval_emb(batch["pitch_interval"]),
+                _embed_one_hot(self.bib_emb, batch["beat_in_bar_int"], dt),
+                _embed_one_hot(self.subdiv_emb, batch["onset_subdiv"], dt),
+                _embed_one_hot(self.delta_emb, batch["delta_onset"], dt),
+                _embed_one_hot(self.dur_emb, batch["duration_cls"], dt),
+                _embed_one_hot(self.staff_emb, batch["staff_cls"], dt),
+                _embed_one_hot(self.voice_emb, batch["voice_cls"], dt),
+                _embed_one_hot(self.pitch_emb, batch["pitch_idx"], dt),
+                _embed_one_hot(self.interval_emb, batch["pitch_interval"], dt),
                 batch["cont_feats"].astype(dt),
             ],
             axis=-1,
@@ -740,7 +747,7 @@ class ScorePriorNNX(nnx.Module):
         shifted_prev = jnp.concatenate([bos, note_emb[:, :-1, :]], axis=1)  # position t sees note_{t-1}
 
         # Add declared TS_t so p(note_t | note_{<t}, TS_t) penalizes metre-rhythm mismatch
-        h = self.in_norm(shifted_prev + self.ts_emb(ts_id)).astype(dt)
+        h = self.in_norm(shifted_prev + _embed_one_hot(self.ts_emb, ts_id, dt)).astype(dt)
 
         valid_b = batch["valid_mask"] > 0.5
         tril = jnp.tril(jnp.ones((w, w), dtype=jnp.bool_))  # [W, W]
@@ -771,11 +778,10 @@ class ScorePriorNNX(nnx.Module):
 # Exact Factorized Per-Note NLL / Log-Likelihood
 # ---------------------------------------------------------------------------
 def _ce_per_token(logits: jax.Array, targets: jax.Array) -> jax.Array:
-    """Exact token-level cross-entropy `-log p(target)` in float32, shape `[B, W]`."""
+    """Exact token-level cross-entropy `-log p(target)` in float32, shape `[B, W]` (scatter-free)."""
     log_p = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
-    idx = targets[..., None].astype(jnp.int32)
-    picked = jnp.take_along_axis(log_p, idx, axis=-1)[..., 0]
-    return -picked
+    oh = jax.nn.one_hot(targets.astype(jnp.int32), logits.shape[-1], dtype=jnp.float32)
+    return -jnp.sum(oh * log_p, axis=-1)
 
 
 def _bce_sum_per_token(logits: jax.Array, targets: jax.Array) -> jax.Array:

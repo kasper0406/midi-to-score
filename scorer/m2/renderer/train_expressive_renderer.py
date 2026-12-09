@@ -754,6 +754,8 @@ def train_expressive_renderer(
     """Train `ExpressiveRendererNNX` on `(n)ASAP` `train` (+ optional external aligned corpora)."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if compute_dtype == "bfloat16":
+        jax.config.update("jax_default_matmul_precision", "bfloat16")
 
     train_pool, dev_pool = load_asap_renderer_pools(
         manifest_path=manifest_path,

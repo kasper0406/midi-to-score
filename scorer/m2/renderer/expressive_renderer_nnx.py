@@ -649,6 +649,13 @@ class ExpressiveRendererConfig:
     compute_dtype: str = "float32"
 
 
+def _embed_one_hot(emb: nnx.Embed, idx: jax.Array, dtype) -> jax.Array:
+    """Gather/scatter-free one-hot matmul embedding (eliminates GPU atomicAdd contention on small tables)."""
+    w = emb.embedding[...].astype(dtype)
+    oh = jax.nn.one_hot(idx, w.shape[0], dtype=dtype)
+    return jnp.matmul(oh, w)
+
+
 class ExpressiveRendererNNX(nnx.Module):
     """Bidirectional RoPE Note+Beat Transformer mapping score structure + style -> probabilistic MIDI."""
 
@@ -758,7 +765,7 @@ class ExpressiveRendererNNX(nnx.Module):
         # 1. Style / steadiness conditioning FiLM vectors
         s_vec = jax.nn.gelu(
             self.style_mlp(
-                self.steadiness_emb(batch["steadiness_bucket"])
+                _embed_one_hot(self.steadiness_emb, batch["steadiness_bucket"], dt)
                 + self.style_z_proj(batch["style_z"].astype(dt))
             )
         )  # [B, D]
@@ -770,9 +777,9 @@ class ExpressiveRendererNNX(nnx.Module):
         # 2. Note-level Bidirectional RoPE Transformer
         h_n = (
             self.note_in_proj(note_feats)
-            + self.note_ts_emb(batch["note_ts_id"])
-            + self.note_subdiv_emb(batch["note_subdiv_cls"])
-            + self.note_dur_emb(batch["note_dur_cls"])
+            + _embed_one_hot(self.note_ts_emb, batch["note_ts_id"], dt)
+            + _embed_one_hot(self.note_subdiv_emb, batch["note_subdiv_cls"], dt)
+            + _embed_one_hot(self.note_dur_emb, batch["note_dur_cls"], dt)
         )
         h_n = self.note_in_norm(h_n).astype(dt)
         h_n = (h_n * (1.0 + 0.1 * jnp.tanh(n_gamma)) + n_beta) * note_mask_f[:, :, None]
@@ -793,7 +800,7 @@ class ExpressiveRendererNNX(nnx.Module):
         # 4. Beat-level Bidirectional RoPE Transformer
         h_b = (
             self.beat_in_proj(beat_feats)
-            + self.beat_ts_emb(batch["beat_ts_id"])
+            + _embed_one_hot(self.beat_ts_emb, batch["beat_ts_id"], dt)
             + self.note_to_beat_proj(pooled_notes_per_beat)
         )
         h_b = self.beat_in_norm(h_b).astype(dt)
