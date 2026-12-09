@@ -132,10 +132,12 @@ def _compute_measure_timestamps(
     qpb_by_measure: Dict[int, float],
 ) -> Tuple[Dict[int, float], Dict[int, float]]:
     """Compute wall-clock `(start_sec, end_sec)` for every measure in `layout`."""
+    from .musicxml import _beat_to_sec_for_grid
+
     meta = result.metadata if isinstance(result.metadata, dict) else {}
     grid = result.beat_grid
     grid_v2 = meta.get("beat_grid_v2")
-    if grid_v2 is None and hasattr(grid, "quarter_to_beat") and hasattr(grid, "beat_to_sec"):
+    if grid_v2 is None and hasattr(grid, "quarter_to_beat"):
         grid_v2 = grid
 
     first_m = layout.first_measure
@@ -150,19 +152,23 @@ def _compute_measure_timestamps(
         q_end = layout.total_divs / float(DIVISIONS_PER_QUARTER)
         boundary_beats[last_m + 1] = float(grid_v2.quarter_to_beat(q_end))
     else:
-        cur_beat = 0.0
-        boundary_beats[first_m] = 0.0
+        first_qpb = max(
+            0.0625,
+            float(layout.grid_qpb_for(0) if first_m == 1 else layout.grid_qpb_for(first_m)),
+        )
+        cur_beat = (layout.starts[first_m] / float(DIVISIONS_PER_QUARTER)) / first_qpb
+        boundary_beats[first_m] = cur_beat
         for m in range(first_m, last_m + 1):
             m_quarters = layout.length(m) / float(DIVISIONS_PER_QUARTER)
-            qpb = max(0.0625, float(qpb_by_measure[m]))
+            qpb = max(0.0625, float(layout.grid_qpb_for(m)))
             cur_beat += m_quarters / qpb
             boundary_beats[m + 1] = cur_beat
 
     starts_sec: Dict[int, float] = {}
     ends_sec: Dict[int, float] = {}
     for m in range(first_m, last_m + 1):
-        starts_sec[m] = float(grid.beat_to_sec(boundary_beats[m]))
-        ends_sec[m] = float(grid.beat_to_sec(boundary_beats[m + 1]))
+        starts_sec[m] = _beat_to_sec_for_grid(grid, boundary_beats[m])
+        ends_sec[m] = _beat_to_sec_for_grid(grid, boundary_beats[m + 1])
     return starts_sec, ends_sec
 
 
@@ -363,9 +369,8 @@ def detect_repeat_sections(
         _build_measure_layout,
         _format_sound_tempo,
         _key_for_bar,
-        _lookup_bar_qpb,
         _metronome_beat_unit,
-        _tempo_for_bar,
+        _resolve_tempo_by_measure,
     )
 
     layout = _build_measure_layout(result)
@@ -384,25 +389,15 @@ def detect_repeat_sections(
     if raw_tempo_segs:
         tempo_segments = [(int(s_b), int(e_b), float(bpm)) for s_b, e_b, bpm in raw_tempo_segs]
 
-    raw_qpb_segs = meta.get("metre_qpb_segments")
-    if (
-        not raw_qpb_segs
-        and hasattr(result.beat_grid, "metre_segments")
-        and getattr(result.beat_grid, "metre_segments")
-    ):
-        raw_qpb_segs = [
-            (int(seg.start_bar), int(seg.end_bar), max(0.0625, float(seg.quarters_per_beat)))
-            for seg in getattr(result.beat_grid, "metre_segments")
-        ]
-    qpb_segments: Optional[List[Tuple[int, int, float]]] = None
-    if raw_qpb_segs:
-        qpb_segments = [(int(s_b), int(e_b), max(0.0625, float(q))) for s_b, e_b, q in raw_qpb_segs]
-
-    qpb_by_measure: Dict[int, float] = {}
-    for m in range(first_m, last_m + 1):
-        bar_0 = max(0, m - 1)
-        ts_m = layout.time_sigs[m]
-        qpb_by_measure[m] = _lookup_bar_qpb(bar_0, ts_m.quarters_per_beat, qpb_segments)
+    qpb_by_measure: Dict[int, float] = {
+        m: layout.tempo_qpb_for(m) for m in range(first_m, last_m + 1)
+    }
+    tempo_by_measure = _resolve_tempo_by_measure(
+        result,
+        layout,
+        [(m, m) for m in range(first_m, last_m + 1)],
+        tempo_segments,
+    )
 
     starts_sec, ends_sec = _compute_measure_timestamps(result, layout, qpb_by_measure)
 
@@ -425,7 +420,7 @@ def detect_repeat_sections(
         bar_0 = m - 1
         kf_m, km_m = _key_for_bar(bar_0, result.key_fifths, result.key_mode, key_segments)
         qpb_m = qpb_by_measure[m]
-        raw_tempo_m = float(max(20.0, min(300.0, _tempo_for_bar(bar_0, result.beat_grid.tempo_bpm_median, tempo_segments))))
+        raw_tempo_m = float(max(5.0, min(1200.0, tempo_by_measure[m])))
         bpm_int = int(round(raw_tempo_m))
         beat_unit, dotted = _metronome_beat_unit(ts_m, qpb_m)
         sound_tempo = _format_sound_tempo(raw_tempo_m, qpb_m)

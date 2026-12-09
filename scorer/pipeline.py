@@ -6,7 +6,13 @@ from typing import Sequence
 
 from .beats import estimate_beats_and_metre
 from .musicxml import estimate_tempo_segments
-from .pitch import estimate_key_segments, estimate_key_signature, key_fifths_for_notes, spell_pitches_ps13
+from .pitch import (
+    estimate_key_segments,
+    estimate_key_signature,
+    fix_simultaneous_augmented_unisons,
+    key_fifths_for_notes,
+    spell_pitches_ps13,
+)
 from .quantize import quantize_notes, simplify_pedals
 from .silence import (
     DEFAULT_LEAD_MARGIN_SEC,
@@ -111,6 +117,7 @@ def score_piece(
         qn.step = step
         qn.alter = alter
         qn.octave = octave
+    fix_simultaneous_augmented_unisons(qnotes, default_fifths=open_kf, key_segments=key_segments)
 
     # Stage 6: Pedal lines & section tempo map
     pedal_lines = simplify_pedals(work_pedals, beat_grid)

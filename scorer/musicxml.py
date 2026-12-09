@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .pitch import resolve_chord_augmented_unison_spellings
 from .quantize import DIVISIONS_PER_QUARTER
 from .types import QuantizedNote, ScoreResult, TimeSignature
 
@@ -454,6 +456,116 @@ def _lookup_bar_qpb(
     return max(0.0625, float(qpb_segments[-1][2]))
 
 
+def _segment_log_tempo_runs(
+    bar_qbpm: np.ndarray,
+    *,
+    min_segment_bars: int = 4,
+    min_rel_jump: float = 0.15,
+    l2_penalty: float = 0.060,
+    require_smooth_edge: bool = False,
+) -> List[Tuple[int, int]]:
+    """Optimal 1D delayed-PELT segmentation in log quarter-BPM with rubato/fermata rejection."""
+    n_bars = int(len(bar_qbpm))
+    if n_bars <= 0:
+        return []
+    L = max(1, int(min_segment_bars))
+    if n_bars < 2 * L:
+        return [(0, n_bars)]
+
+    # 3-bar running median (interior + 3-bar endpoint window) eliminates 1-bar fermatas
+    # while preserving exact step edges of length >= 2 bars.
+    smooth_qbpm = bar_qbpm.copy()
+    if n_bars >= 3:
+        smooth_qbpm[0] = float(np.median(bar_qbpm[0:3]))
+        for b in range(1, n_bars - 1):
+            smooth_qbpm[b] = float(np.median(bar_qbpm[b - 1 : b + 2]))
+        smooth_qbpm[-1] = float(np.median(bar_qbpm[-3:]))
+
+    y = np.log(np.maximum(smooth_qbpm, 1e-3))
+    p1 = np.zeros(n_bars + 1, dtype=np.float64)
+    p2 = np.zeros(n_bars + 1, dtype=np.float64)
+    p1[1:] = np.cumsum(y)
+    p2[1:] = np.cumsum(y * y)
+
+    def _seg_sse(a: int, b: int) -> float:
+        cnt = b - a
+        if cnt <= 1:
+            return 0.0
+        s1 = float(p1[b] - p1[a])
+        s2 = float(p2[b] - p2[a])
+        return max(0.0, s2 - (s1 * s1) / float(cnt))
+
+    pen = max(0.0, float(l2_penalty))
+    if _seg_sse(0, n_bars) <= pen + 1e-12:
+        return [(0, n_bars)]
+
+    inf = 1e18
+    dp = np.full(n_bars + 1, inf, dtype=np.float64)
+    prev_idx = np.full(n_bars + 1, -1, dtype=np.int32)
+    dp[0] = -pen
+
+    cand_starts = np.array([0], dtype=np.int32)
+    for b in range(L, n_bars + 1):
+        if b >= 2 * L:
+            k = b - L
+            if dp[k] < inf * 0.5:
+                cnt_k = (k - cand_starts).astype(np.float64)
+                s1_k = p1[k] - p1[cand_starts]
+                s2_k = p2[k] - p2[cand_starts]
+                sse_k = np.maximum(0.0, s2_k - (s1_k * s1_k) / np.maximum(1.0, cnt_k))
+                keep = (dp[cand_starts] + sse_k) <= (dp[k] + 1e-12)
+                cand_starts = np.append(cand_starts[keep], np.int32(k))
+
+        cnt_b = (b - cand_starts).astype(np.float64)
+        s1_b = p1[b] - p1[cand_starts]
+        s2_b = p2[b] - p2[cand_starts]
+        sse_b = np.maximum(0.0, s2_b - (s1_b * s1_b) / np.maximum(1.0, cnt_b))
+        costs = dp[cand_starts] + sse_b + pen
+        best_pos = int(np.argmin(costs))
+        dp[b] = float(costs[best_pos])
+        prev_idx[b] = int(cand_starts[best_pos])
+
+    segs: List[Tuple[int, int]] = []
+    cur = n_bars
+    while cur > 0:
+        a = int(prev_idx[cur])
+        if a < 0:
+            segs = [(0, n_bars)]
+            break
+        segs.append((a, cur))
+        cur = a
+    segs.reverse()
+
+    min_ratio = 1.0 + max(0.0, float(min_rel_jump))
+    min_local_ratio = 1.0 + 0.65 * max(0.0, float(min_rel_jump))
+    while len(segs) > 1:
+        meds = [float(np.median(bar_qbpm[s:e])) for s, e in segs]
+        best_i = -1
+        best_dsse = inf
+        for i in range(len(segs) - 1):
+            s0, e0 = segs[i]
+            s1, e1 = segs[i + 1]
+            lo_m = min(meds[i], meds[i + 1])
+            hi_m = max(meds[i], meds[i + 1])
+            ratio = hi_m / max(lo_m, 1e-6)
+            loc_l = float(np.median(bar_qbpm[max(s0, e0 - 2) : e0]))
+            loc_r = float(np.median(bar_qbpm[s1 : min(e1, s1 + 2)]))
+            local_ratio = max(loc_l, loc_r) / max(min(loc_l, loc_r), 1e-6)
+            edge_l = float(smooth_qbpm[e0 - 1])
+            edge_r = float(smooth_qbpm[s1])
+            edge_ratio = max(edge_l, edge_r) / max(min(edge_l, edge_r), 1e-6)
+            if ratio < min_ratio or local_ratio < min_local_ratio or (require_smooth_edge and edge_ratio < min_ratio):
+                dsse = _seg_sse(s0, e1) - (_seg_sse(s0, e0) + _seg_sse(s1, e1))
+                if dsse < best_dsse - 1e-12:
+                    best_dsse = dsse
+                    best_i = i
+        if best_i < 0:
+            break
+        segs[best_i : best_i + 2] = [(segs[best_i][0], segs[best_i + 1][1])]
+
+    return segs
+
+
 def estimate_tempo_segments(
     grid: object,
     *,
@@ -553,112 +665,18 @@ def estimate_tempo_segments(
                 sub_s = sub_e
         return out
 
-    L = max(1, int(min_segment_bars))
-    if n_bars < 2 * L:
-        return _emit_qbpm_runs([(0, n_bars)])
-
-    # 3-bar running median (interior + 3-bar endpoint window) eliminates 1-bar fermatas
-    # while preserving exact step edges of length >= 2 bars.
-    smooth_qbpm = bar_qbpm.copy()
-    if n_bars >= 3:
-        smooth_qbpm[0] = float(np.median(bar_qbpm[0:3]))
-        for b in range(1, n_bars - 1):
-            smooth_qbpm[b] = float(np.median(bar_qbpm[b - 1 : b + 2]))
-        smooth_qbpm[-1] = float(np.median(bar_qbpm[-3:]))
-
-    y = np.log(np.maximum(smooth_qbpm, 1e-3))
-    p1 = np.zeros(n_bars + 1, dtype=np.float64)
-    p2 = np.zeros(n_bars + 1, dtype=np.float64)
-    p1[1:] = np.cumsum(y)
-    p2[1:] = np.cumsum(y * y)
-
-    def _seg_sse(a: int, b: int) -> float:
-        cnt = b - a
-        if cnt <= 1:
-            return 0.0
-        s1 = float(p1[b] - p1[a])
-        s2 = float(p2[b] - p2[a])
-        return max(0.0, s2 - (s1 * s1) / float(cnt))
-
-    pen = max(0.0, float(l2_penalty))
-    # Exact O(M) early exit: if total 1-segment SSE <= pen, no split can improve the objective
-    if _seg_sse(0, n_bars) <= pen + 1e-12:
-        return _emit_qbpm_runs([(0, n_bars)])
-
-    inf = 1e18
-    dp = np.full(n_bars + 1, inf, dtype=np.float64)
-    prev_idx = np.full(n_bars + 1, -1, dtype=np.int32)
-    dp[0] = -pen
-
-    # Vectorized optimal partitioning with exact delayed PELT pruning (Killick et al. 2012)
-    # Candidate set `cand_starts` tracks valid predecessors `a` for future endpoints.
-    cand_starts = np.array([0], dtype=np.int32)
-    for b in range(L, n_bars + 1):
-        if b >= 2 * L:
-            # Add k = b - L (now reachable for all t >= b) and apply exact delayed pruning at k:
-            # any a < k with dp[a] + C(a, k) > dp[k] is strictly dominated by k for all t >= b.
-            k = b - L
-            if dp[k] < inf * 0.5:
-                cnt_k = (k - cand_starts).astype(np.float64)
-                s1_k = p1[k] - p1[cand_starts]
-                s2_k = p2[k] - p2[cand_starts]
-                sse_k = np.maximum(0.0, s2_k - (s1_k * s1_k) / np.maximum(1.0, cnt_k))
-                keep = (dp[cand_starts] + sse_k) <= (dp[k] + 1e-12)
-                cand_starts = np.append(cand_starts[keep], np.int32(k))
-
-        cnt_b = (b - cand_starts).astype(np.float64)
-        s1_b = p1[b] - p1[cand_starts]
-        s2_b = p2[b] - p2[cand_starts]
-        sse_b = np.maximum(0.0, s2_b - (s1_b * s1_b) / np.maximum(1.0, cnt_b))
-        costs = dp[cand_starts] + sse_b + pen
-        best_pos = int(np.argmin(costs))
-        dp[b] = float(costs[best_pos])
-        prev_idx[b] = int(cand_starts[best_pos])
-
-    # Backtrack intervals [(s, e), ...]
-    segs: List[Tuple[int, int]] = []
-    cur = n_bars
-    while cur > 0:
-        a = int(prev_idx[cur])
-        if a < 0:
-            segs = [(0, n_bars)]
-            break
-        segs.append((a, cur))
-        cur = a
-    segs.reverse()
-
-    # Deterministic greedy post-merge: merge adjacent segments if whole-segment median ratio
-    # is < 1 + min_rel_jump OR the local 2-bar boundary median jump is < 1 + 0.65 * min_rel_jump
-    # (rejects smooth expressive rubato waves while preserving genuine section tempo jumps).
-    min_ratio = 1.0 + max(0.0, float(min_rel_jump))
-    min_local_ratio = 1.0 + 0.65 * max(0.0, float(min_rel_jump))
-    while len(segs) > 1:
-        meds = [float(np.median(bar_qbpm[s:e])) for s, e in segs]
-        best_i = -1
-        best_dsse = inf
-        for i in range(len(segs) - 1):
-            s0, e0 = segs[i]
-            s1, e1 = segs[i + 1]
-            lo_m = min(meds[i], meds[i + 1])
-            hi_m = max(meds[i], meds[i + 1])
-            ratio = hi_m / max(lo_m, 1e-6)
-            loc_l = float(np.median(bar_qbpm[max(s0, e0 - 2) : e0]))
-            loc_r = float(np.median(bar_qbpm[s1 : min(e1, s1 + 2)]))
-            local_ratio = max(loc_l, loc_r) / max(min(loc_l, loc_r), 1e-6)
-            if ratio < min_ratio or local_ratio < min_local_ratio:
-                dsse = _seg_sse(s0, e1) - (_seg_sse(s0, e0) + _seg_sse(s1, e1))
-                if dsse < best_dsse - 1e-12:
-                    best_dsse = dsse
-                    best_i = i
-        if best_i < 0:
-            break
-        segs[best_i : best_i + 2] = [(segs[best_i][0], segs[best_i + 1][1])]
-
+    segs = _segment_log_tempo_runs(
+        bar_qbpm,
+        min_segment_bars=min_segment_bars,
+        min_rel_jump=min_rel_jump,
+        l2_penalty=l2_penalty,
+    )
     return _emit_qbpm_runs(segs)
 
 # Legal note/rest division lengths in DIVISIONS_PER_QUARTER = 24
 # Mapping: divs -> (musicxml_type, dots, time_mod_actual_normal_or_None)
 _DIV_TO_SYMBOL: Dict[int, Tuple[str, int, Optional[Tuple[int, int]]]] = {
+    144: ("whole", 1, None),
     96: ("whole", 0, None),
     72: ("half", 1, None),
     48: ("half", 0, None),
@@ -676,7 +694,7 @@ _DIV_TO_SYMBOL: Dict[int, Tuple[str, int, Optional[Tuple[int, int]]]] = {
     1: ("64th", 0, (3, 2)),
 }
 
-_DECOMPOSE_ORDER: Tuple[int, ...] = (96, 72, 48, 36, 24, 18, 12, 9, 8, 6, 4, 3, 2, 1)
+_DECOMPOSE_ORDER: Tuple[int, ...] = (144, 96, 72, 48, 36, 24, 18, 12, 9, 8, 6, 4, 3, 2, 1)
 
 _TYPE_TO_BEAM_DEPTH: Dict[str, int] = {
     "eighth": 1,
@@ -694,6 +712,7 @@ def _beam_depth_for_div(dur_div: int) -> int:
 def _compute_beam_levels(
     chord_records: Sequence[Tuple[int, int, List["_MeasureNoteSeg"]]],
     beat_divs: int,
+    phase_offset: int = 0,
 ) -> List[List[Tuple[int, str]]]:
     """Compute MusicXML 3.1 multi-level `<beam number="k">` states (levels 1..4 + hooks) per chord record."""
     n = len(chord_records)
@@ -703,17 +722,18 @@ def _compute_beam_levels(
 
     depths = [_beam_depth_for_div(dur_d) for _, dur_d, _ in chord_records]
     sub_unit = max(1, int(beat_divs) // 2)
+    ph = int(phase_offset)
     i = 0
     while i < n:
         if depths[i] == 0:
             i += 1
             continue
-        beat_i = chord_records[i][0] // beat_divs
+        beat_i = (chord_records[i][0] + ph) // beat_divs
         j = i
         while (
             j + 1 < n
             and depths[j + 1] > 0
-            and (chord_records[j + 1][0] // beat_divs) == beat_i
+            and ((chord_records[j + 1][0] + ph) // beat_divs) == beat_i
             and chord_records[j + 1][0] == chord_records[j][0] + chord_records[j][1]
         ):
             j += 1
@@ -735,7 +755,7 @@ def _compute_beam_levels(
                             state = "forward hook"
                         elif idx == j:
                             state = "backward hook"
-                        elif (chord_records[idx][0] % sub_unit) == 0:
+                        elif ((chord_records[idx][0] + ph) % sub_unit) == 0:
                             state = "forward hook"
                         else:
                             state = "backward hook"
@@ -747,6 +767,7 @@ def _compute_beam_levels(
 
 def _compute_tuplet_brackets(
     chord_records: Sequence[Tuple[int, int, List["_MeasureNoteSeg"]]],
+    phase_offset: int = 0,
 ) -> Tuple[List[bool], List[bool]]:
     """Compute paired `(tuplet_start, tuplet_stop)` flags for contiguous `<time-modification>` groups."""
     n = len(chord_records)
@@ -755,6 +776,7 @@ def _compute_tuplet_brackets(
     if n < 2:
         return t_start, t_stop
 
+    ph = int(phase_offset)
     tmods = [_DIV_TO_SYMBOL.get(int(dur_d), ("quarter", 0, None))[2] for _, dur_d, _ in chord_records]
     i = 0
     while i < n:
@@ -763,13 +785,14 @@ def _compute_tuplet_brackets(
             i += 1
             continue
         on_i, dur_i, _ = chord_records[i]
+        abs_on_i = on_i + ph
         if dur_i == 16:
             if (
                 i + 1 < n
                 and tmods[i + 1] == tm_i
                 and chord_records[i + 1][1] == 8
                 and chord_records[i + 1][0] == on_i + 16
-                and (on_i % 24) == 0
+                and (abs_on_i % 24) == 0
             ):
                 span = 24
             else:
@@ -777,9 +800,11 @@ def _compute_tuplet_brackets(
         elif dur_i == 8:
             span = 24
         elif dur_i == 4:
-            beat24 = on_i // 24
+            beat24 = abs_on_i // 24
             has_8_in_beat = any(
-                tmods[k] == tm_i and chord_records[k][1] == 8 and (chord_records[k][0] // 24) == beat24
+                tmods[k] == tm_i
+                and chord_records[k][1] == 8
+                and ((chord_records[k][0] + ph) // 24) == beat24
                 for k in range(max(0, i - 3), min(n, i + 6))
             )
             span = 24 if has_8_in_beat else 12
@@ -788,10 +813,12 @@ def _compute_tuplet_brackets(
         else:
             span = 3
 
-        span_start = (on_i // span) * span
-        span_end = span_start + span
-        if on_i + dur_i > span_end:
-            span_end = on_i + span
+        abs_start = abs_on_i if (dur_i == 16 and span == 48 and (abs_on_i % 24) == 0) else (abs_on_i // span) * span
+        abs_end = abs_start + span
+        if abs_on_i + dur_i > abs_end:
+            abs_end = abs_on_i + span
+        span_start = abs_start - ph
+        span_end = abs_end - ph
 
         j = i
         while j + 1 < n and tmods[j + 1] == tm_i:
@@ -811,16 +838,175 @@ def _compute_tuplet_brackets(
     return t_start, t_stop
 
 
-def _decompose_divs(total_divs: int) -> List[int]:
+def _decompose_divs(
+    total_divs: int,
+    *,
+    allowed_order: Optional[Sequence[int]] = None,
+) -> List[int]:
     """Decompose any positive integer duration (in divisions=24) into legal note/rest values."""
+    order = tuple(allowed_order) if allowed_order is not None else _DECOMPOSE_ORDER[1:]
     rem = int(total_divs)
     out: List[int] = []
     while rem > 0:
-        for d in _DECOMPOSE_ORDER:
+        matched = False
+        for d in order:
             if d <= rem:
                 out.append(d)
                 rem -= d
+                matched = True
                 break
+        if not matched:
+            out.append(1)
+            rem -= 1
+    return out
+
+
+def _allowed_decompose_order(
+    ts_m: TimeSignature,
+    beat_divs: int,
+    *,
+    allow_dotted_whole: bool = False,
+) -> Tuple[int, ...]:
+    """Return legal note/rest division values for `(ts_m, beat_divs)`."""
+    is_compound_8_16 = ts_m.is_compound or ts_m.denominator in (8, 16)
+    allow_whole = not is_compound_8_16
+    allow_half = beat_divs not in (18, 36)
+    allow_quarter = beat_divs != 18
+    return tuple(
+        d
+        for d in _DECOMPOSE_ORDER
+        if (d != 144 or allow_dotted_whole)
+        and (d != 96 or allow_whole)
+        and (d != 48 or allow_half)
+        and (d != 24 or allow_quarter)
+    )
+
+
+def _decompose_span_for_metre(
+    start_div: int,
+    end_div: int,
+    ts_m: TimeSignature,
+    beat_divs: int,
+    m_len: int,
+    *,
+    is_rest: bool = False,
+    is_pickup: bool = False,
+    phase_offset: int = 0,
+) -> List[Tuple[int, int]]:
+    """Decompose `[start_div, end_div)` into beat-boundary and metre-aware `(onset_div, dur_div)` segments.
+
+    - Never emits `whole` (`96`) inside compound/eighth/sixteenth metres (`6/8`, `9/8`, `12/8`, `9/16`, etc.),
+      nor `half` (`48`) inside dotted-beat compound metres (`beat_divs == 36` or `18`), nor `quarter` (`24`)
+      inside `beat_divs == 18` compound-16th metres.
+    - Emits `whole.` (`144`) for full-bar `12/8`, `6/4`, or `3/2` spans (`[0, 144)`).
+    - Splits across strong mid-bar grouping boundaries (`48` in `4/4` / `2/2`, `72` in `12/8` / `6/4` / `5/4`)
+      and across beat boundaries (respecting `phase_offset` in trimmed pickups and preserving simple-metre
+      syncopations and quarter-note triplets).
+    """
+    a0 = int(start_div)
+    b0 = int(end_div)
+    if b0 <= a0:
+        return []
+    b_divs = max(1, int(beat_divs))
+    ph = int(phase_offset)
+
+    if not is_pickup:
+        if (
+            a0 == 0
+            and b0 == 144
+            and m_len == 144
+            and (ts_m.numerator, ts_m.denominator) in ((12, 8), (6, 4), (3, 2))
+        ):
+            return [(0, 144)]
+        if (
+            a0 == 0
+            and b0 == 96
+            and m_len == 96
+            and not (ts_m.is_compound or ts_m.denominator in (8, 16))
+        ):
+            return [(0, 96)]
+        if (
+            a0 == 0
+            and b0 == 72
+            and m_len == 96
+            and ts_m.numerator == 4
+            and ts_m.denominator == 4
+        ):
+            return [(0, 72)]
+
+    strong_splits: Tuple[int, ...] = ()
+    if not is_pickup:
+        num, den = ts_m.numerator, ts_m.denominator
+        if (num, den) in ((4, 4), (2, 2)) and m_len == 96:
+            strong_splits = (48,)
+        elif (num, den) in ((12, 8), (6, 4)) and m_len == 144:
+            strong_splits = (72,)
+        elif (num, den) == (5, 4) and m_len == 120:
+            strong_splits = (72,)
+        elif (num, den) == (4, 2) and m_len == 192:
+            strong_splits = (96,)
+
+    sub_spans: List[Tuple[int, int]] = []
+    cur = a0
+    for sp in strong_splits:
+        if cur < sp < b0:
+            sub_spans.append((cur, sp))
+            cur = sp
+    sub_spans.append((cur, b0))
+
+    base_order = _allowed_decompose_order(ts_m, b_divs, allow_dotted_whole=False)
+    base_set = set(base_order)
+
+    out: List[Tuple[int, int]] = []
+    for sub_a, sub_b in sub_spans:
+        pos = sub_a
+        abs_sub_end_m1 = (sub_b - 1) + ph
+        while pos < sub_b:
+            rem = sub_b - pos
+            abs_pos = pos + ph
+            if (
+                b_divs in (24, 48)
+                and rem == 16
+                and (abs_pos % 8) == 0
+                and (b_divs == 24 or (abs_pos // 48) == (abs_sub_end_m1 // 48))
+            ):
+                out.append((pos, 16))
+                pos += 16
+                continue
+            into_beat = abs_pos % b_divs
+            if into_beat != 0:
+                if (
+                    not is_rest
+                    and b_divs in (24, 48)
+                    and (abs_pos // 48) == (abs_sub_end_m1 // 48)
+                    and (abs_pos % 24 == 12 and rem == 24)
+                ):
+                    out.append((pos, rem))
+                    pos += rem
+                    continue
+                to_beat = min(rem, b_divs - into_beat)
+                for d in _decompose_divs(to_beat, allowed_order=base_order):
+                    out.append((pos, d))
+                    pos += d
+            else:
+                allow_dw = (not is_pickup) and pos == 0 and sub_b == m_len and m_len == 144
+                order = (
+                    _allowed_decompose_order(ts_m, b_divs, allow_dotted_whole=True)
+                    if allow_dw
+                    else base_order
+                )
+                if rem in base_set or (allow_dw and rem == 144):
+                    out.append((pos, rem))
+                    pos += rem
+                elif rem > b_divs:
+                    beat_prefix = (rem // b_divs) * b_divs
+                    for d in _decompose_divs(beat_prefix, allowed_order=order):
+                        out.append((pos, d))
+                        pos += d
+                else:
+                    for d in _decompose_divs(rem, allowed_order=order):
+                        out.append((pos, d))
+                        pos += d
     return out
 
 
@@ -840,6 +1026,7 @@ class _MeasureNoteSeg:
     tie_start: bool = False
     tie_stop: bool = False
     accidental: Optional[str] = None
+    staccato: bool = False
 
 
 @dataclass
@@ -977,6 +1164,7 @@ def _append_note_element(
     beam_states: Optional[Sequence[Tuple[int, str]]] = None,
     tuplet_start: bool = False,
     tuplet_stop: bool = False,
+    staccato: bool = False,
 ) -> None:
     note_el = ET.SubElement(parent, "note")
     if is_chord:
@@ -1016,7 +1204,8 @@ def _append_note_element(
                 b_el = ET.SubElement(note_el, "beam", number=str(int(b_num)))
                 b_el.text = b_state
 
-    if tie_start or tie_stop or tuplet_start or tuplet_stop:
+    emit_staccato = bool(staccato and not is_rest and not is_chord)
+    if tie_start or tie_stop or tuplet_start or tuplet_stop or emit_staccato:
         notations = ET.SubElement(note_el, "notations")
         if tie_stop:
             ET.SubElement(notations, "tied", type="stop")
@@ -1026,6 +1215,9 @@ def _append_note_element(
             ET.SubElement(notations, "tuplet", type="start")
         if tuplet_stop:
             ET.SubElement(notations, "tuplet", type="stop")
+        if emit_staccato:
+            arts = ET.SubElement(notations, "articulations")
+            ET.SubElement(arts, "staccato")
 
 
 def _emit_pedal_direction(parent: ET.Element, ptype: str, offset_div: int = 0) -> None:
@@ -1047,25 +1239,29 @@ def _emit_forward(parent: ET.Element, gap_divs: int, staff: int, xml_voice: int)
     ET.SubElement(fw, "staff").text = str(int(staff))
 
 
-def _decompose_rest_span(start_div: int, end_div: int, beat_divs: int) -> List[Tuple[int, int]]:
-    """Decompose `[start_div, end_div)` into clean, beat-respecting `(onset_div, dur_div)` rest spans."""
-    out: List[Tuple[int, int]] = []
-    pos = int(start_div)
-    rem = int(end_div) - pos
-    while rem > 0:
-        into_beat = pos % beat_divs
-        if into_beat != 0:
-            to_beat = min(rem, beat_divs - into_beat)
-            for d in _decompose_divs(to_beat):
-                out.append((pos, d))
-                pos += d
-                rem -= d
-        else:
-            for d in _decompose_divs(rem):
-                out.append((pos, d))
-                pos += d
-                rem -= d
-    return out
+def _decompose_rest_span(
+    start_div: int,
+    end_div: int,
+    beat_divs: int,
+    *,
+    ts_m: Optional[TimeSignature] = None,
+    m_len: Optional[int] = None,
+    is_pickup: bool = False,
+    phase_offset: int = 0,
+) -> List[Tuple[int, int]]:
+    """Decompose `[start_div, end_div)` into clean, beat- and metre-respecting `(onset_div, dur_div)` rest spans."""
+    ts_eff = ts_m if ts_m is not None else TimeSignature(4, 4)
+    eff_len = int(m_len) if m_len is not None else max(int(end_div), int(round(ts_eff.quarters_per_bar * DIVISIONS_PER_QUARTER)))
+    return _decompose_span_for_metre(
+        start_div,
+        end_div,
+        ts_eff,
+        beat_divs,
+        eff_len,
+        is_rest=True,
+        is_pickup=is_pickup,
+        phase_offset=phase_offset,
+    )
 
 
 def _emit_rests(
@@ -1075,9 +1271,22 @@ def _emit_rests(
     xml_voice: int,
     cursor_div: int,
     beat_divs: int,
+    *,
+    ts_m: Optional[TimeSignature] = None,
+    m_len: Optional[int] = None,
+    is_pickup: bool = False,
+    phase_offset: int = 0,
 ) -> None:
     """Fill a silent gap with clean, beat-respecting rests."""
-    for _r_start, d in _decompose_rest_span(cursor_div, cursor_div + int(gap_divs), beat_divs):
+    for _r_start, d in _decompose_rest_span(
+        cursor_div,
+        cursor_div + int(gap_divs),
+        beat_divs,
+        ts_m=ts_m,
+        m_len=m_len,
+        is_pickup=is_pickup,
+        phase_offset=phase_offset,
+    ):
         _append_note_element(parent, is_rest=True, dur_div=d, staff=staff, xml_voice=xml_voice)
 
 
@@ -1092,6 +1301,10 @@ def _emit_rests_with_pedals(
     p_ptr: int,
     *,
     use_forward: bool = False,
+    ts_m: Optional[TimeSignature] = None,
+    m_len: Optional[int] = None,
+    is_pickup: bool = False,
+    phase_offset: int = 0,
 ) -> int:
     """Emit silent time over `[start_div, end_div)`.
 
@@ -1109,7 +1322,15 @@ def _emit_rests_with_pedals(
         _emit_pedal_direction(parent, p_events[p_ptr][1])
         p_ptr += 1
 
-    for r_start, r_dur in _decompose_rest_span(cur, target, beat_divs):
+    for r_start, r_dur in _decompose_rest_span(
+        cur,
+        target,
+        beat_divs,
+        ts_m=ts_m,
+        m_len=m_len,
+        is_pickup=is_pickup,
+        phase_offset=phase_offset,
+    ):
         r_end = r_start + r_dur
         while p_ptr < len(p_events) and p_events[p_ptr][0] <= r_start:
             _emit_pedal_direction(parent, p_events[p_ptr][1])
@@ -1132,6 +1353,10 @@ class _MeasureLayout:
     ends: Dict[int, int]
     time_sigs: Dict[int, TimeSignature]
     total_divs: int
+    beat_divs: Optional[Dict[int, int]] = None
+    tempo_qpb: Optional[Dict[int, float]] = None
+    grid_qpb: Optional[Dict[int, float]] = None
+    pickup_phase_div: int = 0
 
     def bounds(self, m: int) -> Tuple[int, int]:
         return self.starts[m], self.ends[m]
@@ -1139,8 +1364,28 @@ class _MeasureLayout:
     def length(self, m: int) -> int:
         return self.ends[m] - self.starts[m]
 
+    def beat_divs_for(self, m: int) -> int:
+        if self.beat_divs is not None and m in self.beat_divs:
+            return max(1, int(self.beat_divs[m]))
+        ts_m = self.time_sigs[m]
+        return max(1, int(round(ts_m.quarters_per_beat * DIVISIONS_PER_QUARTER)))
+
+    def tempo_qpb_for(self, m: int) -> float:
+        if self.tempo_qpb is not None and m in self.tempo_qpb:
+            return max(0.0625, float(self.tempo_qpb[m]))
+        return max(0.0625, float(self.time_sigs[m].quarters_per_beat))
+
+    def grid_qpb_for(self, m: int) -> float:
+        if self.grid_qpb is not None and m in self.grid_qpb:
+            return max(0.0625, float(self.grid_qpb[m]))
+        return self.tempo_qpb_for(m)
+
+    def phase_offset_for(self, m: int) -> int:
+        return int(self.pickup_phase_div) if m == 0 else 0
+
     def div_to_measure_rel(self, d: int) -> Tuple[int, int]:
-        d_clamped = max(0, min(self.total_divs, int(d)))
+        first_start = self.starts[self.first_measure]
+        d_clamped = max(first_start, min(self.total_divs, int(d)))
         if d_clamped == self.total_divs:
             return self.last_measure, self.length(self.last_measure)
         lo, hi = self.first_measure, self.last_measure
@@ -1166,11 +1411,39 @@ def _time_sig_for_bar(
     return metre_segments[-1][2]
 
 
+def _sync_time_sig_for_measure_length(m_len: int, nominal_ts: TimeSignature) -> TimeSignature:
+    """Return an explicit TimeSignature matching `m_len` whenever a non-pickup bar length differs."""
+    nom_len = max(1, int(round(nominal_ts.quarters_per_bar * DIVISIONS_PER_QUARTER)))
+    if m_len == nom_len or m_len <= 0:
+        return nominal_ts
+    if nominal_ts.is_compound or nominal_ts.denominator in (8, 16):
+        if nominal_ts.denominator == 8:
+            if m_len % 36 == 0 and m_len >= 36:
+                return TimeSignature(3 * (m_len // 36), 8)
+            if m_len % 12 == 0 and m_len >= 12:
+                return TimeSignature(m_len // 12, 8)
+        elif nominal_ts.denominator == 16 and m_len % 6 == 0 and m_len >= 6:
+            return TimeSignature(m_len // 6, 16)
+    if nominal_ts.denominator == 2 and m_len % 48 == 0 and m_len >= 48:
+        return TimeSignature(m_len // 48, 2)
+    if m_len % 24 == 0 and m_len >= 24:
+        return TimeSignature(m_len // 24, 4)
+    if m_len % 12 == 0 and m_len >= 12:
+        return TimeSignature(m_len // 12, 8)
+    if m_len % 6 == 0 and m_len >= 6:
+        return TimeSignature(m_len // 6, 16)
+    if m_len % 3 == 0 and m_len >= 3:
+        return TimeSignature(m_len // 3, 32)
+    return nominal_ts
+
+
 def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
     """Build exact contiguous per-measure `[start_div, end_div)` boundaries and per-measure time signatures.
 
     Preserves explicit bar boundaries (including pickups and mid-piece partial/irregular bars)
-    from `metadata['bar_start_quarters']`, `BeatGridV2`, or `beat_grid.downbeat_indices`.
+    from `metadata['bar_start_quarters']`, `BeatGridV2`, or `beat_grid.downbeat_indices`,
+    trims unnecessary leading rest padding in `m0` (`implicit="yes"`) pickup measures,
+    and synchronizes non-pickup measure `<time>` signatures when `m_len` differs from nominal.
     """
     meta = result.metadata if isinstance(result.metadata, dict) else {}
     grid = result.beat_grid
@@ -1190,12 +1463,16 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
                 seg_ts = TimeSignature.parse(seg_ts)
             metre_segments.append((int(s_b), int(e_b), seg_ts))
 
-    raw_qpb_segs = meta.get("metre_qpb_segments")
-    if not raw_qpb_segs and grid_v2_obj is not None and getattr(grid_v2_obj, "metre_segments", None):
-        raw_qpb_segs = [
+    v2_qpb_segments: Optional[List[Tuple[int, int, float]]] = None
+    if grid_v2_obj is not None and getattr(grid_v2_obj, "metre_segments", None):
+        v2_qpb_segments = [
             (int(seg.start_bar), int(seg.end_bar), max(0.0625, float(seg.quarters_per_beat)))
             for seg in getattr(grid_v2_obj, "metre_segments")
         ]
+
+    raw_qpb_segs = meta.get("metre_qpb_segments")
+    if not raw_qpb_segs and v2_qpb_segments:
+        raw_qpb_segs = v2_qpb_segments
     qpb_segments: Optional[List[Tuple[int, int, float]]] = None
     if raw_qpb_segs:
         qpb_segments = [
@@ -1209,26 +1486,20 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
     meta_pickup_q = meta.get("pickup_quarters")
     raw_bar_starts = meta.get("bar_start_quarters")
 
-    if meta_pickup_q is not None:
-        pickup_divs = int(round(float(meta_pickup_q) * DIVISIONS_PER_QUARTER))
-    elif grid_v2_obj is not None and int(getattr(grid_v2_obj, "pickup_beats", 0)) > 0:
-        pickup_divs = int(
-            round(float(grid_v2_obj.beat_to_quarter(float(grid_v2_obj.pickup_beats))) * DIVISIONS_PER_QUARTER)
-        )
-    elif pickup_beats > 0:
-        pickup_divs = int(round(pickup_beats * qpb0 * DIVISIONS_PER_QUARTER))
-    elif (
+    explicit_bar_lens: Optional[Dict[int, int]] = None
+    if (
         isinstance(raw_bar_starts, Sequence)
         and not isinstance(raw_bar_starts, (str, bytes))
-        and len(raw_bar_starts) > 0
-        and float(raw_bar_starts[0]) > 1e-4
+        and len(raw_bar_starts) >= 2
     ):
-        pickup_divs = int(round(float(raw_bar_starts[0]) * DIVISIONS_PER_QUARTER))
-    else:
-        pickup_divs = 0
-
-    has_pickup = bool(pickup_divs > 0 and (result.notes or result.pedal_lines))
-    eff_pickup_divs = pickup_divs if has_pickup else 0
+        start_divs = [max(0, int(round(float(q) * DIVISIONS_PER_QUARTER))) for q in raw_bar_starts]
+        parsed_bar_lens: Dict[int, int] = {}
+        for m_idx in range(1, len(start_divs)):
+            diff = start_divs[m_idx] - start_divs[m_idx - 1]
+            if diff > 0:
+                parsed_bar_lens[m_idx] = diff
+        if parsed_bar_lens:
+            explicit_bar_lens = parsed_bar_lens
 
     max_end_div = 0
     for nt in result.notes:
@@ -1241,16 +1512,112 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
             dur_d = max(1, int(round(nt.duration_quarter * DIVISIONS_PER_QUARTER)))
             max_end_div = max(max_end_div, on_d + dur_d)
 
-    def _build_with_lens(explicit_lens: Optional[Dict[int, int]]) -> _MeasureLayout:
+    has_explicit_bar_starts = (
+        isinstance(raw_bar_starts, Sequence)
+        and not isinstance(raw_bar_starts, (str, bytes))
+        and len(raw_bar_starts) >= 1
+    )
+
+    def _resolve_pickup_bounds(pickup_qpb: float) -> Tuple[int, int, int]:
+        if meta_pickup_q is not None:
+            pu_divs = int(round(float(meta_pickup_q) * DIVISIONS_PER_QUARTER))
+        elif has_explicit_bar_starts:
+            pu_divs = max(0, int(round(float(raw_bar_starts[0]) * DIVISIONS_PER_QUARTER)))
+        elif grid_v2_obj is not None and int(getattr(grid_v2_obj, "pickup_beats", 0)) > 0:
+            pu_divs = int(
+                round(float(grid_v2_obj.beat_to_quarter(float(grid_v2_obj.pickup_beats))) * DIVISIONS_PER_QUARTER)
+            )
+        elif pickup_beats > 0:
+            pu_divs = int(round(pickup_beats * pickup_qpb * DIVISIONS_PER_QUARTER))
+        else:
+            pu_divs = 0
+
+        pu_ons = [
+            max(0, int(round(nt.onset_quarter * DIVISIONS_PER_QUARTER)))
+            for nt in result.notes
+            if pu_divs > 0 and max(0, int(round(nt.onset_quarter * DIVISIONS_PER_QUARTER))) < pu_divs
+        ]
+        has_pu_ped = any(
+            pu_divs > 0
+            and int(round(pl.offset_quarter * DIVISIONS_PER_QUARTER)) > 0
+            and int(round(pl.onset_quarter * DIVISIONS_PER_QUARTER)) < pu_divs
+            for pl in result.pedal_lines
+        )
+        has_pu = bool(pu_divs > 0 and (pu_ons or has_pu_ped))
+        eff_pu = pu_divs if has_pu else 0
+        skip_pu = pu_divs if (pu_divs > 0 and not has_pu) else 0
+        trim_s = 0
+        if eff_pu > 0 and pu_ons:
+            min_on = min(pu_ons)
+            if 0 < min_on < eff_pu:
+                trim_s = min_on
+        return eff_pu, skip_pu, trim_s
+
+    n_b_leg = len(getattr(grid, "beats_sec", ()))
+    raw_dbs = getattr(grid, "downbeat_indices", ())
+    valid_dbs_leg = sorted({int(i) for i in raw_dbs if 0 <= int(i) < n_b_leg})
+
+    def _build_with_lens(
+        explicit_lens: Optional[Dict[int, int]],
+        *,
+        grid_uses_nom_qpb: bool = False,
+        grid_nom_by_bar: Optional[Dict[int, bool]] = None,
+        grid_nom_by_regime: Optional[Dict[Tuple[int, int, float], bool]] = None,
+        pickup_qpb: Optional[float] = None,
+    ) -> _MeasureLayout:
+        def _bar_uses_nom(bar_1idx: int, ts_b: TimeSignature, qpb_b: float) -> bool:
+            if grid_nom_by_bar is not None and bar_1idx in grid_nom_by_bar:
+                return bool(grid_nom_by_bar[bar_1idx])
+            if grid_nom_by_regime is not None:
+                reg_k = (ts_b.numerator, ts_b.denominator, round(float(qpb_b), 4))
+                if reg_k in grid_nom_by_regime:
+                    return bool(grid_nom_by_regime[reg_k])
+            return bool(grid_uses_nom_qpb)
+
+        bar1_nom = _bar_uses_nom(1, ts0, qpb0)
+        pu_q = (
+            float(pickup_qpb)
+            if pickup_qpb is not None
+            else (float(ts0.quarters_per_beat) if bar1_nom else float(qpb0))
+        )
+        eff_pickup_divs, silent_pickup_skip_divs, pu_trim_start = _resolve_pickup_bounds(pu_q)
+
         starts: Dict[int, int] = {}
         ends: Dict[int, int] = {}
         time_sigs: Dict[int, TimeSignature] = {}
+        beat_divs_map: Dict[int, int] = {}
+        tempo_qpb_map: Dict[int, float] = {}
+        grid_qpb_map: Dict[int, float] = {}
 
-        cur = 0
+        raw_pu_divs = eff_pickup_divs if eff_pickup_divs > 0 else silent_pickup_skip_divs
+        pu_uses_nom_override: Optional[bool] = None
+        if grid_v2_obj is not None:
+            pu_grid_q = _lookup_bar_qpb(0, ts0.quarters_per_beat, v2_qpb_segments)
+        else:
+            pu_grid_q = float(ts0.quarters_per_beat) if bar1_nom else float(qpb0)
+        if (
+            grid_v2_obj is None
+            and pickup_beats > 0
+            and raw_pu_divs > 0
+            and abs(qpb0 - ts0.quarters_per_beat) > 1e-4
+        ):
+            err_pu_nom = abs(raw_pu_divs - int(round(pickup_beats * ts0.quarters_per_beat * DIVISIONS_PER_QUARTER)))
+            err_pu_qpb = abs(raw_pu_divs - int(round(pickup_beats * qpb0 * DIVISIONS_PER_QUARTER)))
+            if err_pu_nom < err_pu_qpb:
+                pu_grid_q = float(ts0.quarters_per_beat)
+                pu_uses_nom_override = True
+            elif err_pu_qpb < err_pu_nom:
+                pu_grid_q = float(qpb0)
+                pu_uses_nom_override = False
+        grid_qpb_map[0] = pu_grid_q
+
+        cur = silent_pickup_skip_divs
         if eff_pickup_divs > 0:
-            starts[0] = 0
+            starts[0] = pu_trim_start
             ends[0] = eff_pickup_divs
             time_sigs[0] = ts0
+            beat_divs_map[0] = max(1, int(round(qpb0 * DIVISIONS_PER_QUARTER)))
+            tempo_qpb_map[0] = float(qpb0)
             cur = eff_pickup_divs
             first_m = 0
         else:
@@ -1258,12 +1625,60 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
 
         m = 1
         while True:
-            ts_m = _time_sig_for_bar(m - 1, grid.time_signature, metre_segments)
-            nom_len = max(1, int(round(ts_m.quarters_per_bar * DIVISIONS_PER_QUARTER)))
+            nom_ts = _time_sig_for_bar(m - 1, grid.time_signature, metre_segments)
+            nom_len = max(1, int(round(nom_ts.quarters_per_bar * DIVISIONS_PER_QUARTER)))
             m_len = explicit_lens[m] if (explicit_lens is not None and m in explicit_lens) else nom_len
+            eff_ts = _sync_time_sig_for_measure_length(m_len, nom_ts)
             starts[m] = cur
             ends[m] = cur + m_len
-            time_sigs[m] = ts_m
+            time_sigs[m] = eff_ts
+            nom_qpb = _lookup_bar_qpb(m - 1, nom_ts.quarters_per_beat, qpb_segments)
+            tempo_qpb_map[m] = float(nom_qpb)
+            if grid_v2_obj is not None:
+                m_grid_q = _lookup_bar_qpb(m - 1, nom_ts.quarters_per_beat, v2_qpb_segments)
+            else:
+                m_grid_q = float(nom_ts.quarters_per_beat) if _bar_uses_nom(m, nom_ts, nom_qpb) else float(nom_qpb)
+            if (
+                len(valid_dbs_leg) < 2
+                and pu_uses_nom_override is not None
+                and (nom_ts.numerator, nom_ts.denominator) == (ts0.numerator, ts0.denominator)
+            ):
+                m_grid_q = float(nom_ts.quarters_per_beat) if pu_uses_nom_override else float(nom_qpb)
+            if (
+                grid_v2_obj is None
+                and explicit_lens is not None
+                and m in explicit_lens
+                and m < len(valid_dbs_leg)
+                and abs(nom_qpb - nom_ts.quarters_per_beat) > 1e-4
+                and round(nom_ts.quarters_per_bar / max(0.0625, nom_qpb)) != nom_ts.beats_per_bar
+            ):
+                db_beats_m = valid_dbs_leg[m] - valid_dbs_leg[m - 1]
+                if db_beats_m > 0:
+                    err_m_nom = abs(m_len - int(round(db_beats_m * nom_ts.quarters_per_beat * DIVISIONS_PER_QUARTER)))
+                    err_m_qpb = abs(m_len - int(round(db_beats_m * nom_qpb * DIVISIONS_PER_QUARTER)))
+                    if err_m_nom < err_m_qpb:
+                        m_grid_q = float(nom_ts.quarters_per_beat)
+                    elif err_m_qpb < err_m_nom:
+                        m_grid_q = float(nom_qpb)
+            grid_qpb_map[m] = m_grid_q
+            if (eff_ts.numerator, eff_ts.denominator) != (nom_ts.numerator, nom_ts.denominator):
+                if (
+                    (nom_ts.is_compound or nom_ts.denominator in (8, 16))
+                    and eff_ts.denominator == 8
+                    and (m_len % 36) == 0
+                ):
+                    qpb_m = 1.5
+                elif (
+                    (nom_ts.is_compound or nom_ts.denominator in (8, 16))
+                    and eff_ts.denominator == 16
+                    and (m_len % 18) == 0
+                ):
+                    qpb_m = 0.75
+                else:
+                    qpb_m = eff_ts.quarters_per_beat
+            else:
+                qpb_m = nom_qpb
+            beat_divs_map[m] = max(1, int(round(qpb_m * DIVISIONS_PER_QUARTER)))
             cur += m_len
             if cur >= max_end_div:
                 break
@@ -1276,22 +1691,164 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
             ends=ends,
             time_sigs=time_sigs,
             total_divs=cur,
+            beat_divs=beat_divs_map,
+            tempo_qpb=tempo_qpb_map,
+            grid_qpb=grid_qpb_map,
+            pickup_phase_div=pu_trim_start,
         )
 
+    # Pre-check per-(metre, display-pulse) regime whether a legacy BeatGrid's downbeat_indices
+    # ticks at nominal ts.quarters_per_beat rather than a display metre_qpb_segments override.
+    leg_cand_qpb: Dict[int, int] = {}
+    leg_cand_nom: Dict[int, int] = {}
+    leg_nom_by_bar: Dict[int, bool] = {}
+    leg_nom_by_regime: Dict[Tuple[int, int, float], bool] = {}
+    if grid_v2_obj is None and len(valid_dbs_leg) >= 2:
+        bar_sig_map: Dict[int, Tuple[int, int, float, int]] = {}
+        bar_nom_len_map: Dict[int, int] = {}
+        has_display_override_cand = False
+        for m_idx in range(1, len(valid_dbs_leg)):
+            bar_0 = m_idx - 1
+            db_beats = valid_dbs_leg[m_idx] - valid_dbs_leg[m_idx - 1]
+            if db_beats <= 0:
+                continue
+            ts_m = _time_sig_for_bar(bar_0, grid.time_signature, metre_segments)
+            qpb_m = _lookup_bar_qpb(bar_0, ts_m.quarters_per_beat, qpb_segments)
+            sig_m = (ts_m.numerator, ts_m.denominator, round(float(qpb_m), 4), db_beats)
+            bar_sig_map[m_idx] = sig_m
+            bar_nom_len_map[m_idx] = int(round(ts_m.quarters_per_bar * DIVISIONS_PER_QUARTER))
+            leg_cand_qpb[m_idx] = max(1, int(round(db_beats * qpb_m * DIVISIONS_PER_QUARTER)))
+            if (
+                abs(qpb_m - ts_m.quarters_per_beat) > 1e-4
+                and round(ts_m.quarters_per_bar / max(0.0625, qpb_m)) != ts_m.beats_per_bar
+            ):
+                leg_cand_nom[m_idx] = max(1, int(round(db_beats * ts_m.quarters_per_beat * DIVISIONS_PER_QUARTER)))
+                has_display_override_cand = True
+            else:
+                leg_cand_nom[m_idx] = leg_cand_qpb[m_idx]
+
+        if leg_cand_qpb and has_display_override_cand:
+            # Group bars whose nominal vs display pulse diverge into contiguous (ts, qpb, db_beats) runs.
+            override_runs: List[Tuple[Tuple[int, int, float, int], List[int]]] = []
+            cur_sig: Optional[Tuple[int, int, float, int]] = None
+            cur_bars: List[int] = []
+            for m_idx in sorted(leg_cand_qpb.keys()):
+                if leg_cand_nom[m_idx] == leg_cand_qpb[m_idx]:
+                    if cur_bars and cur_sig is not None:
+                        override_runs.append((cur_sig, cur_bars))
+                        cur_sig = None
+                        cur_bars = []
+                    continue
+                sig_m = bar_sig_map[m_idx]
+                if cur_sig == sig_m:
+                    cur_bars.append(m_idx)
+                else:
+                    if cur_bars and cur_sig is not None:
+                        override_runs.append((cur_sig, cur_bars))
+                    cur_sig = sig_m
+                    cur_bars = [m_idx]
+            if cur_bars and cur_sig is not None:
+                override_runs.append((cur_sig, cur_bars))
+
+            n_runs = len(override_runs)
+            locked_choices: Dict[int, bool] = {}
+            if explicit_bar_lens:
+                for r_idx, (_, r_bars) in enumerate(override_runs):
+                    common_r = [m_i for m_i in r_bars if m_i in explicit_bar_lens]
+                    if common_r:
+                        err_nom_r = sum(abs(explicit_bar_lens[m_i] - leg_cand_nom[m_i]) for m_i in common_r)
+                        err_qpb_r = sum(abs(explicit_bar_lens[m_i] - leg_cand_qpb[m_i]) for m_i in common_r)
+                        if err_nom_r != err_qpb_r:
+                            locked_choices[r_idx] = err_nom_r < err_qpb_r
+
+            free_runs = [r_idx for r_idx in range(n_runs) if r_idx not in locked_choices]
+            best_choices: List[bool] = [locked_choices.get(r_idx, False) for r_idx in range(n_runs)]
+
+            if free_runs:
+                note_spans: List[Tuple[int, int, int]] = []
+                for nt in result.notes:
+                    if nt.measure < 0:
+                        continue
+                    on_d = max(0, int(round(nt.onset_quarter * DIVISIONS_PER_QUARTER)))
+                    end_d = on_d + max(1, int(round(nt.duration_quarter * DIVISIONS_PER_QUARTER)))
+                    note_spans.append((on_d, end_d, nt.measure))
+
+                has_open_final_bar = (len(valid_dbs_leg) >= 2 and valid_dbs_leg[-1] < n_b_leg - 1)
+                max_decl_m = max(leg_cand_qpb.keys()) + (1 if has_open_final_bar else 0)
+
+                def _score_run_choices(choices_vec: Sequence[bool]) -> Tuple[int, int, int, int]:
+                    bar_map: Dict[int, bool] = {}
+                    reg_map: Dict[Tuple[int, int, float], bool] = {}
+                    for r_idx, (sig_r, r_bars) in enumerate(override_runs):
+                        flag_r = bool(choices_vec[r_idx])
+                        reg_map[(sig_r[0], sig_r[1], sig_r[2])] = flag_r
+                        for m_i in r_bars:
+                            bar_map[m_i] = flag_r
+                    cand_c = {
+                        m_i: (leg_cand_nom[m_i] if bar_map.get(m_i, False) else leg_cand_qpb[m_i])
+                        for m_i in leg_cand_qpb
+                    }
+                    bar_hits_c = sum(
+                        1
+                        for m_i, b_len in cand_c.items()
+                        if abs(b_len - bar_nom_len_map[m_i]) <= 1
+                    )
+                    lay_c = _build_with_lens(cand_c, grid_nom_by_bar=bar_map, grid_nom_by_regime=reg_map)
+                    valid_cand_bounds = (bar_hits_c > 0) or (max_end_div > 0 and max_end_div == sum(cand_c.values()))
+                    no_ovf_c = 1 if (lay_c.last_measure <= max_decl_m and valid_cand_bounds) else 0
+                    full_hits_c = 0
+                    note_hits_c = 0
+                    for on_d, end_d, n_m in note_spans:
+                        cm = lay_c.div_to_measure_rel(on_d)[0]
+                        if cm == n_m:
+                            note_hits_c += 1
+                            if n_m >= 1 and end_d <= lay_c.ends[n_m]:
+                                full_hits_c += 1
+                    return (note_hits_c, no_ovf_c, bar_hits_c, full_hits_c)
+
+                if len(free_runs) <= 6:
+                    best_score: Optional[Tuple[int, int, int, int]] = None
+                    for mask in range(1 << len(free_runs)):
+                        trial = [locked_choices.get(r_idx, False) for r_idx in range(n_runs)]
+                        for bit, r_idx in enumerate(free_runs):
+                            trial[r_idx] = bool((mask >> bit) & 1)
+                        sc = _score_run_choices(trial)
+                        if best_score is None or sc > best_score:
+                            best_score = sc
+                            best_choices = trial
+                else:
+                    for r_idx in free_runs:
+                        _, r_bars = override_runs[r_idx]
+                        nom_h = sum(1 for m_i in r_bars if abs(leg_cand_nom[m_i] - bar_nom_len_map[m_i]) <= 1)
+                        qpb_h = sum(1 for m_i in r_bars if abs(leg_cand_qpb[m_i] - bar_nom_len_map[m_i]) <= 1)
+                        best_choices[r_idx] = nom_h > qpb_h
+                    best_score = _score_run_choices(best_choices)
+                    for _ in range(2):
+                        improved = False
+                        for r_idx in free_runs:
+                            trial = list(best_choices)
+                            trial[r_idx] = not trial[r_idx]
+                            sc = _score_run_choices(trial)
+                            if sc > best_score or (sc == best_score and not trial[r_idx] and best_choices[r_idx]):
+                                best_score = sc
+                                best_choices = trial
+                                improved = True
+                        if not improved:
+                            break
+
+            for r_idx, (sig_r, r_bars) in enumerate(override_runs):
+                flag_r = bool(best_choices[r_idx])
+                leg_nom_by_regime[(sig_r[0], sig_r[1], sig_r[2])] = flag_r
+                for m_i in r_bars:
+                    leg_nom_by_bar[m_i] = flag_r
+
     # Priority 1: Explicit bar_start_quarters in metadata
-    if (
-        isinstance(raw_bar_starts, Sequence)
-        and not isinstance(raw_bar_starts, (str, bytes))
-        and len(raw_bar_starts) >= 2
-    ):
-        start_divs = [max(0, int(round(float(q) * DIVISIONS_PER_QUARTER))) for q in raw_bar_starts]
-        bar_lens: Dict[int, int] = {}
-        for m_idx in range(1, len(start_divs)):
-            diff = start_divs[m_idx] - start_divs[m_idx - 1]
-            if diff > 0:
-                bar_lens[m_idx] = diff
-        if bar_lens:
-            return _build_with_lens(bar_lens)
+    if explicit_bar_lens is not None:
+        return _build_with_lens(
+            explicit_bar_lens,
+            grid_nom_by_bar=leg_nom_by_bar,
+            grid_nom_by_regime=leg_nom_by_regime,
+        )
 
     # Priority 2: Authoritative BeatGridV2 (direct on result.beat_grid or in metadata)
     if grid_v2_obj is not None:
@@ -1309,22 +1866,33 @@ def _build_measure_layout(result: ScoreResult) -> _MeasureLayout:
                 return _build_with_lens(bar_lens)
 
     # Priority 3: Explicit downbeat_indices on legacy BeatGrid (including BeatGridV2.to_legacy_beat_grid())
-    n_b_leg = len(getattr(grid, "beats_sec", ()))
-    raw_dbs = getattr(grid, "downbeat_indices", ())
-    valid_dbs_leg = sorted({int(i) for i in raw_dbs if 0 <= int(i) < n_b_leg})
     if len(valid_dbs_leg) >= 2:
-        cand_lens: Dict[int, int] = {}
-        for m_idx in range(1, len(valid_dbs_leg)):
-            bar_0 = m_idx - 1
-            db_beats = valid_dbs_leg[m_idx] - valid_dbs_leg[m_idx - 1]
-            if db_beats <= 0:
-                continue
-            ts_m = _time_sig_for_bar(bar_0, grid.time_signature, metre_segments)
-            qpb_m = _lookup_bar_qpb(bar_0, ts_m.quarters_per_beat, qpb_segments)
-            cand_lens[m_idx] = max(1, int(round(db_beats * qpb_m * DIVISIONS_PER_QUARTER)))
+        if leg_cand_qpb:
+            cand_lens = {
+                m_i: (leg_cand_nom[m_i] if leg_nom_by_bar.get(m_i, False) else leg_cand_qpb[m_i])
+                for m_i in leg_cand_qpb
+            }
+        else:
+            cand_lens = {}
+            for m_idx in range(1, len(valid_dbs_leg)):
+                bar_0 = m_idx - 1
+                db_beats = valid_dbs_leg[m_idx] - valid_dbs_leg[m_idx - 1]
+                if db_beats <= 0:
+                    continue
+                ts_m = _time_sig_for_bar(bar_0, grid.time_signature, metre_segments)
+                qpb_m = _lookup_bar_qpb(bar_0, ts_m.quarters_per_beat, qpb_segments)
+                cand_lens[m_idx] = max(1, int(round(db_beats * qpb_m * DIVISIONS_PER_QUARTER)))
         if cand_lens:
-            explicit_layout = _build_with_lens(cand_lens)
-            nominal_layout = _build_with_lens(None)
+            explicit_layout = _build_with_lens(
+                cand_lens,
+                grid_nom_by_bar=leg_nom_by_bar,
+                grid_nom_by_regime=leg_nom_by_regime,
+            )
+            nominal_layout = _build_with_lens(
+                None,
+                grid_nom_by_bar=leg_nom_by_bar,
+                grid_nom_by_regime=leg_nom_by_regime,
+            )
             if explicit_layout == nominal_layout:
                 return explicit_layout
 
@@ -1522,19 +2090,30 @@ def _split_notes_into_measures(
         while cur_d < end_d:
             m, _ = layout.div_to_measure_rel(cur_d)
             m_start, m_end = layout.bounds(m)
+            if cur_d < m_start:
+                cur_d = m_start
             seg_end = min(end_d, m_end)
-            seg_dur = seg_end - cur_d
-            if seg_dur <= 0:
+            if seg_end <= cur_d:
                 break
-            parts = _decompose_divs(seg_dur)
-            p_cur = cur_d - m_start
-            g_cur = cur_d
-            for pdur in parts:
+            ts_m = layout.time_sigs[m]
+            b_divs = layout.beat_divs_for(m)
+            m_len = m_end - m_start
+            parts = _decompose_span_for_metre(
+                cur_d - m_start,
+                seg_end - m_start,
+                ts_m,
+                b_divs,
+                m_len,
+                is_rest=False,
+                is_pickup=(m == 0),
+                phase_offset=layout.phase_offset_for(m),
+            )
+            for p_on, pdur in parts:
                 segs_by_measure[m].append(
                     _MeasureNoteSeg(
                         measure=m,
-                        onset_div=p_cur,
-                        global_onset_div=g_cur,
+                        onset_div=p_on,
+                        global_onset_div=m_start + p_on,
                         dur_div=pdur,
                         pitch=nt.pitch,
                         step=step,
@@ -1545,11 +2124,50 @@ def _split_notes_into_measures(
                         tie_group_id=group_id,
                     )
                 )
-                p_cur += pdur
-                g_cur += pdur
             cur_d = seg_end
 
     return segs_by_measure, layout
+
+
+def _clone_seg(
+    seg: _MeasureNoteSeg,
+    *,
+    onset_div: Optional[int] = None,
+    global_onset_div: Optional[int] = None,
+    dur_div: Optional[int] = None,
+    voice: Optional[int] = None,
+    tie_start: Optional[bool] = None,
+    tie_stop: Optional[bool] = None,
+    staccato: Optional[bool] = None,
+) -> _MeasureNoteSeg:
+    return _MeasureNoteSeg(
+        measure=seg.measure,
+        onset_div=seg.onset_div if onset_div is None else onset_div,
+        global_onset_div=seg.global_onset_div if global_onset_div is None else global_onset_div,
+        dur_div=seg.dur_div if dur_div is None else dur_div,
+        pitch=seg.pitch,
+        step=seg.step,
+        alter=seg.alter,
+        octave=seg.octave,
+        staff=seg.staff,
+        voice=seg.voice if voice is None else voice,
+        tie_group_id=seg.tie_group_id,
+        tie_start=seg.tie_start if tie_start is None else tie_start,
+        tie_stop=seg.tie_stop if tie_stop is None else tie_stop,
+        accidental=seg.accidental,
+        staccato=seg.staccato if staccato is None else staccato,
+    )
+
+
+def _lane_interval_free(
+    intervals: Sequence[Tuple[int, int]],
+    start_d: int,
+    end_d: int,
+) -> bool:
+    for os_d, oe_d in intervals:
+        if os_d < end_d and oe_d > start_d:
+            return False
+    return True
 
 
 def _build_reconciled_chord_records(
@@ -1558,70 +2176,474 @@ def _build_reconciled_chord_records(
 ) -> Dict[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]]:
     """Build non-overlapping chord records per `(measure, staff, voice)` and reconcile exact contiguous ties.
 
-    Guarantees that `tie_start` / `tie_stop` are emitted ONLY between truly contiguous segments
-    from the same original note (`tie_group_id`) with zero intervening rests or orphan ties.
+    - Never silently drops colliding fresh attacks (e.g., same-pitch quantized collisions or cursor overflows):
+      tied tails superseded by a fresh re-attack at the exact same pitch/voice/onset stop cleanly, while
+      colliding fresh attacks/chords are allocated to non-colliding overflow voice lanes on the same staff.
+    - Decomposes clamped durations in metre- and beat-aware fashion (no illegal `whole` in `9/8`/`12/8`).
+    - Guarantees `tie_start` / `tie_stop` are emitted ONLY between truly contiguous segments from the same
+      original note (`tie_group_id`) with zero intervening rests or orphan ties.
     """
     records_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]] = {}
     all_emitted_by_group: Dict[Tuple[int, int, int, int], List[_MeasureNoteSeg]] = defaultdict(list)
 
+    first_g_on_by_group: Dict[int, int] = {}
+    max_g_end_by_group: Dict[int, int] = {}
+    orig_spans_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, int]]] = defaultdict(list)
+    reserved_spans_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, int]]] = defaultdict(list)
+    for m_k, m_segs in segs_by_measure.items():
+        for seg in m_segs:
+            gid = seg.tie_group_id
+            prev_g = first_g_on_by_group.get(gid)
+            if prev_g is None or seg.global_onset_div < prev_g:
+                first_g_on_by_group[gid] = seg.global_onset_div
+            seg_g_end = seg.global_onset_div + seg.dur_div
+            if seg_g_end > max_g_end_by_group.get(gid, 0):
+                max_g_end_by_group[gid] = seg_g_end
+            orig_spans_by_msv[(m_k, seg.staff, max(1, int(seg.voice)))].append(
+                (seg.onset_div, seg.onset_div + seg.dur_div, gid)
+            )
+
+    def _future_lane_free(
+        staff: int,
+        cand_v: int,
+        m_from: int,
+        g_end_target: int,
+        exclude_gids: set[int],
+    ) -> bool:
+        for mk in range(m_from + 1, layout.last_measure + 1):
+            mk_s, mk_e = layout.bounds(mk)
+            if mk_s >= g_end_target:
+                break
+            rel_e = min(mk_e - mk_s, g_end_target - mk_s)
+            if rel_e <= 0:
+                continue
+            for os_d, oe_d, gid in orig_spans_by_msv.get((mk, staff, cand_v), ()):
+                if gid not in exclude_gids and os_d < rel_e and oe_d > 0:
+                    return False
+            for os_d, oe_d, gid in reserved_spans_by_msv.get((mk, staff, cand_v), ()):
+                if gid not in exclude_gids and os_d < rel_e and oe_d > 0:
+                    return False
+        return True
+
+    def _reserve_future_lane(
+        staff: int,
+        cand_v: int,
+        m_from: int,
+        g_end_target: int,
+        gid: int,
+    ) -> None:
+        for mk in range(m_from + 1, layout.last_measure + 1):
+            mk_s, mk_e = layout.bounds(mk)
+            if mk_s >= g_end_target:
+                break
+            rel_e = min(mk_e - mk_s, g_end_target - mk_s)
+            if rel_e > 0:
+                reserved_spans_by_msv[(mk, staff, cand_v)].append((0, rel_e, gid))
+
+    def _is_fresh(seg: _MeasureNoteSeg) -> bool:
+        return seg.global_onset_div == first_g_on_by_group.get(seg.tie_group_id, seg.global_onset_div)
+
+    # Track last bar-end voice per (tie_group_id, pitch, staff) so cross-barline overflow ties match voice.
+    last_bar_end_voice: Dict[Tuple[int, int, int], int] = {}
+
     for m in range(layout.first_measure, layout.last_measure + 1):
         m_start, m_end = layout.bounds(m)
         m_len = m_end - m_start
+        if m_len <= 0:
+            continue
+        ts_m = layout.time_sigs[m]
+        beat_divs = layout.beat_divs_for(m)
 
-        by_sv: Dict[Tuple[int, int], List[_MeasureNoteSeg]] = defaultdict(list)
+        by_staff: Dict[int, List[_MeasureNoteSeg]] = defaultdict(list)
         for seg in segs_by_measure.get(m, []):
-            by_sv[(seg.staff, seg.voice)].append(seg)
+            by_staff[seg.staff].append(seg)
 
-        for (staff, voice), segs in by_sv.items():
-            by_on: Dict[int, List[_MeasureNoteSeg]] = defaultdict(list)
-            for s in segs:
-                by_on[s.onset_div].append(s)
-            onsets = sorted(by_on.keys())
+        new_bar_end_voice: Dict[Tuple[int, int, int], int] = {}
 
-            chord_records: List[Tuple[int, int, List[_MeasureNoteSeg]]] = []
-            cursor = 0
-            for idx_o, on_d in enumerate(onsets):
-                if on_d < cursor:
-                    on_d = cursor
-                if on_d >= m_len:
-                    break
-                chord = sorted(by_on[on_d], key=lambda x: x.pitch)
-                uniq_chord: List[_MeasureNoteSeg] = []
-                seen_p = set()
-                for c in chord:
-                    if c.pitch not in seen_p:
-                        seen_p.add(c.pitch)
-                        uniq_chord.append(c)
+        for staff, staff_segs in sorted(by_staff.items()):
+            has_fresh_in_bar = {
+                (seg.tie_group_id, seg.pitch) for seg in staff_segs if _is_fresh(seg)
+            }
+            live_entry_voice: Dict[Tuple[int, int], int] = {}
+            for seg in staff_segs:
+                if seg.onset_div < 0:
+                    seg.onset_div = 0
+                    seg.global_onset_div = m_start
+                elif seg.onset_div >= m_len:
+                    seg.onset_div = max(0, m_len - 1)
+                    seg.dur_div = min(seg.dur_div, m_len - seg.onset_div)
+                    seg.global_onset_div = m_start + seg.onset_div
+                if not _is_fresh(seg) and seg.onset_div == 0:
+                    prev_v = last_bar_end_voice.get((seg.tie_group_id, seg.pitch, staff))
+                    if prev_v is not None:
+                        live_entry_voice[(seg.tie_group_id, seg.pitch)] = prev_v
 
-                nxt_on = onsets[idx_o + 1] if (idx_o + 1 < len(onsets)) else m_len
-                max_avail = min(m_len - on_d, max(1, nxt_on - on_d))
-                raw_dur = min(c.dur_div for c in uniq_chord)
-                eff_dur = min(raw_dur, max_avail)
-                legal_dur = next((d for d in _DECOMPOSE_ORDER if d <= eff_dur), 1)
+            live_staff_segs: List[_MeasureNoteSeg] = []
+            for seg in staff_segs:
+                g_key = (seg.tie_group_id, seg.pitch)
+                if not _is_fresh(seg) and g_key not in has_fresh_in_bar:
+                    entry_v = live_entry_voice.get(g_key)
+                    if entry_v is None:
+                        # Cross-bar continuation was already severed in the previous bar; drop dead tail.
+                        continue
+                    seg.voice = entry_v
+                live_staff_segs.append(seg)
 
-                # Update each chord segment's final realized onset/duration before tie reconciliation
-                g_on = m_start + on_d
-                for c in uniq_chord:
-                    c.onset_div = on_d
-                    c.global_onset_div = g_on
-                    c.dur_div = legal_dur
-                    c.tie_start = False
-                    c.tie_stop = False
-                    all_emitted_by_group[(c.tie_group_id, c.pitch, c.staff, c.voice)].append(c)
+            by_v: Dict[int, List[_MeasureNoteSeg]] = defaultdict(list)
+            for seg in live_staff_segs:
+                by_v[max(1, int(seg.voice))].append(seg)
 
-                chord_records.append((on_d, legal_dur, uniq_chord))
-                cursor = on_d + legal_dur
+            lane_records: Dict[int, List[Tuple[int, int, List[_MeasureNoteSeg]]]] = defaultdict(list)
+            lane_intervals: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+            overflow_segs: List[_MeasureNoteSeg] = []
 
-            records_by_msv[(m, staff, voice)] = chord_records
+            # Stage A: resolve primary voices in ascending order without advancing/truncating onsets.
+            phase_m = layout.phase_offset_for(m)
+            for orig_v in sorted(by_v.keys()):
+                by_on: Dict[int, List[_MeasureNoteSeg]] = defaultdict(list)
+                for s in by_v[orig_v]:
+                    by_on[s.onset_div].append(s)
+                onsets = sorted(by_on.keys())
+                rerouted_chains: set[Tuple[int, int]] = set()
+                live_end_in_orig: Dict[Tuple[int, int], int] = {
+                    g_key: 0
+                    for g_key, ev in live_entry_voice.items()
+                    if ev == orig_v and g_key not in has_fresh_in_bar
+                }
+                cursor = 0
 
-    # Reconcile ties strictly on realized contiguous segments; if clamping severed a continuation
-    # tail (gap between segment i and i+1 of the same original note), drop the disconnected tail
-    # so clamping never creates a phantom re-attack in the next measure.
+                for idx_o, on_d in enumerate(onsets):
+                    raw_segs = []
+                    for s in by_on[on_d]:
+                        g_key = (s.tie_group_id, s.pitch)
+                        if g_key in rerouted_chains:
+                            if _is_fresh(s) or s.onset_div > 0:
+                                overflow_segs.append(s)
+                        elif not _is_fresh(s) and live_end_in_orig.get(g_key) != on_d:
+                            # Continuation was already clamped/superseded earlier in this bar; drop dead tail.
+                            continue
+                        else:
+                            raw_segs.append(s)
+                    if not raw_segs:
+                        continue
+
+                    if on_d < cursor:
+                        for s in raw_segs:
+                            g_key = (s.tie_group_id, s.pitch)
+                            if not _is_fresh(s) and g_key in live_end_in_orig:
+                                live_end_in_orig.pop(g_key, None)
+                                continue
+                            rerouted_chains.add(g_key)
+                            overflow_segs.append(s)
+                        continue
+
+                    raw_segs.sort(
+                        key=lambda x: (
+                            0 if _is_fresh(x) else 1,
+                            x.pitch,
+                            x.dur_div,
+                            x.tie_group_id,
+                        )
+                    )
+
+                    # Deduplicate identical pitches at this exact (staff, voice, onset) BEFORE lookahead
+                    # so a discarded tied tail cannot artificially shorten a fresh re-attack.
+                    deduped: List[_MeasureNoteSeg] = []
+                    seen_by_pitch: Dict[int, _MeasureNoteSeg] = {}
+                    for seg in raw_segs:
+                        prev_s = seen_by_pitch.get(seg.pitch)
+                        if prev_s is None:
+                            seen_by_pitch[seg.pitch] = seg
+                            deduped.append(seg)
+                        elif _is_fresh(prev_s) and not _is_fresh(seg):
+                            # Fresh key re-attack supersedes tied tail in the same voice
+                            live_end_in_orig.pop((seg.tie_group_id, seg.pitch), None)
+                            continue
+                        else:
+                            rerouted_chains.add((seg.tie_group_id, seg.pitch))
+                            overflow_segs.append(seg)
+
+                    # Next onset strictly ahead that still has non-rerouted, live segments
+                    nxt_on = m_len
+                    for k_nxt in range(idx_o + 1, len(onsets)):
+                        cand_on = onsets[k_nxt]
+                        if any(
+                            (s.tie_group_id, s.pitch) not in rerouted_chains
+                            and (
+                                _is_fresh(s)
+                                or live_end_in_orig.get((s.tie_group_id, s.pitch)) is not None
+                            )
+                            for s in by_on[cand_on]
+                        ):
+                            nxt_on = cand_on
+                            break
+
+                    # Resolve any unequal durations at this onset (e.g., cross-bar tie meeting fresh chord)
+                    max_avail = min(m_len - on_d, max(1, nxt_on - on_d))
+                    distinct_durs = sorted({s.dur_div for s in deduped})
+                    if len(distinct_durs) > 1:
+                        all_cont_durs = sorted({s.dur_div for s in deduped if not _is_fresh(s)})
+                        if all_cont_durs:
+                            cont_fit = [d for d in all_cont_durs if d <= max_avail]
+                            keep_dur = max(cont_fit) if cont_fit else min(all_cont_durs)
+                        else:
+                            fitting = [d for d in distinct_durs if d <= max_avail]
+                            keep_dur = max(fitting) if fitting else distinct_durs[0]
+                        stay_chord: List[_MeasureNoteSeg] = []
+                        for seg in deduped:
+                            if seg.dur_div == keep_dur:
+                                stay_chord.append(seg)
+                            else:
+                                g_key = (seg.tie_group_id, seg.pitch)
+                                if not _is_fresh(seg):
+                                    live_end_in_orig.pop(g_key, None)
+                                else:
+                                    rerouted_chains.add(g_key)
+                                    overflow_segs.append(seg)
+                    else:
+                        stay_chord = deduped
+
+                    if len(stay_chord) > 1:
+                        cont_g_ends = [
+                            max_g_end_by_group.get(s.tie_group_id, m_end)
+                            for s in stay_chord
+                            if not _is_fresh(s)
+                        ]
+                        if cont_g_ends:
+                            keep_g_end = cont_g_ends[0]
+                            filtered_chord: List[_MeasureNoteSeg] = []
+                            for seg in stay_chord:
+                                seg_g_end = max_g_end_by_group.get(seg.tie_group_id, m_end)
+                                if _is_fresh(seg) and seg_g_end != keep_g_end:
+                                    rerouted_chains.add((seg.tie_group_id, seg.pitch))
+                                    overflow_segs.append(seg)
+                                else:
+                                    filtered_chord.append(seg)
+                            stay_chord = filtered_chord
+
+                    if not stay_chord:
+                        continue
+
+                    raw_dur = stay_chord[0].dur_div
+                    eff_dur = max(1, min(raw_dur, max_avail))
+                    if eff_dur == raw_dur and raw_dur in _DIV_TO_SYMBOL:
+                        emit_parts = [(on_d, raw_dur)]
+                    else:
+                        emit_parts = _decompose_span_for_metre(
+                            on_d,
+                            on_d + eff_dur,
+                            ts_m,
+                            beat_divs,
+                            m_len,
+                            is_rest=False,
+                            is_pickup=(m == 0),
+                            phase_offset=phase_m,
+                        )
+
+                    for p_on, p_dur in emit_parts:
+                        part_segs: List[_MeasureNoteSeg] = []
+                        g_on = m_start + p_on
+                        for c in stay_chord:
+                            cloned = _clone_seg(
+                                c,
+                                onset_div=p_on,
+                                global_onset_div=g_on,
+                                dur_div=p_dur,
+                                voice=orig_v,
+                                tie_start=False,
+                                tie_stop=False,
+                            )
+                            part_segs.append(cloned)
+                            all_emitted_by_group[(cloned.tie_group_id, cloned.pitch, staff, orig_v)].append(
+                                cloned
+                            )
+                            if p_on + p_dur == m_len:
+                                new_bar_end_voice[(cloned.tie_group_id, cloned.pitch, staff)] = orig_v
+                        lane_records[orig_v].append((p_on, p_dur, part_segs))
+                        lane_intervals[orig_v].append((p_on, p_on + p_dur))
+                    cursor = on_d + eff_dur
+                    for c in stay_chord:
+                        g_key = (c.tie_group_id, c.pitch)
+                        if eff_dur == raw_dur:
+                            live_end_in_orig[g_key] = cursor
+                        else:
+                            live_end_in_orig.pop(g_key, None)
+
+            # Stage B: place overflowing / duplicate-pitch chains into free voice lanes on the same staff
+            if overflow_segs:
+                chain_map: Dict[Tuple[int, int, int], List[_MeasureNoteSeg]] = defaultdict(list)
+                for s in overflow_segs:
+                    chain_map[(s.tie_group_id, s.pitch, max(1, int(s.voice)))].append(s)
+
+                chains = list(chain_map.values())
+                chains.sort(
+                    key=lambda ch: (
+                        min(s.onset_div for s in ch),
+                        -sum(s.dur_div for s in ch),
+                        ch[0].pitch,
+                        ch[0].tie_group_id,
+                    )
+                )
+
+                # Index exact `(onset, dur)` slots per lane for single-segment `<chord/>` sharing
+                slot_lookup: Dict[Tuple[int, int, int], List[_MeasureNoteSeg]] = {}
+                for lv, recs in lane_records.items():
+                    for r_on, r_dur, r_segs in recs:
+                        slot_lookup[(lv, r_on, r_dur)] = r_segs
+
+                for ch in chains:
+                    ch.sort(key=lambda s: s.onset_div)
+                    norm_segs: List[_MeasureNoteSeg] = []
+                    for s in ch:
+                        s_end = min(m_len, max(s.onset_div + 1, s.onset_div + s.dur_div))
+                        if s.dur_div == (s_end - s.onset_div) and s.dur_div in _DIV_TO_SYMBOL:
+                            norm_segs.append(s)
+                        else:
+                            for p_on, p_dur in _decompose_span_for_metre(
+                                s.onset_div,
+                                s_end,
+                                ts_m,
+                                beat_divs,
+                                m_len,
+                                is_rest=False,
+                                is_pickup=(m == 0),
+                                phase_offset=phase_m,
+                            ):
+                                norm_segs.append(
+                                    _clone_seg(
+                                        s,
+                                        onset_div=p_on,
+                                        global_onset_div=m_start + p_on,
+                                        dur_div=p_dur,
+                                    )
+                                )
+                    if not norm_segs:
+                        continue
+
+                    c_on = norm_segs[0].onset_div
+                    c_end = max(s.onset_div + s.dur_div for s in norm_segs)
+                    orig_v = max(1, int(norm_segs[0].voice))
+                    pred_v = last_bar_end_voice.get((norm_segs[0].tie_group_id, norm_segs[0].pitch, staff))
+
+                    base_prefs = [v for v in (1, 2, 3, 4) if v != orig_v] + [orig_v]
+                    if pred_v is not None:
+                        base_prefs = [pred_v] + [v for v in base_prefs if v != pred_v]
+
+                    # Allow joining an existing secondary chord slot at identical `(on, dur)` if single-segment
+                    # and neither note creates a mismatched post-barline continuation duration or future collision.
+                    joined_slot = False
+                    if len(norm_segs) == 1:
+                        seg0 = norm_segs[0]
+                        seg0_bar_end = (seg0.onset_div + seg0.dur_div == m_len)
+                        seg0_g_end = max_g_end_by_group.get(seg0.tie_group_id, m_end)
+                        seg0_rem_after = max(0, seg0_g_end - m_end)
+                        join_candidates = [v for v in sorted(lane_records.keys()) if v > 1]
+                        if pred_v is not None and pred_v in join_candidates:
+                            join_candidates = [pred_v] + [v for v in join_candidates if v != pred_v]
+                        for cand_v in join_candidates:
+                            slot = slot_lookup.get((cand_v, seg0.onset_div, seg0.dur_div))
+                            if slot is not None and all(x.pitch != seg0.pitch for x in slot) and (
+                                not seg0_bar_end
+                                or (
+                                    all(
+                                        max(0, max_g_end_by_group.get(x.tie_group_id, m_end) - m_end) == seg0_rem_after
+                                        for x in slot
+                                    )
+                                    and (
+                                        seg0_rem_after == 0
+                                        or _future_lane_free(
+                                            staff,
+                                            cand_v,
+                                            m,
+                                            seg0_g_end,
+                                            {seg0.tie_group_id} | {x.tie_group_id for x in slot},
+                                        )
+                                    )
+                                )
+                            ):
+                                placed = _clone_seg(
+                                    seg0,
+                                    voice=cand_v,
+                                    tie_start=False,
+                                    tie_stop=False,
+                                )
+                                slot.append(placed)
+                                slot.sort(key=lambda x: x.pitch)
+                                all_emitted_by_group[
+                                    (placed.tie_group_id, placed.pitch, staff, cand_v)
+                                ].append(placed)
+                                if placed.onset_div + placed.dur_div == m_len:
+                                    new_bar_end_voice[(placed.tie_group_id, placed.pitch, staff)] = cand_v
+                                    if seg0_rem_after > 0:
+                                        _reserve_future_lane(staff, cand_v, m, seg0_g_end, placed.tie_group_id)
+                                joined_slot = True
+                                break
+                    if joined_slot:
+                        continue
+
+                    tail_g_end = max_g_end_by_group.get(norm_segs[0].tie_group_id, m_end)
+                    crosses_bar_out = (c_end == m_len) and (tail_g_end > m_end)
+                    own_gids = {norm_segs[0].tie_group_id}
+
+                    chosen_lane: Optional[int] = None
+                    for cand_v in base_prefs:
+                        if _lane_interval_free(lane_intervals.get(cand_v, ()), c_on, c_end) and (
+                            not crosses_bar_out or _future_lane_free(staff, cand_v, m, tail_g_end, own_gids)
+                        ):
+                            chosen_lane = cand_v
+                            break
+                    if chosen_lane is None:
+                        cand_v = 5
+                        while not (
+                            _lane_interval_free(lane_intervals.get(cand_v, ()), c_on, c_end)
+                            and (not crosses_bar_out or _future_lane_free(staff, cand_v, m, tail_g_end, own_gids))
+                        ):
+                            cand_v += 1
+                        chosen_lane = cand_v
+                    if crosses_bar_out:
+                        _reserve_future_lane(staff, chosen_lane, m, tail_g_end, norm_segs[0].tie_group_id)
+
+                    for seg in norm_segs:
+                        placed = _clone_seg(
+                            seg,
+                            voice=chosen_lane,
+                            tie_start=False,
+                            tie_stop=False,
+                        )
+                        lane_records[chosen_lane].append((placed.onset_div, placed.dur_div, [placed]))
+                        slot_lookup[(chosen_lane, placed.onset_div, placed.dur_div)] = (
+                            lane_records[chosen_lane][-1][2]
+                        )
+                        lane_intervals[chosen_lane].append(
+                            (placed.onset_div, placed.onset_div + placed.dur_div)
+                        )
+                        all_emitted_by_group[
+                            (placed.tie_group_id, placed.pitch, staff, chosen_lane)
+                        ].append(placed)
+                        if placed.onset_div + placed.dur_div == m_len:
+                            new_bar_end_voice[(placed.tie_group_id, placed.pitch, staff)] = chosen_lane
+
+            for v_lane, recs in lane_records.items():
+                if recs:
+                    recs.sort(key=lambda r: r[0])
+                    records_by_msv[(m, staff, v_lane)] = recs
+
+        last_bar_end_voice = new_bar_end_voice
+
+    # Reconcile ties strictly on realized contiguous segments; drop any disconnected continuation tail
+    # so clamping never creates a phantom re-attack.
     dropped_seg_ids: set[int] = set()
     for seg_list in all_emitted_by_group.values():
-        if len(seg_list) < 2:
+        if not seg_list:
             continue
         seg_list.sort(key=lambda s: s.global_onset_div)
+        if not _is_fresh(seg_list[0]):
+            # Disconnected continuation tail (no owning fresh attack in this voice) must never re-attack
+            for seg in seg_list:
+                dropped_seg_ids.add(id(seg))
+            continue
+        if len(seg_list) < 2:
+            continue
         broken = False
         for i in range(len(seg_list) - 1):
             a = seg_list[i]
@@ -1640,9 +2662,282 @@ def _build_reconciled_chord_records(
                 kept = [c for c in uniq_chord if id(c) not in dropped_seg_ids]
                 if kept:
                     cleaned.append((on_d, dur_d, kept))
-            records_by_msv[key] = cleaned
+            if cleaned:
+                records_by_msv[key] = cleaned
+            else:
+                records_by_msv.pop(key, None)
 
     return records_by_msv
+
+
+def _tidy_micro_rests(
+    records_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]],
+    grace_by_msv: Dict[Tuple[int, int, int], Dict[int, List[_MeasureGraceNote]]],
+    layout: _MeasureLayout,
+    *,
+    blocked_cross_bar_measures: Optional[Mapping[int, bool] | set[int]] = None,
+) -> None:
+    """Absorb tiny post-release gaps into readable durations/staccatos and snap micro-offset grace notes."""
+    blocked_cross = set(blocked_cross_bar_measures) if blocked_cross_bar_measures else set()
+    # Phase 1: snap grace notes sitting 1..3 ticks before next chord onset / beat / barline
+    for m in range(layout.first_measure, layout.last_measure + 1):
+        m_start = layout.starts[m]
+        m_len = layout.length(m)
+        if m_len <= 0:
+            continue
+        beat_divs = layout.beat_divs_for(m)
+        phase_off = layout.phase_offset_for(m)
+        for (mk, staff, voice), gmap in list(grace_by_msv.items()):
+            if mk != m or not gmap:
+                continue
+            recs = records_by_msv.get((m, staff, voice), [])
+            spans = [(on_d, on_d + dur_d) for on_d, dur_d, _ in recs]
+            for g_on in sorted(list(gmap.keys())):
+                if any(c_on <= g_on < c_end for c_on, c_end in spans):
+                    continue
+                nxt_on = min((c_on for c_on, _ in spans if c_on > g_on), default=None)
+                if nxt_on is not None:
+                    if 0 < nxt_on - g_on <= 3:
+                        moved = gmap.pop(g_on)
+                        for g in moved:
+                            g.onset_div = nxt_on
+                            g.global_onset_div = m_start + nxt_on
+                        gmap.setdefault(nxt_on, []).extend(moved)
+                else:
+                    nxt_recs = records_by_msv.get((m + 1, staff, voice))
+                    if (
+                        m not in blocked_cross
+                        and 0 < m_len - g_on <= 2
+                        and m < layout.last_measure
+                        and nxt_recs
+                        and nxt_recs[0][0] == 0
+                    ):
+                        moved = gmap.pop(g_on)
+                        nxt_start = layout.starts[m + 1]
+                        for g in moved:
+                            g.measure = m + 1
+                            g.onset_div = 0
+                            g.global_onset_div = nxt_start
+                        grace_by_msv.setdefault((m + 1, staff, voice), {}).setdefault(0, []).extend(moved)
+                    else:
+                        beat_next = min(m_len, (((g_on + phase_off) // beat_divs) + 1) * beat_divs - phase_off)
+                        if 0 < beat_next - g_on <= 3:
+                            moved = gmap.pop(g_on)
+                            for g in moved:
+                                g.onset_div = beat_next
+                                g.global_onset_div = m_start + beat_next
+                            gmap.setdefault(beat_next, []).extend(moved)
+
+    # Phase 2: absorb micro-gaps and short detached tails within each (measure, staff, voice)
+    for (m, staff, voice), recs in list(records_by_msv.items()):
+        if not recs:
+            continue
+        m_start = layout.starts[m]
+        m_len = layout.length(m)
+        if m_len <= 0:
+            continue
+        ts_m = layout.time_sigs[m]
+        beat_divs = layout.beat_divs_for(m)
+        phase_off = layout.phase_offset_for(m)
+        is_secondary = voice > 1
+        max_detach_gap = min(6, max(3, beat_divs // 4))
+        grace_ons = sorted(grace_by_msv.get((m, staff, voice), {}).keys())
+
+        # Group contiguous tied chord chains inside this measure/voice
+        chains: List[List[Tuple[int, int, List[_MeasureNoteSeg]]]] = []
+        for rec in recs:
+            if chains:
+                prev_rec = chains[-1][-1]
+                prev_segs = prev_rec[2]
+                cur_segs = rec[2]
+                if (
+                    prev_rec[0] + prev_rec[1] == rec[0]
+                    and len(prev_segs) == len(cur_segs)
+                    and all(s.tie_start for s in prev_segs)
+                    and all(s.tie_stop for s in cur_segs)
+                    and {(s.tie_group_id, s.pitch) for s in prev_segs}
+                    == {(s.tie_group_id, s.pitch) for s in cur_segs}
+                ):
+                    chains[-1].append(rec)
+                    continue
+            chains.append([rec])
+
+        new_recs: List[Tuple[int, int, List[_MeasureNoteSeg]]] = []
+        for idx_c, ch in enumerate(chains):
+            c_on = ch[0][0]
+            c_end = ch[-1][0] + ch[-1][1]
+            orig_total = c_end - c_on
+            has_barline_tie_in = any(s.tie_stop for s in ch[0][2])
+            has_barline_tie_out = any(s.tie_start for s in ch[-1][2])
+            if has_barline_tie_out:
+                new_recs.extend(ch)
+                continue
+
+            nxt_chain_on = chains[idx_c + 1][0][0] if idx_c + 1 < len(chains) else m_len
+            grace_barrier = min((g for g in grace_ons if c_end <= g < nxt_chain_on), default=m_len)
+            nxt_lim = min(nxt_chain_on, grace_barrier, m_len)
+            if nxt_lim <= c_end:
+                new_recs.extend(ch)
+                continue
+
+            abs_end = c_end + phase_off
+            beat_end = (
+                min(m_len, (((abs_end // beat_divs) + 1) * beat_divs) - phase_off)
+                if (abs_end % beat_divs != 0)
+                else min(m_len, c_end + beat_divs)
+            )
+            candidates: List[int] = []
+            if nxt_lim - c_end <= max_detach_gap and (
+                (((c_end - 1 + phase_off) // beat_divs) == ((nxt_lim - 1 + phase_off) // beat_divs))
+                or (nxt_lim - c_end <= 3)
+            ):
+                candidates.append(nxt_lim)
+            if abs_end % beat_divs != 0 and beat_end <= nxt_lim and (beat_end - c_end) <= max_detach_gap:
+                if beat_end not in candidates:
+                    candidates.append(beat_end)
+            if not is_secondary and abs_end % beat_divs != 0 and beat_divs in (24, 36):
+                sub_next = (((abs_end // 12) + 1) * 12) - phase_off
+                if sub_next < beat_end and sub_next <= nxt_lim and (sub_next - c_end) <= max_detach_gap:
+                    if sub_next not in candidates:
+                        candidates.append(sub_next)
+
+            chosen_parts: Optional[List[Tuple[int, int]]] = None
+            chosen_end = c_end
+            old_min_dur = min(r[1] for r in ch)
+            old_parts_len = len(ch)
+
+            for cand_end in candidates:
+                gap = cand_end - c_end
+                if not (1 <= gap <= max_detach_gap):
+                    continue
+                if is_secondary and cand_end != nxt_lim:
+                    continue
+                if cand_end < nxt_lim and not is_secondary:
+                    rest_hor = min(nxt_lim, beat_end)
+                    old_r = _decompose_rest_span(
+                        c_end,
+                        rest_hor,
+                        beat_divs,
+                        ts_m=ts_m,
+                        m_len=m_len,
+                        is_pickup=(m == 0),
+                        phase_offset=phase_off,
+                    )
+                    new_r = _decompose_rest_span(
+                        cand_end,
+                        rest_hor,
+                        beat_divs,
+                        ts_m=ts_m,
+                        m_len=m_len,
+                        is_pickup=(m == 0),
+                        phase_offset=phase_off,
+                    )
+                    if len(new_r) >= len(old_r):
+                        continue
+
+                new_parts = _decompose_span_for_metre(
+                    c_on,
+                    cand_end,
+                    ts_m,
+                    beat_divs,
+                    m_len,
+                    is_rest=False,
+                    is_pickup=(m == 0),
+                    phase_offset=phase_off,
+                )
+                new_min_dur = min(pd for _, pd in new_parts)
+                clean_simplify = len(new_parts) < old_parts_len or (
+                    len(new_parts) == old_parts_len and new_min_dur >= old_min_dur
+                )
+                clean_beat_closure = (
+                    gap <= 3
+                    and cand_end == min(nxt_lim, beat_end)
+                    and ((c_on + phase_off) // beat_divs == (cand_end - 1 + phase_off) // beat_divs)
+                    and new_min_dur >= 6
+                )
+                if clean_simplify or clean_beat_closure:
+                    chosen_parts = new_parts
+                    chosen_end = cand_end
+                    break
+
+            if chosen_parts is None:
+                new_recs.extend(ch)
+                continue
+
+            is_staccato = (
+                not has_barline_tie_in
+                and not has_barline_tie_out
+                and len(chosen_parts) == 1
+                and float(orig_total) < 0.55 * float(chosen_end - c_on)
+            )
+            tmpl_segs = ch[0][2]
+            for p_idx, (p_on, p_dur) in enumerate(chosen_parts):
+                t_start = p_idx < len(chosen_parts) - 1
+                part_segs = [
+                    _clone_seg(
+                        s,
+                        onset_div=p_on,
+                        global_onset_div=m_start + p_on,
+                        dur_div=p_dur,
+                        tie_start=t_start,
+                        tie_stop=s.tie_stop if p_idx == 0 else True,
+                        staccato=bool(is_staccato and p_idx == 0),
+                    )
+                    for s in tmpl_segs
+                ]
+                new_recs.append((p_on, p_dur, part_segs))
+
+        records_by_msv[(m, staff, voice)] = new_recs
+
+
+def _fix_chord_augmented_unisons_in_records(
+    records_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]],
+    key_by_measure: Mapping[int, Tuple[int, str]],
+    grace_by_msv: Optional[Dict[Tuple[int, int, int], Dict[int, List[_MeasureGraceNote]]]] = None,
+) -> None:
+    """Safeguard: respell simultaneous same-voice augmented unisons (`E5 + E#5 -> E5 + F5`) across full tie chains and grace chords."""
+    chain_by_key: Dict[Tuple[int, int, int, int], List[_MeasureNoteSeg]] = defaultdict(list)
+    for (_m, staff, voice), recs in records_by_msv.items():
+        for _on_d, _dur_d, uniq_chord in recs:
+            for seg in uniq_chord:
+                chain_by_key[(seg.tie_group_id, seg.pitch, staff, voice)].append(seg)
+
+    for (m, staff, voice) in sorted(records_by_msv.keys()):
+        kf = int(key_by_measure.get(m, (0, "major"))[0])
+        for _on_d, _dur_d, uniq_chord in records_by_msv[(m, staff, voice)]:
+            if len(uniq_chord) < 2:
+                continue
+            pitches = [int(s.pitch) for s in uniq_chord]
+            spellings = [(s.step, int(s.alter), int(s.octave)) for s in uniq_chord]
+            mut_mask = [not s.tie_stop for s in uniq_chord]
+            if not any(mut_mask):
+                continue
+            resolved = resolve_chord_augmented_unison_spellings(
+                pitches,
+                spellings,
+                key_fifths=kf,
+                mutable_mask=mut_mask,
+            )
+            for seg, old_sp, new_sp in zip(uniq_chord, spellings, resolved):
+                if new_sp != old_sp:
+                    for linked in chain_by_key.get((seg.tie_group_id, seg.pitch, staff, voice), (seg,)):
+                        linked.step, linked.alter, linked.octave = new_sp
+
+    if grace_by_msv:
+        for (m, staff, voice) in sorted(grace_by_msv.keys()):
+            kf = int(key_by_measure.get(m, (0, "major"))[0])
+            for g_list in grace_by_msv[(m, staff, voice)].values():
+                if len(g_list) < 2:
+                    continue
+                for cl in _cluster_grace_notes(g_list):
+                    if len(cl) < 2:
+                        continue
+                    pitches = [int(g.pitch) for g in cl]
+                    spellings = [(g.step, int(g.alter), int(g.octave)) for g in cl]
+                    resolved = resolve_chord_augmented_unison_spellings(pitches, spellings, key_fifths=kf)
+                    for g, old_sp, new_sp in zip(cl, spellings, resolved):
+                        if new_sp != old_sp:
+                            g.step, g.alter, g.octave = new_sp
 
 
 def _key_for_bar(
@@ -1673,6 +2968,194 @@ def _tempo_for_bar(
         if s_b <= bar_0based < e_b:
             return float(np.clip(seg_bpm, 20.0, 300.0))
     return float(np.clip(tempo_segments[-1][2], 20.0, 300.0))
+
+
+def _beat_to_sec_for_grid(grid: object, beat_pos: float) -> float:
+    """Evaluate `beat_to_sec` uniformly on both `BeatGrid` and `BeatGridV2`."""
+    fn = getattr(grid, "beat_to_sec", None)
+    if callable(fn):
+        return float(fn(beat_pos))
+    beats = getattr(grid, "beats_sec", ())
+    med_bpm = float(getattr(grid, "tempo_bpm_median", 120.0))
+    if not beats:
+        return float(beat_pos) * (60.0 / max(med_bpm, 1e-3))
+    if len(beats) == 1:
+        return float(beats[0]) + float(beat_pos) * (60.0 / max(med_bpm, 1e-3))
+    if beat_pos <= 0.0:
+        return float(beats[0]) + float(beat_pos) * max(float(beats[1]) - float(beats[0]), 1e-3)
+    if beat_pos >= len(beats) - 1:
+        return float(beats[-1]) + (float(beat_pos) - (len(beats) - 1)) * max(
+            float(beats[-1]) - float(beats[-2]),
+            1e-3,
+        )
+    idx = int(beat_pos)
+    frac = float(beat_pos) - idx
+    return float(beats[idx]) + frac * (float(beats[idx + 1]) - float(beats[idx]))
+
+
+def _resolve_tempo_by_measure(
+    result: ScoreResult,
+    unfolded_layout: _MeasureLayout,
+    measure_pairs: Sequence[Tuple[int, int]],
+    tempo_segments: Optional[Sequence[Tuple[int, int, float]]],
+) -> Dict[int, float]:
+    """Resolve display-beat BPM per output measure aligned to `<metronome><beat-unit>`.
+
+    Always evaluates section/regime tempos over the full unfolded timeline so repeat folding
+    never alters tempo estimates on retained repeat bodies.
+    """
+    raw_default = float(getattr(result.beat_grid, "tempo_bpm_median", 120.0))
+    if not math.isfinite(raw_default):
+        raw_default = 120.0
+
+    if tempo_segments:
+        return {
+            out_m: _tempo_for_bar(max(0, um_k - 1), raw_default, tempo_segments)
+            for out_m, um_k in measure_pairs
+        }
+
+    if not measure_pairs:
+        return {}
+
+    base_bpm = float(np.clip(raw_default, 20.0, 300.0))
+    u_first = unfolded_layout.first_measure
+    u_last = unfolded_layout.last_measure
+    u_all = list(range(u_first, u_last + 1))
+    u_pos_bars = [um for um in u_all if um >= 1]
+
+    has_pulse_mismatch = any(
+        abs(unfolded_layout.grid_qpb_for(um) - unfolded_layout.tempo_qpb_for(um)) > 1e-4
+        for um in u_all
+    )
+    if not has_pulse_mismatch and len(u_pos_bars) < 8:
+        return {out_m: base_bpm for out_m, _ in measure_pairs}
+
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+    grid = result.beat_grid
+    grid_v2 = meta.get("beat_grid_v2")
+    if grid_v2 is None and hasattr(grid, "quarter_to_beat"):
+        grid_v2 = grid
+
+    beats_sec = np.asarray(getattr(grid, "beats_sec", ()), dtype=np.float64)
+    ibis = np.diff(beats_sec) if len(beats_sec) >= 2 else np.empty(0, dtype=np.float64)
+    good_ibis = ibis[np.isfinite(ibis) & (ibis > 1e-3)]
+    med_ibi_bpm = (60.0 / float(np.median(good_ibis))) if len(good_ibis) > 0 else None
+
+    u_bar_grid_bpm: Dict[int, float] = {}
+    if med_ibi_bpm is not None:
+        b_pos: Dict[int, float] = {}
+        if grid_v2 is not None and hasattr(grid_v2, "quarter_to_beat"):
+            for um in u_all:
+                b_pos[um] = float(
+                    grid_v2.quarter_to_beat(unfolded_layout.starts[um] / float(DIVISIONS_PER_QUARTER))
+                )
+            b_pos[u_last + 1] = float(
+                grid_v2.quarter_to_beat(unfolded_layout.total_divs / float(DIVISIONS_PER_QUARTER))
+            )
+        else:
+            q0 = max(0.0625, unfolded_layout.grid_qpb_for(0 if u_first == 1 else u_first))
+            cur_b = (unfolded_layout.starts[u_first] / float(DIVISIONS_PER_QUARTER)) / q0
+            b_pos[u_first] = cur_b
+            for um in u_all:
+                cur_b += (unfolded_layout.length(um) / float(DIVISIONS_PER_QUARTER)) / max(
+                    0.0625, unfolded_layout.grid_qpb_for(um)
+                )
+                b_pos[um + 1] = cur_b
+
+        for um in u_pos_bars:
+            d_beats = b_pos[um + 1] - b_pos[um]
+            d_sec = _beat_to_sec_for_grid(grid, b_pos[um + 1]) - _beat_to_sec_for_grid(grid, b_pos[um])
+            if d_beats > 1e-4 and d_sec > 1e-3 and math.isfinite(d_sec):
+                u_bar_grid_bpm[um] = float(np.clip((60.0 * d_beats) / d_sec, 5.0, 1200.0))
+
+    raw_base_bpm = float(np.clip(raw_default, 5.0, 1200.0))
+    ref_um = next(
+        (
+            um
+            for um in u_pos_bars
+            if abs(unfolded_layout.grid_qpb_for(um) - unfolded_layout.tempo_qpb_for(um)) > 1e-4
+        ),
+        u_pos_bars[0] if u_pos_bars else u_first,
+    )
+    ref_ratio = unfolded_layout.grid_qpb_for(ref_um) / max(0.0625, unfolded_layout.tempo_qpb_for(ref_um))
+    ref_grid_bpm = u_bar_grid_bpm.get(ref_um, med_ibi_bpm)
+    base_is_display_unit = False
+    if med_ibi_bpm is not None and ref_grid_bpm is not None and abs(ref_ratio - 1.0) > 1e-4:
+        if (
+            abs(raw_base_bpm - ref_grid_bpm) > 0.15 * max(raw_base_bpm, ref_grid_bpm)
+            and abs(raw_base_bpm - ref_grid_bpm * ref_ratio) <= 0.10 * max(1.0, raw_base_bpm)
+        ):
+            base_is_display_unit = True
+
+    grid_matches_ibi = bool(
+        med_ibi_bpm is not None
+        and (
+            abs(raw_base_bpm - med_ibi_bpm) <= 0.15 * max(raw_base_bpm, med_ibi_bpm)
+            or any(
+                abs(v - raw_base_bpm) <= 0.15 * max(v, raw_base_bpm)
+                for v in u_bar_grid_bpm.values()
+            )
+        )
+    )
+
+    u_grid_bpm_out: Dict[int, float] = {}
+    is_multi_seg = False
+    if u_pos_bars and all(um in u_bar_grid_bpm for um in u_pos_bars):
+        u_qbpm = np.asarray(
+            [u_bar_grid_bpm[um] * unfolded_layout.grid_qpb_for(um) for um in u_pos_bars],
+            dtype=np.float64,
+        )
+        pelt_segs = _segment_log_tempo_runs(u_qbpm, min_rel_jump=0.30, require_smooth_edge=True)
+        is_multi_seg = len(pelt_segs) > 1
+        if not has_pulse_mismatch and not (grid_matches_ibi and is_multi_seg):
+            return {out_m: base_bpm for out_m, _ in measure_pairs}
+        for s_idx, e_idx in pelt_segs:
+            sub_s = s_idx
+            while sub_s < e_idx:
+                um_s = u_pos_bars[sub_s]
+                rk_s = (
+                    round(unfolded_layout.grid_qpb_for(um_s), 4),
+                    round(unfolded_layout.tempo_qpb_for(um_s), 4),
+                )
+                sub_e = sub_s + 1
+                while sub_e < e_idx:
+                    um_cur = u_pos_bars[sub_e]
+                    rk_cur = (
+                        round(unfolded_layout.grid_qpb_for(um_cur), 4),
+                        round(unfolded_layout.tempo_qpb_for(um_cur), 4),
+                    )
+                    if rk_cur != rk_s:
+                        break
+                    sub_e += 1
+                seg_med = float(np.median([u_bar_grid_bpm[u_pos_bars[k]] for k in range(sub_s, sub_e)]))
+                if base_is_display_unit or (grid_matches_ibi and is_multi_seg):
+                    g_bpm = seg_med
+                elif grid_matches_ibi and abs(seg_med - raw_base_bpm) > 0.15 * max(seg_med, raw_base_bpm):
+                    g_bpm = seg_med
+                else:
+                    g_bpm = raw_base_bpm
+                for k in range(sub_s, sub_e):
+                    u_grid_bpm_out[u_pos_bars[k]] = g_bpm
+                sub_s = sub_e
+    else:
+        if not has_pulse_mismatch:
+            return {out_m: base_bpm for out_m, _ in measure_pairs}
+        for um in u_pos_bars:
+            u_grid_bpm_out[um] = raw_base_bpm
+
+    u_out: Dict[int, float] = {}
+    for um in u_all:
+        g_q = unfolded_layout.grid_qpb_for(um)
+        d_q = unfolded_layout.tempo_qpb_for(um)
+        if base_is_display_unit and um not in u_bar_grid_bpm and (um == 0 and 1 not in u_bar_grid_bpm):
+            u_out[um] = raw_base_bpm
+        else:
+            ref_u = 1 if (um == 0 and 1 in u_grid_bpm_out) else um
+            g_bpm = u_grid_bpm_out.get(ref_u, raw_base_bpm)
+            g_q_ref = unfolded_layout.grid_qpb_for(ref_u)
+            u_out[um] = float((g_bpm * g_q_ref) / max(0.0625, d_q))
+
+    return {out_m: u_out.get(um_k, base_bpm) for out_m, um_k in measure_pairs}
 
 
 def _assign_measure_accidentals(
@@ -2100,6 +3583,7 @@ def build_musicxml_tree(
     auto_clefs: bool = True,
     detect_repeats: bool = False,
     repeat_config: Optional[RepeatConfig] = None,
+    tidy_micro_rests: bool = True,
 ) -> ET.ElementTree:
     """Build a valid MusicXML 3.1 ElementTree for a two-staff piano ScoreResult."""
     unfolded_layout = _build_measure_layout(result)
@@ -2107,6 +3591,7 @@ def build_musicxml_tree(
     unfolded_records_by_msv = _build_reconciled_chord_records(segs_by_measure, unfolded_layout)
     unfolded_grace_by_msv = _extract_grace_notes(result, unfolded_layout)
     unfolded_first_m, unfolded_last_m = unfolded_layout.first_measure, unfolded_layout.last_measure
+    total_start_div = unfolded_layout.starts[unfolded_first_m]
     total_piece_divs = unfolded_layout.total_divs
 
     meta = result.metadata if isinstance(result.metadata, dict) else {}
@@ -2146,6 +3631,26 @@ def build_musicxml_tree(
         and len(raw_repeats) > 0
     )
 
+    blocked_cross_bar: set[int] = set()
+    if is_folded:
+        assert isinstance(raw_repeats, Sequence)
+        for rep in raw_repeats:
+            p1_s, p1_e = int(rep["unfolded_pass1"][0]), int(rep["unfolded_pass1"][1])
+            p2_s, p2_e = int(rep["unfolded_pass2"][0]), int(rep["unfolded_pass2"][1])
+            blocked_cross_bar.update({p1_s - 1, p1_e, p2_s - 1, p2_e})
+            for vk in ("volta1_unfolded", "volta2_unfolded"):
+                rv = rep.get(vk)
+                if rv is not None:
+                    blocked_cross_bar.update({int(rv[0]) - 1, int(rv[1])})
+
+    if tidy_micro_rests:
+        _tidy_micro_rests(
+            unfolded_records_by_msv,
+            unfolded_grace_by_msv,
+            unfolded_layout,
+            blocked_cross_bar_measures=blocked_cross_bar,
+        )
+
     raw_key_segs = meta.get("key_segments")
     key_segments: Optional[List[Tuple[int, int, int, str]]] = None
     if raw_key_segs:
@@ -2162,26 +3667,14 @@ def build_musicxml_tree(
             for s_b, e_b, bpm in raw_tempo_segs
         ]
 
-    raw_qpb_segs = meta.get("metre_qpb_segments")
-    if not raw_qpb_segs and hasattr(result.beat_grid, "metre_segments") and getattr(result.beat_grid, "metre_segments"):
-        raw_qpb_segs = [
-            (int(seg.start_bar), int(seg.end_bar), max(0.0625, float(seg.quarters_per_beat)))
-            for seg in getattr(result.beat_grid, "metre_segments")
-        ]
-    qpb_segments: Optional[List[Tuple[int, int, float]]] = None
-    if raw_qpb_segs:
-        qpb_segments = [
-            (int(s_b), int(e_b), max(0.0625, float(q)))
-            for s_b, e_b, q in raw_qpb_segs
-        ]
-
     explicit_clef_segs = _parse_clef_segments_metadata(meta.get("clef_segments"), unfolded_last_m)
 
-    # Normalize pedal intervals at exact integer division resolution: strictly disjoint & alternating
+    # Normalize pedal intervals at exact integer division resolution: strictly disjoint & alternating,
+    # clipped to [total_start_div, total_piece_divs] so pre-pickup pedals cannot clamp to zero and stick ON.
     raw_pedal_divs: List[Tuple[int, int]] = []
     for pl in result.pedal_lines:
-        on_d = max(0, min(total_piece_divs, int(round(pl.onset_quarter * DIVISIONS_PER_QUARTER))))
-        off_d = max(0, min(total_piece_divs, int(round(pl.offset_quarter * DIVISIONS_PER_QUARTER))))
+        on_d = max(total_start_div, min(total_piece_divs, int(round(pl.onset_quarter * DIVISIONS_PER_QUARTER))))
+        off_d = max(total_start_div, min(total_piece_divs, int(round(pl.offset_quarter * DIVISIONS_PER_QUARTER))))
         if off_d <= on_d:
             continue
         raw_pedal_divs.append((on_d, off_d))
@@ -2221,20 +3714,24 @@ def build_musicxml_tree(
                 resolved_clef_segs[staff] = [(0, last_m, _DEFAULT_STAFF_CLEF[staff])]
 
         key_by_measure: Dict[int, Tuple[int, str]] = {}
-        tempo_by_measure: Dict[int, float] = {}
+        tempo_by_measure = _resolve_tempo_by_measure(
+            result,
+            unfolded_layout,
+            [(m, m) for m in range(first_m, last_m + 1)],
+            tempo_segments,
+        )
         qpb_by_measure: Dict[int, float] = {}
         clef_by_measure: Dict[int, Tuple[str, str]] = {}
         for m in range(first_m, last_m + 1):
             bar_0 = max(0, m - 1)
-            ts_m = layout.time_sigs[m]
             key_by_measure[m] = _key_for_bar(bar_0, result.key_fifths, result.key_mode, key_segments)
-            tempo_by_measure[m] = _tempo_for_bar(bar_0, result.beat_grid.tempo_bpm_median, tempo_segments)
-            qpb_by_measure[m] = _lookup_bar_qpb(bar_0, ts_m.quarters_per_beat, qpb_segments)
+            qpb_by_measure[m] = layout.tempo_qpb_for(m)
             clef_by_measure[m] = (
                 _clef_for_bar(bar_0, _DEFAULT_STAFF_CLEF[1], resolved_clef_segs[1]),
                 _clef_for_bar(bar_0, _DEFAULT_STAFF_CLEF[2], resolved_clef_segs[2]),
             )
 
+        _fix_chord_augmented_unisons_in_records(records_by_msv, key_by_measure, grace_by_msv=grace_by_msv)
         _assign_measure_accidentals(records_by_msv, layout, key_by_measure, grace_by_msv=grace_by_msv)
 
         pedal_events_by_measure: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
@@ -2329,12 +3826,18 @@ def build_musicxml_tree(
         v_starts: Dict[int, int] = {}
         v_ends: Dict[int, int] = {}
         v_time_sigs: Dict[int, TimeSignature] = {}
+        v_beat_divs: Dict[int, int] = {}
+        v_tempo_qpb: Dict[int, float] = {}
+        v_grid_qpb: Dict[int, float] = {}
         v_cur = 0
         for v_m, um_k in kept_pairs:
             m_len = unfolded_layout.length(um_k)
             v_starts[v_m] = v_cur
             v_ends[v_m] = v_cur + m_len
             v_time_sigs[v_m] = unfolded_layout.time_sigs[um_k]
+            v_beat_divs[v_m] = unfolded_layout.beat_divs_for(um_k)
+            v_tempo_qpb[v_m] = unfolded_layout.tempo_qpb_for(um_k)
+            v_grid_qpb[v_m] = unfolded_layout.grid_qpb_for(um_k)
             v_cur += m_len
 
         first_m = kept_pairs[0][0]
@@ -2346,6 +3849,10 @@ def build_musicxml_tree(
             ends=v_ends,
             time_sigs=v_time_sigs,
             total_divs=v_cur,
+            beat_divs=v_beat_divs,
+            tempo_qpb=v_tempo_qpb,
+            grid_qpb=v_grid_qpb,
+            pickup_phase_div=unfolded_layout.pickup_phase_div,
         )
 
         # Register MusicXML 3.1 repeat & volta barline specifications
@@ -2408,16 +3915,19 @@ def build_musicxml_tree(
             )
 
         key_by_measure = {}
-        tempo_by_measure = {}
+        tempo_by_measure = _resolve_tempo_by_measure(
+            result,
+            unfolded_layout,
+            kept_pairs,
+            tempo_segments,
+        )
         qpb_by_measure = {}
         clef_by_measure = {}
         for v_m, um_k in kept_pairs:
             u_bar_0 = max(0, um_k - 1)
             v_bar_0 = max(0, v_m - 1)
-            ts_m = layout.time_sigs[v_m]
             key_by_measure[v_m] = _key_for_bar(u_bar_0, result.key_fifths, result.key_mode, key_segments)
-            tempo_by_measure[v_m] = _tempo_for_bar(u_bar_0, result.beat_grid.tempo_bpm_median, tempo_segments)
-            qpb_by_measure[v_m] = _lookup_bar_qpb(u_bar_0, ts_m.quarters_per_beat, qpb_segments)
+            qpb_by_measure[v_m] = layout.tempo_qpb_for(v_m)
             c_pair: List[str] = []
             for staff in (1, 2):
                 if staff in explicit_clef_segs:
@@ -2428,6 +3938,7 @@ def build_musicxml_tree(
                     c_pair.append(_DEFAULT_STAFF_CLEF[staff])
             clef_by_measure[v_m] = (c_pair[0], c_pair[1])
 
+        _fix_chord_augmented_unisons_in_records(records_by_msv, key_by_measure, grace_by_msv=grace_by_msv)
         _assign_measure_accidentals(records_by_msv, layout, key_by_measure, grace_by_msv=grace_by_msv)
 
         # Clip/split sustain pedal intervals at every repeat & volta boundary so dropping duplicate
@@ -2478,15 +3989,16 @@ def build_musicxml_tree(
         qpb_m = qpb_by_measure[m]
         kf_m, km_m = key_by_measure[m]
         c1_m, c2_m = clef_by_measure[m]
-        raw_tempo_m = float(max(20.0, min(300.0, tempo_by_measure[m])))
+        raw_tempo_m = float(max(5.0, min(1200.0, tempo_by_measure[m])))
         bpm_int = int(round(raw_tempo_m))
         beat_unit, dotted = _metronome_beat_unit(ts_m, qpb_m)
         sound_tempo = _format_sound_tempo(raw_tempo_m, qpb_m)
         tempo_sig = (beat_unit, dotted, bpm_int, sound_tempo)
 
-        beat_divs = max(1, int(round(qpb_m * DIVISIONS_PER_QUARTER)))
+        beat_divs = layout.beat_divs_for(m)
+        ts_len = max(1, int(round(ts_m.quarters_per_bar * DIVISIONS_PER_QUARTER)))
         m_attrs = {"number": str(m)}
-        if m == 0:
+        if m == 0 or m_len != ts_len:
             m_attrs["implicit"] = "yes"
         m_el = ET.SubElement(part, "measure", m_attrs)
 
@@ -2607,10 +4119,12 @@ def build_musicxml_tree(
             p_ptr = 0
 
             # Compute multi-level beat beaming (beam 1..4 + hooks) and explicit tuplet brackets
-            beams = _compute_beam_levels(chord_records, beat_divs)
-            tuplet_starts, tuplet_stops = _compute_tuplet_brackets(chord_records)
+            phase_off = layout.phase_offset_for(m)
+            beams = _compute_beam_levels(chord_records, beat_divs, phase_offset=phase_off)
+            tuplet_starts, tuplet_stops = _compute_tuplet_brackets(chord_records, phase_offset=phase_off)
             is_secondary_voice = voice > 1
 
+            is_pickup_m = (m == 0)
             cur = 0
             for idx_r, (on_d, dur_d, uniq_chord) in enumerate(chord_records):
                 while g_ptr < len(grace_onsets) and grace_onsets[g_ptr] < on_d:
@@ -2626,6 +4140,10 @@ def build_musicxml_tree(
                             p_events,
                             p_ptr,
                             use_forward=is_secondary_voice,
+                            ts_m=ts_m,
+                            m_len=m_len,
+                            is_pickup=is_pickup_m,
+                            phase_offset=phase_off,
                         )
                         cur = g_on
                     while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
@@ -2645,6 +4163,10 @@ def build_musicxml_tree(
                         p_events,
                         p_ptr,
                         use_forward=is_secondary_voice,
+                        ts_m=ts_m,
+                        m_len=m_len,
+                        is_pickup=is_pickup_m,
+                        phase_offset=phase_off,
                     )
                     cur = on_d
                 while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
@@ -2678,6 +4200,7 @@ def build_musicxml_tree(
                         beam_states=beams[idx_r] if c_idx == 0 else None,
                         tuplet_start=tuplet_starts[idx_r] if c_idx == 0 else False,
                         tuplet_stop=tuplet_stops[idx_r] if c_idx == 0 else False,
+                        staccato=seg.staccato if c_idx == 0 else False,
                     )
                 cur += dur_d
 
@@ -2694,6 +4217,10 @@ def build_musicxml_tree(
                         p_events,
                         p_ptr,
                         use_forward=is_secondary_voice,
+                        ts_m=ts_m,
+                        m_len=m_len,
+                        is_pickup=is_pickup_m,
+                        phase_offset=phase_off,
                     )
                     cur = g_on
                 while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
@@ -2713,6 +4240,10 @@ def build_musicxml_tree(
                     p_events,
                     p_ptr,
                     use_forward=is_secondary_voice,
+                    ts_m=ts_m,
+                    m_len=m_len,
+                    is_pickup=is_pickup_m,
+                    phase_offset=phase_off,
                 )
                 cur = m_len
 
@@ -2735,6 +4266,7 @@ def export_musicxml(
     auto_clefs: bool = True,
     detect_repeats: bool = False,
     repeat_config: Optional[RepeatConfig] = None,
+    tidy_micro_rests: bool = True,
 ) -> Path:
     """Write a ScoreResult to a MusicXML file with proper XML declaration and DOCTYPE."""
     output_path = Path(output_path)
@@ -2744,6 +4276,7 @@ def export_musicxml(
         auto_clefs=auto_clefs,
         detect_repeats=detect_repeats,
         repeat_config=repeat_config,
+        tidy_micro_rests=tidy_micro_rests,
     )
     xml_body = ET.tostring(tree.getroot(), encoding="unicode")
     header = (

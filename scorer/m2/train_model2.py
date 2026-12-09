@@ -23,6 +23,7 @@ from ..musicxml import estimate_tempo_segments
 from ..pitch import (
     estimate_key_segments,
     estimate_key_signature,
+    fix_simultaneous_augmented_unisons,
     key_fifths_for_notes,
     key_signature_pc_to_step_id,
     spell_pitches_ps13,
@@ -1129,6 +1130,7 @@ def predict_piece_model2(
         )
     for qn, (st_ch, al, oc) in zip(qnotes, spellings):
         qn.step, qn.alter, qn.octave = st_ch, al, oc
+    fix_simultaneous_augmented_unisons(qnotes, default_fifths=open_kf, key_segments=key_segments)
 
     legacy_grid = eff_grid.to_legacy_beat_grid()
     pedal_lines = simplify_pedals(pedals, eff_grid)
