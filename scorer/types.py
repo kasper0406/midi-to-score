@@ -131,6 +131,10 @@ class AsapPiece:
     perf_to_score_id: Dict[str, str] = field(default_factory=dict)  # perf note_id -> score_id
     score_to_perf_id: Dict[str, str] = field(default_factory=dict)  # score_id -> perf note_id
 
+    # Provenance & licensing metadata ('cc_by' vs 'nc' for commercial-clean filtering)
+    corpus_source: str = "asap"
+    license_tag: str = "nc"
+
     @property
     def primary_time_signature(self) -> TimeSignature:
         if self.time_signatures:

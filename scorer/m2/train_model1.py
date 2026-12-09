@@ -72,6 +72,8 @@ class CachedPieceData:
     downbeats_sec: List[float]
     beat_types: List[str]
     time_signatures: List[Tuple[float, TimeSignature, int]]
+    license_tag: str = "nc"
+    corpus_source: str = "asap"
 
 
 def _pack_piece_for_ram(
@@ -716,14 +718,29 @@ def sample_training_batch(
     batch_size: int,
     rng: np.random.Generator,
     *,
-    mix_weights: Tuple[float, float, float, float] = (0.45, 0.25, 0.23, 0.07),
+    mix_weights: Sequence[float] = (0.45, 0.25, 0.23, 0.07),
     work_buckets: Optional[Dict[str, List[List[CachedPieceData]]]] = None,
     rubato_bank: Optional[Sequence[np.ndarray]] = None,
     global_tokens: int = 0,
     global_dropout_prob: float = 0.40,
 ) -> Dict[str, np.ndarray]:
     """Sample a work-balanced batch of `[B, 1536, 272]` windows (plus optional global context with 40% dropout)."""
-    w_pdmx, w_clean, w_audio, w_deg = mix_weights
+    if len(mix_weights) >= 5:
+        w_pdmx, w_clean, w_audio, w_deg, w_ext = (
+            float(mix_weights[0]),
+            float(mix_weights[1]),
+            float(mix_weights[2]),
+            float(mix_weights[3]),
+            float(mix_weights[4]),
+        )
+    else:
+        w_pdmx, w_clean, w_audio, w_deg = (
+            float(mix_weights[0]),
+            float(mix_weights[1]),
+            float(mix_weights[2]),
+            float(mix_weights[3]),
+        )
+        w_ext = 0.0
     has_v050 = len(pools.get("train_v050", ())) > 0
     has_v040 = len(pools.get("train_v040", ())) > 0
     if has_v050 and has_v040:
@@ -732,13 +749,21 @@ def sample_training_batch(
         w_v050, w_v040 = w_audio, 0.0
     else:
         w_v050, w_v040 = 0.0, (w_audio if has_v040 else 0.0)
-    avail = [
+    base_avail = [
         ("pdmx", w_pdmx if len(pdmx_scores) > 0 else 0.0),
         ("train_clean", w_clean if len(pools["train_clean"]) > 0 else 0.0),
         ("train_v050", w_v050),
         ("train_v040", w_v040),
         ("train_degraded", w_deg if len(pools["train_degraded"]) > 0 else 0.0),
     ]
+    ext_w = w_ext if len(pools.get("train_external", ())) > 0 else 0.0
+    base_tot = sum(w for _, w in base_avail)
+    if ext_w > 0.0 and base_tot > 0.0:
+        ext_frac = max(0.0, min(0.95, ext_w))
+        base_scale = (1.0 - ext_frac) / base_tot
+        avail = [(n, w * base_scale) for n, w in base_avail] + [("train_external", ext_frac)]
+    else:
+        avail = base_avail + [("train_external", ext_w)]
     tot_w = sum(w for _, w in avail)
     probs = [w / tot_w for _, w in avail]
     names = [n for n, _ in avail]
@@ -788,7 +813,7 @@ def sample_training_batch(
 _M1_FORK_CTX: Dict[str, object] = {}
 
 
-def _m1_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float, float], int]) -> Dict[str, np.ndarray]:
+def _m1_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, ...], int]) -> Dict[str, np.ndarray]:
     step_idx, seed, batch_size, mix, global_tokens = args_tuple
     local_rng = np.random.default_rng(seed * 1000003 + step_idx)
     return sample_training_batch(
@@ -1410,6 +1435,10 @@ def train_model1(
     output_dir: Path,
     v050_cache_dir: Optional[Path] = None,
     v050_checkpoint_dir: Optional[Path] = None,
+    external_dir: Optional[Path] = None,
+    external_mix: float = 0.30,
+    external_license: str = "all",
+    external_max_perfs_per_work: int = 6,
     init_ckpt: Optional[Path] = None,
     num_steps: int = 16000,
     warmup_steps: int = 800,
@@ -1447,14 +1476,25 @@ def train_model1(
         v050_cache_dir=v050_cache_dir,
         v050_checkpoint_dir=v050_checkpoint_dir,
     )
+    pools["train_external"] = []
+    if external_dir is not None and Path(external_dir).is_dir():
+        from .external_corpus import load_external_cached_pieces
+
+        pools["train_external"] = load_external_cached_pieces(
+            Path(external_dir),
+            manifest_path=manifest_path,
+            license_filter=external_license,
+            max_perfs_per_work=external_max_perfs_per_work,
+        )
     work_buckets = {
         k: _group_pool_by_work(pools[k])
-        for k in ("train_clean", "train_v050", "train_v040", "train_degraded")
+        for k in ("train_clean", "train_v050", "train_v040", "train_degraded", "train_external")
     }
     print(
         f"Work-balanced train buckets: clean={len(work_buckets['train_clean'])} works, "
         f"v050={len(work_buckets['train_v050'])} works, "
-        f"v040={len(work_buckets['train_v040'])} works, deg={len(work_buckets['train_degraded'])} works",
+        f"v040={len(work_buckets['train_v040'])} works, deg={len(work_buckets['train_degraded'])} works, "
+        f"external={len(work_buckets['train_external'])} works ({len(pools['train_external'])} perfs, license={external_license})",
         flush=True,
     )
     pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path) if pdmx_clean_dir else []
@@ -1570,11 +1610,18 @@ def train_model1(
     # Stage schedule: first 25% warm-up heavy on PDMX (65%) when training from scratch;
     # when warm-starting from `--init-ckpt`, use the balanced target mix immediately.
     warmup_stage_end = int(0.25 * num_steps) if (len(pdmx_scores) > 0 and init_ckpt is None) else 0
-    rem = max(0.05, 1.0 - pdmx_mix)
-    main_mix = (pdmx_mix, rem * 0.44, rem * 0.42, rem * 0.14)
+    has_ext = len(pools.get("train_external", ())) > 0 and external_mix > 0.0
+    eff_ext = float(max(0.0, min(0.80, external_mix))) if has_ext else 0.0
+    eff_pdmx = float(max(0.0, min(0.95 - eff_ext, pdmx_mix)))
+    rem = max(0.05, 1.0 - eff_pdmx - eff_ext)
+    main_mix = (eff_pdmx, rem * 0.44, rem * 0.42, rem * 0.14, eff_ext)
+    warm_ext = eff_ext * 0.50 if has_ext else 0.0
+    warm_pdmx = max(0.0, 0.65 - warm_ext * 0.5)
+    warm_rem = max(0.05, 1.0 - warm_pdmx - warm_ext)
+    warmup_mix = (warm_pdmx, warm_rem * 0.51, warm_rem * 0.37, warm_rem * 0.12, warm_ext)
 
     task_args = [
-        (s, seed, batch_size, (0.65, 0.18, 0.13, 0.04) if s <= warmup_stage_end else main_mix, global_tokens)
+        (s, seed, batch_size, warmup_mix if s <= warmup_stage_end else main_mix, global_tokens)
         for s in range(1, num_steps + 1)
     ]
 
@@ -1723,6 +1770,10 @@ def main() -> None:
     p.add_argument("--v050-checkpoint", type=Path, default=None, help="Optional v0.5.0 audio-to-MIDI checkpoint directory.")
     p.add_argument("--init-ckpt", type=Path, default=None, help="Optional Model 1 checkpoint to warm-start weights from.")
     p.add_argument("--pdmx-dir", type=Path, default=Path("scorer/results/m2/pdmx_clean"))
+    p.add_argument("--external-dir", type=Path, default=None, help="Optional compiled external aligned corpus directory.")
+    p.add_argument("--external-mix", type=float, default=0.30, help="Sampling fraction for external real aligned corpus.")
+    p.add_argument("--external-license", type=str, default="all", choices=["all", "cc_by", "nc"], help="License filter for external corpus.")
+    p.add_argument("--external-max-perfs-per-work", type=int, default=6, help="Max performances loaded per external canonical work.")
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/model1_v6_run"))
     p.add_argument("--steps", type=int, default=16000)
     p.add_argument("--warmup-steps", type=int, default=800)
@@ -1749,6 +1800,10 @@ def main() -> None:
         checkpoint_dir=args.checkpoint,
         v050_cache_dir=args.v050_cache,
         v050_checkpoint_dir=args.v050_checkpoint,
+        external_dir=args.external_dir,
+        external_mix=args.external_mix,
+        external_license=args.external_license,
+        external_max_perfs_per_work=args.external_max_perfs_per_work,
         init_ckpt=args.init_ckpt,
         pdmx_clean_dir=args.pdmx_dir if args.pdmx_dir.is_dir() else None,
         output_dir=args.output_dir,
