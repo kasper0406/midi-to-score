@@ -100,7 +100,7 @@ def score_piece_m2(
     beat_metre_model=None,
     topk_rerank: int = 1,
     written_scale_check: bool = False,
-    local_octave_repair: bool = True,
+    local_octave_repair: bool = False,
     rerank_cfg: Optional[RerankConfig] = None,
     offset_semantics: float = 0.0,
     reconciler_cfg: Optional[ReconcilerConfig] = None,
