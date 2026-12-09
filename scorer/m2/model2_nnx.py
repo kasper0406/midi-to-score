@@ -56,6 +56,7 @@ class Model2Pass1Config:
     dropout_rate: float = 0.12
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
+    return_hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,7 @@ class Model2Config:
     dropout_rate: float = 0.12
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
+    shared_encoder: bool = False
 
     @property
     def pass1_config(self) -> Model2Pass1Config:
@@ -103,13 +105,15 @@ class Model2Config:
             dropout_rate=self.dropout_rate,
             base_rope_theta=self.base_rope_theta,
             compute_dtype=self.compute_dtype,
+            return_hidden=self.shared_encoder,
         )
 
     @property
     def pass2_config(self) -> Model2Pass2Config:
+        p2_in = (self.d_model + M2_PASS2_EXTRA_DIM) if self.shared_encoder else self.pass2_input_dim
         return Model2Pass2Config(
             window_notes=self.window_notes,
-            input_dim=self.pass2_input_dim,
+            input_dim=p2_in,
             d_model=self.d_model,
             num_heads=self.num_heads,
             num_layers=self.pass2_layers,
@@ -187,11 +191,14 @@ class NoteRefinerPass1NNX(nnx.Module):
         denom = jnp.maximum(jnp.asarray(1.0, dtype=x_dt), jnp.sum(mask_f, axis=1, keepdims=True))
         pooled = jnp.sum(h, axis=1) / denom  # [B, d]
 
-        return {
+        out = {
             "onset_logits": self.onset_head(h),    # [B, 512, 29]
             "staff_logits": self.staff_head(h),    # [B, 512, 2]
             "scale_logits": self.scale_head(pooled),  # [B, 3]
         }
+        if self.config.return_hidden:
+            out["hidden"] = h  # [B, 512, d_model]
+        return out
 
 
 class NoteRefinerPass2NNX(nnx.Module):
@@ -334,9 +341,14 @@ class TwoPassNoteRefinerNNX(nnx.Module):
         deterministic: bool = True,
         rngs: nnx.Rngs | None = None,
     ) -> Dict[str, jax.Array]:
-        """Joint forward pass running Pass 1 on `x1 [B, 512, 64]` and Pass 2 on `x2 [B, 512, 84]`."""
+        """Joint forward pass running Pass 1 on `x1 [B, 512, 64]` and Pass 2 on `x2` (or `[hidden, extra]`)."""
         out1 = self.pass1(x1, valid_mask, deterministic=deterministic, rngs=rngs)
-        out2 = self.pass2(x2, valid_mask, deterministic=deterministic, rngs=rngs)
+        if self.config.shared_encoder:
+            extra = x2[..., M2_PASS1_DIM:]
+            p2_in = jnp.concatenate([out1["hidden"], extra], axis=-1)
+            out2 = self.pass2(p2_in, valid_mask, deterministic=deterministic, rngs=rngs)
+        else:
+            out2 = self.pass2(x2, valid_mask, deterministic=deterministic, rngs=rngs)
         return {**out1, **out2}
 
 

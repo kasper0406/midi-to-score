@@ -140,10 +140,12 @@ def load_asap_training_pool(
     v040_cache_dir: Optional[Path] = None,
     degraded_cache_dir: Optional[Path] = None,
     checkpoint_dir: Optional[Path] = None,
+    v050_cache_dir: Optional[Path] = None,
+    v050_checkpoint_dir: Optional[Path] = None,
     *,
     splits: Sequence[str] = ("train", "internal_dev"),
 ) -> Dict[str, List[CachedPieceData]]:
-    """Load pre-encoded 50 Hz tensors for `(n)ASAP` train & internal_dev (clean + cached v0.4.0 + degraded)."""
+    """Load pre-encoded 50 Hz tensors for `(n)ASAP` train & internal_dev (clean + cached v0.5.0/v0.4.0 + degraded)."""
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     rows_by_id = {r["piece_id"]: r for r in manifest["rows"] if r["split"] in splits}
 
@@ -158,6 +160,17 @@ def load_asap_training_pool(
         if (v040_cache_dir is not None and checkpoint_dir is not None)
         else None
     )
+    v050_probe = (
+        AudioTranscriber(
+            v050_checkpoint_dir,
+            cache_dir=v050_cache_dir,
+            pedal_extend_threshold=None,
+            decoder="rust",
+            finger_release=True,
+        )
+        if (v050_cache_dir is not None and v050_checkpoint_dir is not None)
+        else None
+    )
     deg_probe = (
         AudioTranscriber(checkpoint_dir, cache_dir=degraded_cache_dir, pedal_extend_threshold=None, decoder="rust")
         if (degraded_cache_dir is not None and checkpoint_dir is not None)
@@ -166,9 +179,11 @@ def load_asap_training_pool(
 
     pools: Dict[str, List[CachedPieceData]] = {
         "train_clean": [],
+        "train_v050": [],
         "train_v040": [],
         "train_degraded": [],
         "dev_clean": [],
+        "dev_v050": [],
         "dev_v040": [],
     }
 
@@ -189,6 +204,23 @@ def load_asap_training_pool(
             precompute_frames=(sp != "train"),
         )
         pools["train_clean" if sp == "train" else "dev_clean"].append(clean_item)
+
+        if v050_probe is not None:
+            cpath5 = v050_probe.cache_path_for(e.piece_id)
+            if cpath5 is not None and cpath5.is_file():
+                tx5_notes, tx5_peds, _ = load_cached_transcription(cpath5)
+                v050_item = _pack_piece_for_ram(
+                    piece,
+                    tx5_notes,
+                    tx5_peds,
+                    split=sp,
+                    source_kind="asap_v050_fr",
+                    canonical_work_id=row["canonical_work_id"],
+                    steadiness=row["steadiness_bucket"],
+                    offset_semantics=0.0,
+                    precompute_frames=(sp != "train"),
+                )
+                pools["train_v050" if sp == "train" else "dev_v050"].append(v050_item)
 
         if v040_probe is not None:
             cpath = v040_probe.cache_path_for(e.piece_id)
@@ -227,8 +259,9 @@ def load_asap_training_pool(
         if idx % 200 == 0 or idx == len(entries):
             print(
                 f"Encoded {idx}/{len(entries)} ASAP pieces "
-                f"(train clean={len(pools['train_clean'])}, v040={len(pools['train_v040'])}, "
-                f"deg={len(pools['train_degraded'])}; dev clean={len(pools['dev_clean'])}, v040={len(pools['dev_v040'])})",
+                f"(train clean={len(pools['train_clean'])}, v050={len(pools['train_v050'])}, "
+                f"v040={len(pools['train_v040'])}, deg={len(pools['train_degraded'])}; "
+                f"dev clean={len(pools['dev_clean'])}, v050={len(pools['dev_v050'])}, v040={len(pools['dev_v040'])})",
                 flush=True,
             )
 
@@ -690,11 +723,20 @@ def sample_training_batch(
     global_dropout_prob: float = 0.40,
 ) -> Dict[str, np.ndarray]:
     """Sample a work-balanced batch of `[B, 1536, 272]` windows (plus optional global context with 40% dropout)."""
-    w_pdmx, w_clean, w_v040, w_deg = mix_weights
+    w_pdmx, w_clean, w_audio, w_deg = mix_weights
+    has_v050 = len(pools.get("train_v050", ())) > 0
+    has_v040 = len(pools.get("train_v040", ())) > 0
+    if has_v050 and has_v040:
+        w_v050, w_v040 = w_audio * 0.70, w_audio * 0.30
+    elif has_v050:
+        w_v050, w_v040 = w_audio, 0.0
+    else:
+        w_v050, w_v040 = 0.0, (w_audio if has_v040 else 0.0)
     avail = [
         ("pdmx", w_pdmx if len(pdmx_scores) > 0 else 0.0),
         ("train_clean", w_clean if len(pools["train_clean"]) > 0 else 0.0),
-        ("train_v040", w_v040 if len(pools["train_v040"]) > 0 else 0.0),
+        ("train_v050", w_v050),
+        ("train_v040", w_v040),
         ("train_degraded", w_deg if len(pools["train_degraded"]) > 0 else 0.0),
     ]
     tot_w = sum(w for _, w in avail)
@@ -1366,6 +1408,9 @@ def train_model1(
     checkpoint_dir: Optional[Path],
     pdmx_clean_dir: Optional[Path],
     output_dir: Path,
+    v050_cache_dir: Optional[Path] = None,
+    v050_checkpoint_dir: Optional[Path] = None,
+    init_ckpt: Optional[Path] = None,
     num_steps: int = 16000,
     warmup_steps: int = 800,
     batch_size: int = 64,
@@ -1374,6 +1419,7 @@ def train_model1(
     d_model: int = 192,
     num_heads: int = 6,
     num_layers: int = 6,
+    ffn_mult: int = 4,
     dropout_rate: float = 0.15,
     pdmx_mix: float = 0.50,
     global_tokens: int = M1_GLOBAL_TOKENS,
@@ -1387,6 +1433,8 @@ def train_model1(
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if init_ckpt is not None and not Path(init_ckpt).is_file():
+        raise FileNotFoundError(f"Initial Model 1 checkpoint not found: {init_ckpt}")
 
     # 1. Load CPU datasets & fork worker pool BEFORE initializing any JAX GPU context!
     pools = load_asap_training_pool(
@@ -1396,13 +1444,16 @@ def train_model1(
         v040_cache_dir=v040_cache_dir,
         degraded_cache_dir=degraded_cache_dir,
         checkpoint_dir=checkpoint_dir,
+        v050_cache_dir=v050_cache_dir,
+        v050_checkpoint_dir=v050_checkpoint_dir,
     )
     work_buckets = {
         k: _group_pool_by_work(pools[k])
-        for k in ("train_clean", "train_v040", "train_degraded")
+        for k in ("train_clean", "train_v050", "train_v040", "train_degraded")
     }
     print(
         f"Work-balanced train buckets: clean={len(work_buckets['train_clean'])} works, "
+        f"v050={len(work_buckets['train_v050'])} works, "
         f"v040={len(work_buckets['train_v040'])} works, deg={len(work_buckets['train_degraded'])} works",
         flush=True,
     )
@@ -1423,10 +1474,23 @@ def train_model1(
 
     # 2. Now initialize JAX GPU (true BF16 Tensor Cores + pure @jax.jit + on-GPU EMA + Muon!)
     jax.config.update("jax_default_matmul_precision", "bfloat16")
+    init_payload = None
+    if init_ckpt is not None:
+        with Path(init_ckpt).open("rb") as f:
+            init_payload = pickle.load(f)
+        saved_cfg = init_payload.get("config", {})
+        if isinstance(saved_cfg, dict):
+            d_model = int(saved_cfg.get("d_model", d_model))
+            num_heads = int(saved_cfg.get("num_heads", num_heads))
+            num_layers = int(saved_cfg.get("num_layers", num_layers))
+            ffn_mult = int(saved_cfg.get("ffn_mult", ffn_mult))
+            global_tokens = int(saved_cfg.get("global_tokens", global_tokens))
+
     train_cfg = Model1Config(
         d_model=d_model,
         num_heads=num_heads,
         num_layers=num_layers,
+        ffn_mult=ffn_mult,
         dropout_rate=dropout_rate,
         compute_dtype="bfloat16",
         global_tokens=global_tokens,
@@ -1435,13 +1499,20 @@ def train_model1(
         d_model=d_model,
         num_heads=num_heads,
         num_layers=num_layers,
+        ffn_mult=ffn_mult,
         dropout_rate=dropout_rate,
         compute_dtype="float32",
         global_tokens=global_tokens,
     )
     model = SymbolicBeatTrackerNNX(train_cfg, rngs=nnx.Rngs(seed))
+    if init_payload is not None:
+        gd_init, p_init, rest_init = nnx.split(model, nnx.Param, ...)
+        loaded_p = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), init_payload["params"])
+        nnx.replace_by_pure_dict(p_init, loaded_p)
+        model = nnx.merge(gd_init, p_init, rest_init)
+        print(f"Warm-started Model 1 weights from {init_ckpt}.", flush=True)
     print(
-        f"Initialized SymbolicBeatTrackerNNX (d={d_model}, h={num_heads}, L={num_layers}, g={global_tokens}, drop={dropout_rate}, BF16+Muon): "
+        f"Initialized SymbolicBeatTrackerNNX (d={d_model}, h={num_heads}, L={num_layers}, ffn={ffn_mult}x, g={global_tokens}, drop={dropout_rate}, BF16+Muon): "
         f"{count_parameters(model):,} trainable params",
         flush=True,
     )
@@ -1496,8 +1567,9 @@ def train_model1(
         new_e = jax.tree.map(lambda e, p: ema_decay * e + (1.0 - ema_decay) * p, e_state, new_p)
         return new_p, new_o, new_e, metrics
 
-    # Stage schedule: first 25% warm-up heavy on PDMX (65%), then sustained diverse PDMX + augmented ASAP mix
-    warmup_stage_end = int(0.25 * num_steps) if len(pdmx_scores) > 0 else 0
+    # Stage schedule: first 25% warm-up heavy on PDMX (65%) when training from scratch;
+    # when warm-starting from `--init-ckpt`, use the balanced target mix immediately.
+    warmup_stage_end = int(0.25 * num_steps) if (len(pdmx_scores) > 0 and init_ckpt is None) else 0
     rem = max(0.05, 1.0 - pdmx_mix)
     main_mix = (pdmx_mix, rem * 0.44, rem * 0.42, rem * 0.14)
 
@@ -1572,21 +1644,23 @@ def train_model1(
 
             if step % eval_every == 0 or step == num_steps:
                 ema_model = nnx.merge(eval_gd, ema_state, eval_rest)
-                dev_v040_m = (
-                    evaluate_model1_dev(ema_model, pools["dev_v040"], max_items=84)
-                    if pools["dev_v040"]
-                    else evaluate_model1_dev(ema_model, pools["dev_clean"], max_items=84)
+                primary_dev_pool = (
+                    pools["dev_v050"]
+                    if pools["dev_v050"]
+                    else (pools["dev_v040"] if pools["dev_v040"] else pools["dev_clean"])
                 )
+                primary_tag = "v050" if pools["dev_v050"] else ("v040" if pools["dev_v040"] else "clean")
+                dev_v040_m = evaluate_model1_dev(ema_model, primary_dev_pool, max_items=84)
                 score = (
                     0.35 * dev_v040_m["dev_work_beat_f1"]
                     + 0.30 * dev_v040_m["dev_work_db_f1"]
                     + 0.15 * dev_v040_m["dev_cmlt"]
                     + 0.20 * dev_v040_m["dev_work_grp"]
                 )
-                rec = {"step": step, "dev_v040": dev_v040_m, "score": score}
+                rec = {"step": step, "dev_tag": primary_tag, "dev_v040": dev_v040_m, "score": score}
                 history.append(rec)
                 print(
-                    f"  [DEV step {step}] v040 BF1={dev_v040_m['dev_beat_f1']:.3f}(w={dev_v040_m['dev_work_beat_f1']:.3f}) "
+                    f"  [DEV step {step}] {primary_tag} BF1={dev_v040_m['dev_beat_f1']:.3f}(w={dev_v040_m['dev_work_beat_f1']:.3f}) "
                     f"DBF1={dev_v040_m['dev_db_f1']:.3f}(w={dev_v040_m['dev_work_db_f1']:.3f}) "
                     f"CMLt={dev_v040_m['dev_cmlt']:.3f} grp={dev_v040_m['dev_grouping_acc']:.3f}(w={dev_v040_m['dev_work_grp']:.3f}) "
                     f"wts={dev_v040_m['dev_written_ts_acc']:.3f}(w={dev_v040_m['dev_work_wts']:.3f})",
@@ -1594,7 +1668,7 @@ def train_model1(
                 )
                 if score > best_score:
                     best_score = score
-                    save_nnx_checkpoint(best_path, ema_model, eval_cfg, {"step": step, "dev_v040": dev_v040_m, "score": score})
+                    save_nnx_checkpoint(best_path, ema_model, eval_cfg, {"step": step, "dev_tag": primary_tag, "dev_v040": dev_v040_m, "score": score})
                     saved_this_run = True
                 (output_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     finally:
@@ -1608,7 +1682,7 @@ def train_model1(
     from .reconciler import ReconcilerConfig
 
     best_model, extra = load_model1_checkpoint(best_path)
-    cal_pool = pools["dev_v040"] if pools["dev_v040"] else pools["dev_clean"]
+    cal_pool = pools["dev_v050"] if pools["dev_v050"] else (pools["dev_v040"] if pools["dev_v040"] else pools["dev_clean"])
     temp, bias, rec_cfg_dict = fit_reconciler_calibration(best_model, cal_pool, max_items=84)
     cal_dev = evaluate_model1_dev(
         best_model,
@@ -1645,15 +1719,20 @@ def main() -> None:
     p.add_argument("--v040-cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v040")
     p.add_argument("--degraded-cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v040_degraded")
     p.add_argument("--checkpoint", type=Path, default=Path("./audio_to_midi_checkpoints"))
+    p.add_argument("--v050-cache", type=Path, default=None, help="Optional v0.5.0 --finger-release cached transcription directory.")
+    p.add_argument("--v050-checkpoint", type=Path, default=None, help="Optional v0.5.0 audio-to-MIDI checkpoint directory.")
+    p.add_argument("--init-ckpt", type=Path, default=None, help="Optional Model 1 checkpoint to warm-start weights from.")
     p.add_argument("--pdmx-dir", type=Path, default=Path("scorer/results/m2/pdmx_clean"))
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/model1_v6_run"))
     p.add_argument("--steps", type=int, default=16000)
+    p.add_argument("--warmup-steps", type=int, default=800)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr", type=float, default=1.4e-3)
     p.add_argument("--eval-every", type=int, default=1000)
     p.add_argument("--d-model", type=int, default=192)
     p.add_argument("--num-heads", type=int, default=6)
     p.add_argument("--num-layers", type=int, default=6)
+    p.add_argument("--ffn-mult", type=int, default=4)
     p.add_argument("--dropout", type=float, default=0.15)
     p.add_argument("--pdmx-mix", type=float, default=0.45)
     p.add_argument("--global-tokens", type=int, default=M1_GLOBAL_TOKENS)
@@ -1668,15 +1747,20 @@ def main() -> None:
         v040_cache_dir=args.v040_cache,
         degraded_cache_dir=args.degraded_cache if args.degraded_cache.is_dir() else None,
         checkpoint_dir=args.checkpoint,
+        v050_cache_dir=args.v050_cache,
+        v050_checkpoint_dir=args.v050_checkpoint,
+        init_ckpt=args.init_ckpt,
         pdmx_clean_dir=args.pdmx_dir if args.pdmx_dir.is_dir() else None,
         output_dir=args.output_dir,
         num_steps=args.steps,
+        warmup_steps=args.warmup_steps,
         batch_size=args.batch_size,
         lr=args.lr,
         eval_every=args.eval_every,
         d_model=args.d_model,
         num_heads=args.num_heads,
         num_layers=args.num_layers,
+        ffn_mult=args.ffn_mult,
         dropout_rate=args.dropout,
         pdmx_mix=args.pdmx_mix,
         global_tokens=args.global_tokens,

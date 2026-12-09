@@ -4,34 +4,34 @@
 
 All four neural graphs export to clean, static-shape **StableHLO MLIR** (`0` `while`, `0` dynamic `gather`, `0` `scatter`, `0` `custom_call`) ready for on-device **Core ML / Apple Neural Engine** conversion, while the Rust reconciler solves a full 5-minute piece in **`16.2 ms`** and supports interactive user overrides (downbeat locks, bar grouping, tempo scaling, fermatas) for iOS/iPadOS sheet editing.
 
-> **Scope & Status (`v0.2.0`):** Trained for solo piano (including expressive rubato, sustain-extended `audio-to-midi` outputs, and imperfect/learner playing).
+> **Scope & Status (`v0.3.0`):** Trained for solo piano (including expressive rubato, `audio-to-midi v0.5.0 --finger-release`, sustain-extended acoustic transcriptions, and imperfect/learner playing).
 
 ---
 
-## Benchmarks (`v0.2.0` — 120 Blind Held-Out `(n)ASAP` Pieces)
+## Benchmarks (`v0.3.0` — 120 Blind Held-Out `(n)ASAP` Pieces)
 
-Evaluated on **120 held-out `(n)ASAP` MAESTRO `validation + test` performances** (`60` unseen canonical works; `N = 120` beat/metre/key, `N = 81` robust-aligned note metrics), on frozen **`audio-to-midi v0.4.0`** audio transcriptions and **clean MIDI**:
+Evaluated on **120 held-out `(n)ASAP` MAESTRO `validation + test` performances** (`60` unseen canonical works; `N = 120` beat/metre/key, `N = 81` robust-aligned note metrics), on frozen **`audio-to-midi v0.5.0 --finger-release`** audio transcriptions and **clean MIDI**:
 
-| Metric | **`v040_audio`** | **`clean_midi`** | Oracle BeatGrid (`v040`, M2 upper bound) |
+| Metric | **`v0.5.0 --finger-release`** | **`clean_midi`** | Oracle BeatGrid (`v0.5.0`, M2 upper bound) |
 |---|---:|---:|---:|
-| **Beat F1** (±70 ms, `mir_eval`) | **83.2%** | **83.6%** | 100.0% |
-| — *Metronomic / Moderate / Rubato Beat F1* | **90.3% / 81.2% / 76.3%** | **90.3% / 83.2% / 75.7%** | 100.0% |
-| **Beat CMLt / AMLt** | **68.2% / 70.7%** | **68.7% / 71.4%** | 100.0% |
-| **Downbeat F1** (±70 ms) | **66.3%** | **65.5%** | 100.0% |
-| **Time Signature Exact / BPB** | **63.3% / 70.0%** | **64.2% / 69.2%** | 100.0% |
-| **Per-Beat Pulse Grouping / Written-TS** | **62.2% / 58.0%** | **60.2% / 58.0%** | 100.0% |
-| **Beat `1×` Occupancy / `0.5×` Lock** | **75.5% / 4.1%** | **76.6% / 5.6%** | 100.0% / 0.0% |
-| **Bar-Preserving Strict Placement** | **24.9%** | **25.3%** | — |
-| **Key Signature Exact / ±1 Fifth** | **87.5% / 91.7%** | **89.2% / 91.7%** | 92.6% / 95.1% |
-| **Onset Sub-beat / IOI Acc** | **60.2% / 91.2%** | **61.1% / 91.5%** | **88.6% / 96.8%** |
-| **Duration Acc (Strict)** | **65.4%** (`64.2%` pedal) | **65.3%** (`63.6%` pedal) | **87.9%** (`85.1%` pedal) |
-| **Duration Acc (Scale-inv)** | **80.0%** | **79.8%** | **87.9%** |
-| **Staff / Voice Consistency** | **93.3% / 85.8%** | **93.3% / 86.0%** | **93.3% / 86.1%** |
-| **Pitch Spelling Accuracy** | **93.5%** | **93.5%** | **93.4%** |
-| **MUSTER-proxy MeanER** (↓ better) | **8.81%** | **8.69%** | **6.53%** |
-| **Mean Runtime / Piece** (steady-state GPU+Rust) | **0.34 s** | **0.34 s** | — |
+| **Beat F1** (±70 ms, `mir_eval`) | **82.9%** | **83.6%** | 100.0% |
+| — *Metronomic / Moderate / Rubato Beat F1* | **90.0% / 81.2% / 75.8%** | **90.3% / 83.2% / 75.7%** | 100.0% |
+| **Beat CMLt / AMLt** | **67.3% / 69.7%** | **68.6% / 71.2%** | 100.0% |
+| **Downbeat F1** (±70 ms) | **64.3%** | **65.3%** | 100.0% |
+| **Time Signature Exact / BPB** | **61.7% / 68.3%** | **62.5% / 69.2%** | 100.0% |
+| **Per-Beat Pulse Grouping / Written-TS** | **59.6% / 57.2%** | **59.1% / 56.5%** | 100.0% |
+| **Beat `1×` Occupancy / `0.5×` Lock** | **75.2% / 5.3%** | **76.6% / 5.6%** | 100.0% / 0.0% |
+| **Bar-Preserving Strict Placement** | **21.1%** | **24.1%** | — |
+| **Key Signature Exact / ±1 Fifth** | **89.2% / 91.7%** | **89.2% / 91.7%** | 93.8% / 95.1% |
+| **Onset Sub-beat / IOI Acc** | **62.0% / 92.0%** | **61.0% / 91.5%** | **88.4% / 96.6%** |
+| **Duration Acc (Strict)** | **66.1%** (`64.5%` pedal) | **64.9%** (`63.3%` pedal) | **88.0%** (`85.9%` pedal) |
+| **Duration Acc (Scale-inv)** | **80.8%** | **80.2%** | **88.0%** |
+| **Staff / Voice Consistency** | **93.4% / 86.2%** | **93.4% / 86.3%** | **93.3% / 86.6%** |
+| **Pitch Spelling Accuracy** | **93.5%** | **93.5%** | **93.5%** |
+| **MUSTER-proxy MeanER** (↓ better) | **8.46%** | **8.57%** | **6.42%** |
+| **Mean Runtime / Piece** (steady-state GPU+Rust) | **0.35 s** | **0.51 s** | — |
 
-On 7 unseen real-world piano recordings (concert recordings, film/pop, Liszt *La Campanella*, Chopin *Nocturne Op. 9 No. 2*, and an amateur iPhone recording of *Clair de Lune*): **7/7 valid DTD-checked MusicXML 3.1**, `0.20–0.72 s/piece` steady-state.
+On 7 unseen real-world piano recordings (concert recordings, film/pop, Liszt *La Campanella*, Chopin *Nocturne Op. 9 No. 2*, and an amateur iPhone recording of *Clair de Lune*): **7/7 valid DTD-checked MusicXML 3.1**, `0.20–0.59 s/piece` steady-state.
 
 ---
 
@@ -41,8 +41,8 @@ On 7 unseen real-world piano recordings (concert recordings, film/pop, Liszt *La
 flowchart LR
     A["Solo Piano MIDI<br/>Silence Trim (0.35 s pre-roll)<br/>Preserves Pickups + Audio Sync"] --> B["Model 1 v6: Beat Tracker (4.26M)<br/>25 Hz Local (30.7 s, 272-ch Periodicity)<br/>+ 1.56 Hz Pos-Aware Global (122.9 s, 64-ch)"]
     B --> C["Rust Semi-Markov Reconciler<br/>(PyO3 + C ABI v4, 16.2 ms / 5 min)<br/>Rubato ±5 Bins + Subbeat Scoring"]
-    C --> D["BeatMetreTransformer v2 (0.69M)<br/>Whole-Piece 1024-Beat Global<br/>Dwell & Boundary-Gated Metre DP"]
-    D --> E["Two-Pass Note Refiner (3.17M)<br/>Pass 1 (1.35M): Onset · Staff · Scale<br/>→ Per-Staff OOF Features →<br/>Pass 2 (1.82M): Dur · Beam-6 Voice · PS13"]
+    C --> D["BeatMetreTransformer v3 (0.69M)<br/>Whole-Piece 1024-Beat Global<br/>Dwell & Boundary-Gated Metre DP"]
+    D --> E["Two-Pass Note Refiner v7 (3.17M)<br/>Pass 1 (1.35M): Onset · Staff · Scale<br/>→ Per-Staff OOF Features →<br/>Pass 2 (1.82M): Dur · Beam-6 Voice · PS13"]
     E --> F["Deterministic Engraving Layer<br/>Mid-Piece Key / Tempo / Clef DP<br/>→ Validated MusicXML 3.1"]
 ```
 
@@ -60,19 +60,20 @@ flowchart LR
 
 ---
 
-## Pre-trained Models (`v0.2.0`)
+## Pre-trained Models (`v0.3.0`)
 
-Download `MidiToScore_v0.2.0.tgz` from [GitHub Releases](https://github.com/kasper0406/midi-to-score/releases) and unpack it in the repo root:
+Download `MidiToScore_v0.3.0.tgz` from [GitHub Releases](https://github.com/kasper0406/midi-to-score/releases) and unpack it in the repo root:
 
 ```bash
-tar -xzf MidiToScore_v0.2.0.tgz
+tar -xzf MidiToScore_v0.3.0.tgz
 ```
 
 This creates:
 - `checkpoints/model1_beat_tracker.pkl` — Model 1 v6 weights + calibrated reconciler config (`4.26M` params)
-- `checkpoints/beat_metre_transformer.pkl` — `BeatMetreTransformerNNX` weights (`0.69M` params)
-- `checkpoints/model2_note_refiner.pkl` — `TwoPassNoteRefinerNNX` weights (`3.17M` params)
+- `checkpoints/beat_metre_transformer.pkl` — `BeatMetreTransformerNNX` v3 weights (`0.69M` params)
+- `checkpoints/model2_note_refiner.pkl` — `TwoPassNoteRefinerNNX` v7 weights (`3.17M` params)
 - `stablehlo/model1_beat_tracker.mlir`, `stablehlo/beat_metre_transformer.mlir`, `stablehlo/model2_pass1.mlir`, `stablehlo/model2_pass2.mlir` — Portable FP32 StableHLO graphs (`0 while/gather/scatter/custom_call`)
+- `stablehlo/runtime_config.json` — Calibrated iOS/Core ML runtime configuration (event calibration, reconciler config, BeatMetre refiner defaults, tensor shapes)
 - `MANIFEST.json` — SHA-256 checksums and exact tensor I/O signatures
 
 ---
@@ -152,4 +153,4 @@ JAX_PLATFORMS=cpu python -m pytest -v scorer/tests/ scorer/m2/tests/
 ## License & Dataset Provenance
 
 - **Code:** Licensed under the [MIT License](LICENSE).
-- **`v0.2.0` Prototype Weights:** Trained on a blend of work-disjoint [(n)ASAP](https://github.com/fosfrancesco/asap-dataset) (CC BY-NC-SA 4.0) and anti-leakage-filtered [PDMX](https://zenodo.org/records/14984509) (CC BY 4.0). Because `(n)ASAP` is non-commercial, the `v0.2.0` prototype weights are intended for research & prototyping only; commercial distribution should retrain on PDMX-only + synthetic rubato.
+- **`v0.3.0` Prototype Weights:** Trained on a blend of work-disjoint [(n)ASAP](https://github.com/fosfrancesco/asap-dataset) (CC BY-NC-SA 4.0) and anti-leakage-filtered [PDMX](https://zenodo.org/records/14984509) (CC BY 4.0). Because `(n)ASAP` is non-commercial, the `v0.3.0` prototype weights are intended for research & prototyping only; commercial distribution should retrain on PDMX-only + synthetic rubato.

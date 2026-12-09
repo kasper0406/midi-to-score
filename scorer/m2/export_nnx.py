@@ -35,7 +35,7 @@ from .vocab import (
 )
 
 RUNTIME_CONFIG_SCHEMA_VERSION = "1.0"
-RUNTIME_CONFIG_MODEL_VERSION = "v0.2.0"
+RUNTIME_CONFIG_MODEL_VERSION = "v0.3.0"
 
 
 def _to_jsonable(obj: Any) -> Any:
@@ -151,13 +151,18 @@ def build_ios_runtime_config(
         },
         "model2_pass1": {
             "mlir_file": "model2_pass1.mlir",
-            "x_shape": [1, int(M2_WINDOW_NOTES), int(M2_PASS1_DIM)],
+            "x_shape": [1, int(M2_WINDOW_NOTES), int(m2.pass1.config.input_dim)],
             "mask_shape": [1, int(M2_WINDOW_NOTES)],
+            "returns_hidden": bool(getattr(m2.pass1.config, "return_hidden", False)),
+            "hidden_shape": [1, int(M2_WINDOW_NOTES), int(m2.pass1.config.d_model)]
+            if bool(getattr(m2.pass1.config, "return_hidden", False))
+            else None,
         },
         "model2_pass2": {
             "mlir_file": "model2_pass2.mlir",
-            "x_shape": [1, int(M2_WINDOW_NOTES), int(M2_PASS2_DIM)],
+            "x_shape": [1, int(M2_WINDOW_NOTES), int(m2.pass2.config.input_dim)],
             "mask_shape": [1, int(M2_WINDOW_NOTES)],
+            "shared_encoder": bool(getattr(m2.config, "shared_encoder", False)),
             "checkpoint_step": _to_jsonable(m2_extra.get("step")) if isinstance(m2_extra, Mapping) else None,
         },
     }
@@ -442,8 +447,10 @@ def export_trained_checkpoints(
         )
     else:
         _, mlir1 = export_nnx_to_stablehlo(m1, (1, M1_WINDOW_FRAMES, d_in), (1, M1_WINDOW_FRAMES), dtype=jnp.float32, platform="cpu")
-    _, mlir2_p1 = export_nnx_to_stablehlo(m2.pass1, (1, M2_WINDOW_NOTES, M2_PASS1_DIM), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
-    _, mlir2_p2 = export_nnx_to_stablehlo(m2.pass2, (1, M2_WINDOW_NOTES, M2_PASS2_DIM), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
+    p1_in_dim = int(m2.pass1.config.input_dim)
+    p2_in_dim = int(m2.pass2.config.input_dim)
+    _, mlir2_p1 = export_nnx_to_stablehlo(m2.pass1, (1, M2_WINDOW_NOTES, p1_in_dim), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
+    _, mlir2_p2 = export_nnx_to_stablehlo(m2.pass2, (1, M2_WINDOW_NOTES, p2_in_dim), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
 
     rng = np.random.default_rng(42)
     x1 = rng.uniform(0.0, 1.0, size=(1, M1_WINDOW_FRAMES, d_in)).astype(np.float32)
@@ -459,8 +466,8 @@ def export_trained_checkpoints(
     else:
         parity1 = check_fp16_parity(m1, x1, mask1)
 
-    x2_p1 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, M2_PASS1_DIM)).astype(np.float32)
-    x2_p2 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, M2_PASS2_DIM)).astype(np.float32)
+    x2_p1 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, p1_in_dim)).astype(np.float32)
+    x2_p2 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, p2_in_dim)).astype(np.float32)
     mask2 = np.zeros((1, M2_WINDOW_NOTES), dtype=np.float32)
     mask2[:, :97] = 1.0
     parity2_p1 = check_fp16_parity(m2.pass1, x2_p1, mask2)

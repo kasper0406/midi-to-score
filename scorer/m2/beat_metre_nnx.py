@@ -1868,6 +1868,8 @@ def train_beat_metre(
     model1_ckpt: Optional[Path] = None,
     v040_cache_dir: Optional[Path] = None,
     checkpoint_dir: Optional[Path] = None,
+    v050_cache_dir: Optional[Path] = None,
+    v050_checkpoint_dir: Optional[Path] = None,
     output_dir: Path = Path("scorer/results/m2/beat_metre_run"),
     num_steps: int = 4000,
     batch_size: int = 32,
@@ -1923,9 +1925,21 @@ def train_beat_metre(
         if (v040_cache_dir is not None and Path(v040_cache_dir).is_dir() and eff_ckpt_dir is not None)
         else None
     )
+    v050_probe = (
+        AudioTranscriber(
+            v050_checkpoint_dir,
+            cache_dir=v050_cache_dir,
+            pedal_extend_threshold=None,
+            decoder="rust",
+            finger_release=True,
+        )
+        if (v050_cache_dir is not None and Path(v050_cache_dir).is_dir() and v050_checkpoint_dir is not None)
+        else None
+    )
 
     train_items: List[dict] = []
     dev_clean_items: List[dict] = []
+    dev_v050_items: List[dict] = []
     dev_v040_items: List[dict] = []
     rubato_beats: List[List[float]] = []
 
@@ -1951,6 +1965,26 @@ def train_beat_metre(
         else:
             dev_clean_items.append(clean_it)
 
+        if v050_probe is not None:
+            cpath5 = v050_probe.cache_path_for(e.piece_id)
+            if cpath5 is not None and cpath5.is_file():
+                tx5_notes, tx5_peds, _ = load_cached_transcription(cpath5)
+                v050_it = {
+                    "piece_id": piece.piece_id,
+                    "work_id": row["canonical_work_id"],
+                    "source_kind": "asap_v050_fr",
+                    "offset_semantics": 0.0,
+                    "notes": tx5_notes,
+                    "pedals": tx5_peds,
+                    "beats_sec": piece.beats_sec,
+                    "downbeats_sec": piece.downbeats_sec,
+                    "time_signatures": piece.time_signatures,
+                }
+                if row["split"] == "train":
+                    train_items.append(v050_it)
+                else:
+                    dev_v050_items.append(v050_it)
+
         if v040_probe is not None:
             cpath = v040_probe.cache_path_for(e.piece_id)
             if cpath is not None and cpath.is_file():
@@ -1971,7 +2005,8 @@ def train_beat_metre(
                 else:
                     dev_v040_items.append(v040_it)
 
-    dev_primary_items = dev_v040_items if dev_v040_items else dev_clean_items
+    dev_primary_items = dev_v050_items if dev_v050_items else (dev_v040_items if dev_v040_items else dev_clean_items)
+    dev_primary_tag = "v050" if dev_v050_items else ("v040" if dev_v040_items else "clean")
 
     # 2. If Model 1 checkpoint is provided, precompute real M1 emissions + Rust grids in a spawn subprocess!
     if model1_ckpt is not None:
@@ -2015,7 +2050,7 @@ def train_beat_metre(
     print(
         f"BeatMetre train pool: {len(oracle_work_buckets)} ASAP works ({len(train_items)} views), "
         f"{len(real_grid_work_buckets)} real-M1-grid works, {len(dev_primary_items)} dev pieces "
-        f"({'v040' if dev_v040_items else 'clean'}), {len(pdmx_scores)} PDMX scores | "
+        f"({dev_primary_tag}), {len(pdmx_scores)} PDMX scores | "
         f"mix(real/ora/pdmx)=({mix_weights[0]:.2f}/{mix_weights[1]:.2f}/{mix_weights[2]:.2f})",
         flush=True,
     )
@@ -2430,6 +2465,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--model1-ckpt", type=Path, default=None, help="Optional Model 1 checkpoint for real M1 grids/emissions.")
     p.add_argument("--v040-cache", type=Path, default=None, help="Optional v0.4.0 cached transcription directory.")
     p.add_argument("--checkpoint", type=Path, default=None, help="Optional v0.4.0 audio-to-MIDI checkpoint directory.")
+    p.add_argument("--v050-cache", type=Path, default=None, help="Optional v0.5.0 --finger-release cached transcription directory.")
+    p.add_argument("--v050-checkpoint", type=Path, default=None, help="Optional v0.5.0 audio-to-MIDI checkpoint directory.")
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/beat_metre_run"))
     p.add_argument("--steps", type=int, default=4000)
     p.add_argument("--batch-size", type=int, default=32)
@@ -2453,6 +2490,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             model1_ckpt=args.model1_ckpt,
             v040_cache_dir=args.v040_cache,
             checkpoint_dir=args.checkpoint,
+            v050_cache_dir=args.v050_cache,
+            v050_checkpoint_dir=args.v050_checkpoint,
             output_dir=args.output_dir,
             num_steps=args.steps,
             batch_size=args.batch_size,

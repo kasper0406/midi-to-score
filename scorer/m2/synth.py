@@ -403,9 +403,11 @@ def synthesize_expressive_performance(
     # Decide pedal usage & acoustic offset semantics
     use_pedal = bool(rng.random() < 0.58)
     if simulate_v040_acoustics is None:
-        simulate_v040_acoustics = bool(rng.random() < 0.55)
+        simulate_v040_acoustics = bool(rng.random() < 0.35)
     if corrupt_transcription is None:
-        corrupt_transcription = simulate_v040_acoustics and bool(rng.random() < 0.80)
+        corrupt_transcription = (
+            bool(rng.random() < 0.80) if simulate_v040_acoustics else bool(rng.random() < 0.55)
+        )
 
     # 1. Sample diverse sustain pedal intervals NOT locked to barlines (avoids synthetic barline shortcut!)
     pedals: List[PedalInterval] = []
@@ -425,7 +427,13 @@ def synthesize_expressive_performance(
 
     # 2. Sample expressive dynamics, microtiming, articulation, and rolled chords (vectorized!)
     base_vel = float(rng.uniform(52.0, 86.0))
-    artic_factor = float(rng.uniform(0.65, 1.03))
+    if (not simulate_v040_acoustics) and rng.random() < 0.20:
+        # Crisp / virtuoso staccato regime matching audio-to-midi v0.5.0 --finger-release (~35-90 ms)
+        artic_factor = float(rng.uniform(0.18, 0.52))
+        min_note_dur = 0.032
+    else:
+        artic_factor = float(rng.uniform(0.60, 1.03))
+        min_note_dur = 0.04
     roll_chords = bool(rng.random() < 0.25)
     swing_ratio = float(rng.uniform(0.54, 0.64)) if (rng.random() < 0.10) else 0.50
 
@@ -480,7 +488,9 @@ def synthesize_expressive_performance(
         micro += 0.0012 * (pitches - 60)
     t_ons = t_ons_nom + micro
 
-    raw_durs = np.maximum(0.04, (t_offs_written - t_ons_nom) * artic_factor * rng.uniform(0.85, 1.10, size=m_notes))
+    raw_durs = np.maximum(
+        min_note_dur, (t_offs_written - t_ons_nom) * artic_factor * rng.uniform(0.85, 1.10, size=m_notes)
+    )
     t_offs = t_ons + raw_durs
 
     vels = base_vel + np.where(staffs == 1, 10.0, -4.0) + np.where(pitches < 48, 6.0, 0.0) + rng.normal(0.0, 7.5, size=m_notes)
@@ -501,7 +511,7 @@ def synthesize_expressive_performance(
             time_sigs = [(float(beats_sec[bi]), ts, bpb) for bi, ts, bpb in ts_changes if bi < len(beats_sec)]
             return SynthPerformance([], pedals, [float(x) for x in beats_sec], downbeats_sec, beat_types, time_sigs, 1.0 if simulate_v040_acoustics else 0.0, [])
 
-    # 3. Vectorized acoustic sustain-pedal extension (O(N log P) via searchsorted!)
+    # 3. Vectorized acoustic sustain-pedal extension OR early finger-lift under sustain pedal (O(N log P))
     if simulate_v040_acoustics and pedals:
         ped_on = np.array([p.onset_sec for p in pedals], dtype=np.float64)
         ped_off = np.array([p.offset_sec for p in pedals], dtype=np.float64)
@@ -519,6 +529,16 @@ def synthesize_expressive_performance(
             cur_i = order_p[:-1][same_next]
             cap_v = np.maximum(t_ons[cur_i] + 0.03, sp_ons[1:][same_next] - 0.01)
             t_offs[cur_i] = np.minimum(t_offs[cur_i], cap_v)
+    elif (not simulate_v040_acoustics) and pedals and rng.random() < 0.35:
+        # Early pianist finger-lift while CC64 sustain pedal holds the string (audio-to-midi v0.5.0 --finger-release)
+        ped_on = np.array([p.onset_sec for p in pedals], dtype=np.float64)
+        ped_off = np.array([p.offset_sec for p in pedals], dtype=np.float64)
+        p_idx = np.searchsorted(ped_on, t_ons + 0.04, side="right") - 1
+        in_p = (p_idx >= 0) & (t_ons <= ped_off[np.maximum(0, p_idx)])
+        lift_mask = in_p & (rng.random(m_notes) < 0.65)
+        if np.any(lift_mask):
+            early_d = rng.uniform(0.05, 0.32, size=m_notes)
+            t_offs = np.where(lift_mask, np.minimum(t_offs, t_ons + early_d), t_offs)
 
     # Sort by (onset_sec, pitch)
     ord_idx = np.lexsort((pitches, t_ons))
