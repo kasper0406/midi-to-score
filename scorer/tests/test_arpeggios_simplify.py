@@ -940,6 +940,47 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
     dyn_tags = [next(iter(d)).tag for d in root_p2.findall(".//direction/direction-type/dynamics")]
     assert "p" in dyn_tags and "ff" in dyn_tags
 
+    # 2b. Melody-only velocity jump (42 -> 99) over constant soft LH accompaniment (45) must NOT fold,
+    # and cached repeat_map from emit_dynamics=False or standalone detect_repeat_sections must not poison dynamics!
+    from scorer.repeats import detect_repeat_sections
+
+    mel_acc_notes: List[QuantizedNote] = []
+    for i in range(32):
+        for j in range(4):
+            mel_acc_notes.append(
+                _qn(
+                    f"ma_{i}_{j}",
+                    72 + (i % 4) if j == 0 else 40 + 4 * j,
+                    float(i),
+                    1.0,
+                    velocity=(42 if i < 16 else 99) if j == 0 else 45,
+                    staff=1 if j == 0 else 2,
+                    voice=1,
+                    bpm=100.0,
+                )
+            )
+    res_ma = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=mel_acc_notes, pedal_lines=[])
+    r_ma_fresh = build_musicxml_tree(copy.deepcopy(res_ma), detect_repeats=True)
+    assert len(r_ma_fresh.findall(".//measure")) == 8
+    assert [x.tag for x in r_ma_fresh.findall(".//dynamics/*")] == ["p", "ff"]
+
+    # Standalone detect_repeat_sections cached in metadata must still unfold when emit_dynamics=True
+    res_ma_cached = copy.deepcopy(res_ma)
+    res_ma_cached.metadata["repeat_map"] = detect_repeat_sections(res_ma_cached)
+    r_ma_c = build_musicxml_tree(res_ma_cached, detect_repeats=True, emit_dynamics=True)
+    assert len(r_ma_c.findall(".//measure")) == 8
+    assert [x.tag for x in r_ma_c.findall(".//dynamics/*")] == ["p", "ff"]
+
+    # emit_dynamics=False followed by emit_dynamics=True followed by default export must not fold back
+    res_ma_seq = copy.deepcopy(res_ma)
+    r_nod = build_musicxml_tree(res_ma_seq, detect_repeats=True, emit_dynamics=False)
+    assert len(r_nod.findall(".//measure")) == 4
+    r_dyn = build_musicxml_tree(res_ma_seq, detect_repeats=True, emit_dynamics=True)
+    assert len(r_dyn.findall(".//measure")) == 8
+    r_def = build_musicxml_tree(res_ma_seq)
+    assert len(r_def.findall(".//measure")) == 8
+    assert [x.tag for x in r_def.findall(".//dynamics/*")] == ["p", "ff"]
+
     # 3. Keyword-only guard: passing 7th positional arg to build_musicxml_tree / 8th to export_musicxml raises TypeError
     with pytest.raises(TypeError):
         build_musicxml_tree(res_p2, True, False, None, True, True, False)  # type: ignore[misc]

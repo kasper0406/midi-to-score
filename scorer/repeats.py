@@ -465,8 +465,13 @@ def detect_repeat_sections(
     n_all_bar = [0] * (num_bars + 1)
     n_rh_bar = [0] * (num_bars + 1)
     n_lh_bar = [0] * (num_bars + 1)
-    vel_sum_bar = [0.0] * (num_bars + 1)
-    arp_sigs_bar: List[Dict[Tuple[int, int, str], int]] = [defaultdict(int) for _ in range(num_bars + 1)]
+    track_vel = max_bar_vel_diff is not None
+    vel_sum_bar = [0.0] * (num_bars + 1) if track_vel else []
+    # Per-bar highest-pitch velocity at each rhythmic slot (melody loudness, matching dynamics.py)
+    mel_top_bar: List[Dict[int, Tuple[int, float]]] = [{} for _ in range(num_bars + 1)] if track_vel else []
+    arp_sigs_bar: List[Dict[Tuple[int, int, str], int]] = (
+        [defaultdict(int) for _ in range(num_bars + 1)] if arpeggiate_by_index is not None else []
+    )
 
     layout_starts = layout.starts
     layout_ends = layout.ends
@@ -536,7 +541,12 @@ def detect_repeat_sections(
 
         # Fine multisets
         n_all_bar[m_on] += 1
-        vel_sum_bar[m_on] += float(nt.velocity)
+        if track_vel:
+            vel_f = float(nt.velocity)
+            vel_sum_bar[m_on] += vel_f
+            prev_top = mel_top_bar[m_on].get(slot)
+            if prev_top is None or pitch > prev_top[0] or (pitch == prev_top[0] and vel_f > prev_top[1]):
+                mel_top_bar[m_on][slot] = (pitch, vel_f)
         all_pitch_bars[m_on][pitch] += 1
         po_bars[m_on][pitch].append(slot)
         if staff == 2:
@@ -551,6 +561,9 @@ def detect_repeat_sections(
                 arp_sigs_bar[m_on][(staff, slot, arp_dir)] += 1
 
     # Prefix sums of note counts for O(1) pass content checks
+    mel_vel_mean_bar: List[Optional[float]] = (
+        [(sum(v for _p, v in d.values()) / float(len(d))) if d else None for d in mel_top_bar] if track_vel else []
+    )
     pref_all = [0] * (num_bars + 2)
     pref_rh = [0] * (num_bars + 2)
     pref_lh = [0] * (num_bars + 2)
@@ -671,14 +684,20 @@ def detect_repeat_sections(
                         failed_bar = True
                         break
                     if max_bar_vel_diff is not None:
+                        thresh_v = float(max_bar_vel_diff)
                         c1 = n_all_bar[s + k]
                         c2 = n_all_bar[b_p2_start + k]
                         if c1 > 0 and c2 > 0:
                             v1 = vel_sum_bar[s + k] / float(c1)
                             v2 = vel_sum_bar[b_p2_start + k] / float(c2)
-                            if abs(v1 - v2) >= float(max_bar_vel_diff):
+                            if abs(v1 - v2) >= thresh_v:
                                 failed_bar = True
                                 break
+                        mv1 = mel_vel_mean_bar[s + k]
+                        mv2 = mel_vel_mean_bar[b_p2_start + k]
+                        if mv1 is not None and mv2 is not None and abs(mv1 - mv2) >= thresh_v:
+                            failed_bar = True
+                            break
                     po_f1, p_f1, rh_f1, lh_f1 = _pair_metrics(s + k, b_p2_start + k)
                     if p_f1 < config.min_bar_pitch_f1_thresh:
                         failed_bar = True
