@@ -741,3 +741,138 @@ def test_score_midi_cli_accepts_simplify_flag() -> None:
     assert args_easy.simplify == "easy"
     with pytest.raises(SystemExit):
         parser.parse_args(["piece.mid", "--simplify", "invalid"])
+
+
+def test_all_musician_features_combined_valid_and_osmd_safe(tmp_path: Path) -> None:
+    """Cross-feature integration: dynamics + wedges + 8va/8vb + arpeggios + repeats + simplify."""
+    grid = _make_grid(num_bars=12, bpm=100.0)
+    notes: List[QuantizedNote] = []
+    nid = 0
+    # Bars 1..4 repeated verbatim in bars 5..8 (soft p, LH rolled chords + high treble 8va melody + ghost notes),
+    # followed by bars 9..12 crescendo into ff with low bass 8vb & dense RH chords.
+    for bar in range(1, 13):
+        b_q = (bar - 1) * 4.0
+        b_s = b_q * 0.6
+        if bar <= 8:
+            vel = 48
+            # LH ascending 3-note rolled chord on beat 1
+            for p, dt in ((48, 0.000), (55, 0.030), (64, 0.060)):
+                notes.append(
+                    _qn(f"n{nid}", p, b_q, 2.0, onset_sec=b_s + dt, offset_sec=b_s + 1.0, velocity=vel, staff=2, voice=1, bpm=100.0)
+                )
+                nid += 1
+            # High treble 8va melody (C6..G6) + quiet ghost note + secondary voice
+            for bi, p in enumerate((88, 91, 93, 96)):
+                notes.append(
+                    _qn(f"n{nid}", p, b_q + bi, 1.0, velocity=vel + 4, staff=1, voice=1, bpm=100.0)
+                )
+                nid += 1
+            notes.append(
+                _qn(f"n{nid}", 72, b_q + 1.0, 0.125, onset_sec=b_s + 0.6, offset_sec=b_s + 0.64, velocity=14, staff=1, voice=2, bpm=100.0)
+            )
+            nid += 1
+        else:
+            # Crescendo across bars 9..12 from vel 52 -> 108, low bass 8vb + dense RH chords
+            bar_vel = 52 + (bar - 9) * 18
+            for bi, p in enumerate((28, 29, 31, 33)):
+                notes.append(
+                    _qn(f"n{nid}", p, b_q + bi, 1.0, velocity=bar_vel, staff=2, voice=1, bpm=100.0)
+                )
+                nid += 1
+            # Dense 5-note RH chord (span 19st) rolled on beat 1 of bar 11..12
+            rh_pitches = (60, 64, 67, 72, 79)
+            for idx_p, p in enumerate(rh_pitches):
+                dt = idx_p * 0.025 if bar >= 11 else 0.0
+                notes.append(
+                    _qn(
+                        f"n{nid}",
+                        p,
+                        b_q,
+                        2.0,
+                        onset_sec=b_s + dt,
+                        offset_sec=b_s + 1.0,
+                        velocity=bar_vel + 4,
+                        staff=1,
+                        voice=1,
+                        bpm=100.0,
+                    )
+                )
+                nid += 1
+            notes.append(_qn(f"n{nid}", 76, b_q + 2.0, 2.0, velocity=bar_vel + 4, staff=1, voice=1, bpm=100.0))
+            nid += 1
+
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    for simp in (None, "clean", "easy"):
+        xml_p = tmp_path / f"all_features_{simp or 'none'}.musicxml"
+        export_musicxml(
+            res,
+            xml_p,
+            detect_repeats=True,
+            emit_dynamics=True,
+            emit_ottava=True,
+            detect_arpeggios=True,
+            simplify=simp,
+        )
+        val = validate_musicxml(xml_p)
+        assert val["valid"] is True, f"Invalid MusicXML in simplify={simp}: {val}"
+        assert val["directions_dtd_valid"] is True
+        assert val["notes_dtd_valid"] is True
+        assert val["wedge_starts"] == val["wedge_stops"]
+        assert val["octave_shift_starts"] == val["octave_shift_stops"]
+
+        root = ET.parse(str(xml_p)).getroot()
+        assert len(root.findall(".//direction/direction-type/dynamics")) >= 2
+        assert len(root.findall(".//direction/direction-type/octave-shift[@type='down']")) >= 1
+        assert len(root.findall(".//direction/direction-type/octave-shift[@type='up']")) >= 1
+        assert len(root.findall(".//barline/repeat")) == 2
+        assert len(root.findall(".//measure")) == 8  # 12 bars folded to 8
+        if simp in (None, "clean"):
+            assert len(root.findall(".//note/notations/arpeggiate")) >= 12
+
+
+def test_ottava_and_arpeggio_preserve_sounding_pitches(tmp_path: Path) -> None:
+    """Rolled chord inside an 8va span keeps exact sounding pitches in MusicXML / partitura."""
+    import partitura as pt
+
+    grid = _make_grid(num_bars=2, bpm=100.0)
+    notes: List[QuantizedNote] = []
+    nid = 0
+    for bar in range(1, 3):
+        b_q = (bar - 1) * 4.0
+        b_s = b_q * 0.6
+        # Rolled high chord on beat 1 (E6, G#6, B6, E7) + high melody notes to trigger 8va
+        for idx_p, p in enumerate((88, 92, 95, 100)):
+            notes.append(
+                _qn(
+                    f"n{nid}",
+                    p,
+                    b_q,
+                    1.0,
+                    onset_sec=b_s + idx_p * 0.025,
+                    offset_sec=b_s + 0.55,
+                    velocity=84,
+                    staff=1,
+                    voice=1,
+                    bpm=100.0,
+                )
+            )
+            nid += 1
+        for bi, p in enumerate((92, 95, 96), start=1):
+            notes.append(_qn(f"n{nid}", p, b_q + bi, 1.0, velocity=84, staff=1, voice=1, bpm=100.0))
+            nid += 1
+        notes.append(_qn(f"n{nid}", 48, b_q, 4.0, velocity=72, staff=2, voice=1, bpm=100.0))
+        nid += 1
+
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    xml_p = tmp_path / "ottava_arp_pitch.musicxml"
+    export_musicxml(res, xml_p, emit_dynamics=True, emit_ottava=True, detect_arpeggios=True)
+    val = validate_musicxml(xml_p)
+    assert val["valid"] is True
+    root = ET.parse(str(xml_p)).getroot()
+    assert len(root.findall(".//direction/direction-type/octave-shift[@type='down']")) >= 1
+    assert len(root.findall(".//note/notations/arpeggiate[@direction='up']")) == 8
+
+    pt_score = pt.load_score(str(xml_p))
+    pt_pitches = sorted(int(x) for x in pt.score.merge_parts(pt_score).note_array()["pitch"])
+    expected_pitches = sorted(int(n.pitch) for n in notes)
+    assert pt_pitches == expected_pitches
