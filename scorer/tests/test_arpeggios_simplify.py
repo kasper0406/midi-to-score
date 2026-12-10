@@ -1,0 +1,545 @@
+"""Comprehensive tests for rolled-chord (<arpeggiate/>) detection and learner simplify modes."""
+
+from __future__ import annotations
+
+import copy
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+import pytest
+
+from score_midi import build_parser as build_score_midi_parser
+from scorer.musicxml import (
+    _validate_notes_dtd_order,
+    build_musicxml_tree,
+    export_musicxml,
+    validate_musicxml,
+)
+from scorer.ornaments import RolledChordConfig, detect_rolled_chords
+from scorer.simplify import (
+    SIMPLIFY_CLEAN_CONFIG,
+    SIMPLIFY_EASY_CONFIG,
+    SimplifyConfig,
+    simplify_score_result,
+)
+from scorer.types import BeatGrid, PedalLine, QuantizedNote, ScoreResult, TimeSignature
+
+_PC_TO_SPELLING: Tuple[Tuple[str, int], ...] = (
+    ("C", 0),
+    ("C", 1),
+    ("D", 0),
+    ("E", -1),
+    ("E", 0),
+    ("F", 0),
+    ("F", 1),
+    ("G", 0),
+    ("A", -1),
+    ("A", 0),
+    ("B", -1),
+    ("B", 0),
+)
+
+
+def _spell(pitch: int) -> Tuple[str, int, int]:
+    st, al = _PC_TO_SPELLING[pitch % 12]
+    return st, al, (pitch // 12) - 1
+
+
+def _make_grid(num_bars: int = 4, ts: TimeSignature = TimeSignature(4, 4), bpm: float = 120.0) -> BeatGrid:
+    bpb = ts.beats_per_bar
+    ibi = 60.0 / bpm
+    beats_sec = [i * ibi for i in range(num_bars * bpb + 1)]
+    dbs = [b * bpb for b in range(num_bars)]
+    return BeatGrid(
+        beats_sec=beats_sec,
+        downbeats_sec=[beats_sec[i] for i in dbs],
+        downbeat_indices=dbs,
+        time_signature=ts,
+        pickup_beats=0,
+        tempo_bpm_median=bpm,
+    )
+
+
+def _qn(
+    nid: str,
+    pitch: int,
+    on_q: float,
+    dur_q: float,
+    *,
+    onset_sec: Optional[float] = None,
+    offset_sec: Optional[float] = None,
+    velocity: int = 80,
+    measure: Optional[int] = None,
+    bib: Optional[float] = None,
+    staff: int = 1,
+    voice: int = 1,
+    under_pedal: bool = False,
+    is_grace: bool = False,
+    bpm: float = 120.0,
+) -> QuantizedNote:
+    sec_per_q = 60.0 / bpm
+    t_on = float(on_q * sec_per_q) if onset_sec is None else float(onset_sec)
+    t_off = t_on + float(dur_q * sec_per_q) if offset_sec is None else float(offset_sec)
+    meas = int(on_q // 4.0) + 1 if measure is None else int(measure)
+    b_in_m = float(on_q - (meas - 1) * 4.0) if bib is None else float(bib)
+    st, al, oc = _spell(pitch)
+    return QuantizedNote(
+        note_id=nid,
+        pitch=int(pitch),
+        onset_sec=t_on,
+        offset_sec=t_off,
+        velocity=int(velocity),
+        onset_beat=float(on_q),
+        duration_beat=float(dur_q),
+        onset_quarter=float(on_q),
+        duration_quarter=float(dur_q),
+        measure=meas,
+        beat_in_measure=b_in_m,
+        subdivision=4,
+        staff=int(staff),
+        voice=int(voice),
+        step=st,
+        alter=al,
+        octave=oc,
+        under_pedal=bool(under_pedal),
+        is_grace=bool(is_grace),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Rolled Chord (<arpeggiate/>) Detection & MusicXML Engraving
+# ---------------------------------------------------------------------------
+
+
+def test_rolled_chord_wide_lh_3_and_4_note_up_and_down_and_non_mutation(tmp_path: Path) -> None:
+    """Detect wide 3/4-note ascending & descending rolled chords, snap cleanly, preserve ScoreResult, valid DTD."""
+    grid = _make_grid(num_bars=2, bpm=100.0)  # ibi = 0.60s -> 0.35*ibi = 0.21s (clamped by 0.160s)
+    # Bar 1 beat 1: wide 4-note ascending LH roll (C2-G2-D3-B3, 23 semitones) with staggered quantized ticks
+    # Lowest note C2 releases after G2 onset under sustain pedal; upper notes hold past t_last.
+    notes = [
+        _qn("lh0", 36, 0.0, 2.0, onset_sec=0.000, offset_sec=0.055, staff=2, under_pedal=True, bpm=100.0),
+        _qn("lh1", 43, 0.0, 2.0, onset_sec=0.030, offset_sec=1.100, staff=2, under_pedal=True, bpm=100.0),
+        _qn("lh2", 50, 0.125, 1.875, onset_sec=0.062, offset_sec=1.100, staff=2, under_pedal=True, bpm=100.0),
+        _qn("lh3", 59, 0.125, 1.875, onset_sec=0.095, offset_sec=1.100, staff=2, under_pedal=True, bpm=100.0),
+        # Bar 1 beat 3: descending 3-note RH roll (C6-G5-C5, 12 semitones) held dry together
+        _qn("rh0", 84, 2.0, 2.0, onset_sec=1.200, offset_sec=2.300, staff=1, bpm=100.0),
+        _qn("rh1", 79, 2.0, 2.0, onset_sec=1.235, offset_sec=2.300, staff=1, bpm=100.0),
+        _qn("rh2", 72, 2.25, 1.75, onset_sec=1.270, offset_sec=2.300, staff=1, bpm=100.0),
+    ]
+    pedals = [PedalLine(onset_beat=0.0, offset_beat=2.0, onset_quarter=0.0, offset_quarter=2.0)]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=pedals, title="Rolls")
+    res_snap = copy.deepcopy(res)
+
+    arp = detect_rolled_chords(res.notes, beat_grid=res.beat_grid, pedal_lines=res.pedal_lines)
+    # Non-destructive to input ScoreResult
+    assert res == res_snap
+    assert len(arp.groups) == 2
+
+    rh_grp = next(g for g in arp.groups if g.staff == 1)
+    lh_grp = next(g for g in arp.groups if g.staff == 2)
+    assert lh_grp.direction == "up"
+    assert lh_grp.pitch_span == 23
+    assert lh_grp.anchor_onset_quarter == pytest.approx(0.0)
+    assert rh_grp.direction == "down"
+    assert rh_grp.pitch_span == 12
+    assert rh_grp.anchor_onset_quarter == pytest.approx(2.0)
+
+    for idx in lh_grp.note_indices:
+        assert arp.adjusted_notes[idx].onset_quarter == pytest.approx(0.0)
+        assert arp.arpeggiate_by_index[idx] == "up"
+    for idx in rh_grp.note_indices:
+        assert arp.adjusted_notes[idx].onset_quarter == pytest.approx(2.0)
+        assert arp.arpeggiate_by_index[idx] == "down"
+
+    # Export with detect_arpeggios=True (default)
+    xml_on = tmp_path / "rolls_on.musicxml"
+    export_musicxml(res, xml_on, detect_arpeggios=True)
+    assert res == res_snap
+    val_on = validate_musicxml(xml_on)
+    assert val_on["valid"] is True
+    assert val_on["notes_dtd_valid"] is True
+    assert val_on["partitura_notes"] == 7
+
+    root_on = ET.parse(str(xml_on)).getroot()
+    assert _validate_notes_dtd_order(root_on)
+    up_arps = root_on.findall(".//note/notations/arpeggiate[@direction='up']")
+    down_arps = root_on.findall(".//note/notations/arpeggiate[@direction='down']")
+    assert len(up_arps) == 4
+    assert len(down_arps) == 3
+
+    # Verify opt-out detect_arpeggios=False emits zero <arpeggiate> and keeps staggered ticks
+    xml_off = tmp_path / "rolls_off.musicxml"
+    export_musicxml(res, xml_off, detect_arpeggios=False)
+    val_off = validate_musicxml(xml_off)
+    assert val_off["valid"] is True
+    root_off = ET.parse(str(xml_off)).getroot()
+    assert len(root_off.findall(".//arpeggiate")) == 0
+    assert res == res_snap
+
+
+def test_rolled_chord_tied_and_cross_bar_and_multi_voice_dtd_order(tmp_path: Path) -> None:
+    """Tied rolled chords keep <tied> before <arpeggiate> only on attack; small pre-bar anticipation snaps cleanly."""
+    grid = _make_grid(num_bars=3, bpm=100.0)
+    # Bar 1 beat 4 (on_q=3.0) rolled chord lasting 5.0q (crosses barline at 4.0 -> tied!),
+    # plus melody top note in voice 1 (dur 2.0q) and inner chord in voice 2 (dur 5.0q).
+    # Plus bar 2->3 pre-bar anticipation (0.04s before bar 3 at t=4.80s).
+    notes = [
+        _qn("r_v2a", 60, 3.0, 5.0, onset_sec=1.800, offset_sec=4.600, staff=1, voice=2, bpm=100.0),
+        _qn("r_v2b", 64, 3.0, 5.0, onset_sec=1.830, offset_sec=4.600, staff=1, voice=2, bpm=100.0),
+        _qn("r_v1c", 72, 3.0, 2.0, onset_sec=1.860, offset_sec=2.900, staff=1, voice=1, bpm=100.0),
+        # Pre-bar anticipation crossing barline 2->3 (bar 3 starts at beat 8 = 4.80s) by 0.04s (<= 0.08s)
+        _qn("ant0", 40, 7.875, 2.125, onset_sec=4.760, offset_sec=5.900, measure=2, bib=3.875, staff=2, bpm=100.0),
+        _qn("ant1", 47, 8.0, 2.0, onset_sec=4.795, offset_sec=5.900, measure=3, bib=0.0, staff=2, bpm=100.0),
+        _qn("ant2", 52, 8.0, 2.0, onset_sec=4.825, offset_sec=5.900, measure=3, bib=0.0, staff=2, bpm=100.0),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    xml_path = tmp_path / "tied_crossbar_roll.musicxml"
+    export_musicxml(res, xml_path)
+    val = validate_musicxml(xml_path)
+    assert val["valid"] is True
+    assert val["notes_dtd_valid"] is True
+    assert val["tie_starts"] == val["tie_stops"]
+    assert val["partitura_notes"] == 6
+
+    root = ET.parse(str(xml_path)).getroot()
+    # Every attack note in the two rolled chords has <arpeggiate>, no tied continuation (<tie type="stop"/>) has <arpeggiate>
+    all_arps = root.findall(".//note/notations/arpeggiate")
+    assert len(all_arps) == 6
+    for note_el in root.findall(".//measure/note"):
+        if note_el.find("notations/arpeggiate") is not None:
+            assert note_el.find("tie[@type='stop']") is None
+            # Check strict child sequence in <notations>: tied before arpeggiate
+            n_tags = [sub.tag for sub in note_el.find("notations")]
+            if "tied" in n_tags:
+                assert n_tags.index("tied") < n_tags.index("arpeggiate")
+
+    # Excessive pre-bar crossing (> 0.08s before barline) must NOT collapse across barline
+    too_early = [
+        _qn("e0", 40, 3.75, 0.5, onset_sec=2.250, offset_sec=2.600, measure=1, bib=3.75, staff=2, bpm=100.0),
+        _qn("e1", 47, 4.0, 1.0, onset_sec=2.390, offset_sec=2.900, measure=2, bib=0.0, staff=2, bpm=100.0),
+        _qn("e2", 52, 4.0, 1.0, onset_sec=2.420, offset_sec=2.900, measure=2, bib=0.0, staff=2, bpm=100.0),
+    ]
+    # Note gap 2.39 - 2.25 = 0.14s > 0.065s, also test 0.12s anticipation via 3 notes in [2.30, 2.35, 2.40] with barline at 2.40s -> 0.10s > 0.08s
+    too_early_close = [
+        _qn("f0", 40, 3.75, 2.25, onset_sec=2.300, offset_sec=3.100, measure=1, bib=3.75, staff=2, bpm=100.0),
+        _qn("f1", 47, 3.875, 2.125, onset_sec=2.350, offset_sec=3.100, measure=1, bib=3.875, staff=2, bpm=100.0),
+        _qn("f2", 52, 4.0, 2.0, onset_sec=2.405, offset_sec=3.100, measure=2, bib=0.0, staff=2, bpm=100.0),
+    ]
+    res_early = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=too_early_close, pedal_lines=[])
+    assert detect_rolled_chords(res_early.notes, beat_grid=grid).groups == ()
+
+
+def test_rolled_chord_rejects_scales_alberti_16ths_detached_and_cross_staff() -> None:
+    """High-precision negative tests: never collapse scales, Alberti, 16th arpeggio runs, staccato, or cross-staff."""
+    grid = _make_grid(num_bars=2, bpm=120.0)  # ibi = 0.50s
+
+    # 1. Ordinary C-major scale (even rapid 50ms/note with sustain pedal) -> stepwise & long run
+    scale_notes = [
+        _qn(
+            f"sc{k}",
+            p,
+            k * 0.25,
+            0.25,
+            onset_sec=k * 0.050,
+            offset_sec=k * 0.050 + 0.055,
+            staff=1,
+            under_pedal=True,
+        )
+        for k, p in enumerate([60, 62, 64, 65, 67, 69, 71, 72])
+    ]
+    assert detect_rolled_chords(scale_notes, beat_grid=grid).groups == ()
+
+    # 2. Alberti bass (C3-G3-E3-G3): non-monotonic direction reversals -> rejected
+    alberti = [
+        _qn("al0", 48, 0.0, 0.25, onset_sec=0.000, offset_sec=0.12, staff=2),
+        _qn("al1", 55, 0.25, 0.25, onset_sec=0.050, offset_sec=0.17, staff=2),
+        _qn("al2", 52, 0.50, 0.25, onset_sec=0.100, offset_sec=0.22, staff=2),
+        _qn("al3", 55, 0.75, 0.25, onset_sec=0.150, offset_sec=0.27, staff=2),
+    ]
+    assert detect_rolled_chords(alberti, beat_grid=grid).groups == ()
+
+    # 3. Regular Chopin 16th-note arpeggio run (even if overlapping under pedal & fast!)
+    # 6-note overlapping run at 40ms/note -> total span 0.200s > 0.160s -> entire run rejected (no prefix chop!)
+    chopin_run = [
+        _qn(
+            f"ch{k}",
+            p,
+            k * 0.25,
+            0.25,
+            onset_sec=k * 0.040,
+            offset_sec=1.500,
+            staff=2,
+            under_pedal=True,
+        )
+        for k, p in enumerate([36, 43, 48, 52, 55, 60])
+    ]
+    assert detect_rolled_chords(chopin_run, beat_grid=grid).groups == ()
+
+    # 4. Detached staccato triad / Rush E jumps (offset_sec < next_onset, even under pedal!)
+    detached = [
+        _qn("st0", 48, 0.0, 0.25, onset_sec=0.000, offset_sec=0.028, staff=2, under_pedal=True),
+        _qn("st1", 55, 0.0, 0.25, onset_sec=0.032, offset_sec=0.060, staff=2, under_pedal=True),
+        _qn("st2", 60, 0.0, 0.25, onset_sec=0.065, offset_sec=0.095, staff=2, under_pedal=True),
+    ]
+    assert detect_rolled_chords(detached, beat_grid=grid).groups == ()
+
+    # 5. Short staccato overlapping 30ms taps (fails min_hold_past_last_sec)
+    short_taps = [
+        _qn("tp0", 72, 0.0, 0.25, onset_sec=0.000, offset_sec=0.045, staff=1, under_pedal=True),
+        _qn("tp1", 79, 0.0, 0.25, onset_sec=0.015, offset_sec=0.055, staff=1, under_pedal=True),
+        _qn("tp2", 84, 0.0, 0.25, onset_sec=0.030, offset_sec=0.065, staff=1, under_pedal=True),
+    ]
+    assert detect_rolled_chords(short_taps, beat_grid=grid).groups == ()
+
+    # 6. Sub-12ms block chord jitter -> NOT a rolled chord
+    block_jitter = [
+        _qn("bj0", 60, 0.0, 1.0, onset_sec=0.000, offset_sec=0.50, staff=1),
+        _qn("bj1", 64, 0.0, 1.0, onset_sec=0.005, offset_sec=0.50, staff=1),
+        _qn("bj2", 67, 0.0, 1.0, onset_sec=0.009, offset_sec=0.50, staff=1),
+    ]
+    assert detect_rolled_chords(block_jitter, beat_grid=grid).groups == ()
+
+    # 7. Cross-staff notes (LH + RH) -> never merged across staves
+    cross_staff = [
+        _qn("cs0", 48, 0.0, 1.0, onset_sec=0.000, offset_sec=0.50, staff=2),
+        _qn("cs1", 64, 0.0, 1.0, onset_sec=0.030, offset_sec=0.50, staff=1),
+        _qn("cs2", 67, 0.0, 1.0, onset_sec=0.060, offset_sec=0.50, staff=1),
+    ]
+    assert detect_rolled_chords(cross_staff, beat_grid=grid).groups == ()
+
+
+# ---------------------------------------------------------------------------
+# 2. Learner Simplify Mode ("clean" & "easy")
+# ---------------------------------------------------------------------------
+
+
+def test_simplify_ghost_filtering_preserves_melody_bass_and_sole_beat_notes() -> None:
+    """Ghost filter drops quiet short bleed notes while protecting melody, bass, long, and sole beat notes."""
+    grid = _make_grid(num_bars=2, bpm=120.0)
+    notes = [
+        # Bar 1 beat 1 (on_q=0.0): loud RH chord + quiet short inner ghost note (E4, vel=16, dur=0.125q, 0.06s) -> DROPPED
+        _qn("b1_mel", 76, 0.0, 1.0, velocity=92, staff=1, voice=1),
+        _qn("b1_ghost", 64, 0.0, 0.125, onset_sec=0.0, offset_sec=0.06, velocity=16, staff=1, voice=1),
+        _qn("b1_mid", 67, 0.0, 1.0, velocity=82, staff=1, voice=1),
+        _qn("b1_bass", 48, 0.0, 1.0, velocity=90, staff=2, voice=1),
+        # Bar 1 beat 2 (on_q=1.0): quiet short note that IS the top melody pitch -> KEPT!
+        _qn("b2_qmel", 79, 1.0, 0.25, onset_sec=0.5, offset_sec=0.60, velocity=18, staff=1, voice=1),
+        _qn("b2_loud_inner", 67, 1.0, 1.0, velocity=88, staff=1, voice=1),
+        _qn("b2_bass", 43, 1.0, 1.0, velocity=85, staff=2, voice=1),
+        # Bar 1 beat 3 (on_q=2.0): quiet short note that IS the lowest bass pitch -> KEPT!
+        _qn("b3_mel", 72, 2.0, 1.0, velocity=90, staff=1, voice=1),
+        _qn("b3_qbass", 36, 2.0, 0.25, onset_sec=1.0, offset_sec=1.10, velocity=17, staff=2, voice=1),
+        _qn("b3_lh_top", 55, 2.0, 1.0, velocity=86, staff=2, voice=1),
+        # Bar 1 beat 4 (on_q=3.0): quiet short note that is the SOLE note on LH in its beat -> KEPT!
+        _qn("b4_sole_lh", 52, 3.0, 0.25, onset_sec=1.5, offset_sec=1.58, velocity=16, staff=2, voice=1),
+        _qn("b4_rh_loud", 74, 3.0, 1.0, velocity=90, staff=1, voice=1),
+        # Bar 2 beat 1 (on_q=4.0): quiet note that is LONG (dur=1.0q, 0.50s) -> KEPT!
+        _qn("b5_mel", 76, 4.0, 1.0, velocity=90, staff=1, voice=1),
+        _qn("b5_qlong", 64, 4.0, 1.0, onset_sec=2.0, offset_sec=2.50, velocity=18, staff=1, voice=1),
+        _qn("b5_bass", 48, 4.0, 1.0, velocity=88, staff=2, voice=1),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    res_snap = copy.deepcopy(res)
+
+    clean = simplify_score_result(res, mode="clean")
+    easy = simplify_score_result(res, mode="easy")
+    assert res == res_snap  # pure / non-destructive
+
+    clean_ids = {n.note_id for n in clean.notes}
+    easy_ids = {n.note_id for n in easy.notes}
+    assert "b1_ghost" not in clean_ids
+    assert "b1_ghost" not in easy_ids
+    for protected_id in ("b1_mel", "b1_bass", "b2_qmel", "b3_qbass", "b4_sole_lh", "b5_qlong"):
+        assert protected_id in clean_ids
+        assert protected_id in easy_ids
+
+
+def test_simplify_clean_vs_easy_chord_density_hand_span_voices_and_metadata(tmp_path: Path) -> None:
+    """Verify chord density, 12-semitone hand-span cap, voice capping, metadata preservation, and XML validation."""
+    grid = _make_grid(num_bars=3, bpm=120.0)
+    notes = [
+        # Bar 1 beat 1: RH 4-note C major chord with octave doubling (C4, E4, G4, C5) + LH 3-note wide stretch (C2, G2, G3 = 19 st)
+        _qn("rh_c4", 60, 0.0, 2.0, staff=1, voice=2),
+        _qn("rh_e4", 64, 0.0, 2.0, staff=1, voice=2),
+        _qn("rh_g4", 67, 0.0, 2.0, staff=1, voice=2),
+        _qn("rh_c5", 72, 0.0, 2.0, staff=1, voice=1),
+        _qn("lh_c2", 36, 0.0, 2.0, staff=2, voice=2),
+        _qn("lh_g2", 43, 0.0, 2.0, staff=2, voice=2),
+        _qn("lh_g3", 55, 0.0, 2.0, staff=2, voice=1),  # 55 - 36 = 19 > 12 semitones!
+        # Bar 1 beat 2: overlapping melody/inner voice on RH (voice 1 has half C5 from 0.0..2.0, voice 2 attacks F4 at 1.0..2.0)
+        _qn("rh_f4_v2", 65, 1.0, 1.0, staff=1, voice=2),
+        # Bar 1 beat 3: 3 voices on RH (v1, v2, v3) and 5-note RH wide stretch (E4, C5, E5, G5, C6 = 20 st)
+        _qn("rh_w0", 64, 2.0, 2.0, staff=1, voice=3),
+        _qn("rh_w1", 72, 2.0, 2.0, staff=1, voice=2),
+        _qn("rh_w2", 76, 2.0, 2.0, staff=1, voice=2),
+        _qn("rh_w3", 79, 2.0, 2.0, staff=1, voice=2),
+        _qn("rh_w4", 84, 2.0, 2.0, staff=1, voice=1),
+        # Bar 2 beat 1: RH G7 chord (G4, B4, D5, F5) + LH bass G2
+        _qn("g7_g4", 67, 4.0, 4.0, staff=1, voice=1),
+        _qn("g7_b4", 71, 4.0, 4.0, staff=1, voice=1),
+        _qn("g7_d5", 74, 4.0, 4.0, staff=1, voice=1),
+        _qn("g7_f5", 77, 4.0, 4.0, staff=1, voice=1),
+        _qn("g7_lh", 43, 4.0, 4.0, staff=2, voice=1),
+    ]
+    pedals = [PedalLine(onset_beat=0.0, offset_beat=4.0, onset_quarter=0.0, offset_quarter=4.0)]
+    mmap = [{"measure": 1, "start_sec": 0.0, "end_sec": 2.0}, {"measure": 2, "start_sec": 2.0, "end_sec": 4.0}]
+    res = ScoreResult(
+        beat_grid=grid,
+        key_fifths=0,
+        key_mode="major",
+        notes=notes,
+        pedal_lines=pedals,
+        title="Simplify Test",
+        composer="UnitTest",
+        metadata={"measure_map": mmap, "custom_tag": "preserved_v1"},
+    )
+    res_snap = copy.deepcopy(res)
+
+    # Invalid mode must fail explicitly
+    with pytest.raises(ValueError):
+        simplify_score_result(res, mode="hard")
+
+    clean = simplify_score_result(res, mode="clean")
+    easy = simplify_score_result(res, mode="easy")
+    assert res == res_snap
+
+    # Metadata, beat_grid, key, pedal_lines preserved
+    for out_r in (clean, easy):
+        assert out_r.beat_grid.beats_sec == res.beat_grid.beats_sec
+        assert out_r.key_fifths == res.key_fifths
+        assert out_r.key_mode == res.key_mode
+        assert out_r.pedal_lines == res.pedal_lines
+        assert out_r.metadata["measure_map"] == mmap
+        assert out_r.metadata["custom_tag"] == "preserved_v1"
+
+    # Clean mode: <= 2 voices per staff, <= 4 notes per chord, keeps 4-note C major & G7 chords
+    assert all(n.voice in (1, 2) for n in clean.notes)
+    clean_b1_rh = sorted(n.pitch for n in clean.notes if n.staff == 1 and n.onset_quarter == 0.0)
+    assert clean_b1_rh == [60, 64, 67, 72]
+    clean_b1_w = [n.pitch for n in clean.notes if n.staff == 1 and n.onset_quarter == 2.0]
+    assert len(clean_b1_w) <= 4 and 84 in clean_b1_w
+
+    # Easy mode: 1 voice per staff, <= 3 RH / <= 2 LH notes, <= 12-semitone hand span, keeps melody + bass
+    assert {n.voice for n in easy.notes} == {1}
+    easy_b1_rh = sorted(n.pitch for n in easy.notes if n.staff == 1 and n.onset_quarter == 0.0)
+    assert easy_b1_rh == [64, 67, 72]  # dropped octave doubling C4 (60), kept E4 + G4 + melody C5!
+    easy_b1_lh = sorted(n.pitch for n in easy.notes if n.staff == 2 and n.onset_quarter == 0.0)
+    assert easy_b1_lh == [36, 43]  # kept bass C2 + G2 (span 7 <= 12), dropped G3 (19 st)!
+    # Check overlapping RH melody C5 trimmed at beat 2 (dur 2.0 -> 1.0) instead of dropped
+    mel_c5 = next(n for n in easy.notes if n.staff == 1 and n.onset_quarter == 0.0 and n.pitch == 72)
+    assert mel_c5.duration_quarter == pytest.approx(1.0)
+    # Check bar 1 beat 3 wide stretch: keeps C6 (84), span <= 12, <= 3 notes
+    easy_w = sorted(n.pitch for n in easy.notes if n.staff == 1 and n.onset_quarter == 2.0)
+    assert 84 in easy_w and len(easy_w) <= 3 and (max(easy_w) - min(easy_w)) <= 12
+    # Check bar 2 G7 chord: keeps F5 (77) + 3rd B4 (71) + 5th D5 (74) (no redundant G4 when LH plays G2!)
+    easy_g7 = sorted(n.pitch for n in easy.notes if n.staff == 1 and n.onset_quarter == 4.0)
+    assert easy_g7 == [71, 74, 77]
+
+    # Export under None, "clean", "easy" -> all pass validate_musicxml (DTD + partitura + music21)
+    for mode_arg in (None, "clean", "easy"):
+        xml_p = tmp_path / f"mode_{mode_arg or 'literal'}.musicxml"
+        export_musicxml(res, xml_p, simplify=mode_arg)
+        val = validate_musicxml(xml_p)
+        assert val["valid"] is True
+        assert val["attributes_dtd_valid"] is True
+        assert val["notes_dtd_valid"] is True
+        assert val["barlines_dtd_valid"] is True
+        root = ET.parse(str(xml_p)).getroot()
+        xml_voices_s1 = {int(n.findtext("voice")) for n in root.findall(".//note") if n.findtext("staff") == "1" and n.find("rest") is None}
+        xml_voices_s2 = {int(n.findtext("voice")) for n in root.findall(".//note") if n.findtext("staff") == "2" and n.find("rest") is None}
+        if mode_arg == "easy":
+            assert xml_voices_s1 <= {1}
+            assert xml_voices_s2 <= {5}
+        elif mode_arg == "clean":
+            assert xml_voices_s1 <= {1, 2}
+            assert xml_voices_s2 <= {5, 6}
+
+
+def test_simplify_and_arpeggios_with_detect_repeats(tmp_path: Path) -> None:
+    """Verify rolled chords + simplify ('clean' and 'easy') compose cleanly with detect_repeats=True."""
+    # Build an 8-bar repeated piece (bars 1..4 repeated verbatim at bars 5..8 -> 4 visual bars)
+    grid = _make_grid(num_bars=8, bpm=100.0)
+    notes: List[QuantizedNote] = []
+    nid = 0
+    for bar in range(1, 9):
+        b_q = (bar - 1) * 4.0
+        b_s = b_q * 0.6
+        # Rolled LH chord on beat 1 (C3-G3-E4) + ghost note in RH + 4-note RH chord on beat 3
+        notes.extend(
+            [
+                _qn(f"n{nid}", 48, b_q, 2.0, onset_sec=b_s + 0.000, offset_sec=b_s + 1.0, staff=2, voice=1, bpm=100.0),
+                _qn(f"n{nid+1}", 55, b_q, 2.0, onset_sec=b_s + 0.030, offset_sec=b_s + 1.0, staff=2, voice=1, bpm=100.0),
+                _qn(f"n{nid+2}", 64, b_q, 2.0, onset_sec=b_s + 0.060, offset_sec=b_s + 1.0, staff=2, voice=1, bpm=100.0),
+                _qn(f"n{nid+3}", 72, b_q, 2.0, velocity=88, staff=1, voice=1, bpm=100.0),
+                _qn(f"n{nid+4}", 64, b_q, 0.125, onset_sec=b_s, offset_sec=b_s + 0.05, velocity=15, staff=1, voice=1, bpm=100.0),
+                _qn(f"n{nid+5}", 60, b_q + 2.0, 2.0, velocity=80, staff=1, voice=2, bpm=100.0),
+                _qn(f"n{nid+6}", 64, b_q + 2.0, 2.0, velocity=80, staff=1, voice=2, bpm=100.0),
+                _qn(f"n{nid+7}", 67, b_q + 2.0, 2.0, velocity=80, staff=1, voice=2, bpm=100.0),
+                _qn(f"n{nid+8}", 76, b_q + 2.0, 2.0, velocity=90, staff=1, voice=1, bpm=100.0),
+            ]
+        )
+        nid += 9
+
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    res_snap = copy.deepcopy(res)
+
+    for simp in (None, "clean", "easy"):
+        xml_p = tmp_path / f"rep_{simp or 'none'}.musicxml"
+        export_musicxml(res, xml_p, detect_repeats=True, simplify=simp)
+        val = validate_musicxml(xml_p)
+        assert val["valid"] is True
+        root = ET.parse(str(xml_p)).getroot()
+        assert len(root.findall(".//measure")) == 4
+        assert len(root.findall(".//barline/repeat")) == 2
+        if simp in (None, "clean"):
+            assert len(root.findall(".//note/notations/arpeggiate[@direction='up']")) == 12  # 4 bars * 3 LH notes
+        else:
+            # In easy mode LH chord capped to <= 2 notes (so 0 arpeggios >= 3 notes), ghosts dropped, 1 voice/staff
+            assert len(root.findall(".//note/notations/arpeggiate")) == 0
+
+    # Input ScoreResult remained unmutated when repeat_map wasn't mutated on simplify runs;
+    # run export with simplify="easy" on a clean copy and confirm zero mutation of caller's object
+    res2 = copy.deepcopy(res_snap)
+    export_musicxml(res2, tmp_path / "rep_easy_pure.musicxml", detect_repeats=True, simplify="easy")
+    assert res2 == res_snap
+
+
+def test_simplify_staggered_roll_and_trapped_grace_keep_voice_caps(tmp_path: Path) -> None:
+    """Staggered rolled chords & mid-hold grace notes stay strictly within <=2 ('clean') / <=1 ('easy') XML voices."""
+    grid = _make_grid(num_bars=2, bpm=100.0)
+    notes = [
+        # Bar 1 beat 2: staggered 3-note LH roll with unequal durations (C#4 at 0.75q dur 1.0q; A3 & F#3 at 1.0q dur 0.5q)
+        _qn("r0", 61, 0.75, 1.0, onset_sec=0.450, offset_sec=1.100, staff=2, voice=1, under_pedal=True, bpm=100.0),
+        _qn("r1", 58, 1.0, 0.5, onset_sec=0.480, offset_sec=1.100, staff=2, voice=1, under_pedal=True, bpm=100.0),
+        _qn("r2", 54, 1.0, 0.5, onset_sec=0.500, offset_sec=1.100, staff=2, voice=1, under_pedal=True, bpm=100.0),
+        # Bar 1 beat 4 (on_q=3.0..4.0): held v1 & v2 on RH + grace note C6 at 3.875q (2 ticks before bar 2 downbeat)
+        _qn("h1", 86, 3.0, 1.0, staff=1, voice=1, bpm=100.0),
+        _qn("h2", 69, 3.0, 1.0, staff=1, voice=2, bpm=100.0),
+        _qn("gr_end", 84, 3.9166667, 0.05, onset_sec=2.350, offset_sec=2.390, staff=1, voice=1, is_grace=True, bpm=100.0),
+        _qn("m2_dn", 83, 4.0, 1.0, measure=2, bib=0.0, staff=1, voice=1, bpm=100.0),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    for mode_arg, max_s1, max_s2 in (("clean", {1, 2}, {5, 6}), ("easy", {1}, {5})):
+        xml_p = tmp_path / f"trapped_{mode_arg}.musicxml"
+        export_musicxml(res, xml_p, simplify=mode_arg)
+        val = validate_musicxml(xml_p)
+        assert val["valid"] is True
+        root = ET.parse(str(xml_p)).getroot()
+        s1_v = {int(n.findtext("voice")) for n in root.findall(".//note") if n.findtext("staff") == "1" and n.find("rest") is None}
+        s2_v = {int(n.findtext("voice")) for n in root.findall(".//note") if n.findtext("staff") == "2" and n.find("rest") is None}
+        assert s1_v <= max_s1
+        assert s2_v <= max_s2
+
+
+def test_score_midi_cli_accepts_simplify_flag() -> None:
+    """Verify score_midi.py CLI exposes --simplify {clean,easy} cleanly."""
+    parser = build_score_midi_parser()
+    args_none = parser.parse_args(["piece.mid"])
+    assert args_none.simplify is None
+    args_clean = parser.parse_args(["piece.mid", "--simplify", "clean"])
+    assert args_clean.simplify == "clean"
+    args_easy = parser.parse_args(["piece.mid", "--simplify", "easy"])
+    assert args_easy.simplify == "easy"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["piece.mid", "--simplify", "invalid"])
