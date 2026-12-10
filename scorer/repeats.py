@@ -355,6 +355,91 @@ def _build_repeat_map_payload(
     }
 
 
+def _bar_velocity_features(
+    vels_all: Sequence[float],
+    vels_rh: Sequence[float],
+    vels_lh: Sequence[float],
+) -> Optional[Tuple[float, float, Optional[float], Optional[float]]]:
+    """Summarize a bar's velocity profile as `(all_mean, top25_mean, rh_mean, lh_mean)`."""
+    n = len(vels_all)
+    if n == 0:
+        return None
+    all_mean = sum(vels_all) / float(n)
+    k_top = max(1, (n + 3) // 4)
+    top_vals = sorted(vels_all, reverse=True)[:k_top]
+    top25_mean = sum(top_vals) / float(k_top)
+    rh_mean = (sum(vels_rh) / float(len(vels_rh))) if vels_rh else None
+    lh_mean = (sum(vels_lh) / float(len(vels_lh))) if vels_lh else None
+    return (all_mean, top25_mean, rh_mean, lh_mean)
+
+
+def _bar_vel_pair_exceeds(
+    f1: Optional[Tuple[float, float, Optional[float], Optional[float]]],
+    f2: Optional[Tuple[float, float, Optional[float], Optional[float]]],
+    thresh: float,
+) -> bool:
+    if f1 is None or f2 is None:
+        return False
+    if abs(f1[0] - f2[0]) >= thresh or abs(f1[1] - f2[1]) >= thresh:
+        return True
+    if f1[2] is not None and f2[2] is not None and abs(f1[2] - f2[2]) >= thresh:
+        return True
+    if f1[3] is not None and f2[3] is not None and abs(f1[3] - f2[3]) >= thresh:
+        return True
+    return False
+
+
+def repeat_map_violates_velocity_contrast(
+    result: ScoreResult,
+    unfolded_layout: object,
+    rmap: Mapping[str, object],
+    max_bar_vel_diff: float = 28.0,
+) -> bool:
+    """Return True if any folded repeat body bar in `rmap` exceeds `max_bar_vel_diff`."""
+    reps = rmap.get("repeats")
+    if not rmap.get("folded") or not isinstance(reps, Sequence) or not reps:
+        return False
+    vels_all: Dict[int, List[float]] = defaultdict(list)
+    vels_rh: Dict[int, List[float]] = defaultdict(list)
+    vels_lh: Dict[int, List[float]] = defaultdict(list)
+    div_per_q = float(DIVISIONS_PER_QUARTER)
+    for nt in result.notes:
+        if nt.is_grace:
+            continue
+        on_d = int(nt.onset_quarter * div_per_q + 0.5)
+        m_on, _rel = unfolded_layout.div_to_measure_rel(on_d)  # type: ignore[attr-defined]
+        if m_on < 1:
+            continue
+        vf = float(nt.velocity)
+        vels_all[m_on].append(vf)
+        if int(nt.staff) == 2:
+            vels_lh[m_on].append(vf)
+        else:
+            vels_rh[m_on].append(vf)
+    feats_cache: Dict[int, Optional[Tuple[float, float, Optional[float], Optional[float]]]] = {}
+
+    def _feat(bm: int) -> Optional[Tuple[float, float, Optional[float], Optional[float]]]:
+        if bm not in feats_cache:
+            feats_cache[bm] = _bar_velocity_features(vels_all.get(bm, ()), vels_rh.get(bm, ()), vels_lh.get(bm, ()))
+        return feats_cache[bm]
+
+    thresh = float(max_bar_vel_diff)
+    for rep in reps:
+        if not isinstance(rep, Mapping):
+            continue
+        p1 = rep.get("unfolded_pass1")
+        p2 = rep.get("unfolded_pass2")
+        if not (isinstance(p1, Sequence) and isinstance(p2, Sequence) and len(p1) >= 2 and len(p2) >= 2):
+            continue
+        s1, e1 = int(p1[0]), int(p1[1])
+        s2, e2 = int(p2[0]), int(p2[1])
+        span = min(e1 - s1 + 1, e2 - s2 + 1)
+        for k in range(max(0, span)):
+            if _bar_vel_pair_exceeds(_feat(s1 + k), _feat(s2 + k), thresh):
+                return True
+    return False
+
+
 def detect_repeat_sections(
     result: ScoreResult,
     *,
@@ -466,9 +551,9 @@ def detect_repeat_sections(
     n_rh_bar = [0] * (num_bars + 1)
     n_lh_bar = [0] * (num_bars + 1)
     track_vel = max_bar_vel_diff is not None
-    vel_sum_bar = [0.0] * (num_bars + 1) if track_vel else []
-    # Per-bar highest-pitch velocity at each rhythmic slot (melody loudness, matching dynamics.py)
-    mel_top_bar: List[Dict[int, Tuple[int, float]]] = [{} for _ in range(num_bars + 1)] if track_vel else []
+    vels_all_bar: List[List[float]] = [[] for _ in range(num_bars + 1)] if track_vel else []
+    vels_rh_bar: List[List[float]] = [[] for _ in range(num_bars + 1)] if track_vel else []
+    vels_lh_bar: List[List[float]] = [[] for _ in range(num_bars + 1)] if track_vel else []
     arp_sigs_bar: List[Dict[Tuple[int, int, str], int]] = (
         [defaultdict(int) for _ in range(num_bars + 1)] if arpeggiate_by_index is not None else []
     )
@@ -543,10 +628,11 @@ def detect_repeat_sections(
         n_all_bar[m_on] += 1
         if track_vel:
             vel_f = float(nt.velocity)
-            vel_sum_bar[m_on] += vel_f
-            prev_top = mel_top_bar[m_on].get(slot)
-            if prev_top is None or pitch > prev_top[0] or (pitch == prev_top[0] and vel_f > prev_top[1]):
-                mel_top_bar[m_on][slot] = (pitch, vel_f)
+            vels_all_bar[m_on].append(vel_f)
+            if staff == 2:
+                vels_lh_bar[m_on].append(vel_f)
+            else:
+                vels_rh_bar[m_on].append(vel_f)
         all_pitch_bars[m_on][pitch] += 1
         po_bars[m_on][pitch].append(slot)
         if staff == 2:
@@ -561,8 +647,10 @@ def detect_repeat_sections(
                 arp_sigs_bar[m_on][(staff, slot, arp_dir)] += 1
 
     # Prefix sums of note counts for O(1) pass content checks
-    mel_vel_mean_bar: List[Optional[float]] = (
-        [(sum(v for _p, v in d.values()) / float(len(d))) if d else None for d in mel_top_bar] if track_vel else []
+    vel_feats_bar: List[Optional[Tuple[float, float, Optional[float], Optional[float]]]] = (
+        [_bar_velocity_features(vels_all_bar[b], vels_rh_bar[b], vels_lh_bar[b]) for b in range(num_bars + 1)]
+        if track_vel
+        else []
     )
     pref_all = [0] * (num_bars + 2)
     pref_rh = [0] * (num_bars + 2)
@@ -684,18 +772,9 @@ def detect_repeat_sections(
                         failed_bar = True
                         break
                     if max_bar_vel_diff is not None:
-                        thresh_v = float(max_bar_vel_diff)
-                        c1 = n_all_bar[s + k]
-                        c2 = n_all_bar[b_p2_start + k]
-                        if c1 > 0 and c2 > 0:
-                            v1 = vel_sum_bar[s + k] / float(c1)
-                            v2 = vel_sum_bar[b_p2_start + k] / float(c2)
-                            if abs(v1 - v2) >= thresh_v:
-                                failed_bar = True
-                                break
-                        mv1 = mel_vel_mean_bar[s + k]
-                        mv2 = mel_vel_mean_bar[b_p2_start + k]
-                        if mv1 is not None and mv2 is not None and abs(mv1 - mv2) >= thresh_v:
+                        if _bar_vel_pair_exceeds(
+                            vel_feats_bar[s + k], vel_feats_bar[b_p2_start + k], float(max_bar_vel_diff)
+                        ):
                             failed_bar = True
                             break
                     po_f1, p_f1, rh_f1, lh_f1 = _pair_metrics(s + k, b_p2_start + k)

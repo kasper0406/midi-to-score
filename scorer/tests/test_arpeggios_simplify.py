@@ -981,6 +981,28 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
     assert len(r_def.findall(".//measure")) == 8
     assert [x.tag for x in r_def.findall(".//dynamics/*")] == ["p", "ff"]
 
+    # 2c. Moving LH sixteenth accompaniment (3 intervening notes/beat at vel 45) must NOT dilute RH melody jump (42 -> 99);
+    # and a steady-velocity fold cached under emit_dynamics=False remains folded on subsequent default export!
+    mov_notes: List[QuantizedNote] = []
+    steady_notes: List[QuantizedNote] = []
+    for i in range(32):
+        mov_notes.append(_qn(f"mv_{i}", 72 + (i % 4), float(i), 1.0, velocity=(42 if i < 16 else 99), staff=1, voice=1, bpm=100.0))
+        steady_notes.append(_qn(f"st_{i}", 72 + (i % 4), float(i), 1.0, velocity=60, staff=1, voice=1, bpm=100.0))
+        for j in range(3):
+            off = (j + 1) * 0.25
+            mov_notes.append(_qn(f"mv_{i}_{j}", 40 + 4 * j, float(i) + off, 0.25, velocity=45, staff=2, voice=1, bpm=100.0))
+            steady_notes.append(_qn(f"st_{i}_{j}", 40 + 4 * j, float(i) + off, 0.25, velocity=45, staff=2, voice=1, bpm=100.0))
+    r_mov = build_musicxml_tree(ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=mov_notes, pedal_lines=[]), detect_repeats=True)
+    assert len(r_mov.findall(".//measure")) == 8
+    assert [x.tag for x in r_mov.findall(".//dynamics/*")] == ["p", "ff"]
+
+    res_steady = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=steady_notes, pedal_lines=[])
+    r_st_nod = build_musicxml_tree(res_steady, detect_repeats=True, emit_dynamics=False)
+    assert len(r_st_nod.findall(".//measure")) == 4
+    r_st_def = build_musicxml_tree(res_steady)
+    assert len(r_st_def.findall(".//measure")) == 4  # Valid steady fold preserved on default export!
+    assert res_steady.metadata["repeat_map"]["folded"] is True  # type: ignore[index]
+
     # 3. Keyword-only guard: passing 7th positional arg to build_musicxml_tree / 8th to export_musicxml raises TypeError
     with pytest.raises(TypeError):
         build_musicxml_tree(res_p2, True, False, None, True, True, False)  # type: ignore[misc]

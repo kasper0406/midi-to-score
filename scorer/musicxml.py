@@ -4998,60 +4998,6 @@ def _schedule_measure_directions(
     return sv_order_by_m, sec_plan_by_msv, dir_events_by_msv
 
 
-def _repeat_map_violates_vel_contrast(
-    result: ScoreResult,
-    unfolded_layout: _MeasureLayout,
-    rmap: Mapping[str, object],
-    max_bar_vel_diff: float = 28.0,
-) -> bool:
-    """Return True if any folded repeat body bar in `rmap` has >= `max_bar_vel_diff` all-note or melody contrast."""
-    reps = rmap.get("repeats")
-    if not rmap.get("folded") or not isinstance(reps, Sequence) or not reps:
-        return False
-    vel_sum: Dict[int, float] = defaultdict(float)
-    n_bar: Dict[int, int] = defaultdict(int)
-    mel_top: Dict[int, Dict[int, Tuple[int, float]]] = defaultdict(dict)
-    div_per_q = float(DIVISIONS_PER_QUARTER)
-    slot_scale = 4.0 / div_per_q
-    for nt in result.notes:
-        if nt.is_grace:
-            continue
-        on_d = int(nt.onset_quarter * div_per_q + 0.5)
-        m_on, rel_on = unfolded_layout.div_to_measure_rel(on_d)
-        if m_on < 1:
-            continue
-        slot = int(rel_on * slot_scale + 0.5)
-        vel_f = float(nt.velocity)
-        p_i = int(nt.pitch)
-        vel_sum[m_on] += vel_f
-        n_bar[m_on] += 1
-        prev = mel_top[m_on].get(slot)
-        if prev is None or p_i > prev[0] or (p_i == prev[0] and vel_f > prev[1]):
-            mel_top[m_on][slot] = (p_i, vel_f)
-    for rep in reps:
-        if not isinstance(rep, Mapping):
-            continue
-        p1 = rep.get("unfolded_pass1")
-        p2 = rep.get("unfolded_pass2")
-        if not (isinstance(p1, Sequence) and isinstance(p2, Sequence) and len(p1) >= 2 and len(p2) >= 2):
-            continue
-        s1, e1 = int(p1[0]), int(p1[1])
-        s2, e2 = int(p2[0]), int(p2[1])
-        span = min(e1 - s1 + 1, e2 - s2 + 1)
-        for k in range(max(0, span)):
-            b1, b2 = s1 + k, s2 + k
-            if n_bar.get(b1, 0) > 0 and n_bar.get(b2, 0) > 0:
-                if abs(vel_sum[b1] / float(n_bar[b1]) - vel_sum[b2] / float(n_bar[b2])) >= max_bar_vel_diff:
-                    return True
-            d1, d2 = mel_top.get(b1), mel_top.get(b2)
-            if d1 and d2:
-                mv1 = sum(v for _p, v in d1.values()) / float(len(d1))
-                mv2 = sum(v for _p, v in d2.values()) / float(len(d2))
-                if abs(mv1 - mv2) >= max_bar_vel_diff:
-                    return True
-    return False
-
-
 def _apply_arpeggio_detection(
     score_result: ScoreResult,
     arpeggio_config: Optional[RolledChordConfig],
@@ -5150,11 +5096,10 @@ def build_musicxml_tree(
     existing_rm = None if has_simplify else meta.get("repeat_map")
     active_repeat_map: Optional[Mapping[str, object]] = None
     cached_dyn_compatible = True
-    if emit_dynamics and isinstance(existing_rm, Mapping):
-        cached_dyn_flag = existing_rm.get("_cached_with_dynamics")
-        if cached_dyn_flag is False:
-            cached_dyn_compatible = False
-        elif cached_dyn_flag is None and _repeat_map_violates_vel_contrast(result, unfolded_layout, existing_rm):
+    if emit_dynamics and isinstance(existing_rm, Mapping) and existing_rm.get("folded"):
+        from .repeats import repeat_map_violates_velocity_contrast
+
+        if repeat_map_violates_velocity_contrast(result, unfolded_layout, existing_rm, max_bar_vel_diff=28.0):
             cached_dyn_compatible = False
     if detect_repeats:
         if (
@@ -5176,7 +5121,6 @@ def build_musicxml_tree(
                 arpeggiate_by_index=arpeggiate_by_index,
                 max_bar_vel_diff=28.0 if emit_dynamics else None,
             )
-            computed_rm["_cached_with_dynamics"] = bool(emit_dynamics)
             if isinstance(result.metadata, dict) and (
                 "repeat_map" not in result.metadata or repeat_config is not None or not cached_dyn_compatible
             ):
