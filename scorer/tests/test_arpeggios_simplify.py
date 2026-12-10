@@ -202,13 +202,16 @@ def test_rolled_chord_tied_and_cross_bar_and_multi_voice_dtd_order(tmp_path: Pat
     assert val["partitura_notes"] == 6
 
     root = ET.parse(str(xml_path)).getroot()
-    # Every attack note in the two rolled chords has <arpeggiate>, no tied continuation (<tie type="stop"/>) has <arpeggiate>
+    # Single-voice LH pre-bar roll emits 3 <arpeggiate/> marks; cross-voice RH roll (v1+v2)
+    # emits an OSMD-safe italic 'arp.' direction cue instead of fragmented strokes.
     all_arps = root.findall(".//note/notations/arpeggiate")
-    assert len(all_arps) == 6
+    assert len(all_arps) == 3
+    arp_words = [w for w in root.findall(".//direction/direction-type/words") if (w.text or "").strip() == "arp."]
+    assert len(arp_words) == 1
+    assert arp_words[0].get("font-style") == "italic"
     for note_el in root.findall(".//measure/note"):
         if note_el.find("notations/arpeggiate") is not None:
             assert note_el.find("tie[@type='stop']") is None
-            # Check strict child sequence in <notations>: tied before arpeggiate
             n_tags = [sub.tag for sub in note_el.find("notations")]
             if "tied" in n_tags:
                 assert n_tags.index("tied") < n_tags.index("arpeggiate")
@@ -606,7 +609,7 @@ def test_simultaneous_cross_staff_arpeggios_numbered_and_same_staff_protected(tm
     assert rh_nums == {"1"}
     assert lh_nums == {"2"}
 
-    # Same-staff conflicting rolls at the same anchor tick must not emit two conflicting directions on the same staff
+    # Ambiguous overlapping opposing-direction tangle on the same staff is atomically rejected (0 groups)
     same_staff_two = [
         _qn("u0", 72, 0.0, 2.0, onset_sec=0.000, offset_sec=1.0, staff=1, voice=1, bpm=100.0),
         _qn("u1", 76, 0.0, 2.0, onset_sec=0.025, offset_sec=1.0, staff=1, voice=1, bpm=100.0),
@@ -616,7 +619,7 @@ def test_simultaneous_cross_staff_arpeggios_numbered_and_same_staff_protected(tm
         _qn("d2", 60, 0.0, 2.0, onset_sec=0.130, offset_sec=1.0, staff=1, voice=2, bpm=100.0),
     ]
     arp_same = detect_rolled_chords(same_staff_two, beat_grid=grid)
-    assert len(arp_same.groups) == 1
+    assert len(arp_same.groups) == 0
 
 
 def test_notations_dtd_validator_accepts_any_choice_order_and_enforces_editorial_prefix() -> None:
@@ -1023,3 +1026,136 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
         build_musicxml_tree(res_p2, True, False, None, True, True, False)  # type: ignore[misc]
     with pytest.raises(TypeError):
         export_musicxml(res_p2, tmp_path / "bad_pos.musicxml", True, False, None, True, True, False)  # type: ignore[misc]
+
+
+def test_osmd_faithful_rolls_cross_voice_arp_and_simultaneous_companions(tmp_path: Path) -> None:
+    """OSMD 3.0.0 fidelity: complete single-voice strokes (incl. simultaneous companions) & cross-voice italic 'arp.'."""
+    grid = _make_grid(num_bars=4, bpm=100.0)
+    notes = [
+        # Bar 1 beat 1 (Debussy m.72 RH shape, under sustain pedal): 3 voices with distinct durations -> italic 'arp.' above staff 1
+        _qn("deb0", 77, 0.0, 1.5, onset_sec=0.000, offset_sec=0.544, staff=1, voice=2, under_pedal=True, bpm=100.0),
+        _qn("deb1", 80, 0.0, 0.5, onset_sec=0.0585, offset_sec=0.1185, staff=1, voice=3, under_pedal=True, bpm=100.0),
+        _qn("deb2", 85, 0.125, 1.5, onset_sec=0.121, offset_sec=0.543, staff=1, voice=1, under_pedal=True, bpm=100.0),
+        # Bar 2 beat 1 (Hedwig m.23 RH shape): D4/G4/Bb4/D5 with D5 +8.1ms after Bb4 -> 4-note single-voice stroke
+        _qn("hed0", 62, 4.0, 1.0, onset_sec=2.400, offset_sec=2.986, staff=1, voice=1, bpm=100.0),
+        _qn("hed1", 67, 4.0, 1.0, onset_sec=2.4309, offset_sec=3.046, staff=1, voice=1, bpm=100.0),
+        _qn("hed2", 70, 4.0, 1.0, onset_sec=2.4802, offset_sec=3.066, staff=1, voice=1, bpm=100.0),
+        _qn("hed3", 74, 4.0, 1.0, onset_sec=2.4883, offset_sec=3.089, staff=1, voice=1, bpm=100.0),
+        # Bar 3 beat 1 (Wannabe m.28 LH shape): Eb4/Gb4 at +0.8ms then Bb3 (+13ms) then Gb3 (+29.1ms) -> 4-note down stroke
+        _qn("wan0", 63, 8.0, 0.75, onset_sec=4.800, offset_sec=4.955, staff=2, voice=1, bpm=100.0),
+        _qn("wan1", 66, 8.0, 0.75, onset_sec=4.8008, offset_sec=4.972, staff=2, voice=1, bpm=100.0),
+        _qn("wan2", 58, 8.0, 0.75, onset_sec=4.8130, offset_sec=4.978, staff=2, voice=1, bpm=100.0),
+        _qn("wan3", 54, 8.0, 0.75, onset_sec=4.8291, offset_sec=4.975, staff=2, voice=1, bpm=100.0),
+        # Bar 4 beat 1 (Wannabe m.26 LH cross-voice shape): Gb4/Db4 (+2.1ms, dur 1.0) + Bb3/Gb3 (dur 0.5) -> italic 'arp.' below staff 2
+        _qn("w26_0", 66, 12.0, 1.0, onset_sec=7.200, offset_sec=7.508, staff=2, voice=1, bpm=100.0),
+        _qn("w26_1", 61, 12.0, 1.0, onset_sec=7.2021, offset_sec=7.895, staff=2, voice=1, bpm=100.0),
+        _qn("w26_2", 58, 12.25, 0.5, onset_sec=7.2330, offset_sec=7.897, staff=2, voice=2, bpm=100.0),
+        _qn("w26_3", 54, 12.25, 0.5, onset_sec=7.2517, offset_sec=7.937, staff=2, voice=2, bpm=100.0),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    xml_p = tmp_path / "osmd_faithful_rolls.musicxml"
+    export_musicxml(res, xml_p)
+    val = validate_musicxml(xml_p)
+    assert val["valid"] is True
+    assert val["directions_dtd_valid"] is True
+    assert val["notes_dtd_valid"] is True
+
+    root = ET.parse(str(xml_p)).getroot()
+    # Bar 1 (Debussy m.72): 0 <arpeggiate/>, 1 italic 'arp.' above staff 1
+    m1 = root.find("./part/measure[@number='1']")
+    assert m1 is not None and len(m1.findall(".//arpeggiate")) == 0
+    m1_arps = [d for d in m1.findall("direction") if (d.findtext("direction-type/words") or "").strip() == "arp."]
+    assert len(m1_arps) == 1 and m1_arps[0].get("placement") == "above" and m1_arps[0].findtext("staff") == "1"
+
+    # Bar 2 (Hedwig m.23): 4-note complete ascending stroke
+    m2 = root.find("./part/measure[@number='2']")
+    assert m2 is not None and len(m2.findall(".//arpeggiate[@direction='up']")) == 4
+
+    # Bar 3 (Wannabe m.28): 4-note complete descending stroke
+    m3 = root.find("./part/measure[@number='3']")
+    assert m3 is not None and len(m3.findall(".//arpeggiate[@direction='down']")) == 4
+
+    # Bar 4 (Wannabe m.26): cross-voice LH -> 0 <arpeggiate/>, 1 italic 'arp.' below staff 2
+    m4 = root.find("./part/measure[@number='4']")
+    assert m4 is not None and len(m4.findall(".//arpeggiate")) == 0
+    m4_arps = [d for d in m4.findall("direction") if (d.findtext("direction-type/words") or "").strip() == "arp."]
+    assert len(m4_arps) == 1 and m4_arps[0].get("placement") == "below" and m4_arps[0].findtext("staff") == "2"
+
+
+def test_cluster_first_atomic_invariants_and_order_invariance() -> None:
+    """Declarative cluster-first invariants: detached separation, chained-bucket monotonicity, overlong rejection, order invariance."""
+    import random
+    from scorer.musicxml import build_musicxml_tree
+
+    grid = _make_grid(num_bars=2, bpm=100.0)
+
+    # 1. Detached lead-in note released BEFORE roll starts does NOT spoil a clean 3-note roll
+    detached_plus_roll = [
+        _qn("det", 74, 0.0, 0.125, onset_sec=0.000, offset_sec=0.020, staff=1, voice=1, bpm=100.0),
+        _qn("r0", 60, 0.25, 1.0, onset_sec=0.050, offset_sec=0.600, staff=1, voice=1, bpm=100.0),
+        _qn("r1", 64, 0.25, 1.0, onset_sec=0.080, offset_sec=0.600, staff=1, voice=1, bpm=100.0),
+        _qn("r2", 72, 0.25, 1.0, onset_sec=0.110, offset_sec=0.600, staff=1, voice=1, bpm=100.0),
+    ]
+    res_det = detect_rolled_chords(detached_plus_roll, beat_grid=grid)
+    assert len(res_det.groups) == 1
+    assert res_det.groups[0].note_ids == ("r0", "r1", "r2")
+
+    # 2. Chained-bucket [0, 7, 14]ms pairwise monotonicity: non-monotonic pair (0ms p=64 vs 14ms p=60) MUST reject!
+    chained_bad = [
+        _qn("c0", 64, 0.0, 1.0, onset_sec=0.000, offset_sec=0.600, staff=1, voice=1, bpm=100.0),
+        _qn("c1", 62, 0.0, 1.0, onset_sec=0.007, offset_sec=0.600, staff=1, voice=1, bpm=100.0),
+        _qn("c2", 60, 0.0, 1.0, onset_sec=0.014, offset_sec=0.600, staff=1, voice=1, bpm=100.0),
+        _qn("c3", 67, 0.0, 1.0, onset_sec=0.040, offset_sec=0.600, staff=1, voice=1, bpm=100.0),
+        _qn("c4", 72, 0.0, 1.0, onset_sec=0.070, offset_sec=0.600, staff=1, voice=1, bpm=100.0),
+    ]
+    assert detect_rolled_chords(chained_bad, beat_grid=grid).groups == ()
+
+    # 3. Overlapping overlong component (>160ms total span) rejected atomically (0 marks, byte-identical to detect_arpeggios=False)
+    overlong = [
+        _qn(f"ov{k}", p, 0.0, 1.0, onset_sec=ms / 1000.0, offset_sec=0.600, staff=1, voice=1, bpm=100.0)
+        for k, (p, ms) in enumerate([(48, 0), (55, 45), (60, 90), (67, 130), (72, 168)])
+    ]
+    res_ov = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=overlong, pedal_lines=[])
+    t_on = build_musicxml_tree(res_ov, auto_clefs=False, detect_arpeggios=True)
+    t_off = build_musicxml_tree(res_ov, auto_clefs=False, detect_arpeggios=False)
+    assert len(t_on.findall(".//arpeggiate")) == 0
+    assert ET.tostring(t_on.getroot()) == ET.tostring(t_off.getroot())
+
+    # 4. Input permutation invariance (simultaneous + rolled notes produce identical XML under any shuffle)
+    perm_notes = [
+        _qn("p0", 63, 0.0, 1.0, onset_sec=0.000, offset_sec=0.600, staff=2, voice=1, bpm=100.0),
+        _qn("p1", 66, 0.0, 1.0, onset_sec=0.000, offset_sec=0.600, staff=2, voice=1, bpm=100.0),
+        _qn("p2", 58, 0.0, 1.0, onset_sec=0.020, offset_sec=0.600, staff=2, voice=1, bpm=100.0),
+        _qn("p3", 54, 0.0, 1.0, onset_sec=0.045, offset_sec=0.600, staff=2, voice=1, bpm=100.0),
+    ]
+    base_xml = ET.tostring(
+        build_musicxml_tree(ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=perm_notes, pedal_lines=[]), auto_clefs=False).getroot()
+    )
+    rng = random.Random(42)
+    for _ in range(5):
+        shuf = list(perm_notes)
+        rng.shuffle(shuf)
+        shuf_xml = ET.tostring(
+            build_musicxml_tree(ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=shuf, pedal_lines=[]), auto_clefs=False).getroot()
+        )
+        assert shuf_xml == base_xml
+
+    # 5. Simultaneous companion at tick 0 must NOT bypass the uniform rhythmic-run guard ([0, 0, 6, 12])
+    grid_fast = _make_grid(num_bars=2, ts=TimeSignature(6, 8), bpm=160.0)
+    run_with_comp = [
+        _qn("rc0", 55, 0.0, 1.0, onset_sec=0.000, offset_sec=0.400, staff=1, voice=1, bpm=160.0),
+        _qn("rc1", 60, 0.0, 1.0, onset_sec=0.000, offset_sec=0.400, staff=1, voice=1, bpm=160.0),
+        _qn("rc2", 64, 0.25, 1.0, onset_sec=0.0625, offset_sec=0.400, staff=1, voice=1, bpm=160.0),
+        _qn("rc3", 67, 0.50, 1.0, onset_sec=0.125, offset_sec=0.400, staff=1, voice=1, bpm=160.0),
+    ]
+    assert detect_rolled_chords(run_with_comp, beat_grid=grid_fast).groups == ()
+
+    # 6. Simultaneous opening companions under pedal must evaluate symmetrically against next distinct onset (40ms)
+    for short_pitch in (60, 64):
+        ped_sym = [
+            _qn("ps0", 60, 0.0, 1.0, onset_sec=0.000, offset_sec=(0.010 if short_pitch == 60 else 0.600), staff=1, voice=1, under_pedal=True, bpm=100.0),
+            _qn("ps1", 64, 0.0, 1.0, onset_sec=0.000, offset_sec=(0.010 if short_pitch == 64 else 0.600), staff=1, voice=1, under_pedal=True, bpm=100.0),
+            _qn("ps2", 67, 0.0, 1.0, onset_sec=0.040, offset_sec=0.600, staff=1, voice=1, under_pedal=True, bpm=100.0),
+            _qn("ps3", 72, 0.0, 1.0, onset_sec=0.080, offset_sec=0.600, staff=1, voice=1, under_pedal=True, bpm=100.0),
+        ]
+        assert detect_rolled_chords(ped_sym, beat_grid=grid).groups == ()

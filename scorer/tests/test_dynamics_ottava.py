@@ -1065,3 +1065,164 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
     m21_gro = music21.converter.parse(str(px_gro))
     m21_gro_otts = list(m21_gro.recurse().getElementsByClass(music21.spanner.Ottava))
     assert len(m21_gro_otts) == 1 and len(m21_gro_otts[0].getSpannedElements()) == 5
+
+
+def test_wedges_trim_two_staff_silence_and_flat_leading_and_ottava_short_gap_bridge(tmp_path: Path) -> None:
+    """Hairpins never cross >=1-beat two-staff silence; long flat-leading wedges trim cleanly; <=1-beat legible 8va/8vb dips bridge."""
+    # 1. Two-staff silence gap (modeled after RUSH E m.25-28 in 2/4):
+    # Bar 1 beat 1 loud (90), beat 2 full-beat two-staff REST, then bars 2..4 beat 1 smooth diminuendo (88->86->79->73->71).
+    grid_24 = _simple_grid(4, ts=TimeSignature(2, 4))
+    rush_notes: List[QuantizedNote] = [
+        _qn("r0", 76, 0.0, 1.0, velocity=90, measure=1, bib=0.0, staff=1, voice=1),
+        # Bar 1 beat 2 (1.0..2.0) is full-beat two-staff silence!
+        _qn("r1", 76, 2.0, 0.5, velocity=88, measure=2, bib=0.0, staff=1, voice=1),
+        _qn("r2", 76, 3.0, 0.5, velocity=86, measure=2, bib=1.0, staff=1, voice=1),
+        _qn("r3", 76, 4.0, 0.5, velocity=79, measure=3, bib=0.0, staff=1, voice=1),
+        _qn("r4", 76, 5.0, 0.5, velocity=73, measure=3, bib=1.0, staff=1, voice=1),
+        _qn("r5", 64, 6.0, 1.0, velocity=71, measure=4, bib=0.0, staff=2, voice=1),
+        _qn("r6", 64, 7.0, 1.0, velocity=71, measure=4, bib=1.0, staff=2, voice=1),
+    ]
+    res_rush = ScoreResult(grid_24, 0, "major", rush_notes, [], title="Two-Staff Silence Wedge")
+    _d_r, w_r = estimate_dynamics_and_wedges(res_rush.notes, _build_measure_layout(res_rush))
+    assert len(w_r) == 1
+    assert w_r[0].kind == "diminuendo"
+    assert (w_r[0].start_measure, w_r[0].start_div) == (2, 0)  # Trimmed past bar 1 beat 2 rest!
+
+    # 2. Long (>=10q) crescendo in 9/8 with flat leading RH melody (~50 for 5 beats) then true rise (50 -> 64):
+    # Trims flat leading beats while keeping a musically grounded crescendo!
+    grid_98 = _simple_grid(5, ts=TimeSignature(9, 8))
+    rh_beat_vs = [51, 49, 53, 50, 52, 56, 58, 60, 64, 65]
+    lh_beat_vs = [32, 34, 44, 43, 44, 45, 46, 46, 48, 48]
+    long_notes: List[QuantizedNote] = []
+    # Start on bar 1 beat 3 (q=3.0) through bar 4 beat 3 (10 dotted-quarter beats = 15q)
+    for k in range(10):
+        q_pos = 3.0 + 1.5 * k
+        m_k = int(q_pos // 4.5) + 1
+        bib_k = (q_pos - (m_k - 1) * 4.5) / 1.5
+        long_notes.append(_qn(f"lr_{k}", 76 + (k % 3), q_pos, 1.5, velocity=rh_beat_vs[k], measure=m_k, bib=bib_k, staff=1))
+        # Include an off-beat LH accompaniment note (like Clair de Lune arpeggios) that lowers blended beat vel on beat 0
+        long_notes.append(_qn(f"ll_{k}a", 48 + (k % 2) * 7, q_pos, 0.75, velocity=lh_beat_vs[k], measure=m_k, bib=bib_k, staff=2))
+        long_notes.append(_qn(f"ll_{k}b", 55, q_pos + 0.75, 0.75, velocity=lh_beat_vs[k], measure=m_k, bib=bib_k + 0.5, staff=2))
+    res_long = ScoreResult(grid_98, 0, "major", long_notes, [], title="Flat Leading Trim")
+    lay_long = _build_measure_layout(res_long)
+    _d_l, w_l = estimate_dynamics_and_wedges(res_long.notes, lay_long)
+    assert len(w_l) == 1
+    assert w_l[0].kind == "crescendo"
+    # Must trim leading flat beats (starting later than bar 1 beat 3!)
+    assert (w_l[0].start_measure, w_l[0].start_div) > (1, 72)
+
+    # 3. Single-eighth 8va flicker bridging (modeled after Liszt easy m.7: B4=71 for 0.5q between two 8va spans)
+    #    and symmetrical 8vb short-gap bridging (D3=50 for 0.5q between two 8vb spans).
+    bridge_notes: List[QuantizedNote] = []
+    # Bars 1..4 in 4/4: high 8va notes (96..99) except bar 2 beat 3 has single eighth B4(71) [and A4(69) at beat 3.5]
+    for b in range(4):
+        rh_b = []
+        lh_b = []
+        for i in range(4):
+            if b == 1 and i == 2:
+                rh_b.append((2.0, 0.5, 71, 80))  # B4 (written B3 under 8va)
+                rh_b.append((2.5, 0.5, 69, 80))  # A4 (written A3 under 8va)
+                lh_b.append((2.0, 0.5, 50, 80))  # D3 (written D4 under 8vb)
+                lh_b.append((2.5, 0.5, 48, 80))  # C3
+            else:
+                rh_b.append((float(i), 1.0, 96 + (i % 3), 80))
+                lh_b.append((float(i), 1.0, 26 + (i % 3), 80))
+        bridge_notes.extend(_bar_notes(b, rh_b, lh_b))
+    res_br = ScoreResult(_simple_grid(4), 0, "major", bridge_notes, [], title="Ottava Bridge")
+    lay_br = _build_measure_layout(res_br)
+    spans_br = estimate_ottava_spans(bridge_notes, {1: [(0, 4, "treble")], 2: [(0, 4, "bass")]}, lay_br)
+    assert [(sp.staff, sp.shift_type, sp.start_measure, sp.end_measure) for sp in spans_br] == [
+        (1, "down", 1, 4),
+        (2, "up", 1, 4),
+    ]
+
+    # 4. Negative bridge guards:
+    # (a) Pitch too low for 8va (F#4=66) or too high for 8vb (G3=55) MUST NOT bridge!
+    # (b) Blocked repeat boundary or clef change inside a legible B4 gap MUST NOT bridge!
+    # (c) Gap > 1.0 beat (1.5 beats of B4) MUST NOT bridge!
+    low_gap_notes = list(bridge_notes)
+    low_gap_notes = [
+        _qn(n.note_id, 66 if (n.staff == 1 and n.measure == 2 and n.pitch == 69) else (55 if (n.staff == 2 and n.measure == 2 and n.pitch == 50) else n.pitch),
+            n.onset_quarter, n.duration_quarter, velocity=n.velocity, measure=n.measure, bib=n.beat_in_measure, staff=n.staff, voice=n.voice)
+        for n in low_gap_notes
+    ]
+    spans_low = estimate_ottava_spans(low_gap_notes, {1: [(0, 4, "treble")], 2: [(0, 4, "bass")]}, lay_br)
+    assert len([sp for sp in spans_low if sp.staff == 1]) == 2
+    assert len([sp for sp in spans_low if sp.staff == 2]) == 2
+
+    # Blocked boundary at barline 2->3 prevents bridging across barline even when bar 2 beat 4 is legible B4
+    blk_notes: List[QuantizedNote] = []
+    for b in range(4):
+        rh_b = [(float(i), 1.0, 71 if (b == 1 and i == 3) else 96, 80) for i in range(4)]
+        blk_notes.extend(_bar_notes(b, rh_b, [(0.0, 4.0, 48, 70)]))
+    lay_blk = _build_measure_layout(ScoreResult(_simple_grid(4), 0, "major", blk_notes, []))
+    spans_unblk = estimate_ottava_spans(blk_notes, {1: [(0, 4, "treble")], 2: [(0, 4, "bass")]}, lay_blk)
+    assert len(spans_unblk) == 1
+    spans_blk = estimate_ottava_spans(
+        blk_notes,
+        {1: [(0, 4, "treble")], 2: [(0, 4, "bass")]},
+        lay_blk,
+        blocked_boundary_divs=[lay_blk.starts[3]],
+    )
+    assert len(spans_blk) == 2
+
+    # 1.5-beat gap (> 1.0 beat) of B4 MUST NOT bridge
+    wide_gap_notes: List[QuantizedNote] = []
+    for b in range(4):
+        if b == 1:
+            rh_b = [(0.0, 1.0, 96, 80), (1.0, 1.0, 98, 80), (2.0, 1.5, 71, 80), (3.5, 0.5, 96, 80)]
+        else:
+            rh_b = [(float(i), 1.0, 96 + (i % 3), 80) for i in range(4)]
+        wide_gap_notes.extend(_bar_notes(b, rh_b, [(0.0, 4.0, 48, 70)]))
+    lay_wg = _build_measure_layout(ScoreResult(_simple_grid(4), 0, "major", wide_gap_notes, []))
+    spans_wg = estimate_ottava_spans(wide_gap_notes, {1: [(0, 4, "treble")], 2: [(0, 4, "bass")]}, lay_wg)
+    assert len(spans_wg) == 2
+
+    # Verify MusicXML export of bridged ottava preserves exact sounding MIDI pitches
+    px_br = tmp_path / "ottava_bridged.musicxml"
+    export_musicxml(res_br, px_br, auto_clefs=False)
+    val_br = validate_musicxml(px_br)
+    assert val_br["valid"] is True
+    assert val_br["octave_shift_starts"] == val_br["octave_shift_stops"] == 2
+    pt_br = pt.score.merge_parts(pt.load_score(str(px_br))).note_array()
+    assert sorted(int(p) for p in pt_br["pitch"]) == sorted(n.pitch for n in bridge_notes)
+
+    # 5. Astra P2 regression: transition wedge full-beat silence straddling a barline (276..300 across 288)
+    #    MUST NOT cross the full-beat two-staff rest!
+    straddle_notes: List[QuantizedNote] = []
+    # Bars 1..2: p (40) except bar 2 beat 4 starts rising; Bar 3: smooth crescendo beats 1..4 ending at 11.5q (div 276);
+    # [276, 300) is a full-beat two-staff rest straddling barline 288; Bar 4 div 12 (q=12.5) lands on f (90) through bar 6.
+    for b in range(6):
+        if b == 0:
+            straddle_notes.extend(_bar_notes(b, [(float(i), 1.0, 72, 40) for i in range(4)], []))
+        elif b == 1:
+            straddle_notes.extend(_bar_notes(b, [(0.0, 1.0, 72, 40), (1.0, 1.0, 72, 40), (2.0, 1.0, 72, 40), (3.0, 1.0, 72, 44)], []))
+        elif b == 2:
+            straddle_notes.extend(_bar_notes(b, [(0.0, 1.0, 72, 50), (1.0, 1.0, 72, 56), (2.0, 1.0, 72, 62), (3.0, 0.5, 72, 68)], []))
+        elif b == 3:
+            straddle_notes.extend(_bar_notes(b, [(0.5, 3.5, 72, 92)], []))
+        else:
+            straddle_notes.extend(_bar_notes(b, [(float(i), 1.0, 72, 92) for i in range(4)], []))
+    lay_str = _build_measure_layout(ScoreResult(_simple_grid(6), 0, "major", straddle_notes, []))
+    _d_str, w_str = estimate_dynamics_and_wedges(straddle_notes, lay_str)
+    for w in w_str:
+        w_end_g = lay_str.starts[w.end_measure] + w.end_div
+        assert w_end_g <= 276  # Never crosses [276, 300) straddling barline 288!
+
+    # 6. Astra P2 regression: custom relaxed treble_min_pitch=60 / bass_max_pitch=60 MUST NOT relax
+    #    the ottava bridge's A4 (69) / D3 (50) legibility limits!
+    c4_gap_notes: List[QuantizedNote] = []
+    for b in range(4):
+        rh_b = [(float(i), 1.0, 60 if (b == 1 and i == 2) else 96 + (i % 2), 80) for i in range(4)]
+        lh_b = [(float(i), 1.0, 55 if (b == 1 and i == 2) else 26 + (i % 2), 80) for i in range(4)]
+        c4_gap_notes.extend(_bar_notes(b, rh_b, lh_b))
+    lay_c4 = _build_measure_layout(ScoreResult(_simple_grid(4), 0, "major", c4_gap_notes, []))
+    spans_custom = estimate_ottava_spans(
+        c4_gap_notes,
+        {1: [(0, 4, "treble")], 2: [(0, 4, "bass")]},
+        lay_c4,
+        treble_min_pitch=60,
+        bass_max_pitch=60,
+    )
+    assert len([sp for sp in spans_custom if sp.staff == 1]) == 2
+    assert len([sp for sp in spans_custom if sp.staff == 2]) == 2

@@ -1573,6 +1573,27 @@ def _emit_octave_shift_direction(
     ET.SubElement(d_el, "staff").text = str(int(staff))
 
 
+def _emit_words_direction(
+    parent: ET.Element,
+    text: str,
+    *,
+    placement: str,
+    staff: int,
+    font_style: Optional[str] = None,
+    offset_div: int = 0,
+) -> None:
+    d_el = ET.SubElement(parent, "direction", placement=placement)
+    dt_el = ET.SubElement(d_el, "direction-type")
+    w_attrs: Dict[str, str] = {}
+    if font_style:
+        w_attrs["font-style"] = str(font_style)
+    w_el = ET.SubElement(dt_el, "words", w_attrs)
+    w_el.text = str(text)
+    if offset_div != 0:
+        ET.SubElement(d_el, "offset", sound="yes").text = str(int(offset_div))
+    ET.SubElement(d_el, "staff").text = str(int(staff))
+
+
 def _emit_direction_payload(
     parent: ET.Element,
     kind: str,
@@ -1611,6 +1632,16 @@ def _emit_direction_payload(
             size=int(size),
             offset_div=offset_div,
             number=int(o_num),
+        )
+    elif kind == "arpeggio_text":
+        text, placement, font_style = payload  # type: ignore[misc]
+        _emit_words_direction(
+            parent,
+            str(text),
+            placement=str(placement),
+            staff=staff,
+            font_style=str(font_style) if font_style else None,
+            offset_div=offset_div,
         )
 
 
@@ -2665,6 +2696,7 @@ def _split_notes_into_measures(
         arp_gid = arpeggiate_group_by_index.get(group_id) if arpeggiate_group_by_index is not None else None
 
         cur_d = on_d
+        is_first_seg = True
         while cur_d < end_d:
             m, _ = layout.div_to_measure_rel(cur_d)
             m_start, m_end = layout.bounds(m)
@@ -2700,10 +2732,11 @@ def _split_notes_into_measures(
                         staff=nt.staff,
                         voice=v_lane,
                         tie_group_id=group_id,
-                        arpeggiate_dir=arp_dir,
-                        arpeggiate_group_id=arp_gid,
+                        arpeggiate_dir=arp_dir if is_first_seg else None,
+                        arpeggiate_group_id=arp_gid if is_first_seg else None,
                     )
                 )
+                is_first_seg = False
             cur_d = seg_end
 
     return segs_by_measure, layout
@@ -4757,6 +4790,107 @@ def _resolve_ottava_span_voices(
     return v_start, v_stop, grace_stop_div
 
 
+def _find_suppressed_arpeggio_groups(
+    records_by_msv: Mapping[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]],
+) -> Set[int]:
+    """Return `arpeggiate_group_id`s that collide into a singleton or partial chord in any voice."""
+    grouped: Dict[Tuple[int, int, int, int], List[Tuple[int, List[_MeasureNoteSeg], _MeasureNoteSeg]]] = defaultdict(list)
+    for (mk, st, vo), recs in records_by_msv.items():
+        for on_d, _dur_d, uniq_chord in recs:
+            for seg in uniq_chord:
+                if (not seg.tie_stop) and seg.arpeggiate_dir in ("up", "down") and seg.arpeggiate_group_id is not None:
+                    grouped[(mk, st, on_d, int(seg.arpeggiate_group_id))].append((vo, uniq_chord, seg))
+
+    suppressed: Set[int] = set()
+    for (_mk, _st, _on_d, gid), entries in grouped.items():
+        voices_present = {vo for vo, _uc, _seg in entries}
+        expected_dir = entries[0][2].arpeggiate_dir
+        by_v_chord: Dict[int, List[_MeasureNoteSeg]] = {}
+        for vo, uc, _seg in entries:
+            by_v_chord[vo] = uc
+        all_voice_chords_covered = all(
+            all(
+                (not s.tie_stop)
+                and s.arpeggiate_dir == expected_dir
+                and s.arpeggiate_group_id == gid
+                for s in uc
+            )
+            for uc in by_v_chord.values()
+        )
+        if len(voices_present) == 1:
+            uniq_chord = entries[0][1]
+            if not (len(uniq_chord) >= 2 and len(entries) == len(uniq_chord) and all_voice_chords_covered):
+                suppressed.add(gid)
+        else:
+            if not (len(entries) >= 2 and all_voice_chords_covered):
+                suppressed.add(gid)
+    return suppressed
+
+
+def _reconcile_arpeggios_for_osmd(
+    records_by_msv: Mapping[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]],
+) -> List[Tuple[int, int, int]]:
+    """Enforce OSMD 3.0.0 faithful rolled-chord engraving after final chord/voice reconciliation.
+
+    - Single-voice roll covering 100% of a >=2-note chord: keeps `<arpeggiate direction="up|down"/>`.
+    - Cross-voice roll spanning >=2 voices on the same staff (with 100% coverage of each participating
+      voice chord): clears fragmented `<arpeggiate/>` marks and returns an italic `arp.` direction cue
+      `(measure, onset_div, staff)` so OSMD never drops singleton voice entries or draws partial strokes.
+    - Singleton or strict-subset marks inside a reconciled chord: clears `<arpeggiate/>`.
+    """
+    grouped: Dict[Tuple[int, int, int, Optional[int]], List[Tuple[int, List[_MeasureNoteSeg], _MeasureNoteSeg]]] = (
+        defaultdict(list)
+    )
+    for (mk, st, vo), recs in records_by_msv.items():
+        for on_d, _dur_d, uniq_chord in recs:
+            for seg in uniq_chord:
+                if seg.tie_stop:
+                    seg.arpeggiate_dir = None
+                    seg.arpeggiate_group_id = None
+                    continue
+                if seg.arpeggiate_dir in ("up", "down"):
+                    grouped[(mk, st, on_d, seg.arpeggiate_group_id)].append((vo, uniq_chord, seg))
+
+    arp_text_events: set[Tuple[int, int, int]] = set()
+    for (mk, st, on_d, gid) in sorted(
+        grouped.keys(), key=lambda k: (k[0], k[1], k[2], -1 if k[3] is None else int(k[3]))
+    ):
+        entries = grouped[(mk, st, on_d, gid)]
+        voices_present = {vo for vo, _uc, _seg in entries}
+        expected_dir = entries[0][2].arpeggiate_dir
+        by_v_chord: Dict[int, List[_MeasureNoteSeg]] = {}
+        for vo, uc, _seg in entries:
+            by_v_chord[vo] = uc
+        all_voice_chords_covered = all(
+            all(
+                (not s.tie_stop)
+                and s.arpeggiate_dir == expected_dir
+                and s.arpeggiate_group_id == gid
+                for s in uc
+            )
+            for uc in by_v_chord.values()
+        )
+        if len(voices_present) == 1:
+            uniq_chord = entries[0][1]
+            full_single_chord = (
+                len(uniq_chord) >= 2
+                and len(entries) == len(uniq_chord)
+                and all_voice_chords_covered
+            )
+            if not full_single_chord:
+                for _vo, _uc, seg in entries:
+                    seg.arpeggiate_dir = None
+                    seg.arpeggiate_group_id = None
+        else:
+            for _vo, _uc, seg in entries:
+                seg.arpeggiate_dir = None
+                seg.arpeggiate_group_id = None
+            if len(entries) >= 2 and all_voice_chords_covered:
+                arp_text_events.add((int(mk), int(on_d), int(st)))
+
+    return sorted(arp_text_events)
+
+
 def _schedule_measure_directions(
     first_m: int,
     last_m: int,
@@ -4768,6 +4902,7 @@ def _schedule_measure_directions(
     wedge_events_out: Sequence[WedgeEvent],
     ottava_spans_out: Sequence[OttavaSpan],
     *,
+    arpeggio_text_events: Sequence[Tuple[int, int, int]] = (),
     avoid_forward_in_tuplets: bool,
 ) -> Tuple[
     Dict[int, List[Tuple[int, int]]],
@@ -4873,10 +5008,10 @@ def _schedule_measure_directions(
         exact_p, _, _ = reach_by_msv[(m_k, pref_sv[0], pref_sv[1])]
         if ev_div in exact_p or _try_accept_rest_split(m_k, pref_sv, ev_div):
             return pref_sv
-        # Tier 1: exact structural cursor on any other voice/staff in this measure
-        for sv in sv_list:
-            if sv == pref_sv:
-                continue
+        # Tier 1: exact structural cursor on any other voice/staff in this measure (prefer same staff first)
+        for sv in [x for x in sv_list if x != pref_sv and x[0] == preferred_st] + [
+            x for x in sv_list if x != pref_sv and x[0] != preferred_st
+        ]:
             if ev_div in reach_by_msv[(m_k, sv[0], sv[1])][0]:
                 return sv
         # Tier 2: clean tuplet-free rest split on opposite staff voice 1
@@ -4970,6 +5105,14 @@ def _schedule_measure_directions(
             (stop_div_eff, stop_rank, "octave_shift", ("stop", place_o, int(sp.size), o_num), st_o)
         )
 
+    for m_a, on_a, st_a in arpeggio_text_events:
+        st_eff = int(st_a) if int(st_a) in (1, 2) else 1
+        host_sv = _pick_clean_sv(int(m_a), int(on_a), preferred_st=st_eff)
+        place_a = "above" if st_eff == 1 else "below"
+        dir_events_by_msv[(int(m_a), host_sv[0], host_sv[1])].append(
+            (int(on_a), 5, "arpeggio_text", ("arp.", place_a, "italic"), st_eff)
+        )
+
     # Re-plan secondary voices that host interior non-pedal directions so `_plan_secondary_voice_gap`
     # guards triplet cuts with `hidden_rest` instead of splitting `<forward>` into unsafe durations.
     if avoid_forward_in_tuplets:
@@ -5002,7 +5145,13 @@ def _apply_arpeggio_detection(
     score_result: ScoreResult,
     arpeggio_config: Optional[RolledChordConfig],
 ) -> Tuple[ScoreResult, Optional[Dict[int, str]], Optional[Dict[int, int]]]:
-    """Run non-destructive rolled-chord detection and return `(updated_result, dir_by_idx, group_by_idx)`."""
+    """Run non-destructive OSMD-safe rolled-chord detection.
+
+    Any detected roll group that would be suppressed as a singleton or strict subset of a single
+    reconciled chord (e.g., colliding with an unrelated note at the anchor tick) has its snapped
+    timing reverted back to `score_result.notes` so distinct attacks are never erased without a
+    roll mark.
+    """
     if not score_result.notes:
         return score_result, None, None
     raw_meta = score_result.metadata if isinstance(score_result.metadata, dict) else {}
@@ -5018,17 +5167,52 @@ def _apply_arpeggio_detection(
     )
     if not arp_res.groups:
         return score_result, None, None
-    updated = ScoreResult(
-        beat_grid=score_result.beat_grid,
-        key_fifths=score_result.key_fifths,
-        key_mode=score_result.key_mode,
-        notes=list(arp_res.adjusted_notes),
-        pedal_lines=score_result.pedal_lines,
-        title=score_result.title,
-        composer=score_result.composer,
-        metadata=score_result.metadata,
-    )
-    return updated, arp_res.arpeggiate_by_index, arp_res.arpeggiate_group_by_index
+
+    orig_notes = list(score_result.notes)
+    cur_notes = list(arp_res.adjusted_notes)
+    arp_by_idx: Optional[Dict[int, str]] = dict(arp_res.arpeggiate_by_index)
+    gid_by_idx: Optional[Dict[int, int]] = dict(arp_res.arpeggiate_group_by_index)
+
+    def _wrap(ns: List[QuantizedNote]) -> ScoreResult:
+        return ScoreResult(
+            beat_grid=score_result.beat_grid,
+            key_fifths=score_result.key_fifths,
+            key_mode=score_result.key_mode,
+            notes=ns,
+            pedal_lines=score_result.pedal_lines,
+            title=score_result.title,
+            composer=score_result.composer,
+            metadata=score_result.metadata,
+        )
+
+    updated = _wrap(cur_notes)
+    while arp_by_idx and gid_by_idx:
+        tmp_layout = _build_measure_layout(updated)
+        tmp_segs, tmp_layout = _split_notes_into_measures(
+            updated,
+            layout=tmp_layout,
+            arpeggiate_by_index=arp_by_idx,
+            arpeggiate_group_by_index=gid_by_idx,
+        )
+        tmp_recs = _build_reconciled_chord_records(tmp_segs, tmp_layout)
+        suppressed_gids = _find_suppressed_arpeggio_groups(tmp_recs)
+        if not suppressed_gids:
+            break
+        changed = False
+        for idx_n, gid_n in list(gid_by_idx.items()):
+            if gid_n in suppressed_gids:
+                if 0 <= idx_n < len(orig_notes):
+                    cur_notes[idx_n] = orig_notes[idx_n]
+                arp_by_idx.pop(idx_n, None)
+                gid_by_idx.pop(idx_n, None)
+                changed = True
+        if not changed:
+            break
+        if not arp_by_idx or not gid_by_idx:
+            return score_result, None, None
+        updated = _wrap(cur_notes)
+
+    return updated, arp_by_idx, gid_by_idx
 
 
 def build_musicxml_tree(
@@ -5047,35 +5231,143 @@ def build_musicxml_tree(
     simplify_config: Optional[SimplifyConfig] = None,
 ) -> ET.ElementTree:
     """Build a valid MusicXML 3.1 ElementTree for a two-staff piano ScoreResult."""
+    orig_result = result
     work_result = result
     has_simplify = simplify is not None or simplify_config is not None
     eff_mode = (simplify if simplify is not None else simplify_config.mode) if has_simplify else "clean"
+
+    pre_simp_res: Optional[ScoreResult] = None
+    pre_gid_by_idx: Optional[Dict[int, int]] = None
     if detect_arpeggios and has_simplify:
-        work_result, _, _ = _apply_arpeggio_detection(work_result, arpeggio_config)
+        pre_simp_res, _, pre_gid_by_idx = _apply_arpeggio_detection(orig_result, arpeggio_config)
+        work_result = pre_simp_res
 
     if has_simplify:
         work_result = simplify_score_result(work_result, mode=eff_mode, config=simplify_config)
 
+    def _note_moved(a: QuantizedNote, b: QuantizedNote) -> bool:
+        return (
+            int(round(float(a.onset_quarter) * DIVISIONS_PER_QUARTER))
+            != int(round(float(b.onset_quarter) * DIVISIONS_PER_QUARTER))
+            or int(round(float(a.duration_quarter) * DIVISIONS_PER_QUARTER))
+            != int(round(float(b.duration_quarter) * DIVISIONS_PER_QUARTER))
+        )
+
+    def _nkey(nt: QuantizedNote) -> Tuple[str, float, int, int]:
+        return (str(nt.note_id), round(float(nt.onset_sec), 6), int(nt.pitch), int(nt.staff))
+
+    def _rollback_non_surviving_rolls(
+        base_res: ScoreResult,
+        snapped_res: ScoreResult,
+        snapped_gid_by_idx: Optional[Dict[int, int]],
+        final_res: ScoreResult,
+        final_arp_by_idx: Optional[Dict[int, str]],
+    ) -> Tuple[Optional[ScoreResult], Set[Tuple[str, float, int, int]]]:
+        if not snapped_gid_by_idx:
+            return None, set()
+        surviving_keys = {
+            _nkey(final_res.notes[idx])
+            for idx in (final_arp_by_idx or {}).keys()
+            if 0 <= idx < len(final_res.notes)
+        }
+        by_gid: Dict[int, List[int]] = defaultdict(list)
+        for idx_p, g_p in snapped_gid_by_idx.items():
+            by_gid[g_p].append(idx_p)
+        revert_idxs: Set[int] = set()
+        for _g_p, idxs_p in by_gid.items():
+            if any(_note_moved(base_res.notes[i], snapped_res.notes[i]) for i in idxs_p):
+                kept_cnt = sum(1 for i in idxs_p if _nkey(snapped_res.notes[i]) in surviving_keys)
+                if kept_cnt < 2:
+                    revert_idxs.update(idxs_p)
+        if not revert_idxs:
+            return None, set()
+        restored = list(snapped_res.notes)
+        reverted_keys: Set[Tuple[str, float, int, int]] = set()
+        for idx_r in revert_idxs:
+            restored[idx_r] = base_res.notes[idx_r]
+            reverted_keys.add(_nkey(base_res.notes[idx_r]))
+        return (
+            ScoreResult(
+                beat_grid=base_res.beat_grid,
+                key_fifths=base_res.key_fifths,
+                key_mode=base_res.key_mode,
+                notes=restored,
+                pedal_lines=base_res.pedal_lines,
+                title=base_res.title,
+                composer=base_res.composer,
+                metadata=base_res.metadata,
+            ),
+            reverted_keys,
+        )
+
     arpeggiate_by_index: Optional[Dict[int, str]] = None
     arpeggiate_group_by_index: Optional[Dict[int, int]] = None
     if detect_arpeggios:
-        pre_notes = work_result.notes
+        pre_res = work_result
         work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
             work_result, arpeggio_config
         )
-        if has_simplify and arpeggiate_by_index:
-            moved = any(
-                int(round(float(a.onset_quarter) * DIVISIONS_PER_QUARTER))
-                != int(round(float(b.onset_quarter) * DIVISIONS_PER_QUARTER))
-                or int(round(float(a.duration_quarter) * DIVISIONS_PER_QUARTER))
-                != int(round(float(b.duration_quarter) * DIVISIONS_PER_QUARTER))
-                for a, b in zip(pre_notes, work_result.notes)
+
+        # If simplification caused a pre-snapped roll group to collapse or be suppressed (e.g.,
+        # merging voices into a partial-chord collision or reducing a 3-note roll to <=2 notes),
+        # restore ONLY those non-surviving pre-snapped groups back to original unsimplified timing
+        # and re-run simplify so chord-density and hand-span choices use the preserved separate attacks.
+        if has_simplify and pre_simp_res is not None and pre_gid_by_idx:
+            rebuilt_pre, _ = _rollback_non_surviving_rolls(
+                orig_result, pre_simp_res, pre_gid_by_idx, work_result, arpeggiate_by_index
             )
-            if moved:
-                work_result = simplify_score_result(work_result, mode=eff_mode, config=simplify_config)
+            if rebuilt_pre is not None:
+                work_result = simplify_score_result(rebuilt_pre, mode=eff_mode, config=simplify_config)
+                pre_res = work_result
                 work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
                     work_result, arpeggio_config
                 )
+
+        if has_simplify and arpeggiate_by_index:
+            moved = any(_note_moved(a, b) for a, b in zip(pre_res.notes, work_result.notes))
+            if moved:
+                snapped_res = work_result
+                snapped_gids = arpeggiate_group_by_index
+                work_result = simplify_score_result(snapped_res, mode=eff_mode, config=simplify_config)
+                work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
+                    work_result, arpeggio_config
+                )
+                rolled_back, reverted_keys = _rollback_non_surviving_rolls(
+                    pre_res, snapped_res, snapped_gids, work_result, arpeggiate_by_index
+                )
+                if rolled_back is not None:
+                    base_post = simplify_score_result(rolled_back, mode=eff_mode, config=simplify_config)
+                    cand_res, cand_arp, cand_gid = _apply_arpeggio_detection(base_post, arpeggio_config)
+                    if cand_arp and cand_gid and reverted_keys:
+                        drop_gids = {
+                            gid_c
+                            for idx_c, gid_c in cand_gid.items()
+                            if 0 <= idx_c < len(base_post.notes) and _nkey(base_post.notes[idx_c]) in reverted_keys
+                        }
+                        if drop_gids:
+                            kept_notes = list(cand_res.notes)
+                            new_arp = dict(cand_arp)
+                            new_gid = dict(cand_gid)
+                            for idx_c, gid_c in list(new_gid.items()):
+                                if gid_c in drop_gids:
+                                    kept_notes[idx_c] = base_post.notes[idx_c]
+                                    new_arp.pop(idx_c, None)
+                                    new_gid.pop(idx_c, None)
+                            cand_res = ScoreResult(
+                                beat_grid=base_post.beat_grid,
+                                key_fifths=base_post.key_fifths,
+                                key_mode=base_post.key_mode,
+                                notes=kept_notes,
+                                pedal_lines=base_post.pedal_lines,
+                                title=base_post.title,
+                                composer=base_post.composer,
+                                metadata=base_post.metadata,
+                            )
+                            cand_arp = new_arp or None
+                            cand_gid = new_gid or None
+                    work_result = cand_res
+                    arpeggiate_by_index = cand_arp
+                    arpeggiate_group_by_index = cand_gid
 
     result = work_result
     unfolded_layout = _build_measure_layout(result)
@@ -5411,7 +5703,10 @@ def build_musicxml_tree(
                 for on_d, dur_d, uniq_chord in recs:
                     if seam_before and on_d == 0:
                         for seg in uniq_chord:
-                            seg.tie_stop = False
+                            if seg.tie_stop:
+                                seg.tie_stop = False
+                                seg.arpeggiate_dir = None
+                                seg.arpeggiate_group_id = None
                     if seam_after and on_d + dur_d == m_len:
                         for seg in uniq_chord:
                             seg.tie_start = False
@@ -5610,6 +5905,8 @@ def build_musicxml_tree(
         ottava_spans=ottava_spans_out,
     )
 
+    arpeggio_text_events = _reconcile_arpeggios_for_osmd(records_by_msv)
+
     sv_order_by_m, sec_plan_by_msv, dir_events_by_msv = _schedule_measure_directions(
         first_m,
         last_m,
@@ -5620,6 +5917,7 @@ def build_musicxml_tree(
         dyn_events_out,
         wedge_events_out,
         ottava_spans_out,
+        arpeggio_text_events=arpeggio_text_events,
         avoid_forward_in_tuplets=avoid_forward_in_tuplets,
     )
 

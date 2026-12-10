@@ -57,6 +57,7 @@ class _BeatSlot:
     g_start: int
     g_end: int
     vel: float
+    mel_vel: float
     has_attack: bool
     first_attack_rel: int
 
@@ -240,6 +241,7 @@ def _extract_beat_and_bar_loudness(
                         g_start=b_start,
                         g_end=b_end,
                         vel=0.0,
+                        mel_vel=0.0,
                         has_attack=False,
                         first_attack_rel=b_start - m_start,
                     )
@@ -256,8 +258,10 @@ def _extract_beat_and_bar_loudness(
 
             if rh_ons:
                 rh_mean = float(np.mean([rec[1] for rec in rh_ons]))
+                rh_mel_mean = _clean_float(float(np.mean([rec[2] for rec in rh_ons])))
                 all_mean = float(np.mean([rec[1] for rec in beat_onsets]))
                 b_vel = _clean_float(0.72 * rh_mean + 0.28 * all_mean)
+                b_mel_vel = rh_mel_mean
                 m_beat_vels_rh.append(b_vel)
             else:
                 all_mean = float(np.mean([rec[1] for rec in beat_onsets]))
@@ -267,8 +271,10 @@ def _extract_beat_and_bar_loudness(
                 if held_rh:
                     top_held = max(held_rh, key=lambda n: (n.pitch, n.vel))
                     b_vel = _clean_float(0.55 * top_held.vel + 0.45 * all_mean)
+                    b_mel_vel = _clean_float(top_held.vel)
                 else:
                     b_vel = _clean_float(all_mean)
+                    b_mel_vel = b_vel
             m_beat_vels_all.append(b_vel)
 
             beats.append(
@@ -279,6 +285,7 @@ def _extract_beat_and_bar_loudness(
                     g_start=b_start,
                     g_end=b_end,
                     vel=b_vel,
+                    mel_vel=b_mel_vel,
                     has_attack=True,
                     first_attack_rel=beat_onsets[0][0] - m_start,
                 )
@@ -451,6 +458,133 @@ def _crosses_any_boundary(start_g: int, end_g: int, boundaries: Sequence[int]) -
     return False
 
 
+def _build_two_staff_silence_intervals(
+    prep_notes: Sequence[_PreparedNote],
+    total_start: int,
+    total_divs: int,
+) -> Tuple[List[Tuple[int, int]], List[int]]:
+    """Return sorted disjoint `[sa, sb)` intervals with zero sounding notes in either staff."""
+    merged: List[Tuple[int, int]] = []
+    for nt in prep_notes:
+        a = max(total_start, nt.on_d)
+        b = min(total_divs, nt.end_d)
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            if b > merged[-1][1]:
+                merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+
+    silences: List[Tuple[int, int]] = []
+    pos = total_start
+    for a, b in merged:
+        if a > pos:
+            silences.append((pos, a))
+        if b > pos:
+            pos = b
+    if pos < total_divs:
+        silences.append((pos, total_divs))
+    return silences, [s[0] for s in silences]
+
+
+def _span_beats(a: int, b: int, layout: object) -> float:
+    """Exact duration of `[a, b)` in metrical beats respecting metre changes."""
+    if b <= a:
+        return 0.0
+    m_cur, _ = layout.div_to_measure_rel(a)  # type: ignore[attr-defined]
+    last_m = int(layout.last_measure)  # type: ignore[attr-defined]
+    pos = int(a)
+    acc = 0.0
+    while pos < b and m_cur <= last_m:
+        m_end = int(layout.ends[m_cur])  # type: ignore[attr-defined]
+        seg_e = min(int(b), m_end)
+        if seg_e > pos:
+            b_divs = max(1, int(layout.beat_divs_for(m_cur)))  # type: ignore[attr-defined]
+            acc += float(seg_e - pos) / float(b_divs)
+            pos = seg_e
+        m_cur += 1
+    return acc
+
+
+def _first_full_beat_silence_in(
+    g_s: int,
+    g_e: int,
+    silence_intervals: Sequence[Tuple[int, int]],
+    silence_starts: Sequence[int],
+    layout: object,
+) -> Optional[Tuple[int, int]]:
+    """Return first `(oa, ob)` inside `[g_s, g_e)` with >= 1.0 full beat of two-staff silence."""
+    if not silence_intervals or g_e <= g_s:
+        return None
+    idx = max(0, bisect.bisect_right(silence_starts, g_s) - 1)
+    n_s = len(silence_intervals)
+    while idx < n_s:
+        sa, sb = silence_intervals[idx]
+        if sa >= g_e:
+            break
+        if sb > g_s:
+            oa = max(g_s, sa)
+            ob = min(g_e, sb)
+            if _span_beats(oa, ob, layout) >= 1.0 - 1e-9:
+                return (oa, ob)
+        idx += 1
+    return None
+
+
+def _trim_flat_leading_beats(
+    g_s: int,
+    g_e: int,
+    kind: str,
+    sounding_beats: Sequence[_BeatSlot],
+    layout: object,
+    blocked_boundaries: Sequence[int],
+    *,
+    min_keep_beats: int,
+) -> Tuple[int, int]:
+    """Trim flat leading beat slots on overly long (>=10-quarter) wedges while keeping musical support."""
+    if (g_e - g_s) < 10 * DIVISIONS_PER_QUARTER:
+        return g_s, g_e
+    sub = [b for b in sounding_beats if b.g_end > g_s and b.g_start < g_e]
+    if len(sub) <= min_keep_beats:
+        return g_s, g_e
+
+    direction = 1 if kind == "crescendo" else -1
+    vels = np.array([b.vel for b in sub], dtype=np.float64)
+    mels = np.array([b.mel_vel for b in sub], dtype=np.float64)
+    xs = np.array([0.5 * (b.g_start + b.g_end) for b in sub], dtype=np.float64)
+    total_mel = float(direction * (mels[-1] - mels[0]))
+    n_steps = max(1, len(sub) - 1)
+    max_k = min(len(sub) - min_keep_beats, len(sub) // 2)
+
+    best_g_s = g_s
+    for k in range(1, max_k + 1):
+        d_mel_k = float(direction * (mels[k] - mels[0]))
+        mel_flat = d_mel_k <= 2.5 or (
+            total_mel >= 12.0
+            and d_mel_k <= 0.30 * total_mel
+            and (d_mel_k / total_mel) <= 0.70 * (float(k) / float(n_steps))
+        )
+        vel_first_flat = (k == 1) and (direction * (vels[1] - vels[0]) < 1.0)
+        if not (mel_flat or vel_first_flat):
+            continue
+        rem_g_s = int(layout.starts[sub[k].measure]) + sub[k].first_attack_rel  # type: ignore[attr-defined]
+        if g_e - rem_g_s < 48:
+            continue
+        if _crosses_any_boundary(rem_g_s, g_e, blocked_boundaries):
+            continue
+        if float(direction * (vels[-1] - vels[k])) < 9.0:
+            continue
+        if direction * _linear_corr(xs[k:], vels[k:]) < 0.72:
+            continue
+        rem_diffs = direction * np.diff(vels[k:])
+        if int(np.sum(rem_diffs >= 1.0)) < 2:
+            continue
+        best_g_s = rem_g_s
+
+    return best_g_s, g_e
+
+
 def _onsets_show_step_cliff(
     g_s: int,
     g_e: int,
@@ -493,6 +627,8 @@ def _detect_transition_wedges(
     blocked_boundaries: Sequence[int],
     onset_summaries: Sequence[Tuple[int, float, float, float, bool]],
     onset_times: Sequence[int],
+    silence_intervals: Sequence[Tuple[int, int]],
+    silence_starts: Sequence[int],
     *,
     min_wedge_beats: int = 3,
     min_within_delta: float = 8.0,
@@ -598,6 +734,16 @@ def _detect_transition_wedges(
                 continue
             if any(m_k not in sounding_measures for m_k in range(m_s, cur_m)):
                 continue
+            sil = _first_full_beat_silence_in(g_s, g_e, silence_intervals, silence_starts, layout)
+            if sil is not None:
+                sil_start, _sil_end = sil
+                # Interior silence (before the final beat of `sub`): reject so suffix loop starts after the rest.
+                # Trailing silence beginning inside/after the final beat: trim wedge end cleanly to silence start.
+                if sil_start < sub[-1].g_start:
+                    continue
+                g_e = sil_start
+                if g_e - g_s < 24:
+                    continue
             if _onsets_show_step_cliff(g_s, g_e, direction, onset_summaries, onset_times):
                 continue
 
@@ -607,7 +753,15 @@ def _detect_transition_wedges(
                 best_span = (g_s, g_e)
 
         if best_span is not None:
-            g_s, g_e = best_span
+            g_s, g_e = _trim_flat_leading_beats(
+                best_span[0],
+                best_span[1],
+                kind,
+                sounding_beats,
+                layout,
+                blocked_boundaries,
+                min_keep_beats=min_wedge_beats,
+            )
             out.append((g_s, g_e, kind))
             last_g_end = g_e
 
@@ -622,6 +776,8 @@ def _detect_standalone_wedges(
     blocked_boundaries: Sequence[int],
     onset_summaries: Sequence[Tuple[int, float, float, float, bool]],
     onset_times: Sequence[int],
+    silence_intervals: Sequence[Tuple[int, int]],
+    silence_starts: Sequence[int],
     *,
     min_beats: int = 5,
     min_delta: float = 15.0,
@@ -659,6 +815,8 @@ def _detect_standalone_wedges(
             if max_gap > 96:
                 continue
             if any(m_k not in sounding_measures for m_k in range(sub[0].measure, sub[-1].measure + 1)):
+                continue
+            if _first_full_beat_silence_in(g_s, g_e, silence_intervals, silence_starts, layout) is not None:
                 continue
 
             vels = np.array([b.vel for b in sub], dtype=np.float64)
@@ -705,6 +863,15 @@ def _detect_standalone_wedges(
                 break
         if conflict:
             continue
+        g_s, g_e = _trim_flat_leading_beats(
+            g_s,
+            g_e,
+            kind,
+            sounding_beats,
+            layout,
+            blocked_boundaries,
+            min_keep_beats=min_beats,
+        )
         chosen.append((g_s, g_e, kind))
         added.append((g_s, g_e, kind))
     return added
@@ -957,6 +1124,12 @@ def estimate_dynamics_and_wedges(
         prev_g_on = g_on
         prev_ev_m = m_ev
 
+    silence_intervals, silence_starts = _build_two_staff_silence_intervals(
+        prep_notes,
+        total_start,
+        total_divs,
+    )
+
     trans_wedges = _detect_transition_wedges(
         dyn_points,
         beats,
@@ -964,6 +1137,8 @@ def estimate_dynamics_and_wedges(
         blocked,
         onset_summaries,
         onset_times,
+        silence_intervals,
+        silence_starts,
     )
     extra_wedges = _detect_standalone_wedges(
         trans_wedges,
@@ -973,6 +1148,8 @@ def estimate_dynamics_and_wedges(
         blocked,
         onset_summaries,
         onset_times,
+        silence_intervals,
+        silence_starts,
     )
     all_raw_wedges = sorted(trans_wedges + extra_wedges, key=lambda w: (w[0], w[1], w[2]))
 

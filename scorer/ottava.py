@@ -147,6 +147,25 @@ def _end_div_to_measure_rel(layout: object, g_end: int) -> Tuple[int, int]:
     return int(m_end), int(rel_m1) + 1
 
 
+def _span_beats(a: int, b: int, layout: object) -> float:
+    """Exact duration of `[a, b)` in metrical beats respecting metre changes."""
+    if b <= a:
+        return 0.0
+    m_cur, _ = layout.div_to_measure_rel(a)  # type: ignore[attr-defined]
+    last_m = int(layout.last_measure)  # type: ignore[attr-defined]
+    pos = int(a)
+    acc = 0.0
+    while pos < b and m_cur <= last_m:
+        m_end = int(layout.ends[m_cur])  # type: ignore[attr-defined]
+        seg_e = min(int(b), m_end)
+        if seg_e > pos:
+            b_divs = max(1, int(layout.beat_divs_for(m_cur)))  # type: ignore[attr-defined]
+            acc += float(seg_e - pos) / float(b_divs)
+            pos = seg_e
+        m_cur += 1
+    return acc
+
+
 def _decode_staff_ottava_runs(cells: Sequence[_IntervalCell], switch_cost: float) -> List[Tuple[int, int]]:
     """Run 2-state Viterbi DP (0=normal, 1=ottava) returning `(cell_start, cell_end_excl)` runs."""
     n = len(cells)
@@ -414,6 +433,7 @@ def estimate_ottava_spans(
             )
 
         runs = _decode_staff_ottava_runs(cells, switch_cost=switch_cost)
+        staff_raw_spans: List[Tuple[int, int, str]] = []
         for rs, re in runs:
             # Trim leading/trailing silent cells and split at interior silent gaps > 1.5 beats
             sub_runs: List[Tuple[int, int]] = []
@@ -473,21 +493,52 @@ def estimate_ottava_spans(
                         continue
                     shift_type = "up"
 
-                sm, s_rel = measure_layout.div_to_measure_rel(a_span)  # type: ignore[attr-defined]
-                em, e_rel = _end_div_to_measure_rel(measure_layout, b_span)
-                if (em, e_rel) <= (int(sm), int(s_rel)):
-                    continue
-                out_spans.append(
-                    OttavaSpan(
-                        staff=staff,
-                        start_measure=int(sm),
-                        start_div=int(s_rel),
-                        end_measure=int(em),
-                        end_div=int(e_rel),
-                        shift_type=shift_type,
-                        size=8,
-                    )
+                staff_raw_spans.append((a_span, b_span, shift_type))
+
+        # Bridge short <= 1-beat flicker gaps between consecutive same-staff ottava spans
+        # when no clef change or blocked repeat/end boundary lies in [b1, a2] and every
+        # intervening note remains legible under 8va (>= A4/69) or 8vb (<= D3/50).
+        treble_bridge_min = max(69, int(treble_min_pitch) - 3)
+        bass_bridge_max = min(50, int(bass_max_pitch) + 2)
+        bridged_spans: List[Tuple[int, int, str]] = []
+        for a_sp, b_sp, st_type in staff_raw_spans:
+            if bridged_spans:
+                pa, pb, pst = bridged_spans[-1]
+                if (
+                    pst == st_type
+                    and a_sp >= pb
+                    and not any(pb <= hc <= a_sp for hc in hard_cuts)
+                    and _span_beats(pb, a_sp, measure_layout) <= 1.0 + 1e-9
+                ):
+                    gap_pitches = [
+                        n.pitch for n in staff_notes if n.on_d < a_sp and n.end_d > pb
+                    ] + [
+                        g.pitch for g in staff_graces if pb <= g.on_d < a_sp
+                    ]
+                    if not gap_pitches or (
+                        (st_type == "down" and min(gap_pitches) >= treble_bridge_min)
+                        or (st_type == "up" and max(gap_pitches) <= bass_bridge_max)
+                    ):
+                        bridged_spans[-1] = (pa, b_sp, pst)
+                        continue
+            bridged_spans.append((a_sp, b_sp, st_type))
+
+        for a_span, b_span, shift_type in bridged_spans:
+            sm, s_rel = measure_layout.div_to_measure_rel(a_span)  # type: ignore[attr-defined]
+            em, e_rel = _end_div_to_measure_rel(measure_layout, b_span)
+            if (em, e_rel) <= (int(sm), int(s_rel)):
+                continue
+            out_spans.append(
+                OttavaSpan(
+                    staff=staff,
+                    start_measure=int(sm),
+                    start_div=int(s_rel),
+                    end_measure=int(em),
+                    end_div=int(e_rel),
+                    shift_type=shift_type,
+                    size=8,
                 )
+            )
 
     out_spans.sort(key=lambda sp: (sp.staff, sp.start_measure, sp.start_div, sp.end_measure, sp.end_div))
     return out_spans
