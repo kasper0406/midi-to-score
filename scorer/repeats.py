@@ -360,6 +360,7 @@ def detect_repeat_sections(
     *,
     config: RepeatConfig = RepeatConfig(),
     arpeggiate_by_index: Optional[Mapping[int, str]] = None,
+    max_bar_vel_diff: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Detect non-overlapping, non-nested verbatim repeat sections in an unfolded `ScoreResult`.
 
@@ -464,6 +465,7 @@ def detect_repeat_sections(
     n_all_bar = [0] * (num_bars + 1)
     n_rh_bar = [0] * (num_bars + 1)
     n_lh_bar = [0] * (num_bars + 1)
+    vel_sum_bar = [0.0] * (num_bars + 1)
     arp_sigs_bar: List[Dict[Tuple[int, int, str], int]] = [defaultdict(int) for _ in range(num_bars + 1)]
 
     layout_starts = layout.starts
@@ -534,6 +536,7 @@ def detect_repeat_sections(
 
         # Fine multisets
         n_all_bar[m_on] += 1
+        vel_sum_bar[m_on] += float(nt.velocity)
         all_pitch_bars[m_on][pitch] += 1
         po_bars[m_on][pitch].append(slot)
         if staff == 2:
@@ -667,6 +670,15 @@ def detect_repeat_sections(
                     if arpeggiate_by_index is not None and arp_sigs_bar[s + k] != arp_sigs_bar[b_p2_start + k]:
                         failed_bar = True
                         break
+                    if max_bar_vel_diff is not None:
+                        c1 = n_all_bar[s + k]
+                        c2 = n_all_bar[b_p2_start + k]
+                        if c1 > 0 and c2 > 0:
+                            v1 = vel_sum_bar[s + k] / float(c1)
+                            v2 = vel_sum_bar[b_p2_start + k] / float(c2)
+                            if abs(v1 - v2) >= float(max_bar_vel_diff):
+                                failed_bar = True
+                                break
                     po_f1, p_f1, rh_f1, lh_f1 = _pair_metrics(s + k, b_p2_start + k)
                     if p_f1 < config.min_bar_pitch_f1_thresh:
                         failed_bar = True

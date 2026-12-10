@@ -5038,6 +5038,7 @@ def build_musicxml_tree(
     repeat_config: Optional[RepeatConfig] = None,
     tidy_micro_rests: bool = True,
     avoid_forward_in_tuplets: bool = True,
+    *,
     emit_dynamics: bool = True,
     emit_ottava: bool = True,
     detect_arpeggios: bool = True,
@@ -5092,12 +5093,15 @@ def build_musicxml_tree(
 
     meta = result.metadata if isinstance(result.metadata, dict) else {}
 
-    existing_rm = meta.get("repeat_map")
+    existing_rm = None if has_simplify else meta.get("repeat_map")
     active_repeat_map: Optional[Mapping[str, object]] = None
     if detect_repeats:
+        cached_dyn_flag = existing_rm.get("_cached_with_dynamics") if isinstance(existing_rm, Mapping) else None
+        cached_dyn_compatible = not (emit_dynamics and cached_dyn_flag is False)
         if (
             repeat_config is None
             and not arpeggiate_by_index
+            and cached_dyn_compatible
             and isinstance(existing_rm, Mapping)
             and existing_rm.get("folded")
             and isinstance(existing_rm.get("repeats"), Sequence)
@@ -5111,7 +5115,9 @@ def build_musicxml_tree(
                 result,
                 config=cfg,
                 arpeggiate_by_index=arpeggiate_by_index,
+                max_bar_vel_diff=28.0 if emit_dynamics else None,
             )
+            computed_rm["_cached_with_dynamics"] = bool(emit_dynamics)
             if isinstance(result.metadata, dict) and (
                 "repeat_map" not in result.metadata or repeat_config is not None
             ):
@@ -6036,6 +6042,7 @@ def export_musicxml(
     repeat_config: Optional[RepeatConfig] = None,
     tidy_micro_rests: bool = True,
     avoid_forward_in_tuplets: bool = True,
+    *,
     emit_dynamics: bool = True,
     emit_ottava: bool = True,
     detect_arpeggios: bool = True,

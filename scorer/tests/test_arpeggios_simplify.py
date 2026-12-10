@@ -707,8 +707,8 @@ def test_rolled_chord_rejects_6_8_16th_figure_pickup_exhaustion_and_time_transla
         assert len(res_t.groups) == 1, f"Failed translation invariance at t0={t0}"
 
 
-def test_simplify_deep_copies_nested_metadata() -> None:
-    """Astra P2: Subsequent mutations to simplified.metadata must not affect input ScoreResult.metadata."""
+def test_simplify_deep_copies_nested_metadata_and_drops_stale_repeat_map() -> None:
+    """Astra P2: Simplified metadata deep-copies nested values and strips stale unsimplified repeat_map."""
     grid = _make_grid(num_bars=2, bpm=120.0)
     res = ScoreResult(
         beat_grid=grid,
@@ -719,13 +719,16 @@ def test_simplify_deep_copies_nested_metadata() -> None:
         metadata={
             "repeat_map": {"folded": True, "repeats": [{"visual_body": [1, 4]}]},
             "measure_map": [{"measure": 1, "start_sec": 0.0}],
+            "custom_nested": {"tags": ["a"]},
         },
     )
     simp = simplify_score_result(res, mode="clean")
-    simp.metadata["repeat_map"]["repeats"].append({"visual_body": [5, 8]})  # type: ignore[index]
-    simp.metadata["measure_map"][0]["measure"] = 999  # type: ignore[index]
+    assert "repeat_map" not in simp.metadata
     assert res.metadata["repeat_map"]["repeats"] == [{"visual_body": [1, 4]}]  # type: ignore[index]
+    simp.metadata["measure_map"][0]["measure"] = 999  # type: ignore[index]
+    simp.metadata["custom_nested"]["tags"].append("b")  # type: ignore[index]
     assert res.metadata["measure_map"][0]["measure"] == 1  # type: ignore[index]
+    assert res.metadata["custom_nested"]["tags"] == ["a"]  # type: ignore[index]
 
 
 def test_score_midi_cli_accepts_simplify_flag() -> None:
@@ -876,3 +879,69 @@ def test_ottava_and_arpeggio_preserve_sounding_pitches(tmp_path: Path) -> None:
     pt_pitches = sorted(int(x) for x in pt.score.merge_parts(pt_score).note_array()["pitch"])
     expected_pitches = sorted(int(n.pitch) for n in notes)
     assert pt_pitches == expected_pitches
+
+
+def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
+    """Regressions for all 3 Astra cross-feature integration P2 findings."""
+    from scorer.musicxml import build_musicxml_tree
+
+    # 1. Cached repeat_map from unsimplified export MUST NOT erase notes in a subsequent simplify='clean' export
+    grid8 = _make_grid(num_bars=8, bpm=100.0)
+    notes_p1: List[QuantizedNote] = []
+    nid = 0
+    for bar in range(1, 9):
+        b_q = (bar - 1) * 4.0
+        for bi in range(4):
+            q = b_q + float(bi)
+            # Identical 4-note RH chord in bars 1..8, EXCEPT bars 1..4 have quiet G4 ghosts (dropped by clean)
+            # while bars 5..8 have loud G4 inner notes (kept by clean), plus 8va melody in bars 1..4 vs non-8va!
+            notes_p1.append(_qn(f"p{nid}", 91 if bar <= 4 else 91, q, 1.0, velocity=82, staff=1, voice=1, bpm=100.0))
+            notes_p1.append(_qn(f"p{nid+1}", 72, q, 1.0, velocity=80, staff=1, voice=1, bpm=100.0))
+            notes_p1.append(_qn(f"p{nid+2}", 60, q, 1.0, velocity=80, staff=2, voice=1, bpm=100.0))
+            if bar <= 4:
+                notes_p1.append(_qn(f"p{nid+3}", 67, q, 0.125, onset_sec=q * 0.6, offset_sec=q * 0.6 + 0.04, velocity=14, staff=1, voice=2, bpm=100.0))
+            else:
+                notes_p1.append(_qn(f"p{nid+3}", 67, q, 1.0, velocity=84, staff=1, voice=1, bpm=100.0))
+            nid += 4
+    res_shared = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=notes_p1, pedal_lines=[])
+    res_fresh = copy.deepcopy(res_shared)
+
+    # First run unsimplified export with detect_repeats=True (populates repeat_map on res_shared.metadata)
+    export_musicxml(res_shared, tmp_path / "p2_1_unsimp.musicxml", detect_repeats=True)
+    # Then run clean export on BOTH res_shared and fresh copy: they must be byte-for-byte identical!
+    p_shared_clean = tmp_path / "p2_1_shared_clean.musicxml"
+    p_fresh_clean = tmp_path / "p2_1_fresh_clean.musicxml"
+    export_musicxml(res_shared, p_shared_clean, detect_repeats=True, simplify="clean")
+    export_musicxml(res_fresh, p_fresh_clean, detect_repeats=True, simplify="clean")
+    assert p_shared_clean.read_bytes() == p_fresh_clean.read_bytes()
+    assert validate_musicxml(p_shared_clean)["valid"] is True
+
+    # 2. Easy simplification creating identical melody with p (vel=42) vs ff (vel=99) must NOT fold away ff
+    notes_p2: List[QuantizedNote] = []
+    nid = 0
+    for bar in range(1, 9):
+        b_q = (bar - 1) * 4.0
+        vel = 42 if bar <= 4 else 99
+        for bi, mel in enumerate((72, 74, 76, 79)):
+            q = b_q + float(bi)
+            # Same top melody, different deep chord tones that easy mode drops (span > 12st / > 3 notes)
+            chord_tones = (52, 55, 60, mel) if bar <= 4 else (53, 57, 62, mel)
+            for p in chord_tones:
+                notes_p2.append(_qn(f"e{nid}", p, q, 1.0, velocity=vel, staff=1, voice=1, bpm=100.0))
+                nid += 1
+            notes_p2.append(_qn(f"e{nid}", 48, q, 1.0, velocity=vel, staff=2, voice=1, bpm=100.0))
+            nid += 1
+    res_p2 = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=notes_p2, pedal_lines=[])
+    p_easy_rep = tmp_path / "p2_2_easy_rep.musicxml"
+    export_musicxml(res_p2, p_easy_rep, detect_repeats=True, simplify="easy")
+    assert validate_musicxml(p_easy_rep)["valid"] is True
+    root_p2 = ET.parse(str(p_easy_rep)).getroot()
+    assert len(root_p2.findall(".//measure")) == 8  # Not folded!
+    dyn_tags = [next(iter(d)).tag for d in root_p2.findall(".//direction/direction-type/dynamics")]
+    assert "p" in dyn_tags and "ff" in dyn_tags
+
+    # 3. Keyword-only guard: passing 7th positional arg to build_musicxml_tree / 8th to export_musicxml raises TypeError
+    with pytest.raises(TypeError):
+        build_musicxml_tree(res_p2, True, False, None, True, True, False)  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        export_musicxml(res_p2, tmp_path / "bad_pos.musicxml", True, False, None, True, True, False)  # type: ignore[misc]

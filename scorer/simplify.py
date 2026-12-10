@@ -804,6 +804,8 @@ def simplify_score_result(
 
     raw_meta = score_result.metadata if isinstance(score_result.metadata, dict) else {}
     copied_meta: Dict[str, object] = _clone_meta_val(raw_meta)  # type: ignore[assignment]
+    # A prior repeat_map was computed on the unsimplified note stream and is stale once simplified.
+    copied_meta.pop("repeat_map", None)
 
     if not score_result.notes:
         return ScoreResult(
