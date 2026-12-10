@@ -1,0 +1,493 @@
+"""Deterministic octave-bracket (`8va` / `8vb`) span estimator for MusicXML 3.1 piano scores."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from .quantize import DIVISIONS_PER_QUARTER
+from .types import QuantizedNote
+
+__all__ = [
+    "OttavaSpan",
+    "estimate_ottava_spans",
+]
+
+_STEP_TO_DIATONIC: Dict[str, int] = {
+    "C": 0,
+    "D": 1,
+    "E": 2,
+    "F": 3,
+    "G": 4,
+    "A": 5,
+    "B": 6,
+}
+_STEP_TO_PC: Dict[str, int] = {
+    "C": 0,
+    "D": 2,
+    "E": 4,
+    "F": 5,
+    "G": 7,
+    "A": 9,
+    "B": 11,
+}
+_PC_TO_DEFAULT_SPELLING: Tuple[Tuple[str, int], ...] = (
+    ("C", 0),
+    ("C", 1),
+    ("D", 0),
+    ("E", -1),
+    ("E", 0),
+    ("F", 0),
+    ("F", 1),
+    ("G", 0),
+    ("A", -1),
+    ("A", 0),
+    ("B", -1),
+    ("B", 0),
+)
+_DEFAULT_STAFF_CLEF: Dict[int, str] = {1: "treble", 2: "bass"}
+# Staff bottom/top line diatonic steps (C4 = 28):
+# Treble (G2): E4(30)..F5(38); Bass (F4): G2(18)..A3(26)
+_CLEF_LINE_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "treble": (30, 38),
+    "bass": (18, 26),
+}
+
+
+@dataclass(frozen=True)
+class OttavaSpan:
+    """An 8va sopra (`down`) or 8vb bassa (`up`) bracket span on one staff."""
+
+    staff: int
+    start_measure: int
+    start_div: int
+    end_measure: int
+    end_div: int
+    shift_type: str  # "down" (8va sopra) | "up" (8vb bassa)
+    size: int = 8
+
+
+@dataclass(frozen=True)
+class _StaffNote:
+    on_d: int
+    end_d: int
+    pitch: int
+    diatonic: int
+
+
+@dataclass(frozen=True)
+class _StaffGrace:
+    on_d: int
+    pitch: int
+    diatonic: int
+
+
+@dataclass(frozen=True)
+class _IntervalCell:
+    a: int
+    b: int
+    clef: str
+    dur_beats: float
+    is_silent: bool
+    cost_norm: float
+    cost_ott: float
+    hard_cut_before: bool
+
+
+def _resolve_diatonic(nt: QuantizedNote) -> int:
+    p = int(nt.pitch)
+    step = getattr(nt, "step", "C")
+    alter = getattr(nt, "alter", 0)
+    octave = getattr(nt, "octave", 4)
+    if (
+        isinstance(step, str)
+        and step in _STEP_TO_PC
+        and isinstance(alter, int)
+        and not isinstance(alter, bool)
+        and -2 <= alter <= 2
+        and isinstance(octave, int)
+        and not isinstance(octave, bool)
+        and 12 * (octave + 1) + _STEP_TO_PC[step] + alter == p
+    ):
+        return int(octave) * 7 + _STEP_TO_DIATONIC[step]
+    def_step, _ = _PC_TO_DEFAULT_SPELLING[p % 12]
+    def_oct = (p // 12) - 1
+    return def_oct * 7 + _STEP_TO_DIATONIC[def_step]
+
+
+def _ledger_lines(diatonic: int, clef: str) -> int:
+    bottom, top = _CLEF_LINE_BOUNDS[clef]
+    if diatonic > top:
+        return (diatonic - top) // 2
+    if diatonic < bottom:
+        return (bottom - diatonic) // 2
+    return 0
+
+
+def _clef_for_bar(
+    bar_0based: int,
+    default_clef: str,
+    clef_segs: Optional[Sequence[Tuple[int, int, str]]],
+) -> str:
+    if not clef_segs:
+        return default_clef
+    for s_b, e_b, cname in clef_segs:
+        if int(s_b) <= bar_0based < int(e_b):
+            return str(cname)
+    return str(clef_segs[-1][2])
+
+
+def _end_div_to_measure_rel(layout: object, g_end: int) -> Tuple[int, int]:
+    first_start = int(layout.starts[layout.first_measure])  # type: ignore[attr-defined]
+    clamped = max(first_start + 1, min(int(layout.total_divs), int(g_end)))  # type: ignore[attr-defined]
+    m_end, rel_m1 = layout.div_to_measure_rel(clamped - 1)  # type: ignore[attr-defined]
+    return int(m_end), int(rel_m1) + 1
+
+
+def _decode_staff_ottava_runs(cells: Sequence[_IntervalCell], switch_cost: float) -> List[Tuple[int, int]]:
+    """Run 2-state Viterbi DP (0=normal, 1=ottava) returning `(cell_start, cell_end_excl)` runs."""
+    n = len(cells)
+    if n == 0:
+        return []
+    half_sw = 0.5 * max(0.0, float(switch_cost))
+    inf = 1e18
+
+    dp0 = [0.0] * n
+    dp1 = [0.0] * n
+    back0 = [0] * n
+    back1 = [0] * n
+
+    dp0[0] = cells[0].cost_norm
+    dp1[0] = (cells[0].cost_ott + half_sw) if cells[0].cost_ott < 1e11 else inf
+    back0[0] = 0
+    back1[0] = 0
+
+    eps = 1e-11
+    for i in range(1, n):
+        c = cells[i]
+        prev_c = cells[i - 1]
+        clef_mismatch = c.clef != prev_c.clef
+        if c.hard_cut_before or clef_mismatch:
+            # Must close any open ottava cleanly before clef change or repeat boundary
+            prev_best = min(dp0[i - 1], dp1[i - 1] + half_sw)
+            prev_st = 0 if dp0[i - 1] <= dp1[i - 1] + half_sw + eps else 1
+            dp0[i] = prev_best + c.cost_norm
+            back0[i] = prev_st
+            if c.cost_ott < 1e11:
+                dp1[i] = prev_best + half_sw + c.cost_ott
+                back1[i] = prev_st
+            else:
+                dp1[i] = inf
+                back1[i] = 0
+            continue
+
+        # Stay in normal vs close from ottava (tie prefers staying normal)
+        stay0 = dp0[i - 1] + c.cost_norm
+        close0 = dp1[i - 1] + half_sw + c.cost_norm
+        if close0 < stay0 - eps:
+            dp0[i] = close0
+            back0[i] = 1
+        else:
+            dp0[i] = stay0
+            back0[i] = 0
+
+        if c.cost_ott >= 1e11:
+            dp1[i] = inf
+            back1[i] = 0
+        else:
+            open1 = dp0[i - 1] + half_sw + c.cost_ott
+            stay1 = dp1[i - 1] + c.cost_ott
+            if stay1 <= open1 + eps:
+                dp1[i] = stay1
+                back1[i] = 1
+            else:
+                dp1[i] = open1
+                back1[i] = 0
+
+    # End of piece forces closing any open ottava
+    end0 = dp0[n - 1]
+    end1 = dp1[n - 1] + half_sw
+    cur_st = 1 if end1 < end0 - eps else 0
+
+    states = [0] * n
+    for i in range(n - 1, -1, -1):
+        states[i] = cur_st
+        if i > 0:
+            cur_st = back1[i] if cur_st == 1 else back0[i]
+
+    runs: List[Tuple[int, int]] = []
+    i = 0
+    while i < n:
+        if states[i] == 1:
+            j = i + 1
+            while j < n and states[j] == 1 and not cells[j].hard_cut_before and cells[j].clef == cells[i].clef:
+                j += 1
+            runs.append((i, j))
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def estimate_ottava_spans(
+    qnotes: Sequence[QuantizedNote],
+    clef_segments: Optional[Mapping[int, Sequence[Tuple[int, int, str]]]],
+    measure_layout: object,
+    *,
+    blocked_boundary_divs: Optional[Sequence[int]] = None,
+    min_notes: int = 4,
+    min_beats: float = 1.5,
+    treble_min_pitch: int = 72,
+    treble_high_median: int = 86,
+    treble_high_peak: int = 88,
+    bass_max_pitch: int = 48,
+    bass_low_median: int = 31,
+    bass_low_trough: int = 31,
+    switch_cost: float = 4.0,
+) -> List[OttavaSpan]:
+    """Estimate deterministic `8va` (`down` on treble) and `8vb` (`up` on bass) spans.
+
+    Sounding note pitches are NEVER altered. Spans close cleanly before any clef change on
+    that staff, before any `blocked_boundary_divs` (e.g., repeat/volta barline), and before
+    the end of the piece.
+    """
+    first_m = int(measure_layout.first_measure)  # type: ignore[attr-defined]
+    last_m = int(measure_layout.last_measure)  # type: ignore[attr-defined]
+    if not qnotes or last_m < first_m:
+        return []
+
+    total_start = int(measure_layout.starts[first_m])  # type: ignore[attr-defined]
+    total_divs = int(measure_layout.total_divs)  # type: ignore[attr-defined]
+    if total_divs <= total_start:
+        return []
+
+    blocked = {int(b) for b in (blocked_boundary_divs or ()) if total_start < int(b) < total_divs}
+
+    non_grace_by_staff: Dict[int, List[_StaffNote]] = {1: [], 2: []}
+    grace_by_staff: Dict[int, List[_StaffGrace]] = {1: [], 2: []}
+
+    for nt in qnotes:
+        staff = int(nt.staff)
+        if staff not in (1, 2):
+            continue
+        diat = _resolve_diatonic(nt)
+        pitch = int(nt.pitch)
+        if getattr(nt, "is_grace", False):
+            on_d = max(total_start, min(total_divs - 1, int(round(float(nt.onset_quarter) * DIVISIONS_PER_QUARTER))))
+            grace_by_staff[staff].append(_StaffGrace(on_d=on_d, pitch=pitch, diatonic=diat))
+        else:
+            on_d = max(total_start, min(total_divs - 1, int(round(float(nt.onset_quarter) * DIVISIONS_PER_QUARTER))))
+            dur_d = max(1, int(round(float(nt.duration_quarter) * DIVISIONS_PER_QUARTER)))
+            end_d = min(total_divs, on_d + dur_d)
+            if end_d <= on_d:
+                end_d = min(total_divs, on_d + 1)
+            non_grace_by_staff[staff].append(_StaffNote(on_d=on_d, end_d=end_d, pitch=pitch, diatonic=diat))
+
+    out_spans: List[OttavaSpan] = []
+
+    for staff in (1, 2):
+        staff_notes = sorted(non_grace_by_staff[staff], key=lambda n: (n.on_d, n.end_d, n.pitch))
+        staff_graces = sorted(grace_by_staff[staff], key=lambda g: (g.on_d, g.pitch))
+        if len(staff_notes) < min_notes:
+            continue
+
+        raw_c_segs = clef_segments.get(staff) if clef_segments is not None else None
+        def_clef = _DEFAULT_STAFF_CLEF[staff]
+        clef_by_m: Dict[int, str] = {
+            m: _clef_for_bar(max(0, m - 1), def_clef, raw_c_segs)
+            for m in range(first_m, last_m + 1)
+        }
+
+        hard_cuts = set(blocked)
+        for m in range(first_m + 1, last_m + 1):
+            if clef_by_m[m] != clef_by_m[m - 1]:
+                hard_cuts.add(int(measure_layout.starts[m]))  # type: ignore[attr-defined]
+
+        cand_bps = {total_start, total_divs} | hard_cuts
+        for m in range(first_m, last_m + 1):
+            cand_bps.add(int(measure_layout.starts[m]))  # type: ignore[attr-defined]
+            cand_bps.add(int(measure_layout.ends[m]))  # type: ignore[attr-defined]
+        for n in staff_notes:
+            cand_bps.add(n.on_d)
+            cand_bps.add(n.end_d)
+        for g in staff_graces:
+            cand_bps.add(g.on_d)
+
+        # Sweepline over sorted breakpoints in O(N log N) to filter crossing-free points
+        # and build interval cells without quadratic scans on long pieces.
+        safe_bps: List[int] = []
+        n_idx_bp = 0
+        active_bp: List[_StaffNote] = []
+        for t in sorted(cand_bps):
+            while n_idx_bp < len(staff_notes) and staff_notes[n_idx_bp].on_d < t:
+                cand_n = staff_notes[n_idx_bp]
+                if cand_n.end_d > t:
+                    active_bp.append(cand_n)
+                n_idx_bp += 1
+            active_bp = [n for n in active_bp if n.end_d > t]
+            if t <= total_start or t >= total_divs or t in hard_cuts or not active_bp:
+                safe_bps.append(t)
+
+        if len(safe_bps) < 2:
+            continue
+
+        cells: List[_IntervalCell] = []
+        n_idx = 0
+        g_idx = 0
+        active: List[_StaffNote] = []
+        for idx in range(len(safe_bps) - 1):
+            a = safe_bps[idx]
+            b = safe_bps[idx + 1]
+            if b <= a:
+                continue
+            m_a, _ = measure_layout.div_to_measure_rel(a)  # type: ignore[attr-defined]
+            clef_k = clef_by_m[int(m_a)]
+            if clef_k not in ("treble", "bass"):
+                clef_k = def_clef
+            b_divs = max(1, int(measure_layout.beat_divs_for(int(m_a))))  # type: ignore[attr-defined]
+            dur_beats = float(b - a) / float(b_divs)
+            hard_cut_before = a in hard_cuts
+
+            while n_idx < len(staff_notes) and staff_notes[n_idx].on_d < b:
+                if staff_notes[n_idx].end_d > a:
+                    active.append(staff_notes[n_idx])
+                n_idx += 1
+            active = [n for n in active if n.end_d > a]
+
+            while g_idx < len(staff_graces) and staff_graces[g_idx].on_d < a:
+                g_idx += 1
+            g_in: List[_StaffGrace] = []
+            gk = g_idx
+            while gk < len(staff_graces) and staff_graces[gk].on_d < b:
+                g_in.append(staff_graces[gk])
+                gk += 1
+
+            if not active:
+                g_ok = True
+                if g_in:
+                    if clef_k == "treble":
+                        g_ok = min(g.pitch for g in g_in) >= treble_min_pitch
+                    else:
+                        g_ok = max(g.pitch for g in g_in) <= bass_max_pitch
+                cost_ott = (0.08 * dur_beats) if (g_ok and dur_beats <= 2.0) else 1e12
+                cells.append(
+                    _IntervalCell(
+                        a=a,
+                        b=b,
+                        clef=clef_k,
+                        dur_beats=dur_beats,
+                        is_silent=True,
+                        cost_norm=0.0,
+                        cost_ott=cost_ott,
+                        hard_cut_before=hard_cut_before,
+                    )
+                )
+                continue
+
+            all_pitches = [n.pitch for n in active] + [g.pitch for g in g_in]
+            all_diats = [n.diatonic for n in active] + [g.diatonic for g in g_in]
+            if clef_k == "treble":
+                feasible = min(all_pitches) >= treble_min_pitch
+                ll_norm = [_ledger_lines(d, "treble") for d in all_diats]
+                ll_ott = [_ledger_lines(d - 7, "treble") for d in all_diats]
+            else:
+                feasible = max(all_pitches) <= bass_max_pitch
+                ll_norm = [_ledger_lines(d, "bass") for d in all_diats]
+                ll_ott = [_ledger_lines(d + 7, "bass") for d in all_diats]
+
+            norm_sc = 0.70 * float(max(ll_norm)) + 0.30 * float(np.mean(ll_norm))
+            ott_sc = 0.70 * float(max(ll_ott)) + 0.30 * float(np.mean(ll_ott)) + 1.15
+            cells.append(
+                _IntervalCell(
+                    a=a,
+                    b=b,
+                    clef=clef_k,
+                    dur_beats=dur_beats,
+                    is_silent=False,
+                    cost_norm=dur_beats * norm_sc,
+                    cost_ott=(dur_beats * ott_sc) if feasible else 1e12,
+                    hard_cut_before=hard_cut_before,
+                )
+            )
+
+        runs = _decode_staff_ottava_runs(cells, switch_cost=switch_cost)
+        for rs, re in runs:
+            # Trim leading/trailing silent cells and split at interior silent gaps > 1.5 beats
+            sub_runs: List[Tuple[int, int]] = []
+            cur_s: Optional[int] = None
+            silent_acc = 0.0
+            last_sound_idx = -1
+            for k in range(rs, re):
+                c = cells[k]
+                if not c.is_silent:
+                    if cur_s is None:
+                        cur_s = k
+                    elif silent_acc > 1.5:
+                        sub_runs.append((cur_s, last_sound_idx + 1))
+                        cur_s = k
+                    silent_acc = 0.0
+                    last_sound_idx = k
+                else:
+                    if cur_s is not None:
+                        silent_acc += c.dur_beats
+            if cur_s is not None and last_sound_idx >= cur_s:
+                sub_runs.append((cur_s, last_sound_idx + 1))
+
+            for cs, ce in sub_runs:
+                a_span = cells[cs].a
+                b_span = cells[ce - 1].b
+                clef_span = cells[cs].clef
+                span_beats = sum(cells[k].dur_beats for k in range(cs, ce))
+                if span_beats + 1e-9 < min_beats:
+                    continue
+
+                span_notes = [n for n in staff_notes if n.on_d < b_span and n.end_d > a_span]
+                span_graces = [g for g in staff_graces if a_span <= g.on_d < b_span]
+                if len(span_notes) < min_notes:
+                    continue
+
+                all_p = [n.pitch for n in span_notes] + [g.pitch for g in span_graces]
+                by_on: Dict[int, List[int]] = defaultdict(list)
+                for n in span_notes:
+                    by_on[n.on_d].append(n.pitch)
+
+                if clef_span == "treble":
+                    if min(all_p) < treble_min_pitch:
+                        continue
+                    onset_maxs = [max(ps) for ps in by_on.values()]
+                    if float(np.median(onset_maxs)) < float(treble_high_median):
+                        continue
+                    if max(onset_maxs) < treble_high_peak and len(span_notes) < 8:
+                        continue
+                    shift_type = "down"
+                else:
+                    if max(all_p) > bass_max_pitch:
+                        continue
+                    onset_mins = [min(ps) for ps in by_on.values()]
+                    if float(np.median(onset_mins)) > float(bass_low_median):
+                        continue
+                    if min(onset_mins) > bass_low_trough:
+                        continue
+                    shift_type = "up"
+
+                sm, s_rel = measure_layout.div_to_measure_rel(a_span)  # type: ignore[attr-defined]
+                em, e_rel = _end_div_to_measure_rel(measure_layout, b_span)
+                if (em, e_rel) <= (int(sm), int(s_rel)):
+                    continue
+                out_spans.append(
+                    OttavaSpan(
+                        staff=staff,
+                        start_measure=int(sm),
+                        start_div=int(s_rel),
+                        end_measure=int(em),
+                        end_div=int(e_rel),
+                        shift_type=shift_type,
+                        size=8,
+                    )
+                )
+
+    out_spans.sort(key=lambda sp: (sp.staff, sp.start_measure, sp.start_div, sp.end_measure, sp.end_div))
+    return out_spans

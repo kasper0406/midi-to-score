@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .dynamics import DynamicEvent, WedgeEvent, estimate_dynamics_and_wedges
+from .ottava import OttavaSpan, estimate_ottava_spans
 from .pitch import resolve_chord_augmented_unison_spellings
 from .quantize import DIVISIONS_PER_QUARTER
 from .types import QuantizedNote, ScoreResult, TimeSignature
@@ -370,6 +372,178 @@ def _validate_barlines_dtd_order(root: ET.Element) -> bool:
                             return False
                     last_rank = rank
         if open_ending is not None:
+            return False
+    return True
+
+
+_DIRECTION_CHILD_DTD_RANK: Dict[str, Tuple[int, bool]] = {
+    "direction-type": (0, True),
+    "offset": (1, False),
+    "footnote": (2, False),
+    "level": (3, False),
+    "voice": (4, False),
+    "staff": (5, False),
+    "sound": (6, False),
+}
+
+
+_DIRECTION_TYPE_REPEATABLE: frozenset[str] = frozenset({"rehearsal", "segno", "coda", "dynamics", "percussion"})
+_DIRECTION_TYPE_TEXT_SYM: frozenset[str] = frozenset({"words", "symbol"})
+_DIRECTION_TYPE_SINGLETONS: frozenset[str] = frozenset(
+    {
+        "wedge",
+        "dashes",
+        "bracket",
+        "pedal",
+        "metronome",
+        "octave-shift",
+        "harp-pedals",
+        "damp",
+        "damp-all",
+        "eyeglasses",
+        "string-mute",
+        "scordatura",
+        "image",
+        "principal-voice",
+        "accordion-registration",
+        "staff-divide",
+        "other-direction",
+    }
+)
+
+
+_VALID_DYNAMICS_CHILD_TAGS: frozenset[str] = frozenset(
+    {
+        "p",
+        "pp",
+        "ppp",
+        "pppp",
+        "ppppp",
+        "pppppp",
+        "f",
+        "ff",
+        "fff",
+        "ffff",
+        "fffff",
+        "ffffff",
+        "mp",
+        "mf",
+        "sf",
+        "sfp",
+        "sfpp",
+        "fp",
+        "rf",
+        "rfz",
+        "sfz",
+        "sffz",
+        "fz",
+        "n",
+        "pf",
+        "sfzp",
+        "other-dynamics",
+    }
+)
+
+
+def _validate_directions_dtd_order(root: ET.Element) -> bool:
+    """Check MusicXML 3.1 DTD child order for `<direction>` and balanced wedges/octave-shifts."""
+    _valid_num_levels = {"1", "2", "3", "4", "5", "6"}
+    for part in root.findall(".//part"):
+        open_wedges: set[str] = set()
+        open_ottavas: Dict[str, str] = {}
+        for m_el in part.findall("measure"):
+            for child in m_el:
+                if child.tag == "attributes":
+                    for clef_el in child.findall("clef"):
+                        st_num = (clef_el.get("number") or "1").strip()
+                        if any(st == st_num for st in open_ottavas.values()):
+                            return False
+                    continue
+                if child.tag != "direction":
+                    continue
+                sub_children = list(child)
+                if not sub_children or sub_children[0].tag != "direction-type":
+                    return False
+                last_rank = -1
+                seen_singletons: set[str] = set()
+                dir_staff = (child.findtext("staff") or "1").strip()
+                for sub in sub_children:
+                    spec = _DIRECTION_CHILD_DTD_RANK.get(sub.tag)
+                    if spec is None:
+                        return False
+                    rank, allow_multiple = spec
+                    if rank < last_rank:
+                        return False
+                    if not allow_multiple:
+                        if sub.tag in seen_singletons:
+                            return False
+                        seen_singletons.add(sub.tag)
+                    last_rank = rank
+                    if sub.tag == "direction-type":
+                        if sub.text and sub.text.strip():
+                            return False
+                        dt_kids = list(sub)
+                        if not dt_kids:
+                            return False
+                        dt_tags = [k.tag for k in dt_kids]
+                        if not (
+                            all(t in _DIRECTION_TYPE_TEXT_SYM for t in dt_tags)
+                            or (dt_tags[0] in _DIRECTION_TYPE_REPEATABLE and all(t == dt_tags[0] for t in dt_tags))
+                            or (len(dt_tags) == 1 and dt_tags[0] in _DIRECTION_TYPE_SINGLETONS)
+                        ):
+                            return False
+                        for dt_k in dt_kids:
+                            if dt_k.tail and dt_k.tail.strip():
+                                return False
+                            if dt_k.tag == "wedge":
+                                w_t = (dt_k.get("type") or "").strip()
+                                w_num = (dt_k.get("number") or "1").strip()
+                                if w_num not in _valid_num_levels:
+                                    return False
+                                if w_t in ("crescendo", "diminuendo"):
+                                    if w_num in open_wedges:
+                                        return False
+                                    open_wedges.add(w_num)
+                                elif w_t == "stop":
+                                    if w_num not in open_wedges:
+                                        return False
+                                    open_wedges.remove(w_num)
+                                elif w_t == "continue":
+                                    if w_num not in open_wedges:
+                                        return False
+                                else:
+                                    return False
+                            elif dt_k.tag == "octave-shift":
+                                o_t = (dt_k.get("type") or "").strip()
+                                o_num = (dt_k.get("number") or "1").strip()
+                                if o_num not in _valid_num_levels:
+                                    return False
+                                if o_t in ("up", "down"):
+                                    if o_num in open_ottavas:
+                                        return False
+                                    open_ottavas[o_num] = dir_staff
+                                elif o_t == "stop":
+                                    if open_ottavas.get(o_num) != dir_staff:
+                                        return False
+                                    del open_ottavas[o_num]
+                                elif o_t == "continue":
+                                    if open_ottavas.get(o_num) != dir_staff:
+                                        return False
+                                else:
+                                    return False
+                            elif dt_k.tag == "dynamics":
+                                if dt_k.text and dt_k.text.strip():
+                                    return False
+                                for d_child in dt_k:
+                                    if d_child.tag not in _VALID_DYNAMICS_CHILD_TAGS:
+                                        return False
+                                    if len(list(d_child)) > 0:
+                                        return False
+                                    if d_child.tag != "other-dynamics" and d_child.text:
+                                        return False
+                                    if d_child.tail and d_child.tail.strip():
+                                        return False
+        if open_wedges or open_ottavas:
             return False
     return True
 
@@ -1280,6 +1454,106 @@ def _emit_pedal_direction(parent: ET.Element, ptype: str, offset_div: int = 0) -
     ET.SubElement(d_el, "staff").text = "2"
 
 
+def _emit_dynamic_direction(
+    parent: ET.Element,
+    marking: str,
+    *,
+    staff: int = 1,
+    offset_div: int = 0,
+) -> None:
+    d_el = ET.SubElement(parent, "direction", placement="below")
+    dt_el = ET.SubElement(d_el, "direction-type")
+    dyn_el = ET.SubElement(dt_el, "dynamics")
+    ET.SubElement(dyn_el, marking)
+    if offset_div != 0:
+        ET.SubElement(d_el, "offset", sound="yes").text = str(int(offset_div))
+    ET.SubElement(d_el, "staff").text = str(int(staff))
+
+
+def _emit_wedge_direction(
+    parent: ET.Element,
+    wtype: str,
+    *,
+    staff: int = 1,
+    offset_div: int = 0,
+    number: Optional[int] = None,
+) -> None:
+    d_el = ET.SubElement(parent, "direction", placement="below")
+    dt_el = ET.SubElement(d_el, "direction-type")
+    w_attrs: Dict[str, str] = {"type": wtype}
+    if number is not None and int(number) > 1:
+        w_attrs["number"] = str(int(number))
+    ET.SubElement(dt_el, "wedge", w_attrs)
+    if offset_div != 0:
+        ET.SubElement(d_el, "offset", sound="yes").text = str(int(offset_div))
+    ET.SubElement(d_el, "staff").text = str(int(staff))
+
+
+def _emit_octave_shift_direction(
+    parent: ET.Element,
+    shift_type: str,
+    *,
+    placement: str,
+    staff: int,
+    size: int = 8,
+    offset_div: int = 0,
+    number: int = 1,
+) -> None:
+    d_el = ET.SubElement(parent, "direction", placement=placement)
+    dt_el = ET.SubElement(d_el, "direction-type")
+    ET.SubElement(
+        dt_el,
+        "octave-shift",
+        type=shift_type,
+        size=str(int(size)),
+        number=str(int(number)),
+    )
+    if offset_div != 0:
+        ET.SubElement(d_el, "offset", sound="yes").text = str(int(offset_div))
+    ET.SubElement(d_el, "staff").text = str(int(staff))
+
+
+def _emit_direction_payload(
+    parent: ET.Element,
+    kind: str,
+    payload: object,
+    staff: int,
+    *,
+    offset_div: int = 0,
+) -> None:
+    if kind == "pedal":
+        _emit_pedal_direction(parent, str(payload), offset_div=offset_div)
+    elif kind == "dynamics":
+        _emit_dynamic_direction(parent, str(payload), staff=staff, offset_div=offset_div)
+    elif kind == "wedge":
+        if isinstance(payload, tuple):
+            wtype, wnum = payload
+        else:
+            wtype, wnum = payload, None
+        _emit_wedge_direction(
+            parent,
+            str(wtype),
+            staff=staff,
+            offset_div=offset_div,
+            number=int(wnum) if wnum is not None else None,
+        )
+    elif kind == "octave_shift":
+        if isinstance(payload, tuple) and len(payload) == 4:
+            shift_type, placement, size, o_num = payload
+        else:
+            shift_type, placement, size = payload  # type: ignore[misc]
+            o_num = 1
+        _emit_octave_shift_direction(
+            parent,
+            str(shift_type),
+            placement=str(placement),
+            staff=staff,
+            size=int(size),
+            offset_div=offset_div,
+            number=int(o_num),
+        )
+
+
 def _emit_forward(parent: ET.Element, gap_divs: int, staff: int, xml_voice: int) -> None:
     """Advance measure cursor silently in a secondary voice without emitting visible rests."""
     if gap_divs <= 0:
@@ -1288,6 +1562,30 @@ def _emit_forward(parent: ET.Element, gap_divs: int, staff: int, xml_voice: int)
     ET.SubElement(fw, "duration").text = str(int(gap_divs))
     ET.SubElement(fw, "voice").text = str(int(xml_voice))
     ET.SubElement(fw, "staff").text = str(int(staff))
+
+
+def _emit_forward_with_directions(
+    parent: ET.Element,
+    start_div: int,
+    end_div: int,
+    staff: int,
+    xml_voice: int,
+    d_events: Sequence[Tuple[int, int, str, object, int]],
+    d_ptr: int,
+) -> int:
+    """Advance `<forward>` across `[start_div, end_div)`, splitting cleanly at interior directions."""
+    fwd_cur = int(start_div)
+    target = int(end_div)
+    while d_ptr < len(d_events) and d_events[d_ptr][0] < target:
+        ev_div, _rk, kind, pl, ev_staff = d_events[d_ptr]
+        if ev_div > fwd_cur:
+            _emit_forward(parent, ev_div - fwd_cur, staff, xml_voice)
+            fwd_cur = ev_div
+        _emit_direction_payload(parent, kind, pl, ev_staff)
+        d_ptr += 1
+    if fwd_cur < target:
+        _emit_forward(parent, target - fwd_cur, staff, xml_voice)
+    return d_ptr
 
 
 def _decompose_rest_span(
@@ -1339,6 +1637,148 @@ def _emit_rests(
         phase_offset=phase_offset,
     ):
         _append_note_element(parent, is_rest=True, dur_div=d, staff=staff, xml_voice=xml_voice)
+
+
+def _emit_rests_with_directions(
+    parent: ET.Element,
+    start_div: int,
+    end_div: int,
+    staff: int,
+    xml_voice: int,
+    beat_divs: int,
+    d_events: Sequence[Tuple[int, int, str, object, int]],
+    d_ptr: int,
+    *,
+    use_forward: bool = False,
+    ts_m: Optional[TimeSignature] = None,
+    m_len: Optional[int] = None,
+    is_pickup: bool = False,
+    phase_offset: int = 0,
+) -> int:
+    """Emit silent time over `[start_div, end_div)` with directions aligned cleanly."""
+    cur = int(start_div)
+    target = int(end_div)
+    if use_forward:
+        return _emit_forward_with_directions(parent, cur, target, staff, xml_voice, d_events, d_ptr)
+
+    while d_ptr < len(d_events) and d_events[d_ptr][0] <= cur:
+        _emit_direction_payload(parent, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4])
+        d_ptr += 1
+
+    def _split_is_tuplet_free(a: int, b: int) -> bool:
+        parts = _decompose_rest_span(
+            a, b, beat_divs, ts_m=ts_m, m_len=m_len, is_pickup=is_pickup, phase_offset=phase_offset
+        )
+        return all(_DIV_TO_SYMBOL.get(int(d), ("quarter", 0, None))[2] is None for _, d in parts)
+
+    # Split rests at clean non-pedal direction points (dynamics/wedges) when doing so produces
+    # clean binary/dotted rests, and ALWAYS split at `<octave-shift>` endpoints so parsers never
+    # snap an octave-shift to an earlier rest via `<offset>`.
+    forced_splits = {
+        ev_div
+        for (ev_div, _rk, kind, _pl, _ev_st) in d_events[d_ptr:]
+        if cur < ev_div < target and kind == "octave_shift"
+    }
+    cand_splits = sorted(
+        {
+            ev_div
+            for (ev_div, _rk, kind, _pl, _ev_st) in d_events[d_ptr:]
+            if cur < ev_div < target and kind != "pedal"
+        }
+    )
+    sub_bounds: List[int] = [cur]
+    for sp in cand_splits:
+        if sp in forced_splits or (
+            _split_is_tuplet_free(sub_bounds[-1], sp) and _split_is_tuplet_free(sp, target)
+        ):
+            sub_bounds.append(sp)
+    sub_bounds.append(target)
+
+    def _decompose_sub_rests(a: int, b: int) -> List[Tuple[int, int]]:
+        if not forced_splits or _split_is_tuplet_free(a, b):
+            return _decompose_rest_span(
+                a,
+                b,
+                beat_divs,
+                ts_m=ts_m,
+                m_len=m_len,
+                is_pickup=is_pickup,
+                phase_offset=phase_offset,
+            )
+        # Decompose per beat chunk so triplet remainders like 16 (8 + 16 = 24) keep ternary bracket structure.
+        ph = int(phase_offset)
+        b_divs = max(1, int(beat_divs))
+        b_cuts = [a]
+        if b_divs > 0:
+            step_b = (((a + ph) // b_divs) + 1) * b_divs - ph
+            while step_b < b:
+                if step_b > b_cuts[-1]:
+                    b_cuts.append(step_b)
+                step_b += b_divs
+        b_cuts.append(b)
+        chunks: List[Tuple[int, int]] = []
+        for j in range(len(b_cuts) - 1):
+            chunks.extend(
+                _decompose_rest_span(
+                    b_cuts[j],
+                    b_cuts[j + 1],
+                    beat_divs,
+                    ts_m=ts_m,
+                    m_len=m_len,
+                    is_pickup=is_pickup,
+                    phase_offset=phase_offset,
+                )
+            )
+        return chunks
+
+    sub_parts: List[Tuple[int, int, List[Tuple[int, int]]]] = []
+    flat_recs: List[Tuple[int, int, object]] = []
+    for idx_b in range(len(sub_bounds) - 1):
+        sub_a = sub_bounds[idx_b]
+        sub_b = sub_bounds[idx_b + 1]
+        parts = _decompose_sub_rests(sub_a, sub_b)
+        sub_parts.append((sub_a, sub_b, parts))
+        for r_start, r_dur in parts:
+            flat_recs.append((r_start, r_dur, None))
+
+    has_triplet_rest = any(
+        _DIV_TO_SYMBOL.get(int(d), ("quarter", 0, None))[2] is not None for _s, d, _c in flat_recs
+    )
+    if has_triplet_rest and flat_recs:
+        t_starts_r, t_stops_r = _compute_tuplet_brackets(
+            flat_recs,
+            phase_offset=phase_offset,
+            is_rest_flags=[True] * len(flat_recs),
+        )
+    else:
+        t_starts_r = [False] * len(flat_recs)
+        t_stops_r = [False] * len(flat_recs)
+
+    r_flat_idx = 0
+    for sub_a, _sub_b, parts in sub_parts:
+        while d_ptr < len(d_events) and d_events[d_ptr][0] <= sub_a:
+            _emit_direction_payload(parent, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4])
+            d_ptr += 1
+        for r_start, r_dur in parts:
+            r_end = r_start + r_dur
+            while d_ptr < len(d_events) and d_events[d_ptr][0] <= r_start:
+                _emit_direction_payload(parent, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4])
+                d_ptr += 1
+            while d_ptr < len(d_events) and r_start < d_events[d_ptr][0] < r_end:
+                ev_div, _rk, kind, pl, ev_st = d_events[d_ptr]
+                _emit_direction_payload(parent, kind, pl, ev_st, offset_div=ev_div - r_start)
+                d_ptr += 1
+            _append_note_element(
+                parent,
+                is_rest=True,
+                dur_div=r_dur,
+                staff=staff,
+                xml_voice=xml_voice,
+                tuplet_start=t_starts_r[r_flat_idx],
+                tuplet_stop=t_stops_r[r_flat_idx],
+            )
+            r_flat_idx += 1
+    return d_ptr
 
 
 def _emit_rests_with_pedals(
@@ -3289,14 +3729,16 @@ def _assign_measure_accidentals(
     layout: _MeasureLayout,
     key_by_measure: Dict[int, Tuple[int, str]],
     grace_by_msv: Optional[Dict[Tuple[int, int, int], Dict[int, List[_MeasureGraceNote]]]] = None,
+    ottava_spans: Optional[Sequence[OttavaSpan]] = None,
 ) -> None:
     """Populate `accidental` in chronological onset-batched order per `(measure, staff)`.
 
-    Uses each measure's active key-signature `fifths` (NOT piece-global `result.key_fifths`).
-    Handles arbitrary voice lanes per staff and grace notes (ordered just before principal attacks
-    at the same onset). Tied continuations (`tie_stop=True`) omit printed accidentals and do not
-    alter attack state; simultaneous same-step/octave conflicts are both marked explicitly and
-    leave that staff/octave position ambiguous until the next attack.
+    Uses each measure's active key-signature `fifths` (NOT piece-global `result.key_fifths`) and
+    written staff positions (accounting for active `8va`/`8vb` `<octave-shift>` spans while keeping
+    sounding octaves untouched). Handles arbitrary voice lanes per staff and grace notes (ordered
+    just before principal attacks at the same onset). Tied continuations (`tie_stop=True`) omit
+    printed accidentals and do not alter attack state; simultaneous same-position conflicts are both
+    marked explicitly and leave that written position ambiguous until the next attack.
     """
     voices_by_ms: Dict[Tuple[int, int], set[int]] = defaultdict(set)
     for m_k, st_k, v_k in records_by_msv.keys():
@@ -3304,6 +3746,29 @@ def _assign_measure_accidentals(
     if grace_by_msv:
         for m_k, st_k, v_k in grace_by_msv.keys():
             voices_by_ms[(m_k, st_k)].add(v_k)
+
+    ottava_by_staff: Dict[int, List[Tuple[int, int, int]]] = defaultdict(list)
+    if ottava_spans:
+        for sp in ottava_spans:
+            st_o = int(sp.staff) if int(sp.staff) in (1, 2) else 1
+            if not (layout.first_measure <= sp.start_measure <= layout.last_measure):
+                continue
+            if not (layout.first_measure <= sp.end_measure <= layout.last_measure):
+                continue
+            g_start = int(layout.starts[sp.start_measure]) + int(sp.start_div)
+            g_end = int(layout.starts[sp.end_measure]) + int(sp.end_div)
+            if g_end <= g_start:
+                continue
+            oct_steps = max(1, int(round((int(sp.size) - 1) / 7.0)))
+            delta_oct = -oct_steps if sp.shift_type == "down" else oct_steps
+            ottava_by_staff[st_o].append((g_start, g_end, delta_oct))
+
+    def _written_octave(staff_num: int, m_k: int, on_rel: int, sound_oct: int) -> int:
+        g_pos = int(layout.starts[m_k]) + int(on_rel)
+        for gs, ge, d_oct in ottava_by_staff.get(staff_num, ()):
+            if gs <= g_pos < ge:
+                return int(sound_oct) + d_oct
+        return int(sound_oct)
 
     for m in range(layout.first_measure, layout.last_measure + 1):
         kf_m = key_by_measure[m][0]
@@ -3327,10 +3792,12 @@ def _assign_measure_accidentals(
             for batch_key in sorted(by_batch.keys()):
                 snapshot = dict(active_alter)
                 fresh_by_pos: Dict[Tuple[str, int], List[object]] = defaultdict(list)
+                batch_on = int(batch_key[0])
                 for item in by_batch[batch_key]:
                     item.accidental = None  # type: ignore[attr-defined]
                     if not getattr(item, "tie_stop", False):
-                        fresh_by_pos[(item.step, item.octave)].append(item)  # type: ignore[attr-defined]
+                        w_oct = _written_octave(staff, m, batch_on, int(item.octave))  # type: ignore[attr-defined]
+                        fresh_by_pos[(item.step, w_oct)].append(item)  # type: ignore[attr-defined]
 
                 for (step, octave), group in fresh_by_pos.items():
                     group.sort(
@@ -3862,6 +4329,605 @@ def _plan_secondary_voice_gap(
     return merged
 
 
+def _clef_segments_from_by_measure(
+    clef_by_measure: Mapping[int, Tuple[str, str]],
+    first_m: int,
+    last_m: int,
+) -> Dict[int, List[Tuple[int, int, str]]]:
+    """Compress per-measure `(c1, c2)` clef assignments into contiguous `(bar0_start, bar0_end, clef)` segments."""
+    n_bars = max(1, int(last_m))
+    out: Dict[int, List[Tuple[int, int, str]]] = {}
+    for staff in (1, 2):
+        def_c = _DEFAULT_STAFF_CLEF[staff]
+        bar_clefs: List[str] = []
+        for b0 in range(n_bars):
+            m = b0 + 1
+            if m in clef_by_measure:
+                bar_clefs.append(clef_by_measure[m][staff - 1])
+            elif b0 == 0 and 0 in clef_by_measure:
+                bar_clefs.append(clef_by_measure[0][staff - 1])
+            else:
+                bar_clefs.append(def_c)
+        segs: List[Tuple[int, int, str]] = []
+        run_s = 0
+        run_c = bar_clefs[0]
+        for b0 in range(1, n_bars):
+            if bar_clefs[b0] != run_c:
+                segs.append((run_s, b0, run_c))
+                run_s = b0
+                run_c = bar_clefs[b0]
+        segs.append((run_s, n_bars, run_c))
+        out[staff] = segs
+    return out
+
+
+def _build_reconciled_qnotes_for_layout(
+    records_by_msv: Mapping[Tuple[int, int, int], Sequence[Tuple[int, int, Sequence[_MeasureNoteSeg]]]],
+    grace_by_msv: Mapping[Tuple[int, int, int], Mapping[int, Sequence[_MeasureGraceNote]]],
+    layout: _MeasureLayout,
+    blocked_boundary_divs: Sequence[int] = (),
+) -> List[QuantizedNote]:
+    """Build reconciled `QuantizedNote` spans matching `layout` and `records_by_msv` exactly."""
+    blocked_set = {int(b) for b in blocked_boundary_divs}
+    div_q = float(DIVISIONS_PER_QUARTER)
+    # Key -> list of [g_on, g_end, first_seg]
+    grouped: Dict[Tuple[int, int, int, int], List[List[object]]] = defaultdict(list)
+
+    for (m, staff, voice) in sorted(records_by_msv.keys()):
+        if not (layout.first_measure <= m <= layout.last_measure):
+            continue
+        m_start = int(layout.starts[m])
+        for _on_d, _dur_d, uniq_chord in records_by_msv[(m, staff, voice)]:
+            for seg in uniq_chord:
+                g_on = m_start + int(seg.onset_div)
+                g_end = g_on + int(seg.dur_div)
+                key = (int(seg.tie_group_id), int(seg.pitch), int(staff), int(voice))
+                spans = grouped[key]
+                if (
+                    spans
+                    and seg.tie_stop
+                    and int(spans[-1][1]) == g_on
+                    and g_on not in blocked_set
+                ):
+                    spans[-1][1] = g_end
+                else:
+                    spans.append([g_on, g_end, seg])
+
+    out: List[QuantizedNote] = []
+    for (gid, pitch, staff, voice), spans in grouped.items():
+        for sp_idx, (g_on_obj, g_end_obj, seg_obj) in enumerate(spans):
+            g_on = int(g_on_obj)  # type: ignore[arg-type]
+            g_end = int(g_end_obj)  # type: ignore[arg-type]
+            seg = seg_obj  # type: ignore[assignment]
+            m_on, _ = layout.div_to_measure_rel(g_on)
+            dur_q = max(1, g_end - g_on) / div_q
+            on_q = g_on / div_q
+            out.append(
+                QuantizedNote(
+                    note_id=f"rec_{gid}_{sp_idx}",
+                    pitch=int(pitch),
+                    onset_sec=0.0,
+                    offset_sec=0.0,
+                    velocity=80,
+                    onset_beat=on_q,
+                    duration_beat=dur_q,
+                    onset_quarter=on_q,
+                    duration_quarter=dur_q,
+                    measure=int(m_on),
+                    beat_in_measure=0.0,
+                    subdivision=1,
+                    staff=int(staff),
+                    voice=int(voice),
+                    step=str(seg.step),
+                    alter=int(seg.alter),
+                    octave=int(seg.octave),
+                    is_grace=False,
+                )
+            )
+
+    for (m, staff, voice) in sorted(grace_by_msv.keys()):
+        if not (layout.first_measure <= m <= layout.last_measure):
+            continue
+        m_start = int(layout.starts[m])
+        gmap = grace_by_msv[(m, staff, voice)]
+        for g_on_rel in sorted(gmap.keys()):
+            for g in gmap[g_on_rel]:
+                on_q = (m_start + int(g.onset_div)) / div_q
+                out.append(
+                    QuantizedNote(
+                        note_id=f"rec_gr_{m}_{staff}_{voice}_{g.order_idx}",
+                        pitch=int(g.pitch),
+                        onset_sec=float(g.onset_sec),
+                        offset_sec=float(g.onset_sec),
+                        velocity=80,
+                        onset_beat=on_q,
+                        duration_beat=0.0,
+                        onset_quarter=on_q,
+                        duration_quarter=0.0,
+                        measure=int(m),
+                        beat_in_measure=0.0,
+                        subdivision=1,
+                        staff=int(staff),
+                        voice=int(voice),
+                        step=str(g.step),
+                        alter=int(g.alter),
+                        octave=int(g.octave),
+                        is_grace=True,
+                    )
+                )
+
+    out.sort(key=lambda n: (n.onset_quarter, 0 if n.is_grace else 1, n.pitch, n.staff, n.voice, n.note_id))
+    return out
+
+
+def _plan_secondary_voice_events(
+    chord_records: Sequence[Tuple[int, int, List[_MeasureNoteSeg]]],
+    grace_onsets: Sequence[int],
+    m_len: int,
+    beat_divs: int,
+    ts_m: TimeSignature,
+    is_pickup_m: bool,
+    phase_off: int,
+    dir_cut_divs: Sequence[int] = (),
+) -> Tuple[
+    List[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]],
+    List[bool],
+    List[bool],
+    Dict[int, int],
+]:
+    """Plan secondary-voice timeline (`forward`, `hidden_rest`, `chord`) and unified tuplets."""
+    tuplet_spans = _collect_tuplet_spans(chord_records, phase_offset=phase_off, m_len=m_len)
+    cuts_sorted = sorted({int(c) for c in dir_cut_divs if 0 < int(c) < m_len})
+    sec_events: List[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]] = []
+
+    def _append_planned_gap(start_g: int, end_g: int) -> None:
+        sub_pts = [start_g] + [c for c in cuts_sorted if start_g < c < end_g] + [end_g]
+        for idx_c in range(len(sub_pts) - 1):
+            sa, sb = sub_pts[idx_c], sub_pts[idx_c + 1]
+            if sb <= sa:
+                continue
+            for gk, g_st, g_du in _plan_secondary_voice_gap(
+                sa,
+                sb,
+                tuplet_spans,
+                ts_m=ts_m,
+                beat_divs=beat_divs,
+                m_len=m_len,
+                is_pickup=is_pickup_m,
+                phase_offset=phase_off,
+            ):
+                sec_events.append((gk, g_st, g_du, None, -1))
+
+    cur_plan = 0
+    gp_plan = 0
+    for idx_r, (on_d, dur_d, uniq_chord) in enumerate(chord_records):
+        while gp_plan < len(grace_onsets) and grace_onsets[gp_plan] < on_d:
+            g_on = grace_onsets[gp_plan]
+            if g_on > cur_plan:
+                _append_planned_gap(cur_plan, g_on)
+                cur_plan = g_on
+            gp_plan += 1
+        if on_d > cur_plan:
+            _append_planned_gap(cur_plan, on_d)
+            cur_plan = on_d
+        while gp_plan < len(grace_onsets) and grace_onsets[gp_plan] <= on_d:
+            gp_plan += 1
+        sec_events.append(("chord", on_d, dur_d, uniq_chord, idx_r))
+        cur_plan = on_d + dur_d
+    while gp_plan < len(grace_onsets):
+        g_on = min(m_len, grace_onsets[gp_plan])
+        if g_on > cur_plan:
+            _append_planned_gap(cur_plan, g_on)
+            cur_plan = g_on
+        gp_plan += 1
+    if cur_plan < m_len:
+        _append_planned_gap(cur_plan, m_len)
+
+    timed_ev_map: Dict[int, int] = {}
+    timed_recs: List[Tuple[int, int, object]] = []
+    timed_rest_flags: List[bool] = []
+    for ev_i, (ekind, eon, edur, _ech, _eridx) in enumerate(sec_events):
+        if ekind != "forward":
+            timed_ev_map[ev_i] = len(timed_recs)
+            timed_recs.append((eon, edur, None))
+            timed_rest_flags.append(ekind != "chord")
+    t_starts_ev, t_stops_ev = _compute_tuplet_brackets(
+        timed_recs, phase_offset=phase_off, is_rest_flags=timed_rest_flags
+    )
+    return sec_events, t_starts_ev, t_stops_ev, timed_ev_map
+
+
+def _allocate_doc_span_numbers(
+    intervals: Sequence[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int], int]],
+    *,
+    max_num: int = 6,
+) -> Dict[int, int]:
+    """Allocate distinct MusicXML `number-level` ids (`1..max_num`) over XML doc-order intervals."""
+    ordered = sorted(intervals, key=lambda item: (item[0], item[1], item[2]))
+    active: List[Tuple[Tuple[int, int, int, int], int]] = []
+    assigned: Dict[int, int] = {}
+    for s_key, e_key, orig_idx in ordered:
+        active = [(ae, anum) for ae, anum in active if ae > s_key]
+        used = {anum for _ae, anum in active}
+        num = 1
+        while num in used and num < max_num:
+            num += 1
+        assigned[orig_idx] = num
+        active.append((e_key, num))
+    return assigned
+
+
+def _build_sv_reachability(
+    chord_records: Sequence[Tuple[int, int, List[_MeasureNoteSeg]]],
+    grace_onsets: Sequence[int],
+    m_len: int,
+    *,
+    is_secondary_voice: bool,
+    avoid_forward_in_tuplets: bool,
+    sec_events: Optional[Sequence[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]]],
+) -> Tuple[Set[int], List[Tuple[int, int]], List[Tuple[int, int]]]:
+    """Collect exact cursor boundaries, primary-rest gaps, and secondary `<forward>` gaps."""
+    exact_ticks: Set[int] = {0, int(m_len)}
+    for on_d, dur_d, _ in chord_records:
+        exact_ticks.add(int(on_d))
+        exact_ticks.add(int(on_d + dur_d))
+    for g_on in grace_onsets:
+        exact_ticks.add(min(int(m_len), int(g_on)))
+
+    rest_gaps: List[Tuple[int, int]] = []
+    forward_gaps: List[Tuple[int, int]] = []
+    if is_secondary_voice and avoid_forward_in_tuplets and sec_events is not None:
+        for ekind, eon, edur, _ech, _eridx in sec_events:
+            if ekind == "forward" and edur > 0:
+                forward_gaps.append((int(eon), int(eon + edur)))
+    else:
+        cur = 0
+        gp = 0
+        for on_d, dur_d, _ in chord_records:
+            while gp < len(grace_onsets) and grace_onsets[gp] < on_d:
+                g_on = grace_onsets[gp]
+                if g_on > cur:
+                    (forward_gaps if is_secondary_voice else rest_gaps).append((cur, g_on))
+                    cur = g_on
+                gp += 1
+            if on_d > cur:
+                (forward_gaps if is_secondary_voice else rest_gaps).append((cur, on_d))
+                cur = on_d
+            while gp < len(grace_onsets) and grace_onsets[gp] <= on_d:
+                gp += 1
+            cur += dur_d
+        while gp < len(grace_onsets):
+            g_on = min(int(m_len), int(grace_onsets[gp]))
+            if g_on > cur:
+                (forward_gaps if is_secondary_voice else rest_gaps).append((cur, g_on))
+                cur = g_on
+            gp += 1
+        if cur < m_len:
+            (forward_gaps if is_secondary_voice else rest_gaps).append((cur, int(m_len)))
+    return exact_ticks, rest_gaps, forward_gaps
+
+
+def _resolve_ottava_span_voices(
+    sp: OttavaSpan,
+    sv_order_by_m: Mapping[int, Sequence[Tuple[int, int]]],
+    records_by_msv: Mapping[Tuple[int, int, int], Sequence[Tuple[int, int, List[_MeasureNoteSeg]]]],
+    grace_by_msv: Mapping[Tuple[int, int, int], Mapping[int, Sequence[_GraceNote]]],
+    layout: _MeasureLayout,
+) -> Tuple[int, int, Optional[int]]:
+    """Select `(start_voice, end_voice, grace_stop_div)` on `sp.staff`, covering latest attacks & graces."""
+    st = int(sp.staff) if int(sp.staff) in (1, 2) else 1
+    end_bound_s = int(sp.end_div) if sp.start_measure == sp.end_measure else layout.length(sp.start_measure)
+    covered_s: List[int] = []
+    exact_start_s: List[int] = []
+    for _s_i, v in sv_order_by_m.get(sp.start_measure, ()):
+        if _s_i != st:
+            continue
+        recs_s = records_by_msv.get((sp.start_measure, st, v), ())
+        gmap_s = grace_by_msv.get((sp.start_measure, st, v), {})
+        has_note = any((on_d < end_bound_s and on_d + dur_d > sp.start_div) for on_d, dur_d, _ in recs_s)
+        if not has_note:
+            has_note = any(sp.start_div <= g_on < end_bound_s for g_on in gmap_s)
+        if has_note:
+            covered_s.append(v)
+            has_exact = any(on_d == sp.start_div for on_d, _d, _ in recs_s) or (sp.start_div in gmap_s)
+            if has_exact:
+                exact_start_s.append(v)
+
+    def _pick_v_stop(min_voice_allowed: int) -> Tuple[Optional[int], Optional[int]]:
+        start_bound_e = int(sp.start_div) if sp.start_measure == sp.end_measure else 0
+        best_key: Optional[Tuple[int, int, int, int]] = None
+        best_v: Optional[int] = None
+        best_grace_div: Optional[int] = None
+        for _s_i, v in sv_order_by_m.get(sp.end_measure, ()):
+            if _s_i != st or v < min_voice_allowed:
+                continue
+            for on_d, dur_d, _ in records_by_msv.get((sp.end_measure, st, v), ()):
+                if on_d >= start_bound_e and on_d < sp.end_div:
+                    # Rank by latest covered attack onset first so OSMD's `previousFraction` covers all attacks
+                    cand_key = (int(on_d), min(int(on_d + dur_d), int(sp.end_div)), 1, int(v))
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
+                        best_v = v
+                        best_grace_div = None
+            for g_on in grace_by_msv.get((sp.end_measure, st, v), {}):
+                if start_bound_e <= g_on < sp.end_div:
+                    cand_key = (int(g_on), int(g_on), 0, int(v))
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
+                        best_v = v
+                        best_grace_div = int(g_on)
+        if best_v is None:
+            for _s_i, v in sv_order_by_m.get(sp.end_measure, ()):
+                if _s_i != st or v < min_voice_allowed:
+                    continue
+                for g_on in grace_by_msv.get((sp.end_measure, st, v), {}):
+                    if g_on == sp.end_div and g_on >= start_bound_e:
+                        cand_key = (int(g_on), int(g_on), 0, int(v))
+                        if best_key is None or cand_key > best_key:
+                            best_key = cand_key
+                            best_v = v
+                            best_grace_div = int(g_on)
+        return best_v, best_grace_div
+
+    raw_stop, raw_grace_div = _pick_v_stop(1)
+    if sp.start_measure < sp.end_measure:
+        v_start = min(exact_start_s) if exact_start_s else (min(covered_s) if covered_s else 1)
+        v_stop = raw_stop if raw_stop is not None else 1
+        grace_stop_div = raw_grace_div
+    else:
+        compat_exact = [v for v in exact_start_s if raw_stop is None or v <= raw_stop]
+        if compat_exact:
+            v_start = min(compat_exact)
+        else:
+            v_start = min(covered_s) if covered_s else 1
+        v_stop, grace_stop_div = _pick_v_stop(v_start)
+        if v_stop is None:
+            v_stop = v_start
+            grace_stop_div = None
+    return v_start, v_stop, grace_stop_div
+
+
+def _schedule_measure_directions(
+    first_m: int,
+    last_m: int,
+    layout: _MeasureLayout,
+    records_by_msv: Mapping[Tuple[int, int, int], List[Tuple[int, int, List[_MeasureNoteSeg]]]],
+    grace_by_msv: Mapping[Tuple[int, int, int], Dict[int, List[_GraceNote]]],
+    pedal_events_by_measure: Mapping[int, Sequence[Tuple[int, str]]],
+    dyn_events_out: Sequence[DynamicEvent],
+    wedge_events_out: Sequence[WedgeEvent],
+    ottava_spans_out: Sequence[OttavaSpan],
+    *,
+    avoid_forward_in_tuplets: bool,
+) -> Tuple[
+    Dict[int, List[Tuple[int, int]]],
+    Dict[Tuple[int, int, int], Tuple[List[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]], List[bool], List[bool], Dict[int, int]]],
+    Dict[Tuple[int, int, int], List[Tuple[int, int, str, object, int]]],
+]:
+    """Compute measure voice order, secondary-voice plans, and clean cursor-hosted direction schedules."""
+    sv_order_by_m: Dict[int, List[Tuple[int, int]]] = {}
+    sv_pos_by_m: Dict[int, Dict[Tuple[int, int], int]] = {}
+    sec_plan_by_msv: Dict[
+        Tuple[int, int, int],
+        Tuple[List[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]], List[bool], List[bool], Dict[int, int]],
+    ] = {}
+    reach_by_msv: Dict[
+        Tuple[int, int, int],
+        Tuple[Set[int], List[Tuple[int, int]], List[Tuple[int, int]]],
+    ] = {}
+
+    for m in range(first_m, last_m + 1):
+        extra_s1 = sorted(
+            {v for (mk, st, v), recs in records_by_msv.items() if mk == m and st == 1 and v > 1 and recs}
+            | {v for (mk, st, v), gmap in grace_by_msv.items() if mk == m and st == 1 and v > 1 and gmap}
+        )
+        extra_s2 = sorted(
+            {v for (mk, st, v), recs in records_by_msv.items() if mk == m and st == 2 and v > 1 and recs}
+            | {v for (mk, st, v), gmap in grace_by_msv.items() if mk == m and st == 2 and v > 1 and gmap}
+        )
+        sv_order = [(1, 1)] + [(1, v) for v in extra_s1] + [(2, 1)] + [(2, v) for v in extra_s2]
+        sv_order_by_m[m] = sv_order
+        sv_pos_by_m[m] = {sv: idx for idx, sv in enumerate(sv_order)}
+
+        m_len = layout.length(m)
+        ts_m = layout.time_sigs[m]
+        beat_divs = layout.beat_divs_for(m)
+        phase_off = layout.phase_offset_for(m)
+        is_pickup_m = (m == 0)
+
+        for st, vo in sv_order:
+            recs = records_by_msv.get((m, st, vo), [])
+            g_onsets = sorted(grace_by_msv.get((m, st, vo), {}).keys())
+            is_sec = vo > 1
+            sec_events: Optional[List[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]]] = None
+            if is_sec and avoid_forward_in_tuplets:
+                plan = _plan_secondary_voice_events(recs, g_onsets, m_len, beat_divs, ts_m, is_pickup_m, phase_off)
+                sec_plan_by_msv[(m, st, vo)] = plan
+                sec_events = plan[0]
+            reach_by_msv[(m, st, vo)] = _build_sv_reachability(
+                recs,
+                g_onsets,
+                m_len,
+                is_secondary_voice=is_sec,
+                avoid_forward_in_tuplets=avoid_forward_in_tuplets,
+                sec_events=sec_events,
+            )
+
+    accepted_splits_by_gap: Dict[Tuple[int, int, int, int, int], List[int]] = defaultdict(list)
+
+    def _split_is_tuplet_free(m_k: int, a: int, b: int) -> bool:
+        parts = _decompose_rest_span(
+            a,
+            b,
+            layout.beat_divs_for(m_k),
+            ts_m=layout.time_sigs[m_k],
+            m_len=layout.length(m_k),
+            is_pickup=(m_k == 0),
+            phase_offset=layout.phase_offset_for(m_k),
+        )
+        return all(_DIV_TO_SYMBOL.get(int(d), ("quarter", 0, None))[2] is None for _, d in parts)
+
+    def _try_accept_rest_split(m_k: int, sv: Tuple[int, int], ev_div: int) -> bool:
+        _, rest_gaps, _ = reach_by_msv[(m_k, sv[0], sv[1])]
+        for g_a, g_b in rest_gaps:
+            if not (g_a < ev_div < g_b):
+                continue
+            gap_key = (m_k, sv[0], sv[1], g_a, g_b)
+            prev_splits = accepted_splits_by_gap[gap_key]
+            cand_splits = sorted(set(prev_splits) | {ev_div})
+            sub_bounds = [g_a]
+            for sp in cand_splits:
+                if _split_is_tuplet_free(m_k, sub_bounds[-1], sp) and _split_is_tuplet_free(m_k, sp, g_b):
+                    sub_bounds.append(sp)
+            if ev_div in sub_bounds and all(sp in sub_bounds for sp in prev_splits):
+                accepted_splits_by_gap[gap_key] = cand_splits
+                return True
+            return False
+        return False
+
+    def _can_reach_cleanly_now(m_k: int, sv: Tuple[int, int], ev_div: int) -> bool:
+        if (m_k, sv[0], sv[1]) not in reach_by_msv:
+            return False
+        exact_ticks, rest_gaps, forward_gaps = reach_by_msv[(m_k, sv[0], sv[1])]
+        if ev_div in exact_ticks:
+            return True
+        if any(f_a < ev_div < f_b for f_a, f_b in forward_gaps):
+            return True
+        if sv[1] == 1 and any(g_a < ev_div < g_b for g_a, g_b in rest_gaps):
+            return _try_accept_rest_split(m_k, sv, ev_div)
+        return False
+
+    def _pick_clean_sv(m_k: int, ev_div: int, *, preferred_st: int = 1) -> Tuple[int, int]:
+        sv_list = sv_order_by_m.get(m_k, [(1, 1), (2, 1)])
+        pref_sv = (preferred_st, 1) if (preferred_st, 1) in sv_list else (1, 1)
+        exact_p, _, _ = reach_by_msv[(m_k, pref_sv[0], pref_sv[1])]
+        if ev_div in exact_p or _try_accept_rest_split(m_k, pref_sv, ev_div):
+            return pref_sv
+        # Tier 1: exact structural cursor on any other voice/staff in this measure
+        for sv in sv_list:
+            if sv == pref_sv:
+                continue
+            if ev_div in reach_by_msv[(m_k, sv[0], sv[1])][0]:
+                return sv
+        # Tier 2: clean tuplet-free rest split on opposite staff voice 1
+        for sv in sv_list:
+            if sv == pref_sv or sv[1] != 1:
+                continue
+            if _try_accept_rest_split(m_k, sv, ev_div):
+                return sv
+        # Tier 3: secondary voice `<forward>` interior split
+        for sv in sv_list:
+            if sv == pref_sv:
+                continue
+            _, _, fwd_gaps = reach_by_msv[(m_k, sv[0], sv[1])]
+            if any(f_a < ev_div < f_b for f_a, f_b in fwd_gaps):
+                return sv
+        return pref_sv
+
+    # Unified direction stream per (measure, staff, voice):
+    # canonical rank order at identical ticks:
+    #   0: pedal stop, 1: wedge stop, 2: octave-shift stop, 3: dynamics,
+    #   4: octave-shift start, 5: wedge start, 6: pedal start
+    # Each entry: (ev_div, rank, kind, payload, payload_staff)
+    dir_events_by_msv: Dict[Tuple[int, int, int], List[Tuple[int, int, str, object, int]]] = defaultdict(list)
+
+    for pm, pevs in pedal_events_by_measure.items():
+        for ev_div, ptype in pevs:
+            rk = 0 if ptype == "stop" else 6
+            dir_events_by_msv[(int(pm), 2, 1)].append((int(ev_div), rk, "pedal", ptype, 2))
+
+    for de in dyn_events_out:
+        st_d = int(de.staff) if int(de.staff) in (1, 2) else 1
+        m_d = int(de.measure)
+        d_div = int(de.onset_div)
+        host_sv = _pick_clean_sv(m_d, d_div, preferred_st=st_d)
+        dir_events_by_msv[(m_d, host_sv[0], host_sv[1])].append((d_div, 3, "dynamics", de.marking, st_d))
+
+    wedge_hosts: List[Tuple[int, Tuple[int, int], int, Tuple[int, int]]] = []
+    wedge_intervals: List[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int], int]] = []
+    for idx_w, w in enumerate(wedge_events_out):
+        sm, sdiv = int(w.start_measure), int(w.start_div)
+        em, ediv = int(w.end_measure), int(w.end_div)
+        host_s = _pick_clean_sv(sm, sdiv, preferred_st=1)
+        host_e = _pick_clean_sv(em, ediv, preferred_st=1)
+        if sm == em and sv_pos_by_m[sm][host_s] > sv_pos_by_m[em][host_e]:
+            if _can_reach_cleanly_now(em, host_s, ediv):
+                host_e = host_s
+            else:
+                host_s = (1, 1)
+        s_key = (sm, sv_pos_by_m[sm][host_s], sdiv, 1)
+        e_key = (em, sv_pos_by_m[em][host_e], ediv, 0)
+        wedge_hosts.append((sm, host_s, em, host_e))
+        wedge_intervals.append((s_key, e_key, idx_w))
+
+    wedge_nums = _allocate_doc_span_numbers(wedge_intervals)
+    for idx_w, w in enumerate(wedge_events_out):
+        sm, host_s, em, host_e = wedge_hosts[idx_w]
+        w_num = wedge_nums[idx_w]
+        dir_events_by_msv[(sm, host_s[0], host_s[1])].append(
+            (int(w.start_div), 5, "wedge", (w.kind, w_num), 1)
+        )
+        dir_events_by_msv[(em, host_e[0], host_e[1])].append(
+            (int(w.end_div), 1, "wedge", ("stop", w_num), 1)
+        )
+
+    ottava_voices: List[Tuple[int, int, int, Optional[int]]] = []
+    ottava_intervals: List[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int], int]] = []
+    for idx_o, sp in enumerate(ottava_spans_out):
+        st_o = int(sp.staff) if int(sp.staff) in (1, 2) else 1
+        v_start, v_stop, grace_stop_div = _resolve_ottava_span_voices(
+            sp, sv_order_by_m, records_by_msv, grace_by_msv, layout
+        )
+        sm, em = int(sp.start_measure), int(sp.end_measure)
+        stop_div_eff = int(sp.end_div) if grace_stop_div is None else int(grace_stop_div)
+        s_key = (sm, sv_pos_by_m[sm].get((st_o, v_start), 0), int(sp.start_div), 1)
+        e_key = (em, sv_pos_by_m[em].get((st_o, v_stop), 0), stop_div_eff, 0)
+        ottava_voices.append((st_o, v_start, v_stop, grace_stop_div))
+        ottava_intervals.append((s_key, e_key, idx_o))
+
+    ottava_nums = _allocate_doc_span_numbers(ottava_intervals)
+    for idx_o, sp in enumerate(ottava_spans_out):
+        st_o, v_start, v_stop, grace_stop_div = ottava_voices[idx_o]
+        o_num = ottava_nums[idx_o]
+        place_o = "below" if sp.shift_type == "up" else "above"
+        dir_events_by_msv[(int(sp.start_measure), st_o, v_start)].append(
+            (int(sp.start_div), 4, "octave_shift", (sp.shift_type, place_o, int(sp.size), o_num), st_o)
+        )
+        stop_div_eff = int(sp.end_div) if grace_stop_div is None else int(grace_stop_div)
+        # Rank 7 schedules grace-ended `<octave-shift type="stop"/>` immediately AFTER `_emit_grace_at_onset`
+        stop_rank = 2 if grace_stop_div is None else 7
+        dir_events_by_msv[(int(sp.end_measure), st_o, v_stop)].append(
+            (stop_div_eff, stop_rank, "octave_shift", ("stop", place_o, int(sp.size), o_num), st_o)
+        )
+
+    # Re-plan secondary voices that host interior non-pedal directions so `_plan_secondary_voice_gap`
+    # guards triplet cuts with `hidden_rest` instead of splitting `<forward>` into unsafe durations.
+    if avoid_forward_in_tuplets:
+        for (m, st, vo), d_evs in dir_events_by_msv.items():
+            if vo <= 1 or (m, st, vo) not in sec_plan_by_msv:
+                continue
+            m_len_m = layout.length(m)
+            cuts = sorted(
+                {ev_div for ev_div, _rk, kind, _pl, _ev_st in d_evs if 0 < ev_div < m_len_m and kind != "pedal"}
+            )
+            if not cuts:
+                continue
+            recs = records_by_msv.get((m, st, vo), [])
+            g_onsets = sorted(grace_by_msv.get((m, st, vo), {}).keys())
+            sec_plan_by_msv[(m, st, vo)] = _plan_secondary_voice_events(
+                recs,
+                g_onsets,
+                m_len_m,
+                layout.beat_divs_for(m),
+                layout.time_sigs[m],
+                (m == 0),
+                layout.phase_offset_for(m),
+                dir_cut_divs=cuts,
+            )
+
+    return sv_order_by_m, sec_plan_by_msv, dir_events_by_msv
+
+
 def build_musicxml_tree(
     result: ScoreResult,
     auto_clefs: bool = True,
@@ -3869,6 +4935,8 @@ def build_musicxml_tree(
     repeat_config: Optional[RepeatConfig] = None,
     tidy_micro_rests: bool = True,
     avoid_forward_in_tuplets: bool = True,
+    emit_dynamics: bool = True,
+    emit_ottava: bool = True,
 ) -> ET.ElementTree:
     """Build a valid MusicXML 3.1 ElementTree for a two-staff piano ScoreResult."""
     unfolded_layout = _build_measure_layout(result)
@@ -4024,7 +5092,6 @@ def build_musicxml_tree(
             )
 
         _fix_chord_augmented_unisons_in_records(records_by_msv, key_by_measure, grace_by_msv=grace_by_msv)
-        _assign_measure_accidentals(records_by_msv, layout, key_by_measure, grace_by_msv=grace_by_msv)
 
         pedal_events_by_measure: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
         for on_d, off_d in merged_pedal_divs:
@@ -4231,7 +5298,6 @@ def build_musicxml_tree(
             clef_by_measure[v_m] = (c_pair[0], c_pair[1])
 
         _fix_chord_augmented_unisons_in_records(records_by_msv, key_by_measure, grace_by_msv=grace_by_msv)
-        _assign_measure_accidentals(records_by_msv, layout, key_by_measure, grace_by_msv=grace_by_msv)
 
         # Clip/split sustain pedal intervals at every repeat & volta boundary so dropping duplicate
         # bars NEVER orphans a <pedal type="start"/> or breaks pedal_starts == pedal_stops.
@@ -4253,6 +5319,151 @@ def build_musicxml_tree(
                 continue
             pedal_events_by_measure[v_on].append((rel_on, "start"))
             pedal_events_by_measure[v_off].append((rel_off_m1 + 1, "stop"))
+
+    # Collect visual repeat/volta/seam boundaries when folded so neither wedges nor ottava
+    # spans ever cross repeat barlines or non-contiguous measure seams.
+    if not is_folded:
+        visual_blocked_boundaries: List[int] = []
+        eff_clef_segs_for_ottava = resolved_clef_segs
+    else:
+        vis_b_set: set[int] = set()
+        for v_m in left_barlines:
+            if layout.starts[v_m] > layout.starts[first_m]:
+                vis_b_set.add(layout.starts[v_m])
+        for v_m in right_barlines:
+            if layout.ends[v_m] < layout.total_divs:
+                vis_b_set.add(layout.ends[v_m])
+        for v_m, um_k in kept_pairs:
+            if prev_u_for_v.get(v_m) is not None and prev_u_for_v[v_m] != um_k - 1:
+                vis_b_set.add(layout.starts[v_m])
+        visual_blocked_boundaries = sorted(vis_b_set)
+        eff_clef_segs_for_ottava = _clef_segments_from_by_measure(clef_by_measure, first_m, last_m)
+
+    dyn_events_out: List[DynamicEvent] = []
+    wedge_events_out: List[WedgeEvent] = []
+    if emit_dynamics:
+        if not is_folded:
+            dyn_events_out, wedge_events_out = estimate_dynamics_and_wedges(
+                result.notes,
+                layout,
+            )
+        else:
+            unf_dyns, unf_wedges = estimate_dynamics_and_wedges(
+                result.notes,
+                unfolded_layout,
+                blocked_boundary_divs=sorted_boundaries,
+            )
+            # Track active unfolded dynamic marking at every unfolded measure entry & exit
+            unf_dyn_by_m: Dict[int, List[DynamicEvent]] = defaultdict(list)
+            for de in unf_dyns:
+                unf_dyn_by_m[de.measure].append(de)
+            unf_entry_marking: Dict[int, Optional[str]] = {}
+            unf_exit_marking: Dict[int, Optional[str]] = {}
+            cur_mk: Optional[str] = None
+            for um in range(unfolded_first_m, unfolded_last_m + 1):
+                unf_entry_marking[um] = cur_mk
+                for de in sorted(unf_dyn_by_m.get(um, ()), key=lambda x: x.onset_div):
+                    cur_mk = de.marking
+                unf_exit_marking[um] = cur_mk
+
+            kept_u_by_v = {v_m: um_k for v_m, um_k in kept_pairs}
+            for de in unf_dyns:
+                v_m = unfolded_to_kept_visual.get(de.measure)
+                if v_m is not None:
+                    dyn_events_out.append(
+                        DynamicEvent(
+                            measure=int(v_m),
+                            onset_div=int(de.onset_div),
+                            staff=int(de.staff),
+                            marking=de.marking,
+                        )
+                    )
+            # Restore entry dynamics across visual repeat seams (e.g., pass-2 change before
+            # continuation) and loop-back boundaries.
+            kept_dyn_by_vm: Dict[int, List[DynamicEvent]] = defaultdict(list)
+            for de in dyn_events_out:
+                kept_dyn_by_vm[de.measure].append(de)
+            vis_active_marking: Optional[str] = None
+            for v_m, um_k in kept_pairs:
+                prev_u = prev_u_for_v.get(v_m)
+                seam_before = (prev_u is None and um_k > unfolded_first_m) or (
+                    prev_u is not None and prev_u != um_k - 1
+                )
+                reset_src = repeat_clef_reset_src.get(v_m)
+
+                m_evs = sorted(kept_dyn_by_vm.get(v_m, ()), key=lambda d: d.onset_div)
+                has_start_dyn = any(d.onset_div == 0 for d in m_evs)
+                desired_entry = unf_entry_marking.get(um_k)
+
+                need_restate = False
+                if not has_start_dyn and desired_entry is not None:
+                    if seam_before and vis_active_marking != desired_entry:
+                        need_restate = True
+                    elif reset_src is not None:
+                        u_src = kept_u_by_v.get(reset_src)
+                        if u_src is not None:
+                            mk_exit = unf_exit_marking.get(u_src)
+                            if mk_exit is not None and desired_entry != mk_exit:
+                                need_restate = True
+                if need_restate and desired_entry is not None:
+                    ev_restate = DynamicEvent(measure=int(v_m), onset_div=0, staff=1, marking=desired_entry)
+                    dyn_events_out.append(ev_restate)
+                    m_evs = [ev_restate] + m_evs
+
+                for de in m_evs:
+                    vis_active_marking = de.marking
+
+            for w in unf_wedges:
+                v_sm = unfolded_to_kept_visual.get(w.start_measure)
+                v_em = unfolded_to_kept_visual.get(w.end_measure)
+                if v_sm is None or v_em is None or v_sm > v_em:
+                    continue
+                if all(kept_u_by_v.get(vk + 1) == (kept_u_by_v.get(vk, -999) + 1) for vk in range(v_sm, v_em)):
+                    wedge_events_out.append(
+                        WedgeEvent(
+                            start_measure=int(v_sm),
+                            start_div=int(w.start_div),
+                            end_measure=int(v_em),
+                            end_div=int(w.end_div),
+                            kind=w.kind,
+                        )
+                    )
+
+    ottava_spans_out: List[OttavaSpan] = []
+    if emit_ottava:
+        rec_qnotes = _build_reconciled_qnotes_for_layout(
+            records_by_msv,
+            grace_by_msv,
+            layout,
+            blocked_boundary_divs=visual_blocked_boundaries,
+        )
+        ottava_spans_out = estimate_ottava_spans(
+            rec_qnotes,
+            eff_clef_segs_for_ottava,
+            layout,
+            blocked_boundary_divs=visual_blocked_boundaries,
+        )
+
+    _assign_measure_accidentals(
+        records_by_msv,
+        layout,
+        key_by_measure,
+        grace_by_msv=grace_by_msv,
+        ottava_spans=ottava_spans_out,
+    )
+
+    sv_order_by_m, sec_plan_by_msv, dir_events_by_msv = _schedule_measure_directions(
+        first_m,
+        last_m,
+        layout,
+        records_by_msv,
+        grace_by_msv,
+        pedal_events_by_measure,
+        dyn_events_out,
+        wedge_events_out,
+        ottava_spans_out,
+        avoid_forward_in_tuplets=avoid_forward_in_tuplets,
+    )
 
     root = ET.Element("score-partwise", version="3.1")
     work = ET.SubElement(root, "work")
@@ -4363,31 +5574,7 @@ def build_musicxml_tree(
         prev_tempo_sig = tempo_sig
         prev_clefs = (c1_m, c2_m)
 
-        extra_s1 = sorted(
-            {
-                v
-                for (mk, st, v), recs in records_by_msv.items()
-                if mk == m and st == 1 and v > 1 and recs
-            }
-            | {
-                v
-                for (mk, st, v), gmap in grace_by_msv.items()
-                if mk == m and st == 1 and v > 1 and gmap
-            }
-        )
-        extra_s2 = sorted(
-            {
-                v
-                for (mk, st, v), recs in records_by_msv.items()
-                if mk == m and st == 2 and v > 1 and recs
-            }
-            | {
-                v
-                for (mk, st, v), gmap in grace_by_msv.items()
-                if mk == m and st == 2 and v > 1 and gmap
-            }
-        )
-        sv_order: List[Tuple[int, int]] = [(1, 1)] + [(1, v) for v in extra_s1] + [(2, 1)] + [(2, v) for v in extra_s2]
+        sv_order = sv_order_by_m[m]
 
         for sv_idx, (staff, voice) in enumerate(sv_order):
             if sv_idx > 0:
@@ -4400,15 +5587,15 @@ def build_musicxml_tree(
             grace_onsets = sorted(grace_by_on.keys())
             g_ptr = 0
 
-            # Sort stop before start at identical offsets so re-pedals close cleanly before reopening
-            if staff == 2 and voice == 1 and pedal_events_by_measure.get(m):
-                p_events = sorted(
-                    pedal_events_by_measure[m],
-                    key=lambda ev: (ev[0], 0 if ev[1] == "stop" else 1),
+            # Sort direction events chronologically with canonical stop-before-start rank ordering
+            if dir_events_by_msv.get((m, staff, voice)):
+                d_events = sorted(
+                    dir_events_by_msv[(m, staff, voice)],
+                    key=lambda ev: (ev[0], ev[1]),
                 )
             else:
-                p_events = []
-            p_ptr = 0
+                d_events = []
+            d_ptr = 0
 
             # Compute multi-level beat beaming (beam 1..4 + hooks) and explicit tuplet brackets
             phase_off = layout.phase_offset_for(m)
@@ -4417,75 +5604,36 @@ def build_musicxml_tree(
             is_pickup_m = (m == 0)
 
             if is_secondary_voice and avoid_forward_in_tuplets:
-                tuplet_spans = _collect_tuplet_spans(chord_records, phase_offset=phase_off, m_len=m_len)
-                # Build chronological timeline replacing any tuplet/triplet-tick gaps with invisible rests
-                sec_events: List[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]] = []
-                cur_plan = 0
-                gp_plan = 0
-                for idx_r, (on_d, dur_d, uniq_chord) in enumerate(chord_records):
-                    while gp_plan < len(grace_onsets) and grace_onsets[gp_plan] < on_d:
-                        g_on = grace_onsets[gp_plan]
-                        if g_on > cur_plan:
-                            for gk, g_st, g_du in _plan_secondary_voice_gap(
-                                cur_plan, g_on, tuplet_spans, ts_m=ts_m, beat_divs=beat_divs, m_len=m_len, is_pickup=is_pickup_m, phase_offset=phase_off
-                            ):
-                                sec_events.append((gk, g_st, g_du, None, -1))
-                            cur_plan = g_on
-                        gp_plan += 1
-                    if on_d > cur_plan:
-                        for gk, g_st, g_du in _plan_secondary_voice_gap(
-                            cur_plan, on_d, tuplet_spans, ts_m=ts_m, beat_divs=beat_divs, m_len=m_len, is_pickup=is_pickup_m, phase_offset=phase_off
-                        ):
-                            sec_events.append((gk, g_st, g_du, None, -1))
-                        cur_plan = on_d
-                    while gp_plan < len(grace_onsets) and grace_onsets[gp_plan] <= on_d:
-                        gp_plan += 1
-                    sec_events.append(("chord", on_d, dur_d, uniq_chord, idx_r))
-                    cur_plan = on_d + dur_d
-                while gp_plan < len(grace_onsets):
-                    g_on = min(m_len, grace_onsets[gp_plan])
-                    if g_on > cur_plan:
-                        for gk, g_st, g_du in _plan_secondary_voice_gap(
-                            cur_plan, g_on, tuplet_spans, ts_m=ts_m, beat_divs=beat_divs, m_len=m_len, is_pickup=is_pickup_m, phase_offset=phase_off
-                        ):
-                            sec_events.append((gk, g_st, g_du, None, -1))
-                        cur_plan = g_on
-                    gp_plan += 1
-                if cur_plan < m_len:
-                    for gk, g_st, g_du in _plan_secondary_voice_gap(
-                        cur_plan, m_len, tuplet_spans, ts_m=ts_m, beat_divs=beat_divs, m_len=m_len, is_pickup=is_pickup_m, phase_offset=phase_off
-                    ):
-                        sec_events.append((gk, g_st, g_du, None, -1))
-
-                # Compute unified tuplet brackets over chords + invisible rests (excluding forward advances)
-                timed_ev_map: Dict[int, int] = {}
-                timed_recs: List[Tuple[int, int, object]] = []
-                timed_rest_flags: List[bool] = []
-                for ev_i, (ekind, eon, edur, _ech, _eridx) in enumerate(sec_events):
-                    if ekind != "forward":
-                        timed_ev_map[ev_i] = len(timed_recs)
-                        timed_recs.append((eon, edur, None))
-                        timed_rest_flags.append(ekind != "chord")
-                t_starts_ev, t_stops_ev = _compute_tuplet_brackets(
-                    timed_recs, phase_offset=phase_off, is_rest_flags=timed_rest_flags
-                )
+                sec_events, t_starts_ev, t_stops_ev, timed_ev_map = sec_plan_by_msv[(m, staff, voice)]
 
                 cur = 0
                 for ev_i, (ekind, eon, edur, ech, eridx) in enumerate(sec_events):
                     while g_ptr < len(grace_onsets) and grace_onsets[g_ptr] <= eon:
-                        while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
-                            _emit_pedal_direction(m_el, p_events[p_ptr][1])
-                            p_ptr += 1
+                        while d_ptr < len(d_events) and (
+                            d_events[d_ptr][0] < cur or (d_events[d_ptr][0] == cur and d_events[d_ptr][1] < 7)
+                        ):
+                            _emit_direction_payload(
+                                m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                            )
+                            d_ptr += 1
                         _emit_grace_at_onset(m_el, grace_by_on[grace_onsets[g_ptr]], staff, xml_voice)
                         g_ptr += 1
-                    while p_ptr < len(p_events) and p_events[p_ptr][0] <= eon:
-                        _emit_pedal_direction(m_el, p_events[p_ptr][1])
-                        p_ptr += 1
+                    while d_ptr < len(d_events) and d_events[d_ptr][0] <= eon:
+                        _emit_direction_payload(
+                            m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                        )
+                        d_ptr += 1
 
                     if ekind == "forward":
-                        _emit_forward(m_el, edur, staff, xml_voice)
+                        d_ptr = _emit_forward_with_directions(
+                            m_el, cur, cur + edur, staff, xml_voice, d_events, d_ptr
+                        )
                     elif ekind == "hidden_rest":
                         ti = timed_ev_map[ev_i]
+                        while d_ptr < len(d_events) and cur < d_events[d_ptr][0] < cur + edur:
+                            ev_div, _rk, kind, pl, ev_st = d_events[d_ptr]
+                            _emit_direction_payload(m_el, kind, pl, ev_st, offset_div=ev_div - cur)
+                            d_ptr += 1
                         _append_note_element(
                             m_el,
                             is_rest=True,
@@ -4499,10 +5647,10 @@ def build_musicxml_tree(
                     else:
                         assert ech is not None
                         ti = timed_ev_map[ev_i]
-                        while p_ptr < len(p_events) and cur < p_events[p_ptr][0] < cur + edur:
-                            ev_div, ptype = p_events[p_ptr]
-                            _emit_pedal_direction(m_el, ptype, offset_div=ev_div - cur)
-                            p_ptr += 1
+                        while d_ptr < len(d_events) and cur < d_events[d_ptr][0] < cur + edur:
+                            ev_div, _rk, kind, pl, ev_st = d_events[d_ptr]
+                            _emit_direction_payload(m_el, kind, pl, ev_st, offset_div=ev_div - cur)
+                            d_ptr += 1
                         for c_idx, seg in enumerate(ech):
                             _append_note_element(
                                 m_el,
@@ -4525,14 +5673,25 @@ def build_musicxml_tree(
                     cur = eon + edur
 
                 while g_ptr < len(grace_onsets):
-                    while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
-                        _emit_pedal_direction(m_el, p_events[p_ptr][1])
-                        p_ptr += 1
+                    while d_ptr < len(d_events) and (
+                        d_events[d_ptr][0] < cur or (d_events[d_ptr][0] == cur and d_events[d_ptr][1] < 7)
+                    ):
+                        _emit_direction_payload(
+                            m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                        )
+                        d_ptr += 1
                     _emit_grace_at_onset(m_el, grace_by_on[grace_onsets[g_ptr]], staff, xml_voice)
                     g_ptr += 1
-                while p_ptr < len(p_events):
-                    _emit_pedal_direction(m_el, p_events[p_ptr][1])
-                    p_ptr += 1
+                    while d_ptr < len(d_events) and d_events[d_ptr][0] <= cur:
+                        _emit_direction_payload(
+                            m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                        )
+                        d_ptr += 1
+                while d_ptr < len(d_events):
+                    _emit_direction_payload(
+                        m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                    )
+                    d_ptr += 1
                 continue
 
             tuplet_starts, tuplet_stops = _compute_tuplet_brackets(chord_records, phase_offset=phase_off)
@@ -4541,15 +5700,15 @@ def build_musicxml_tree(
                 while g_ptr < len(grace_onsets) and grace_onsets[g_ptr] < on_d:
                     g_on = grace_onsets[g_ptr]
                     if g_on > cur:
-                        p_ptr = _emit_rests_with_pedals(
+                        d_ptr = _emit_rests_with_directions(
                             m_el,
                             cur,
                             g_on,
                             staff,
                             xml_voice,
                             beat_divs,
-                            p_events,
-                            p_ptr,
+                            d_events,
+                            d_ptr,
                             use_forward=is_secondary_voice,
                             ts_m=ts_m,
                             m_len=m_len,
@@ -4557,22 +5716,31 @@ def build_musicxml_tree(
                             phase_offset=phase_off,
                         )
                         cur = g_on
-                    while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
-                        _emit_pedal_direction(m_el, p_events[p_ptr][1])
-                        p_ptr += 1
+                    while d_ptr < len(d_events) and (
+                        d_events[d_ptr][0] < cur or (d_events[d_ptr][0] == cur and d_events[d_ptr][1] < 7)
+                    ):
+                        _emit_direction_payload(
+                            m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                        )
+                        d_ptr += 1
                     _emit_grace_at_onset(m_el, grace_by_on[g_on], staff, xml_voice)
                     g_ptr += 1
+                    while d_ptr < len(d_events) and d_events[d_ptr][0] <= cur:
+                        _emit_direction_payload(
+                            m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                        )
+                        d_ptr += 1
 
                 if on_d > cur:
-                    p_ptr = _emit_rests_with_pedals(
+                    d_ptr = _emit_rests_with_directions(
                         m_el,
                         cur,
                         on_d,
                         staff,
                         xml_voice,
                         beat_divs,
-                        p_events,
-                        p_ptr,
+                        d_events,
+                        d_ptr,
                         use_forward=is_secondary_voice,
                         ts_m=ts_m,
                         m_len=m_len,
@@ -4580,19 +5748,21 @@ def build_musicxml_tree(
                         phase_offset=phase_off,
                     )
                     cur = on_d
-                while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
-                    _emit_pedal_direction(m_el, p_events[p_ptr][1])
-                    p_ptr += 1
+                while d_ptr < len(d_events) and d_events[d_ptr][0] <= cur:
+                    _emit_direction_payload(
+                        m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                    )
+                    d_ptr += 1
 
                 while g_ptr < len(grace_onsets) and grace_onsets[g_ptr] <= on_d:
                     _emit_grace_at_onset(m_el, grace_by_on[grace_onsets[g_ptr]], staff, xml_voice)
                     g_ptr += 1
 
-                # Emit pedal events falling strictly inside this sounding chord using positive MusicXML <offset>
-                while p_ptr < len(p_events) and cur < p_events[p_ptr][0] < cur + dur_d:
-                    ev_div, ptype = p_events[p_ptr]
-                    _emit_pedal_direction(m_el, ptype, offset_div=ev_div - cur)
-                    p_ptr += 1
+                # Emit direction events falling strictly inside this sounding chord using positive <offset>
+                while d_ptr < len(d_events) and cur < d_events[d_ptr][0] < cur + dur_d:
+                    ev_div, _rk, kind, pl, ev_st = d_events[d_ptr]
+                    _emit_direction_payload(m_el, kind, pl, ev_st, offset_div=ev_div - cur)
+                    d_ptr += 1
 
                 for c_idx, seg in enumerate(uniq_chord):
                     _append_note_element(
@@ -4618,15 +5788,15 @@ def build_musicxml_tree(
             while g_ptr < len(grace_onsets):
                 g_on = min(m_len, grace_onsets[g_ptr])
                 if g_on > cur:
-                    p_ptr = _emit_rests_with_pedals(
+                    d_ptr = _emit_rests_with_directions(
                         m_el,
                         cur,
                         g_on,
                         staff,
                         xml_voice,
                         beat_divs,
-                        p_events,
-                        p_ptr,
+                        d_events,
+                        d_ptr,
                         use_forward=is_secondary_voice,
                         ts_m=ts_m,
                         m_len=m_len,
@@ -4634,22 +5804,31 @@ def build_musicxml_tree(
                         phase_offset=phase_off,
                     )
                     cur = g_on
-                while p_ptr < len(p_events) and p_events[p_ptr][0] <= cur:
-                    _emit_pedal_direction(m_el, p_events[p_ptr][1])
-                    p_ptr += 1
+                while d_ptr < len(d_events) and (
+                    d_events[d_ptr][0] < cur or (d_events[d_ptr][0] == cur and d_events[d_ptr][1] < 7)
+                ):
+                    _emit_direction_payload(
+                        m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                    )
+                    d_ptr += 1
                 _emit_grace_at_onset(m_el, grace_by_on[grace_onsets[g_ptr]], staff, xml_voice)
                 g_ptr += 1
+                while d_ptr < len(d_events) and d_events[d_ptr][0] <= cur:
+                    _emit_direction_payload(
+                        m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                    )
+                    d_ptr += 1
 
             if cur < m_len:
-                p_ptr = _emit_rests_with_pedals(
+                d_ptr = _emit_rests_with_directions(
                     m_el,
                     cur,
                     m_len,
                     staff,
                     xml_voice,
                     beat_divs,
-                    p_events,
-                    p_ptr,
+                    d_events,
+                    d_ptr,
                     use_forward=is_secondary_voice,
                     ts_m=ts_m,
                     m_len=m_len,
@@ -4658,9 +5837,11 @@ def build_musicxml_tree(
                 )
                 cur = m_len
 
-            while p_ptr < len(p_events):
-                _emit_pedal_direction(m_el, p_events[p_ptr][1])
-                p_ptr += 1
+            while d_ptr < len(d_events):
+                _emit_direction_payload(
+                    m_el, d_events[d_ptr][2], d_events[d_ptr][3], d_events[d_ptr][4]
+                )
+                d_ptr += 1
 
         # Right barline MUST be emitted LAST inside <measure>
         if m in right_barlines:
@@ -4679,6 +5860,8 @@ def export_musicxml(
     repeat_config: Optional[RepeatConfig] = None,
     tidy_micro_rests: bool = True,
     avoid_forward_in_tuplets: bool = True,
+    emit_dynamics: bool = True,
+    emit_ottava: bool = True,
 ) -> Path:
     """Write a ScoreResult to a MusicXML file with proper XML declaration and DOCTYPE."""
     output_path = Path(output_path)
@@ -4690,6 +5873,8 @@ def export_musicxml(
         repeat_config=repeat_config,
         tidy_micro_rests=tidy_micro_rests,
         avoid_forward_in_tuplets=avoid_forward_in_tuplets,
+        emit_dynamics=emit_dynamics,
+        emit_ottava=emit_ottava,
     )
     xml_body = ET.tostring(tree.getroot(), encoding="unicode")
     header = (
@@ -4697,7 +5882,7 @@ def export_musicxml(
         '<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN" '
         '"http://www.musicxml.org/dtds/partwise.dtd">\n'
     )
-    output_path.write_text(header + xml_body + "\n", encoding="utf-8")
+    output_path.write_text(header + xml_body + "\n", encoding="utf-8", newline="\n")
     return output_path
 
 
@@ -4714,11 +5899,16 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
     tie_stops = len(root.findall(".//tie[@type='stop']"))
     pedal_starts = len(root.findall(".//pedal[@type='start']"))
     pedal_stops = len(root.findall(".//pedal[@type='stop']"))
+    wedge_starts = len(root.findall(".//wedge[@type='crescendo']")) + len(root.findall(".//wedge[@type='diminuendo']"))
+    wedge_stops = len(root.findall(".//wedge[@type='stop']"))
+    octave_shift_starts = len(root.findall(".//octave-shift[@type='up']")) + len(root.findall(".//octave-shift[@type='down']"))
+    octave_shift_stops = len(root.findall(".//octave-shift[@type='stop']"))
     measures = root.findall(".//measure")
     max_attrs_per_measure = max((len(m.findall("attributes")) for m in measures), default=0)
     attributes_dtd_valid = _validate_attributes_dtd_order(root)
     notes_dtd_valid = _validate_notes_dtd_order(root)
     barlines_dtd_valid = _validate_barlines_dtd_order(root)
+    directions_dtd_valid = _validate_directions_dtd_order(root)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -4730,10 +5920,13 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
     valid = (
         (tie_starts == tie_stops)
         and (pedal_starts == pedal_stops)
+        and (wedge_starts == wedge_stops)
+        and (octave_shift_starts == octave_shift_stops)
         and (max_attrs_per_measure <= 1)
         and attributes_dtd_valid
         and notes_dtd_valid
         and barlines_dtd_valid
+        and directions_dtd_valid
     )
     return {
         "path": str(path),
@@ -4743,9 +5936,14 @@ def validate_musicxml(path: Path) -> Dict[str, object]:
         "tie_stops": tie_stops,
         "pedal_starts": pedal_starts,
         "pedal_stops": pedal_stops,
+        "wedge_starts": wedge_starts,
+        "wedge_stops": wedge_stops,
+        "octave_shift_starts": octave_shift_starts,
+        "octave_shift_stops": octave_shift_stops,
         "max_attributes_per_measure": int(max_attrs_per_measure),
         "attributes_dtd_valid": bool(attributes_dtd_valid),
         "notes_dtd_valid": bool(notes_dtd_valid),
         "barlines_dtd_valid": bool(barlines_dtd_valid),
+        "directions_dtd_valid": bool(directions_dtd_valid),
         "valid": bool(valid),
     }
