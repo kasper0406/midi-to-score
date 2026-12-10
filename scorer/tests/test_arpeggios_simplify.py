@@ -1003,6 +1003,21 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
     assert len(r_st_def.findall(".//measure")) == 4  # Valid steady fold preserved on default export!
     assert res_steady.metadata["repeat_map"]["folded"] is True  # type: ignore[index]
 
+    # 2d. Top RH melody jump (42 -> 99) over loud constant lower RH chord tones (84) + LH (45) must NOT fold!
+    inner_loud_notes = [
+        _qn(f"il_{i}_{j}", p, float(i), 1.0, velocity=v, staff=s, voice=1, bpm=100.0)
+        for i in range(32)
+        for j, (p, v, s) in enumerate([(76 + (i % 4), 42 if i < 16 else 99, 1), (64 + (i % 2), 84, 1), (60, 84, 1), (48, 45, 2)])
+    ]
+    res_il = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=inner_loud_notes, pedal_lines=[])
+    r_il_fresh = build_musicxml_tree(copy.deepcopy(res_il), detect_repeats=True)
+    assert len(r_il_fresh.findall(".//measure")) == 8
+    assert [x.tag for x in r_il_fresh.findall(".//dynamics/*")] == ["p", "ff"]
+    build_musicxml_tree(res_il, detect_repeats=True, emit_dynamics=False)
+    r_il_def = build_musicxml_tree(res_il)
+    assert len(r_il_def.findall(".//measure")) == 8
+    assert [x.tag for x in r_il_def.findall(".//dynamics/*")] == ["p", "ff"]
+
     # 3. Keyword-only guard: passing 7th positional arg to build_musicxml_tree / 8th to export_musicxml raises TypeError
     with pytest.raises(TypeError):
         build_musicxml_tree(res_p2, True, False, None, True, True, False)  # type: ignore[misc]

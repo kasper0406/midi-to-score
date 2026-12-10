@@ -359,8 +359,10 @@ def _bar_velocity_features(
     vels_all: Sequence[float],
     vels_rh: Sequence[float],
     vels_lh: Sequence[float],
-) -> Optional[Tuple[float, float, Optional[float], Optional[float]]]:
-    """Summarize a bar's velocity profile as `(all_mean, top25_mean, rh_mean, lh_mean)`."""
+    mel_top_slots: Mapping[int, Tuple[int, float]],
+    rh_top_slots: Mapping[int, Tuple[int, float]],
+) -> Optional[Tuple[float, float, Optional[float], Optional[float], Optional[float], Optional[float]]]:
+    """Summarize a bar's velocity profile as `(all_mean, top25_mean, rh_mean, lh_mean, mel_top_mean, rh_top_mean)`."""
     n = len(vels_all)
     if n == 0:
         return None
@@ -370,22 +372,28 @@ def _bar_velocity_features(
     top25_mean = sum(top_vals) / float(k_top)
     rh_mean = (sum(vels_rh) / float(len(vels_rh))) if vels_rh else None
     lh_mean = (sum(vels_lh) / float(len(vels_lh))) if vels_lh else None
-    return (all_mean, top25_mean, rh_mean, lh_mean)
+    mel_top_mean = (
+        (sum(v for _p, v in mel_top_slots.values()) / float(len(mel_top_slots))) if mel_top_slots else None
+    )
+    rh_top_mean = (
+        (sum(v for _p, v in rh_top_slots.values()) / float(len(rh_top_slots))) if rh_top_slots else None
+    )
+    return (all_mean, top25_mean, rh_mean, lh_mean, mel_top_mean, rh_top_mean)
 
 
 def _bar_vel_pair_exceeds(
-    f1: Optional[Tuple[float, float, Optional[float], Optional[float]]],
-    f2: Optional[Tuple[float, float, Optional[float], Optional[float]]],
+    f1: Optional[Tuple[float, float, Optional[float], Optional[float], Optional[float], Optional[float]]],
+    f2: Optional[Tuple[float, float, Optional[float], Optional[float], Optional[float], Optional[float]]],
     thresh: float,
 ) -> bool:
     if f1 is None or f2 is None:
         return False
     if abs(f1[0] - f2[0]) >= thresh or abs(f1[1] - f2[1]) >= thresh:
         return True
-    if f1[2] is not None and f2[2] is not None and abs(f1[2] - f2[2]) >= thresh:
-        return True
-    if f1[3] is not None and f2[3] is not None and abs(f1[3] - f2[3]) >= thresh:
-        return True
+    for idx in (2, 3, 4, 5):
+        a, b = f1[idx], f2[idx]
+        if a is not None and b is not None and abs(a - b) >= thresh:
+            return True
     return False
 
 
@@ -402,25 +410,46 @@ def repeat_map_violates_velocity_contrast(
     vels_all: Dict[int, List[float]] = defaultdict(list)
     vels_rh: Dict[int, List[float]] = defaultdict(list)
     vels_lh: Dict[int, List[float]] = defaultdict(list)
+    mel_top: Dict[int, Dict[int, Tuple[int, float]]] = defaultdict(dict)
+    rh_top: Dict[int, Dict[int, Tuple[int, float]]] = defaultdict(dict)
     div_per_q = float(DIVISIONS_PER_QUARTER)
+    slot_scale = 4.0 / div_per_q
     for nt in result.notes:
         if nt.is_grace:
             continue
         on_d = int(nt.onset_quarter * div_per_q + 0.5)
-        m_on, _rel = unfolded_layout.div_to_measure_rel(on_d)  # type: ignore[attr-defined]
+        m_on, rel_on = unfolded_layout.div_to_measure_rel(on_d)  # type: ignore[attr-defined]
         if m_on < 1:
             continue
+        slot = int(rel_on * slot_scale + 0.5)
         vf = float(nt.velocity)
+        pi = int(nt.pitch)
         vels_all[m_on].append(vf)
+        prev_m = mel_top[m_on].get(slot)
+        if prev_m is None or pi > prev_m[0] or (pi == prev_m[0] and vf > prev_m[1]):
+            mel_top[m_on][slot] = (pi, vf)
         if int(nt.staff) == 2:
             vels_lh[m_on].append(vf)
         else:
             vels_rh[m_on].append(vf)
-    feats_cache: Dict[int, Optional[Tuple[float, float, Optional[float], Optional[float]]]] = {}
+            prev_r = rh_top[m_on].get(slot)
+            if prev_r is None or pi > prev_r[0] or (pi == prev_r[0] and vf > prev_r[1]):
+                rh_top[m_on][slot] = (pi, vf)
+    feats_cache: Dict[
+        int, Optional[Tuple[float, float, Optional[float], Optional[float], Optional[float], Optional[float]]]
+    ] = {}
 
-    def _feat(bm: int) -> Optional[Tuple[float, float, Optional[float], Optional[float]]]:
+    def _feat(
+        bm: int,
+    ) -> Optional[Tuple[float, float, Optional[float], Optional[float], Optional[float], Optional[float]]]:
         if bm not in feats_cache:
-            feats_cache[bm] = _bar_velocity_features(vels_all.get(bm, ()), vels_rh.get(bm, ()), vels_lh.get(bm, ()))
+            feats_cache[bm] = _bar_velocity_features(
+                vels_all.get(bm, ()),
+                vels_rh.get(bm, ()),
+                vels_lh.get(bm, ()),
+                mel_top.get(bm, {}),
+                rh_top.get(bm, {}),
+            )
         return feats_cache[bm]
 
     thresh = float(max_bar_vel_diff)
@@ -554,6 +583,8 @@ def detect_repeat_sections(
     vels_all_bar: List[List[float]] = [[] for _ in range(num_bars + 1)] if track_vel else []
     vels_rh_bar: List[List[float]] = [[] for _ in range(num_bars + 1)] if track_vel else []
     vels_lh_bar: List[List[float]] = [[] for _ in range(num_bars + 1)] if track_vel else []
+    mel_top_bar: List[Dict[int, Tuple[int, float]]] = [{} for _ in range(num_bars + 1)] if track_vel else []
+    rh_top_bar: List[Dict[int, Tuple[int, float]]] = [{} for _ in range(num_bars + 1)] if track_vel else []
     arp_sigs_bar: List[Dict[Tuple[int, int, str], int]] = (
         [defaultdict(int) for _ in range(num_bars + 1)] if arpeggiate_by_index is not None else []
     )
@@ -629,10 +660,16 @@ def detect_repeat_sections(
         if track_vel:
             vel_f = float(nt.velocity)
             vels_all_bar[m_on].append(vel_f)
+            prev_m = mel_top_bar[m_on].get(slot)
+            if prev_m is None or pitch > prev_m[0] or (pitch == prev_m[0] and vel_f > prev_m[1]):
+                mel_top_bar[m_on][slot] = (pitch, vel_f)
             if staff == 2:
                 vels_lh_bar[m_on].append(vel_f)
             else:
                 vels_rh_bar[m_on].append(vel_f)
+                prev_r = rh_top_bar[m_on].get(slot)
+                if prev_r is None or pitch > prev_r[0] or (pitch == prev_r[0] and vel_f > prev_r[1]):
+                    rh_top_bar[m_on][slot] = (pitch, vel_f)
         all_pitch_bars[m_on][pitch] += 1
         po_bars[m_on][pitch].append(slot)
         if staff == 2:
@@ -647,8 +684,15 @@ def detect_repeat_sections(
                 arp_sigs_bar[m_on][(staff, slot, arp_dir)] += 1
 
     # Prefix sums of note counts for O(1) pass content checks
-    vel_feats_bar: List[Optional[Tuple[float, float, Optional[float], Optional[float]]]] = (
-        [_bar_velocity_features(vels_all_bar[b], vels_rh_bar[b], vels_lh_bar[b]) for b in range(num_bars + 1)]
+    vel_feats_bar: List[
+        Optional[Tuple[float, float, Optional[float], Optional[float], Optional[float], Optional[float]]]
+    ] = (
+        [
+            _bar_velocity_features(
+                vels_all_bar[b], vels_rh_bar[b], vels_lh_bar[b], mel_top_bar[b], rh_top_bar[b]
+            )
+            for b in range(num_bars + 1)
+        ]
         if track_vel
         else []
     )
