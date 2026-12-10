@@ -13,9 +13,11 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from .dynamics import DynamicEvent, WedgeEvent, estimate_dynamics_and_wedges
+from .ornaments import RolledChordConfig, detect_rolled_chords
 from .ottava import OttavaSpan, estimate_ottava_spans
 from .pitch import resolve_chord_augmented_unison_spellings
 from .quantize import DIVISIONS_PER_QUARTER
+from .simplify import SimplifyConfig, simplify_score_result
 from .types import QuantizedNote, ScoreResult, TimeSignature
 
 if TYPE_CHECKING:
@@ -245,8 +247,28 @@ _NOTE_CHILD_DTD_RANK: Dict[str, int] = {
 }
 
 
+_NOTATIONS_CHOICE_TAGS: frozenset[str] = frozenset(
+    {
+        "tied",
+        "slur",
+        "tuplet",
+        "glissando",
+        "slide",
+        "ornaments",
+        "technical",
+        "articulations",
+        "dynamics",
+        "fermata",
+        "arpeggiate",
+        "non-arpeggiate",
+        "accidental-mark",
+        "other-notation",
+    }
+)
+
+
 def _validate_notes_dtd_order(root: ET.Element) -> bool:
-    """Check MusicXML 3.1 DTD invariants & child element ordering for `<note>` elements."""
+    """Check MusicXML 3.1 DTD invariants & child element ordering for `<note>` and `<notations>` elements."""
     for note_el in root.findall(".//measure/note"):
         children = list(note_el)
         if not children:
@@ -254,9 +276,10 @@ def _validate_notes_dtd_order(root: ET.Element) -> bool:
         tags = [c.tag for c in children]
         has_grace = "grace" in tags
         has_duration = "duration" in tags
+        has_rest = "rest" in tags
         if has_grace:
             # Per MusicXML 3.1 DTD: <grace> MUST come first and MUST NOT have <duration> or <rest>
-            if tags[0] != "grace" or has_duration or "rest" in tags:
+            if tags[0] != "grace" or has_duration or has_rest:
                 return False
             if "chord" in tags and tags[1] != "chord":
                 return False
@@ -269,6 +292,33 @@ def _validate_notes_dtd_order(root: ET.Element) -> bool:
             if rank is None or rank < prev_rank:
                 return False
             prev_rank = rank
+        for not_el in note_el.findall("notations"):
+            seen_footnote = False
+            seen_level = False
+            in_choice = False
+            for sub in not_el:
+                stag = sub.tag
+                if stag == "footnote":
+                    if seen_footnote or seen_level or in_choice:
+                        return False
+                    seen_footnote = True
+                elif stag == "level":
+                    if seen_level or in_choice:
+                        return False
+                    seen_level = True
+                elif stag in _NOTATIONS_CHOICE_TAGS:
+                    in_choice = True
+                    if stag == "arpeggiate":
+                        if has_rest:
+                            return False
+                        arp_dir = sub.get("direction")
+                        if arp_dir is not None and arp_dir not in ("up", "down"):
+                            return False
+                        arp_num = sub.get("number")
+                        if arp_num is not None and arp_num not in ("1", "2", "3", "4", "5", "6"):
+                            return False
+                else:
+                    return False
     return True
 
 
@@ -1250,6 +1300,8 @@ class _MeasureNoteSeg:
     tie_stop: bool = False
     accidental: Optional[str] = None
     staccato: bool = False
+    arpeggiate_dir: Optional[str] = None
+    arpeggiate_group_id: Optional[int] = None
 
 
 @dataclass
@@ -1388,6 +1440,8 @@ def _append_note_element(
     tuplet_start: bool = False,
     tuplet_stop: bool = False,
     staccato: bool = False,
+    arpeggiate_dir: Optional[str] = None,
+    arpeggiate_number: Optional[int] = None,
     print_object: bool = True,
 ) -> None:
     note_attrs = {"print-object": "no"} if not print_object else {}
@@ -1430,7 +1484,8 @@ def _append_note_element(
                 b_el.text = b_state
 
     emit_staccato = bool(staccato and not is_rest and not is_chord)
-    if tie_start or tie_stop or tuplet_start or tuplet_stop or emit_staccato:
+    emit_arpeggiate = bool(arpeggiate_dir in ("up", "down") and not is_rest and not tie_stop)
+    if tie_start or tie_stop or tuplet_start or tuplet_stop or emit_staccato or emit_arpeggiate:
         notations = ET.SubElement(note_el, "notations")
         if tie_stop:
             ET.SubElement(notations, "tied", type="stop")
@@ -1443,6 +1498,11 @@ def _append_note_element(
         if emit_staccato:
             arts = ET.SubElement(notations, "articulations")
             ET.SubElement(arts, "staccato")
+        if emit_arpeggiate:
+            arp_attrs = {"direction": str(arpeggiate_dir)}
+            if arpeggiate_number is not None:
+                arp_attrs["number"] = str(int(arpeggiate_number))
+            ET.SubElement(notations, "arpeggiate", arp_attrs)
 
 
 def _emit_pedal_direction(parent: ET.Element, ptype: str, offset_div: int = 0) -> None:
@@ -2580,6 +2640,8 @@ def _extract_grace_notes(
 def _split_notes_into_measures(
     result: ScoreResult,
     layout: Optional[_MeasureLayout] = None,
+    arpeggiate_by_index: Optional[Mapping[int, str]] = None,
+    arpeggiate_group_by_index: Optional[Mapping[int, int]] = None,
 ) -> Tuple[Dict[int, List[_MeasureNoteSeg]], _MeasureLayout]:
     """Split all non-grace quantized notes into measure-aligned segments, tagging each note with a tie_group_id."""
     if layout is None:
@@ -2599,6 +2661,8 @@ def _split_notes_into_measures(
         dur_d = max(1, int(round(nt.duration_quarter * DIVISIONS_PER_QUARTER)))
         end_d = on_d + dur_d
         v_lane = eff_voices[group_id]
+        arp_dir = arpeggiate_by_index.get(group_id) if arpeggiate_by_index is not None else None
+        arp_gid = arpeggiate_group_by_index.get(group_id) if arpeggiate_group_by_index is not None else None
 
         cur_d = on_d
         while cur_d < end_d:
@@ -2636,6 +2700,8 @@ def _split_notes_into_measures(
                         staff=nt.staff,
                         voice=v_lane,
                         tie_group_id=group_id,
+                        arpeggiate_dir=arp_dir,
+                        arpeggiate_group_id=arp_gid,
                     )
                 )
             cur_d = seg_end
@@ -2653,6 +2719,8 @@ def _clone_seg(
     tie_start: Optional[bool] = None,
     tie_stop: Optional[bool] = None,
     staccato: Optional[bool] = None,
+    arpeggiate_dir: Optional[str] = None,
+    arpeggiate_group_id: Optional[int] = None,
 ) -> _MeasureNoteSeg:
     return _MeasureNoteSeg(
         measure=seg.measure,
@@ -2670,6 +2738,8 @@ def _clone_seg(
         tie_stop=seg.tie_stop if tie_stop is None else tie_stop,
         accidental=seg.accidental,
         staccato=seg.staccato if staccato is None else staccato,
+        arpeggiate_dir=seg.arpeggiate_dir if arpeggiate_dir is None else arpeggiate_dir,
+        arpeggiate_group_id=seg.arpeggiate_group_id if arpeggiate_group_id is None else arpeggiate_group_id,
     )
 
 
@@ -4928,6 +4998,39 @@ def _schedule_measure_directions(
     return sv_order_by_m, sec_plan_by_msv, dir_events_by_msv
 
 
+def _apply_arpeggio_detection(
+    score_result: ScoreResult,
+    arpeggio_config: Optional[RolledChordConfig],
+) -> Tuple[ScoreResult, Optional[Dict[int, str]], Optional[Dict[int, int]]]:
+    """Run non-destructive rolled-chord detection and return `(updated_result, dir_by_idx, group_by_idx)`."""
+    if not score_result.notes:
+        return score_result, None, None
+    raw_meta = score_result.metadata if isinstance(score_result.metadata, dict) else {}
+    grid_arp = raw_meta.get("beat_grid_v2", score_result.beat_grid)
+    mmap_raw = raw_meta.get("measure_map")
+    mmap = mmap_raw if isinstance(mmap_raw, Sequence) else None
+    arp_res = detect_rolled_chords(
+        score_result.notes,
+        beat_grid=grid_arp,
+        pedal_lines=score_result.pedal_lines,
+        measure_map=mmap,
+        config=arpeggio_config,
+    )
+    if not arp_res.groups:
+        return score_result, None, None
+    updated = ScoreResult(
+        beat_grid=score_result.beat_grid,
+        key_fifths=score_result.key_fifths,
+        key_mode=score_result.key_mode,
+        notes=list(arp_res.adjusted_notes),
+        pedal_lines=score_result.pedal_lines,
+        title=score_result.title,
+        composer=score_result.composer,
+        metadata=score_result.metadata,
+    )
+    return updated, arp_res.arpeggiate_by_index, arp_res.arpeggiate_group_by_index
+
+
 def build_musicxml_tree(
     result: ScoreResult,
     auto_clefs: bool = True,
@@ -4937,10 +5040,50 @@ def build_musicxml_tree(
     avoid_forward_in_tuplets: bool = True,
     emit_dynamics: bool = True,
     emit_ottava: bool = True,
+    detect_arpeggios: bool = True,
+    arpeggio_config: Optional[RolledChordConfig] = None,
+    simplify: Optional[str] = None,
+    simplify_config: Optional[SimplifyConfig] = None,
 ) -> ET.ElementTree:
     """Build a valid MusicXML 3.1 ElementTree for a two-staff piano ScoreResult."""
+    work_result = result
+    has_simplify = simplify is not None or simplify_config is not None
+    eff_mode = (simplify if simplify is not None else simplify_config.mode) if has_simplify else "clean"
+    if detect_arpeggios and has_simplify:
+        work_result, _, _ = _apply_arpeggio_detection(work_result, arpeggio_config)
+
+    if has_simplify:
+        work_result = simplify_score_result(work_result, mode=eff_mode, config=simplify_config)
+
+    arpeggiate_by_index: Optional[Dict[int, str]] = None
+    arpeggiate_group_by_index: Optional[Dict[int, int]] = None
+    if detect_arpeggios:
+        pre_notes = work_result.notes
+        work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
+            work_result, arpeggio_config
+        )
+        if has_simplify and arpeggiate_by_index:
+            moved = any(
+                int(round(float(a.onset_quarter) * DIVISIONS_PER_QUARTER))
+                != int(round(float(b.onset_quarter) * DIVISIONS_PER_QUARTER))
+                or int(round(float(a.duration_quarter) * DIVISIONS_PER_QUARTER))
+                != int(round(float(b.duration_quarter) * DIVISIONS_PER_QUARTER))
+                for a, b in zip(pre_notes, work_result.notes)
+            )
+            if moved:
+                work_result = simplify_score_result(work_result, mode=eff_mode, config=simplify_config)
+                work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
+                    work_result, arpeggio_config
+                )
+
+    result = work_result
     unfolded_layout = _build_measure_layout(result)
-    segs_by_measure, unfolded_layout = _split_notes_into_measures(result, layout=unfolded_layout)
+    segs_by_measure, unfolded_layout = _split_notes_into_measures(
+        result,
+        layout=unfolded_layout,
+        arpeggiate_by_index=arpeggiate_by_index,
+        arpeggiate_group_by_index=arpeggiate_group_by_index,
+    )
     unfolded_records_by_msv = _build_reconciled_chord_records(segs_by_measure, unfolded_layout)
     unfolded_grace_by_msv = _extract_grace_notes(result, unfolded_layout)
     unfolded_first_m, unfolded_last_m = unfolded_layout.first_measure, unfolded_layout.last_measure
@@ -4954,6 +5097,7 @@ def build_musicxml_tree(
     if detect_repeats:
         if (
             repeat_config is None
+            and not arpeggiate_by_index
             and isinstance(existing_rm, Mapping)
             and existing_rm.get("folded")
             and isinstance(existing_rm.get("repeats"), Sequence)
@@ -4963,7 +5107,11 @@ def build_musicxml_tree(
             from .repeats import RepeatConfig as _RepeatConfig, detect_repeat_sections
 
             cfg = repeat_config if repeat_config is not None else _RepeatConfig()
-            computed_rm = detect_repeat_sections(result, config=cfg)
+            computed_rm = detect_repeat_sections(
+                result,
+                config=cfg,
+                arpeggiate_by_index=arpeggiate_by_index,
+            )
             if isinstance(result.metadata, dict) and (
                 "repeat_map" not in result.metadata or repeat_config is not None
             ):
@@ -5465,6 +5613,20 @@ def build_musicxml_tree(
         avoid_forward_in_tuplets=avoid_forward_in_tuplets,
     )
 
+    # Assign distinct MusicXML <arpeggiate number="1..6"> whenever 2+ independent roll groups share (measure, onset_div)
+    arp_groups_at_onset: Dict[Tuple[int, int], set[Tuple[int, int]]] = defaultdict(set)
+    for (mk, _st, _vo), recs in records_by_msv.items():
+        for on_d, _dur_d, uniq_chord in recs:
+            for seg in uniq_chord:
+                if seg.arpeggiate_dir in ("up", "down") and not seg.tie_stop and seg.arpeggiate_group_id is not None:
+                    arp_groups_at_onset[(mk, on_d)].add((int(seg.staff), int(seg.arpeggiate_group_id)))
+    arp_number_by_group: Dict[Tuple[int, int, int], int] = {}
+    for (mk, on_d), gpairs in arp_groups_at_onset.items():
+        if len(gpairs) >= 2:
+            for num_idx, (_st, gid) in enumerate(sorted(gpairs), start=1):
+                if num_idx <= 6:
+                    arp_number_by_group[(mk, on_d, gid)] = num_idx
+
     root = ET.Element("score-partwise", version="3.1")
     work = ET.SubElement(root, "work")
     ET.SubElement(work, "work-title").text = result.title or "Untitled Transcription"
@@ -5652,6 +5814,11 @@ def build_musicxml_tree(
                             _emit_direction_payload(m_el, kind, pl, ev_st, offset_div=ev_div - cur)
                             d_ptr += 1
                         for c_idx, seg in enumerate(ech):
+                            arp_num = (
+                                arp_number_by_group.get((m, eon, seg.arpeggiate_group_id))
+                                if seg.arpeggiate_group_id is not None
+                                else None
+                            )
                             _append_note_element(
                                 m_el,
                                 is_rest=False,
@@ -5669,6 +5836,8 @@ def build_musicxml_tree(
                                 tuplet_start=t_starts_ev[ti] if c_idx == 0 else False,
                                 tuplet_stop=t_stops_ev[ti] if c_idx == 0 else False,
                                 staccato=seg.staccato if c_idx == 0 else False,
+                                arpeggiate_dir=seg.arpeggiate_dir,
+                                arpeggiate_number=arp_num,
                             )
                     cur = eon + edur
 
@@ -5765,6 +5934,11 @@ def build_musicxml_tree(
                     d_ptr += 1
 
                 for c_idx, seg in enumerate(uniq_chord):
+                    arp_num = (
+                        arp_number_by_group.get((m, on_d, seg.arpeggiate_group_id))
+                        if seg.arpeggiate_group_id is not None
+                        else None
+                    )
                     _append_note_element(
                         m_el,
                         is_rest=False,
@@ -5782,6 +5956,8 @@ def build_musicxml_tree(
                         tuplet_start=tuplet_starts[idx_r] if c_idx == 0 else False,
                         tuplet_stop=tuplet_stops[idx_r] if c_idx == 0 else False,
                         staccato=seg.staccato if c_idx == 0 else False,
+                        arpeggiate_dir=seg.arpeggiate_dir,
+                        arpeggiate_number=arp_num,
                     )
                 cur += dur_d
 
@@ -5862,6 +6038,10 @@ def export_musicxml(
     avoid_forward_in_tuplets: bool = True,
     emit_dynamics: bool = True,
     emit_ottava: bool = True,
+    detect_arpeggios: bool = True,
+    arpeggio_config: Optional[RolledChordConfig] = None,
+    simplify: Optional[str] = None,
+    simplify_config: Optional[SimplifyConfig] = None,
 ) -> Path:
     """Write a ScoreResult to a MusicXML file with proper XML declaration and DOCTYPE."""
     output_path = Path(output_path)
@@ -5875,6 +6055,10 @@ def export_musicxml(
         avoid_forward_in_tuplets=avoid_forward_in_tuplets,
         emit_dynamics=emit_dynamics,
         emit_ottava=emit_ottava,
+        detect_arpeggios=detect_arpeggios,
+        arpeggio_config=arpeggio_config,
+        simplify=simplify,
+        simplify_config=simplify_config,
     )
     xml_body = ET.tostring(tree.getroot(), encoding="unicode")
     header = (

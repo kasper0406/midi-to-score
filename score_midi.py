@@ -69,6 +69,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Detect verbatim repeated sections (with optional 1st/2nd endings) and emit MusicXML repeat/volta notation.",
     )
     p.add_argument(
+        "--simplify",
+        type=str,
+        choices=("clean", "easy"),
+        default=None,
+        help="Optional non-destructive learner simplification mode ('clean' or 'easy').",
+    )
+    p.add_argument(
         "--validate",
         action="store_true",
         help="Validate the exported MusicXML with partitura + music21 after writing.",
@@ -117,7 +124,12 @@ def main() -> None:
     )
     elapsed = time.perf_counter() - t0
 
-    export_musicxml(score_result, out_path, detect_repeats=args.detect_repeats)
+    export_musicxml(
+        score_result,
+        out_path,
+        detect_repeats=args.detect_repeats,
+        simplify=args.simplify,
+    )
     segs = ", ".join(
         f"{s.time_signature.label} (bars {s.start_bar}-{s.end_bar})" for s in grid_v2.metre_segments
     )
