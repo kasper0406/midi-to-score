@@ -91,11 +91,25 @@ class RolledChordResult:
     arpeggiate_by_index: Dict[int, str]
     arpeggiate_by_note_id: Dict[str, str]
     adjusted_notes: Tuple[QuantizedNote, ...]
+    arpeggiate_group_by_index: Dict[int, int] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.arpeggiate_group_by_index is None:
+            object.__setattr__(
+                self,
+                "arpeggiate_group_by_index",
+                {idx: adj.group_id for idx, adj in self.adjustments.items()},
+            )
 
 
 def _clean_float(val: float) -> float:
     v = float(val)
     return 0.0 if v == 0.0 else v
+
+
+def _dt_sec(t_later: float, t_earlier: float) -> float:
+    """Translation-invariant elapsed seconds rounded to nanosecond precision."""
+    return round(float(t_later) - float(t_earlier), 9)
 
 
 def _median_sorted(vals: Sequence[float]) -> float:
@@ -112,47 +126,42 @@ def _median_sorted(vals: Sequence[float]) -> float:
 def _estimate_local_ibi_sec(
     t_sec: float,
     q_on: float,
-    ordered_notes: Sequence[QuantizedNote],
-    beat_grid: Optional[object],
+    beats_tuple: Optional[Tuple[float, ...]],
+    default_bpm: Optional[float],
+    anchor_qs: Sequence[float],
+    anchors: Sequence[Tuple[float, float, float]],
 ) -> float:
-    if beat_grid is not None:
-        beats_sec = getattr(beat_grid, "beats_sec", None)
-        if beats_sec is not None and len(beats_sec) >= 2:
-            b_list = [float(x) for x in beats_sec]
-            pos = bisect_right(b_list, t_sec)
-            if pos <= 0:
-                ibi = b_list[1] - b_list[0]
-            elif pos >= len(b_list):
-                ibi = b_list[-1] - b_list[-2]
-            else:
-                ibi = b_list[pos] - b_list[pos - 1]
-            if math.isfinite(ibi) and ibi > 0.05:
-                return float(ibi)
-        raw_bpm = getattr(beat_grid, "tempo_bpm_median", None)
-        if raw_bpm is not None and math.isfinite(float(raw_bpm)) and float(raw_bpm) > 0.0:
-            return float(60.0 / max(20.0, min(300.0, float(raw_bpm))))
+    if beats_tuple is not None and len(beats_tuple) >= 2:
+        pos = bisect_right(beats_tuple, t_sec)
+        if pos <= 0:
+            ibi = beats_tuple[1] - beats_tuple[0]
+        elif pos >= len(beats_tuple):
+            ibi = beats_tuple[-1] - beats_tuple[-2]
+        else:
+            ibi = beats_tuple[pos] - beats_tuple[pos - 1]
+        if math.isfinite(ibi) and ibi > 0.05:
+            return float(ibi)
+    if default_bpm is not None and math.isfinite(default_bpm) and default_bpm > 0.0:
+        return float(60.0 / max(20.0, min(300.0, default_bpm)))
 
-    # Fallback: estimate local seconds-per-beat from surrounding notes
-    slopes: List[float] = []
-    anchors = [
-        (float(n.onset_beat), float(n.onset_sec))
-        for n in ordered_notes
-        if not getattr(n, "is_grace", False)
-        and abs(float(n.onset_quarter) - q_on) <= 6.0
-    ]
-    for idx in range(len(anchors) - 1):
-        b0, s0 = anchors[idx]
-        for jdx in range(idx + 1, min(len(anchors), idx + 8)):
-            b1, s1 = anchors[jdx]
-            db = b1 - b0
-            ds = s1 - s0
-            if db >= 0.24 and ds > 0.03:
-                cand = ds / db
-                if 0.15 <= cand <= 2.5:
-                    slopes.append(cand)
-                break
-    if slopes:
-        return _median_sorted(slopes)
+    # Fallback: estimate local seconds-per-beat from surrounding notes via binary search
+    if anchor_qs:
+        lo_i = bisect_right(anchor_qs, q_on - 6.0)
+        hi_i = bisect_right(anchor_qs, q_on + 6.0)
+        slopes: List[float] = []
+        for idx in range(lo_i, hi_i - 1):
+            _q0, b0, s0 = anchors[idx]
+            for jdx in range(idx + 1, min(hi_i, idx + 8)):
+                _q1, b1, s1 = anchors[jdx]
+                db = b1 - b0
+                ds = s1 - s0
+                if db >= 0.24 and ds > 0.03:
+                    cand = ds / db
+                    if 0.15 <= cand <= 2.5:
+                        slopes.append(cand)
+                    break
+        if slopes:
+            return _median_sorted(slopes)
     return 0.50
 
 
@@ -298,10 +307,28 @@ def detect_rolled_chords(
             continue
         by_staff.setdefault(int(qn.staff), []).append((idx, qn))
 
-    all_ordered = sorted(
-        qnotes,
-        key=lambda n: (float(n.onset_sec), int(n.pitch), str(n.note_id)),
-    )
+    # Pre-convert beat timeline & fallback anchors once (O(N log B) instead of O(N * B))
+    beats_tuple: Optional[Tuple[float, ...]] = None
+    default_bpm: Optional[float] = None
+    if beat_grid is not None:
+        raw_beats = getattr(beat_grid, "beats_sec", None)
+        if raw_beats is not None and len(raw_beats) >= 2:
+            beats_tuple = tuple(float(x) for x in raw_beats)
+        raw_bpm = getattr(beat_grid, "tempo_bpm_median", None)
+        if raw_bpm is not None:
+            default_bpm = float(raw_bpm)
+
+    anchors: List[Tuple[float, float, float]] = []
+    anchor_qs: List[float] = []
+    if beats_tuple is None and default_bpm is None:
+        all_ordered = sorted(
+            (n for n in qnotes if not getattr(n, "is_grace", False)),
+            key=lambda n: (float(n.onset_quarter), float(n.onset_sec), int(n.pitch)),
+        )
+        for n in all_ordered:
+            oq = float(n.onset_quarter)
+            anchors.append((oq, float(n.onset_beat), float(n.onset_sec)))
+            anchor_qs.append(oq)
 
     # Track occupied pitches at each quantized tick per staff so snapping never collides onto a duplicate pitch
     staff_tick_pitches: Dict[Tuple[int, int], set[int]] = {}
@@ -316,9 +343,10 @@ def detect_rolled_chords(
     arpeggiate_by_index: Dict[int, str] = {}
     arpeggiate_by_note_id: Dict[str, str] = {}
     adjusted_list: List[QuantizedNote] = [replace(qn) for qn in qnotes]
+    staff_anchor_ticks_used: set[Tuple[int, int]] = set()
 
-    # Count m==0 notes so we never accidentally strip the sole note out of a pickup bar
-    pickup_count = sum(1 for qn in qnotes if int(qn.measure) == 0)
+    # Count remaining m==0 notes dynamically so multiple rolls never jointly empty a pickup bar
+    remaining_pickup_count = sum(1 for qn in qnotes if int(qn.measure) == 0)
 
     group_counter = 0
     for staff in sorted(by_staff.keys()):
@@ -336,9 +364,9 @@ def detect_rolled_chords(
             while j < m_items:
                 prev_idx, prev_n = run[-1]
                 cur_idx, cur_n = items[j]
-                dt = float(cur_n.onset_sec) - float(prev_n.onset_sec)
+                dt = _dt_sec(cur_n.onset_sec, prev_n.onset_sec)
                 dp = int(cur_n.pitch) - int(prev_n.pitch)
-                if not (cfg.min_step_sec <= dt <= cfg.max_step_sec):
+                if not (cfg.min_step_sec - 1e-9 <= dt <= cfg.max_step_sec + 1e-9):
                     break
                 if dp == 0:
                     break
@@ -348,7 +376,7 @@ def detect_rolled_chords(
                 elif step_dir != direction:
                     break
                 # Require adjacent note overlap so detached runs stop before joining a real roll
-                if float(prev_n.offset_sec) < float(cur_n.onset_sec) - cfg.pedal_overlap_tol_sec:
+                if _dt_sec(cur_n.onset_sec, prev_n.offset_sec) > cfg.pedal_overlap_tol_sec + 1e-9:
                     break
                 run.append((cur_idx, cur_n))
                 j += 1
@@ -360,12 +388,19 @@ def detect_rolled_chords(
             run_notes = [it[1] for it in run]
             t_first = float(run_notes[0].onset_sec)
             t_last = float(run_notes[-1].onset_sec)
-            span_sec = t_last - t_first
-            local_ibi = _estimate_local_ibi_sec(t_first, float(run_notes[0].onset_quarter), all_ordered, beat_grid)
+            span_sec = _dt_sec(t_last, t_first)
+            local_ibi = _estimate_local_ibi_sec(
+                t_first,
+                float(run_notes[0].onset_quarter),
+                beats_tuple,
+                default_bpm,
+                anchor_qs,
+                anchors,
+            )
 
             # If a continuous overlapping monotonic rapid run exceeds the roll span limits,
             # reject the entire run at once (never chop off a 3-note prefix of a fast run!).
-            if span_sec > cfg.max_span_sec or span_sec > cfg.max_ibi_fraction * local_ibi:
+            if span_sec > cfg.max_span_sec + 1e-9 or span_sec > cfg.max_ibi_fraction * local_ibi + 1e-9:
                 i = j
                 continue
 
@@ -380,13 +415,21 @@ def detect_rolled_chords(
                 i += 1
                 continue
 
+            # Reject evenly spaced metrical subdivision figures (e.g. 16th-note C-E-G at 0, 0.25, 0.5 in fast 6/8)
+            on_ticks = [max(0, int(round(float(n.onset_quarter) * DIVISIONS_PER_QUARTER))) for n in run_notes]
+            if len(set(on_ticks)) == len(on_ticks):
+                tk_diffs = [on_ticks[k + 1] - on_ticks[k] for k in range(len(on_ticks) - 1)]
+                if tk_diffs and min(tk_diffs) >= 4 and (max(tk_diffs) - min(tk_diffs)) <= 1:
+                    i += 1
+                    continue
+
             # Sounding overlap hold check: notes must ring together as a chord
             last_n = run_notes[-1]
-            rings_past_last = [float(n.offset_sec) - t_last for n in run_notes]
-            if max(rings_past_last) < cfg.min_hold_past_last_sec:
+            rings_past_last = [_dt_sec(n.offset_sec, t_last) for n in run_notes]
+            if max(rings_past_last) < cfg.min_hold_past_last_sec - 1e-9:
                 i += 1
                 continue
-            if _median_sorted(rings_past_last) < cfg.min_median_hold_past_last_sec:
+            if _median_sorted(rings_past_last) < cfg.min_median_hold_past_last_sec - 1e-9:
                 i += 1
                 continue
 
@@ -395,9 +438,11 @@ def detect_rolled_chords(
                 nk = run_notes[k]
                 next_on = float(run_notes[k + 1].onset_sec)
                 off_k = float(nk.offset_sec)
-                dry_ok = (off_k >= t_last - cfg.overlap_tol_sec) and (off_k > next_on)
+                dry_ok = (_dt_sec(off_k, t_last) >= -cfg.overlap_tol_sec - 1e-9) and (
+                    _dt_sec(off_k, next_on) > 0.0
+                )
                 ped_ok = (
-                    off_k >= next_on - cfg.pedal_overlap_tol_sec
+                    _dt_sec(off_k, next_on) >= -cfg.pedal_overlap_tol_sec - 1e-9
                     and _note_covered_by_pedal(nk, last_n, pedal_lines)
                 )
                 if not (dry_ok or ped_ok):
@@ -420,20 +465,26 @@ def detect_rolled_chords(
                 continue
 
             crosses_bar = max_m > min_m
+            moved_pickup = sum(1 for m in measures if m == 0) if (crosses_bar and min_m == 0) else 0
             if crosses_bar:
-                if min_m == 0 and sum(1 for m in measures if m == 0) >= pickup_count and pickup_count > 0:
+                if moved_pickup > 0 and moved_pickup >= remaining_pickup_count and remaining_pickup_count > 0:
                     i += 1
                     continue
                 anchor_cand = _select_anchor_note(run_notes, crosses_bar=True)
                 bar_sec = _measure_barline_sec(max_m, anchor_cand, local_ibi, beat_grid, measure_map)
                 early_notes = [n for n in run_notes if int(n.measure) == min_m]
-                if any((bar_sec - float(n.onset_sec)) > cfg.max_bar_anticipation_sec for n in early_notes):
+                if any(_dt_sec(bar_sec, n.onset_sec) > cfg.max_bar_anticipation_sec + 1e-9 for n in early_notes):
                     i += 1
                     continue
             else:
                 anchor_cand = _select_anchor_note(run_notes, crosses_bar=False)
 
             anchor_tick = max(0, int(round(float(anchor_cand.onset_quarter) * DIVISIONS_PER_QUARTER)))
+            # Prevent same-staff conflicting arpeggio groups at the exact same tick (OSMD 3.0.0 safety)
+            if (staff, anchor_tick) in staff_anchor_ticks_used:
+                i += 1
+                continue
+
             # Avoid colliding a snapped pitch with an already-existing identical pitch at anchor_tick on this staff
             run_orig_set = {(int(round(float(n.onset_quarter) * DIVISIONS_PER_QUARTER)), int(n.pitch)) for n in run_notes}
             existing_at_anchor = staff_tick_pitches.get((staff, anchor_tick), set())
@@ -446,6 +497,10 @@ def detect_rolled_chords(
             if collision:
                 i += 1
                 continue
+
+            staff_anchor_ticks_used.add((staff, anchor_tick))
+            if moved_pickup > 0:
+                remaining_pickup_count = max(0, remaining_pickup_count - moved_pickup)
 
             dir_str = "up" if direction > 0 else "down"
             group_counter += 1

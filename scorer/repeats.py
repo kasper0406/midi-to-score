@@ -10,7 +10,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -359,6 +359,7 @@ def detect_repeat_sections(
     result: ScoreResult,
     *,
     config: RepeatConfig = RepeatConfig(),
+    arpeggiate_by_index: Optional[Mapping[int, str]] = None,
 ) -> Dict[str, Any]:
     """Detect non-overlapping, non-nested verbatim repeat sections in an unfolded `ScoreResult`.
 
@@ -463,6 +464,7 @@ def detect_repeat_sections(
     n_all_bar = [0] * (num_bars + 1)
     n_rh_bar = [0] * (num_bars + 1)
     n_lh_bar = [0] * (num_bars + 1)
+    arp_sigs_bar: List[Dict[Tuple[int, int, str], int]] = [defaultdict(int) for _ in range(num_bars + 1)]
 
     layout_starts = layout.starts
     layout_ends = layout.ends
@@ -473,7 +475,7 @@ def detect_repeat_sections(
     div_per_q = float(DIVISIONS_PER_QUARTER)
     slot_scale = 4.0 / div_per_q
 
-    for nt in result.notes:
+    for nt_idx, nt in enumerate(result.notes):
         if nt.is_grace:
             continue
         on_d = int(nt.onset_quarter * div_per_q + 0.5)
@@ -540,6 +542,10 @@ def detect_repeat_sections(
         else:
             n_rh_bar[m_on] += 1
             rh_pitch_bars[m_on][pitch] += 1
+        if arpeggiate_by_index is not None:
+            arp_dir = arpeggiate_by_index.get(nt_idx)
+            if arp_dir in ("up", "down"):
+                arp_sigs_bar[m_on][(staff, slot, arp_dir)] += 1
 
     # Prefix sums of note counts for O(1) pass content checks
     pref_all = [0] * (num_bars + 2)
@@ -658,6 +664,9 @@ def detect_repeat_sections(
                 min_bar_p = 1.0
                 failed_bar = False
                 for k in range(L):
+                    if arpeggiate_by_index is not None and arp_sigs_bar[s + k] != arp_sigs_bar[b_p2_start + k]:
+                        failed_bar = True
+                        break
                     po_f1, p_f1, rh_f1, lh_f1 = _pair_metrics(s + k, b_p2_start + k)
                     if p_f1 < config.min_bar_pitch_f1_thresh:
                         failed_bar = True

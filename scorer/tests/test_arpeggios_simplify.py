@@ -9,7 +9,6 @@ from typing import List, Optional, Sequence, Tuple
 
 import pytest
 
-from score_midi import build_parser as build_score_midi_parser
 from scorer.musicxml import (
     _validate_notes_dtd_order,
     build_musicxml_tree,
@@ -532,8 +531,207 @@ def test_simplify_staggered_roll_and_trapped_grace_keep_voice_caps(tmp_path: Pat
         assert s2_v <= max_s2
 
 
+def test_ghost_unblocked_roll_preserves_easy_one_voice_invariant(tmp_path: Path) -> None:
+    """Astra P1: Ghost blocking initial roll must not break easy mode's 1-voice-per-staff guarantee on 2nd pass."""
+    grid = _make_grid(num_bars=1, bpm=100.0)
+    notes = [
+        _qn("c4", 60, 0.0, 2.0, onset_sec=0.000, offset_sec=1.100, velocity=85, staff=1, voice=1, bpm=100.0),
+        _qn("ghost", 62, 0.0, 0.125, onset_sec=0.020, offset_sec=0.060, velocity=14, staff=1, voice=1, bpm=100.0),
+        _qn("e4", 64, 0.25, 1.75, onset_sec=0.040, offset_sec=1.100, velocity=85, staff=1, voice=1, bpm=100.0),
+        _qn("g4", 67, 0.25, 1.75, onset_sec=0.065, offset_sec=1.100, velocity=85, staff=1, voice=1, bpm=100.0),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    xml_p = tmp_path / "ghost_unblocked_easy.musicxml"
+    export_musicxml(res, xml_p, simplify="easy", detect_arpeggios=True)
+    val = validate_musicxml(xml_p)
+    assert val["valid"] is True
+    root = ET.parse(str(xml_p)).getroot()
+    s1_voices = {int(n.findtext("voice")) for n in root.findall(".//note") if n.findtext("staff") == "1" and n.find("rest") is None}
+    assert s1_voices == {1}
+    assert len(root.findall(".//note/notations/arpeggiate[@direction='up']")) == 3
+
+
+def test_repeat_folding_respects_arpeggio_direction(tmp_path: Path) -> None:
+    """Astra P2: Pass 1 ascending roll vs Pass 2 descending roll on identical pitches must NOT fold."""
+    grid = _make_grid(num_bars=8, bpm=100.0)
+    notes: List[QuantizedNote] = []
+    nid = 0
+    for bar in range(1, 9):
+        b_q = (bar - 1) * 4.0
+        b_s = b_q * 0.6
+        # Ascending rolls in bars 1..4, descending rolls on identical pitches in bars 5..8
+        if bar <= 4:
+            lh_seq = [(48, 0.000), (55, 0.030), (64, 0.060)]
+        else:
+            lh_seq = [(64, 0.000), (55, 0.030), (48, 0.060)]
+        for p, dt in lh_seq:
+            notes.append(_qn(f"n{nid}", p, b_q, 2.0, onset_sec=b_s + dt, offset_sec=b_s + 1.0, staff=2, voice=1, bpm=100.0))
+            nid += 1
+        notes.append(_qn(f"n{nid}", 72, b_q, 2.0, staff=1, voice=1, bpm=100.0))
+        notes.append(_qn(f"n{nid+1}", 76, b_q + 2.0, 2.0, staff=1, voice=1, bpm=100.0))
+        nid += 2
+
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    xml_p = tmp_path / "rep_mixed_arp_dir.musicxml"
+    export_musicxml(res, xml_p, detect_repeats=True, detect_arpeggios=True)
+    val = validate_musicxml(xml_p)
+    assert val["valid"] is True
+    root = ET.parse(str(xml_p)).getroot()
+    assert len(root.findall(".//measure")) == 8
+    assert len(root.findall(".//note/notations/arpeggiate[@direction='up']")) == 12
+    assert len(root.findall(".//note/notations/arpeggiate[@direction='down']")) == 12
+
+
+def test_simultaneous_cross_staff_arpeggios_numbered_and_same_staff_protected(tmp_path: Path) -> None:
+    """Astra P2: Independent RH+LH simultaneous rolls get distinct number='1'/'2'; same-staff conflicts avoided."""
+    grid = _make_grid(num_bars=1, bpm=100.0)
+    notes = [
+        # RH ascending roll at beat 1
+        _qn("rh0", 60, 0.0, 2.0, onset_sec=0.000, offset_sec=1.0, staff=1, voice=1, bpm=100.0),
+        _qn("rh1", 64, 0.0, 2.0, onset_sec=0.030, offset_sec=1.0, staff=1, voice=1, bpm=100.0),
+        _qn("rh2", 72, 0.0, 2.0, onset_sec=0.060, offset_sec=1.0, staff=1, voice=1, bpm=100.0),
+        # LH descending roll at beat 1
+        _qn("lh0", 55, 0.0, 2.0, onset_sec=0.005, offset_sec=1.0, staff=2, voice=1, bpm=100.0),
+        _qn("lh1", 48, 0.0, 2.0, onset_sec=0.035, offset_sec=1.0, staff=2, voice=1, bpm=100.0),
+        _qn("lh2", 43, 0.0, 2.0, onset_sec=0.065, offset_sec=1.0, staff=2, voice=1, bpm=100.0),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    xml_p = tmp_path / "sim_rh_lh_arp.musicxml"
+    export_musicxml(res, xml_p)
+    val = validate_musicxml(xml_p)
+    assert val["valid"] is True
+    root = ET.parse(str(xml_p)).getroot()
+    rh_nums = {a.get("number") for n in root.findall(".//note") if n.findtext("staff") == "1" for a in n.findall("notations/arpeggiate")}
+    lh_nums = {a.get("number") for n in root.findall(".//note") if n.findtext("staff") == "2" for a in n.findall("notations/arpeggiate")}
+    assert rh_nums == {"1"}
+    assert lh_nums == {"2"}
+
+    # Same-staff conflicting rolls at the same anchor tick must not emit two conflicting directions on the same staff
+    same_staff_two = [
+        _qn("u0", 72, 0.0, 2.0, onset_sec=0.000, offset_sec=1.0, staff=1, voice=1, bpm=100.0),
+        _qn("u1", 76, 0.0, 2.0, onset_sec=0.025, offset_sec=1.0, staff=1, voice=1, bpm=100.0),
+        _qn("u2", 84, 0.0, 2.0, onset_sec=0.050, offset_sec=1.0, staff=1, voice=1, bpm=100.0),
+        _qn("d0", 67, 0.0, 2.0, onset_sec=0.080, offset_sec=1.0, staff=1, voice=2, bpm=100.0),
+        _qn("d1", 64, 0.0, 2.0, onset_sec=0.105, offset_sec=1.0, staff=1, voice=2, bpm=100.0),
+        _qn("d2", 60, 0.0, 2.0, onset_sec=0.130, offset_sec=1.0, staff=1, voice=2, bpm=100.0),
+    ]
+    arp_same = detect_rolled_chords(same_staff_two, beat_grid=grid)
+    assert len(arp_same.groups) == 1
+
+
+def test_notations_dtd_validator_accepts_any_choice_order_and_enforces_editorial_prefix() -> None:
+    """Astra P2: MusicXML 3.1 <notations> allows choice tags in any order after optional footnote/level."""
+    def _wrap_note(notations_inner: str) -> ET.Element:
+        return ET.fromstring(
+            f"<score-partwise><part id='P1'><measure number='1'>"
+            f"<note><pitch><step>C</step><octave>4</octave></pitch><duration>24</duration>"
+            f"<voice>1</voice><type>quarter</type><staff>1</staff>"
+            f"<notations>{notations_inner}</notations></note>"
+            f"</measure></part></score-partwise>"
+        )
+
+    assert _validate_notes_dtd_order(_wrap_note("<footnote>ed</footnote><level>1</level><arpeggiate direction='up'/><tied type='start'/>"))
+    assert not _validate_notes_dtd_order(_wrap_note("<tied type='start'/><footnote>late</footnote>"))
+    assert not _validate_notes_dtd_order(_wrap_note("<level>1</level><footnote>swapped</footnote>"))
+
+
+def test_clean_mode_caps_simultaneous_held_and_new_notes_across_voices(tmp_path: Path) -> None:
+    """Astra P2: Clean mode caps active held + newly attacked pitches on one hand to <= 4."""
+    grid = _make_grid(num_bars=1, bpm=120.0)
+    notes = [
+        # Beat 1 (0..2q): 4 held RH notes in voice 1
+        _qn("h0", 72, 0.0, 2.0, staff=1, voice=1),
+        _qn("h1", 76, 0.0, 2.0, staff=1, voice=1),
+        _qn("h2", 79, 0.0, 2.0, staff=1, voice=1),
+        _qn("h3", 84, 0.0, 2.0, staff=1, voice=1),
+        # Beat 2 (1..2q): 4 different RH notes in voice 2
+        _qn("n0", 62, 1.0, 1.0, staff=1, voice=2),
+        _qn("n1", 65, 1.0, 1.0, staff=1, voice=2),
+        _qn("n2", 69, 1.0, 1.0, staff=1, voice=2),
+        _qn("n3", 71, 1.0, 1.0, staff=1, voice=2),
+    ]
+    res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
+    clean = simplify_score_result(res, mode="clean")
+    # Count simultaneously sounding RH notes at q=1.25 (midway through beat 2)
+    sounding_at_125 = [
+        n for n in clean.notes if n.staff == 1 and n.onset_quarter <= 1.25 < (n.onset_quarter + n.duration_quarter)
+    ]
+    assert len({n.pitch for n in sounding_at_125}) <= 4
+    assert all(n.voice in (1, 2) for n in clean.notes)
+    xml_p = tmp_path / "clean_held_cap.musicxml"
+    export_musicxml(res, xml_p, simplify="clean")
+    assert validate_musicxml(xml_p)["valid"] is True
+
+
+def test_rolled_chord_rejects_6_8_16th_figure_pickup_exhaustion_and_time_translation_drift() -> None:
+    """Astra P2: Reject 3-note 6/8 16th figures, prevent dual-hand pickup wipeout, and stay invariant across offsets."""
+    # 1. 6/8 at dotted-quarter = 160 BPM -> 16th = 0.0625s at quarter positions 0, 0.25, 0.50
+    grid_68 = _make_grid(num_bars=2, ts=TimeSignature(6, 8), bpm=160.0)
+    sixteenths_68 = [
+        _qn("s0", 60, 0.00, 0.50, onset_sec=0.0000, offset_sec=0.400, measure=1, bib=0.0, staff=1, under_pedal=True, bpm=160.0),
+        _qn("s1", 64, 0.25, 0.50, onset_sec=0.0625, offset_sec=0.400, measure=1, bib=1.0 / 6.0, staff=1, under_pedal=True, bpm=160.0),
+        _qn("s2", 67, 0.50, 0.50, onset_sec=0.1250, offset_sec=0.400, measure=1, bib=2.0 / 6.0, staff=1, under_pedal=True, bpm=160.0),
+    ]
+    assert detect_rolled_chords(sixteenths_68, beat_grid=grid_68).groups == ()
+
+    # 2. Two simultaneous rolls (RH + LH) each having 1 pickup note in m=0 must NOT jointly empty m=0
+    ibi = 0.60
+    pu_grid = BeatGrid(
+        beats_sec=[i * ibi for i in range(9)],
+        downbeats_sec=[ibi, 5 * ibi],
+        downbeat_indices=[1, 5],
+        time_signature=TimeSignature(4, 4),
+        pickup_beats=1,
+        tempo_bpm_median=100.0,
+    )
+    dual_pu = [
+        _qn("pu_rh0", 60, 0.75, 2.25, onset_sec=0.560, offset_sec=1.500, measure=0, bib=0.75, staff=1, bpm=100.0),
+        _qn("pu_rh1", 64, 1.00, 2.00, onset_sec=0.590, offset_sec=1.500, measure=1, bib=0.00, staff=1, bpm=100.0),
+        _qn("pu_rh2", 67, 1.00, 2.00, onset_sec=0.620, offset_sec=1.500, measure=1, bib=0.00, staff=1, bpm=100.0),
+        _qn("pu_lh0", 40, 0.75, 2.25, onset_sec=0.560, offset_sec=1.500, measure=0, bib=0.75, staff=2, bpm=100.0),
+        _qn("pu_lh1", 47, 1.00, 2.00, onset_sec=0.590, offset_sec=1.500, measure=1, bib=0.00, staff=2, bpm=100.0),
+        _qn("pu_lh2", 52, 1.00, 2.00, onset_sec=0.620, offset_sec=1.500, measure=1, bib=0.00, staff=2, bpm=100.0),
+    ]
+    arp_pu = detect_rolled_chords(dual_pu, beat_grid=pu_grid)
+    assert any(n.measure == 0 for n in arp_pu.adjusted_notes)
+
+    # 3. Exact 12ms step boundary must behave identically at t0 = 0, 4, 8, 16, 1000 seconds
+    for t0 in (0.0, 4.0, 8.0, 16.0, 1000.0):
+        g_t = _make_grid(num_bars=2, bpm=100.0)
+        triad_12ms = [
+            _qn("t0", 60, 0.0, 2.0, onset_sec=t0, offset_sec=t0 + 0.5, staff=1, bpm=100.0),
+            _qn("t1", 64, 0.0, 2.0, onset_sec=t0 + 0.012, offset_sec=t0 + 0.5, staff=1, bpm=100.0),
+            _qn("t2", 67, 0.0, 2.0, onset_sec=t0 + 0.024, offset_sec=t0 + 0.5, staff=1, bpm=100.0),
+        ]
+        res_t = detect_rolled_chords(triad_12ms, beat_grid=g_t)
+        assert len(res_t.groups) == 1, f"Failed translation invariance at t0={t0}"
+
+
+def test_simplify_deep_copies_nested_metadata() -> None:
+    """Astra P2: Subsequent mutations to simplified.metadata must not affect input ScoreResult.metadata."""
+    grid = _make_grid(num_bars=2, bpm=120.0)
+    res = ScoreResult(
+        beat_grid=grid,
+        key_fifths=0,
+        key_mode="major",
+        notes=[_qn("n0", 60, 0.0, 1.0, staff=1)],
+        pedal_lines=[],
+        metadata={
+            "repeat_map": {"folded": True, "repeats": [{"visual_body": [1, 4]}]},
+            "measure_map": [{"measure": 1, "start_sec": 0.0}],
+        },
+    )
+    simp = simplify_score_result(res, mode="clean")
+    simp.metadata["repeat_map"]["repeats"].append({"visual_body": [5, 8]})  # type: ignore[index]
+    simp.metadata["measure_map"][0]["measure"] = 999  # type: ignore[index]
+    assert res.metadata["repeat_map"]["repeats"] == [{"visual_body": [1, 4]}]  # type: ignore[index]
+    assert res.metadata["measure_map"][0]["measure"] == 1  # type: ignore[index]
+
+
 def test_score_midi_cli_accepts_simplify_flag() -> None:
     """Verify score_midi.py CLI exposes --simplify {clean,easy} cleanly."""
+    from score_midi import build_parser as build_score_midi_parser
+
     parser = build_score_midi_parser()
     args_none = parser.parse_args(["piece.mid"])
     assert args_none.simplify is None

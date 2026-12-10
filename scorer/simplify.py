@@ -290,9 +290,23 @@ def _harmonic_tone_score(
     return (total, pitch_tie, -orig_idx)
 
 
+def _clone_meta_val(val: object) -> object:
+    """Recursively copy nested mutable metadata containers while preserving custom objects."""
+    if isinstance(val, dict):
+        return {k: _clone_meta_val(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_meta_val(x) for x in val]
+    if isinstance(val, set):
+        return {_clone_meta_val(x) for x in val}
+    if isinstance(val, tuple):
+        return tuple(_clone_meta_val(x) for x in val)
+    return val
+
+
 def _cap_chords(
     items: Sequence[Tuple[int, QuantizedNote]],
     cfg: SimplifyConfig,
+    beat_grid: Optional[object] = None,
 ) -> List[Tuple[int, QuantizedNote]]:
     if not items or not cfg.cap_chords:
         return list(items)
@@ -316,90 +330,161 @@ def _cap_chords(
         if st == 2:
             has_lh_by_tick[tk] = True
 
-    kept: List[Tuple[int, QuantizedNote]] = list(grace_items)
+    kept_by_idx: Dict[int, QuantizedNote] = {idx: qn for idx, qn in grace_items}
     max_span = cfg.max_hand_span_semitones
+    max_v = max(1, int(cfg.max_voices_per_staff))
+    enforce_held_cap = max_v >= 2
 
+    # Group buckets by staff and iterate in strictly ascending onset tick
+    by_staff_ticks: Dict[int, List[Tuple[int, List[Tuple[int, QuantizedNote]]]]] = defaultdict(list)
     for (staff, tk), group in sorted(buckets.items()):
-        # Deduplicate identical pitches at the same (staff, onset_tick)
-        by_pitch: Dict[int, Tuple[int, QuantizedNote]] = {}
-        for orig_idx, qn in group:
-            p = int(qn.pitch)
-            prev = by_pitch.get(p)
-            if prev is None:
-                by_pitch[p] = (orig_idx, qn)
-            else:
-                prev_idx, prev_qn = prev
-                cur_key = (float(qn.duration_quarter), int(qn.velocity), -int(qn.voice), -orig_idx)
-                prev_key = (float(prev_qn.duration_quarter), int(prev_qn.velocity), -int(prev_qn.voice), -prev_idx)
-                if cur_key > prev_key:
+        by_staff_ticks[staff].append((tk, group))
+
+    for staff, staff_buckets in sorted(by_staff_ticks.items()):
+        max_notes = max(1, int(cfg.max_rh_chord_notes if staff == 1 else cfg.max_lh_chord_notes))
+        # Track active timed notes on this staff: list of (orig_idx, onset_tk, end_tk)
+        active_held: List[Tuple[int, int, int]] = []
+
+        for tk, group in staff_buckets:
+            # Deduplicate identical pitches at the same (staff, onset_tick)
+            by_pitch: Dict[int, Tuple[int, QuantizedNote]] = {}
+            for orig_idx, qn in group:
+                p = int(qn.pitch)
+                prev = by_pitch.get(p)
+                if prev is None:
                     by_pitch[p] = (orig_idx, qn)
+                else:
+                    prev_idx, prev_qn = prev
+                    cur_key = (float(qn.duration_quarter), int(qn.velocity), -int(qn.voice), -orig_idx)
+                    prev_key = (float(prev_qn.duration_quarter), int(prev_qn.velocity), -int(prev_qn.voice), -prev_idx)
+                    if cur_key > prev_key:
+                        by_pitch[p] = (orig_idx, qn)
 
-        uniq = sorted(by_pitch.values(), key=lambda it: (int(it[1].pitch), it[0]))
-        if not uniq:
-            continue
+            uniq = sorted(by_pitch.values(), key=lambda it: (int(it[1].pitch), it[0]))
+            if not uniq:
+                continue
 
-        max_notes = int(cfg.max_rh_chord_notes if staff == 1 else cfg.max_lh_chord_notes)
-        max_notes = max(1, max_notes)
-
-        if staff == 1:
-            anchor_item = max(
-                uniq,
-                key=lambda it: (int(it[1].pitch), float(it[1].duration_quarter), int(it[1].velocity), -it[0]),
-            )
-        else:
-            anchor_item = min(
-                uniq,
-                key=lambda it: (int(it[1].pitch), -float(it[1].duration_quarter), -int(it[1].velocity), it[0]),
-            )
-        anchor_pitch = int(anchor_item[1].pitch)
-
-        if max_span is not None:
-            lim = max(0, int(max_span))
             if staff == 1:
-                eligible = [it for it in uniq if (anchor_pitch - int(it[1].pitch)) <= lim]
-            else:
-                eligible = [it for it in uniq if (int(it[1].pitch) - anchor_pitch) <= lim]
-        else:
-            eligible = list(uniq)
-
-        if len(eligible) <= max_notes:
-            kept.extend(eligible)
-            continue
-
-        selected: List[Tuple[int, QuantizedNote]] = [anchor_item]
-        selected_pcs: set[int] = {anchor_pitch % 12}
-        remaining = [it for it in eligible if it[0] != anchor_item[0]]
-        ref_bass = (
-            min(int(it[1].pitch) for it in eligible)
-            if staff == 2
-            else (global_bass_by_tick[tk] if has_lh_by_tick[tk] else min(int(it[1].pitch) for it in eligible))
-        )
-        rh_solo = (staff == 1) and (not has_lh_by_tick[tk])
-
-        while remaining and len(selected) < max_notes:
-            best_pos = 0
-            best_sc: Optional[Tuple[float, int, int]] = None
-            for pos, (c_idx, c_qn) in enumerate(remaining):
-                sc = _harmonic_tone_score(
-                    c_qn,
-                    c_idx,
-                    anchor=anchor_item[1],
-                    selected_pcs=selected_pcs,
-                    ref_bass_pitch=ref_bass,
-                    rh_solo=rh_solo,
-                    staff=staff,
+                anchor_item = max(
+                    uniq,
+                    key=lambda it: (int(it[1].pitch), float(it[1].duration_quarter), int(it[1].velocity), -it[0]),
                 )
-                if best_sc is None or sc > best_sc:
-                    best_sc = sc
-                    best_pos = pos
-            chosen = remaining.pop(best_pos)
-            selected.append(chosen)
-            selected_pcs.add(int(chosen[1].pitch) % 12)
+            else:
+                anchor_item = min(
+                    uniq,
+                    key=lambda it: (int(it[1].pitch), -float(it[1].duration_quarter), -int(it[1].velocity), it[0]),
+                )
+            anchor_pitch = int(anchor_item[1].pitch)
 
-        kept.extend(selected)
+            if max_span is not None:
+                lim = max(0, int(max_span))
+                if staff == 1:
+                    eligible = [it for it in uniq if (anchor_pitch - int(it[1].pitch)) <= lim]
+                else:
+                    eligible = [it for it in uniq if (int(it[1].pitch) - anchor_pitch) <= lim]
+            else:
+                eligible = list(uniq)
 
-    kept.sort(key=lambda it: it[0])
-    return kept
+            # Prune expired active notes and account for simultaneous held notes across voices
+            new_pitches_set = {int(it[1].pitch) for it in eligible}
+            next_active: List[Tuple[int, int, int]] = []
+            for h_idx, h_on, h_end in active_held:
+                h_qn = kept_by_idx.get(h_idx)
+                if h_qn is None:
+                    continue
+                cur_end = h_on + _dur_tick(h_qn)
+                if cur_end <= tk:
+                    continue
+                # If this exact pitch re-attacks at tk in a multi-voice pass, trim old hold at tk
+                if enforce_held_cap and int(h_qn.pitch) in new_pitches_set:
+                    kept_by_idx[h_idx] = _set_note_dur_ticks(h_qn, max(1, tk - h_on), beat_grid)
+                    continue
+                next_active.append((h_idx, h_on, cur_end))
+            active_held = next_active
+
+            note_budget = max_notes
+            held_pcs: set[int] = set()
+            if enforce_held_cap and active_held:
+                cap_new_target = min(len(eligible), max_notes)
+                if len(active_held) + cap_new_target > max_notes:
+                    target_held = min(len(active_held), max(1, max_notes - min(cap_new_target, max(1, max_notes // 2))))
+                    # Rank held notes to keep ringing past tk (anchor pitch & primary voice first)
+                    def _held_rank(entry: Tuple[int, int, int]) -> Tuple[int, int, int, int]:
+                        h_idx, _h_on, h_end = entry
+                        hq = kept_by_idx[h_idx]
+                        p_score = int(hq.pitch) if staff == 1 else -int(hq.pitch)
+                        pref_v = 1 if ((staff == 1 and int(hq.voice) == 1) or (staff == 2 and int(hq.voice) >= 2)) else 0
+                        return (pref_v, p_score, h_end - tk, -h_idx)
+
+                    ranked_held = sorted(active_held, key=_held_rank, reverse=True)
+                    keep_held = ranked_held[:target_held]
+                    excess_held = ranked_held[target_held:]
+
+                    keep_set = {e[0] for e in keep_held}
+                    surviving_held: List[Tuple[int, int, int]] = list(keep_held)
+                    for h_idx, h_on, _h_end in excess_held:
+                        h_qn = kept_by_idx[h_idx]
+                        # Check whether trimming h_idx to tk leaves both lanes busy at h_on (which would re-extend in _cap_voices)
+                        occupied_voices_at_hon: set[int] = set()
+                        has_kept_mate_same_voice = False
+                        for o_idx, o_qn in kept_by_idx.items():
+                            if int(o_qn.staff) != staff or getattr(o_qn, "is_grace", False) or o_idx == h_idx:
+                                continue
+                            os_tk = _onset_tick(o_qn)
+                            oe_tk = os_tk + _dur_tick(o_qn)
+                            if os_tk < tk and oe_tk > h_on:
+                                ov = min(max_v, max(1, int(o_qn.voice)))
+                                occupied_voices_at_hon.add(ov)
+                                if os_tk == h_on and ov == min(max_v, max(1, int(h_qn.voice))) and o_idx in keep_set:
+                                    has_kept_mate_same_voice = True
+                        if has_kept_mate_same_voice and len(occupied_voices_at_hon) >= max_v:
+                            # Cannot safely shorten without colliding across both lanes; drop excess held inner note
+                            kept_by_idx.pop(h_idx, None)
+                        else:
+                            kept_by_idx[h_idx] = _set_note_dur_ticks(h_qn, max(1, tk - h_on), beat_grid)
+                    active_held = surviving_held
+
+                note_budget = max(1, max_notes - len(active_held))
+                held_pcs = {int(kept_by_idx[h_idx].pitch) % 12 for h_idx, _, _ in active_held if h_idx in kept_by_idx}
+
+            if len(eligible) <= note_budget:
+                selected = list(eligible)
+            else:
+                selected = [anchor_item]
+                selected_pcs: set[int] = set(held_pcs) | {anchor_pitch % 12}
+                remaining = [it for it in eligible if it[0] != anchor_item[0]]
+                ref_bass = (
+                    min(int(it[1].pitch) for it in eligible)
+                    if staff == 2
+                    else (global_bass_by_tick[tk] if has_lh_by_tick[tk] else min(int(it[1].pitch) for it in eligible))
+                )
+                rh_solo = (staff == 1) and (not has_lh_by_tick[tk])
+
+                while remaining and len(selected) < note_budget:
+                    best_pos = 0
+                    best_sc: Optional[Tuple[float, int, int]] = None
+                    for pos, (c_idx, c_qn) in enumerate(remaining):
+                        sc = _harmonic_tone_score(
+                            c_qn,
+                            c_idx,
+                            anchor=anchor_item[1],
+                            selected_pcs=selected_pcs,
+                            ref_bass_pitch=ref_bass,
+                            rh_solo=rh_solo,
+                            staff=staff,
+                        )
+                        if best_sc is None or sc > best_sc:
+                            best_sc = sc
+                            best_pos = pos
+                    chosen = remaining.pop(best_pos)
+                    selected.append(chosen)
+                    selected_pcs.add(int(chosen[1].pitch) % 12)
+
+            for s_idx, s_qn in selected:
+                kept_by_idx[s_idx] = s_qn
+                active_held.append((s_idx, tk, tk + _dur_tick(s_qn)))
+
+    return sorted(kept_by_idx.items(), key=lambda it: it[0])
 
 
 def _set_note_dur_ticks(
@@ -718,14 +803,7 @@ def simplify_score_result(
         raise ValueError(f"Unsupported SimplifyConfig.mode: {cfg.mode!r}; expected 'clean' or 'easy'.")
 
     raw_meta = score_result.metadata if isinstance(score_result.metadata, dict) else {}
-    copied_meta: Dict[str, object] = {}
-    for k, v in raw_meta.items():
-        if isinstance(v, list):
-            copied_meta[k] = [dict(x) if isinstance(x, dict) else x for x in v]
-        elif isinstance(v, dict):
-            copied_meta[k] = dict(v)
-        else:
-            copied_meta[k] = v
+    copied_meta: Dict[str, object] = _clone_meta_val(raw_meta)  # type: ignore[assignment]
 
     if not score_result.notes:
         return ScoreResult(
@@ -745,8 +823,11 @@ def simplify_score_result(
     ]
 
     work_items = _filter_ghost_notes(work_items, cfg)
-    work_items = _cap_chords(work_items, cfg)
     work_items = _cap_voices(work_items, cfg, grid_ref)
+    if cfg.cap_chords:
+        capped_items = _cap_chords(work_items, cfg, grid_ref)
+        if capped_items != work_items:
+            work_items = _cap_voices(capped_items, cfg, grid_ref)
 
     simplified_notes = [qn for _idx, qn in sorted(work_items, key=lambda it: it[0])]
     return ScoreResult(
