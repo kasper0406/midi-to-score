@@ -2605,3 +2605,271 @@ def test_astra_round10_superseded_lookahead_closed_38_matched_pulse_and_pickup_t
     tree_pu_t = build_musicxml_tree(res_pu_t)
     sounds_pu_t = [el.attrib["tempo"] for el in tree_pu_t.findall(".//direction/sound")]
     assert sounds_pu_t == ["120"]
+
+
+def test_ios_memo_osmd_time_tuplet_grace_measure_map_minor_leading_tone_and_staccato(tmp_path: Path) -> None:
+    """Comprehensive tests for iOS memo items #6, #7a/b/c, #11a, and #11b:
+
+    - 7a: Bar 1 after implicit pickup m0 never emits a conflicting <time> change
+    - 7b: avoid_forward_in_tuplets=True (default) emits invisible <note print-object='no'><rest/> instead of <forward> in tuplets
+    - 7c: Grace note inside a held note emits at exact onset in a free voice lane rather than late
+    - 11a: build_measure_map returns exact {measure, is_pickup, display/nominal TS, beat/quarter/sec bounds}
+    - 11b: Augmented-unison respelling preserves harmonic-minor #7 (F## in G#m, C# in Dm, B in Cm, D# in Em)
+    - 6: Sustain-covered gaps, fast <eighth notes, and secondary voices omit spurious <staccato/> while dry >=8th keeps it
+    """
+    from scorer.musicxml import build_measure_map, build_musicxml_tree
+    from scorer.pitch import fix_simultaneous_augmented_unisons, resolve_chord_augmented_unison_spellings
+    from scorer.types import PedalLine
+
+    # 1. Item #7a: Pickup m0 + irregular bar 1 (3q) + normal bar 2 (4q) -> m1 never emits a second <time>!
+    beats_7a = [0.5 * i for i in range(9)]
+    g_7a = BeatGridV2(
+        beats_7a,
+        [1, 4],
+        [MetreSegment(0, 2, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        pickup_beats=1,
+        tempo_bpm_median=120.0,
+    )
+    notes_7a = [
+        _qn("p0", 67, 0.0, 1.0, measure=0, bib=0.0, step="G", octave=4),
+        _qn("b1", 60, 1.0, 3.0, measure=1, bib=0.0, step="C", octave=4),
+        _qn("b2", 64, 4.0, 4.0, measure=2, bib=0.0, step="E", octave=4),
+    ]
+    res_7a = ScoreResult(g_7a.to_legacy_beat_grid(), 0, "major", notes_7a, [], metadata={"beat_grid_v2": g_7a})
+    xml_7a = tmp_path / "memo_7a_pickup_m1_time.musicxml"
+    export_musicxml(res_7a, xml_7a)
+    assert validate_musicxml(xml_7a)["valid"] is True
+    root_7a = ET.parse(str(xml_7a)).getroot()
+    m0_7a = root_7a.find("./part/measure[@number='0']")
+    m1_7a = root_7a.find("./part/measure[@number='1']")
+    m2_7a = root_7a.find("./part/measure[@number='2']")
+    assert m0_7a.attrib.get("implicit") == "yes"
+    assert m0_7a.find("attributes/time") is not None
+    assert m1_7a.attrib.get("implicit") == "yes"
+    assert m1_7a.find("attributes/time") is None
+    assert m2_7a.find("attributes/time") is None
+
+    # Also test 11a build_measure_map with trimmed pickup m0!
+    g_pu_trim = BeatGridV2(
+        [0.0, 1.5, 3.0, 4.5, 6.0],
+        [1, 3],
+        [MetreSegment(0, 2, PULSE_GROUPING_TO_ID["2-cmp"], WRITTEN_TS_TO_ID["6/8"], 1.5)],
+        pickup_beats=1,
+        tempo_bpm_median=40.0,
+    )
+    # Single eighth note at [1.0, 1.5) -> pickup trimmed to [1.0, 1.5) = 0.5q
+    res_pu_trim = ScoreResult(
+        g_pu_trim.to_legacy_beat_grid(),
+        -3,
+        "major",
+        [
+            _qn("pu_e", 70, 1.0, 0.5, measure=0, bib=0.0, step="B", alter=-1, octave=4),
+            _qn("m1_n", 63, 1.5, 3.0, measure=1, bib=0.0, step="E", alter=-1, octave=4),
+        ],
+        [],
+        metadata={"beat_grid_v2": g_pu_trim},
+    )
+    mmap = build_measure_map(res_pu_trim, grid_v2=g_pu_trim)
+    assert len(mmap) == 2
+    assert mmap[0]["measure"] == 0 and mmap[0]["is_pickup"] is True
+    assert mmap[0]["start_quarter"] == pytest.approx(1.0)
+    assert mmap[0]["end_quarter"] == pytest.approx(1.5)
+    assert mmap[0]["start_beat"] == pytest.approx(2.0 / 3.0)
+    assert mmap[0]["end_beat"] == pytest.approx(1.0)
+    assert mmap[0]["start_sec"] == pytest.approx(1.0)
+    assert mmap[0]["end_sec"] == pytest.approx(1.5)
+    assert mmap[1]["measure"] == 1 and mmap[1]["is_pickup"] is False
+    assert mmap[1]["display_time_signature"] == "6/8"
+    assert mmap[1]["start_quarter"] == pytest.approx(1.5) and mmap[1]["end_quarter"] == pytest.approx(4.5)
+    assert mmap[1]["start_sec"] == pytest.approx(1.5) and mmap[1]["end_sec"] == pytest.approx(4.5)
+
+    # 2. Item #7b: avoid_forward_in_tuplets=True replaces <forward> inside tuplet span with invisible <rest>
+    g_tup = _simple_grid(num_bars=1, ts=TimeSignature(2, 4), bpm=120.0)
+    notes_tup = [
+        _qn("v1_h", 72, 0.0, 2.0, measure=1, bib=0.0, staff=1, voice=1, step="C", octave=5),
+        _qn("v2_t0", 60, 1.0, 1.0 / 3.0, measure=1, bib=1.0, staff=1, voice=2, step="C", octave=4),
+        # middle triplet gap [4/3, 5/3) = 8 divs
+        _qn("v2_t2", 64, 1.0 + 2.0 / 3.0, 1.0 / 3.0, measure=1, bib=1.0 + 2.0 / 3.0, staff=1, voice=2, step="E", octave=4),
+    ]
+    res_tup = ScoreResult(g_tup, 0, "major", notes_tup, [])
+    xml_tup_on = tmp_path / "memo_7b_tup_on.musicxml"
+    export_musicxml(res_tup, xml_tup_on, avoid_forward_in_tuplets=True)
+    assert validate_musicxml(xml_tup_on)["valid"] is True
+    root_tup = ET.parse(str(xml_tup_on)).getroot()
+    v2_elems = [
+        ch for ch in root_tup.findall("./part/measure[@number='1']/*")
+        if ch.findtext("voice") == "2"
+    ]
+    v2_tags = [(ch.tag, ch.get("print-object"), ch.find("rest") is not None, ch.findtext("duration")) for ch in v2_elems]
+    # Beat 1 [0..24) uses clean <forward>24, beat 2 [24..48) has NO <forward> and emits hidden triplet rest 8!
+    assert ("forward", None, False, "24") in v2_tags
+    assert ("note", "no", True, "8") in v2_tags
+    assert sum(1 for tag, *_ in v2_tags if tag == "forward") == 1
+    assert len(root_tup.findall(".//notations/tuplet[@type='start']")) == 1
+    assert len(root_tup.findall(".//notations/tuplet[@type='stop']")) == 1
+
+    # Opt-out avoid_forward_in_tuplets=False emits raw <forward>8 inside the tuplet
+    tree_tup_off = build_musicxml_tree(res_tup, avoid_forward_in_tuplets=False)
+    v2_fws_off = [
+        int(fw.findtext("duration"))
+        for fw in tree_tup_off.getroot().findall("./part/measure[@number='1']/forward")
+        if fw.findtext("voice") == "2"
+    ]
+    assert v2_fws_off == [24, 8]
+
+    # 3. Item #7c: Grace note strictly inside a held same-voice note emits at exact onset (not late!)
+    g_gr = _simple_grid(num_bars=1, ts=TimeSignature(4, 4), bpm=60.0)
+    notes_gr = [
+        _qn("hold_c4", 60, 0.0, 2.0, measure=1, bib=0.0, staff=1, voice=1, step="C", octave=4),
+        # Grace E4 sits at q=1.0 (div 24), strictly inside [0, 48) of C4!
+        _qn("gr_e4", 64, 1.0, 0.05, measure=1, bib=1.0, staff=1, voice=1, step="E", octave=4, is_grace=True, onset_sec=1.0),
+    ]
+    res_gr = ScoreResult(g_gr, 0, "major", notes_gr, [])
+    xml_gr_in = tmp_path / "memo_7c_grace_in_held.musicxml"
+    export_musicxml(res_gr, xml_gr_in)
+    assert validate_musicxml(xml_gr_in)["valid"] is True
+    # Trace exact cursor onset where <grace> appears inside measure 1
+    cur_div = 0
+    grace_div = None
+    for ch in ET.parse(str(xml_gr_in)).getroot().findall("./part/measure[@number='1']/*"):
+        if ch.tag == "backup":
+            cur_div -= int(ch.findtext("duration", "0"))
+        elif ch.tag == "forward":
+            cur_div += int(ch.findtext("duration", "0"))
+        elif ch.tag == "note":
+            if ch.find("grace") is not None:
+                grace_div = cur_div
+            elif ch.find("chord") is None:
+                cur_div += int(ch.findtext("duration", "0"))
+    assert grace_div == 24
+
+    # 4. Item #11b: Preserve raised harmonic-minor leading tone #7 in augmented-unison respelling
+    # G# minor (+5, minor): #7 = F## -> G4 + G#4 becomes F##4 + G#4
+    assert resolve_chord_augmented_unison_spellings(
+        [67, 68], [("G", 0, 4), ("G", 1, 4)], key_fifths=5, key_mode="minor"
+    ) == [("F", 2, 4), ("G", 1, 4)]
+    # D minor (-1, minor): #7 = C# -> C4 + C#4 keeps C#4 (B#3 + C#4); Db4 + D4 becomes C#4 + D4
+    assert resolve_chord_augmented_unison_spellings(
+        [60, 61], [("C", 0, 4), ("C", 1, 4)], key_fifths=-1, key_mode="minor"
+    ) == [("B", 1, 3), ("C", 1, 4)]
+    assert resolve_chord_augmented_unison_spellings(
+        [61, 62], [("D", -1, 4), ("D", 0, 4)], key_fifths=-1, key_mode="minor"
+    ) == [("C", 1, 4), ("D", 0, 4)]
+    # C minor (-3, minor): #7 = B natural -> Bb4 + B4 keeps B4 (A#4 + B4)
+    assert resolve_chord_augmented_unison_spellings(
+        [70, 71], [("B", -1, 4), ("B", 0, 4)], key_fifths=-3, key_mode="minor"
+    ) == [("A", 1, 4), ("B", 0, 4)]
+    # E minor (+1, minor): #7 = D# -> Eb4 + E4 becomes D#4 + E4
+    assert resolve_chord_augmented_unison_spellings(
+        [63, 64], [("E", -1, 4), ("E", 0, 4)], key_fifths=1, key_mode="minor"
+    ) == [("D", 1, 4), ("E", 0, 4)]
+    # Full MusicXML + fix_simultaneous_augmented_unisons safeguard in C minor
+    cm_notes = [
+        _qn("bb4", 70, 0.0, 2.0, measure=1, bib=0.0, step="B", alter=-1, octave=4),
+        _qn("bn4", 71, 0.0, 2.0, measure=1, bib=0.0, step="B", alter=0, octave=4),
+    ]
+    assert fix_simultaneous_augmented_unisons(cm_notes, default_fifths=-3, default_mode="minor") == 1
+    assert [(n.step, n.alter, n.octave) for n in cm_notes] == [("A", 1, 4), ("B", 0, 4)]
+
+    # 5. Item #6: Staccato suppressed under sustain pedal, on <12-div fast notes, and on secondary voices;
+    # preserved on genuine dry >=12-div primary-voice staccatos!
+    g_stac = _simple_grid(num_bars=2, ts=TimeSignature(4, 4), bpm=60.0)
+    notes_stac = [
+        # Bar 1 beat 1: dry primary 16th->8th staccato (0..0.25q followed by next note at 0.50q -> absorbed to 12 divs!)
+        _qn("dry_stac", 64, 0.0, 0.25, measure=1, bib=0.0, staff=1, voice=1, step="E", octave=4),
+        # Next note at 0.50q (length 0.50q, full gap 0 -> legato, sets nxt_lim=12 for dry_stac!)
+        _qn("dry_next", 65, 0.5, 0.5, measure=1, bib=0.5, staff=1, voice=1, step="F", octave=4),
+        # Bar 1 beat 2: fast 16th passage (< 12 divs: [1.0..1.125) absorbed up to next note at 1.25 = 6 divs) -> NO <staccato/>
+        _qn("fast_16", 67, 1.0, 0.125, measure=1, bib=1.0, staff=1, voice=1, step="G", octave=4),
+        _qn("fast_next", 69, 1.25, 0.75, measure=1, bib=1.25, staff=1, voice=1, step="A", octave=4),
+        # Bar 1 beat 3: secondary voice 2 held quarter with 0.5q gap to v2b -> absorbed gap in voice>1 -> NO <staccato/>
+        _qn("sec_v1", 72, 2.0, 2.0, measure=1, bib=2.0, staff=1, voice=1, step="C", octave=5),
+        _qn("sec_v2", 60, 2.0, 0.25, measure=1, bib=2.0, staff=1, voice=2, step="C", octave=4),
+        _qn("sec_v2b", 62, 2.5, 1.5, measure=1, bib=2.5, staff=1, voice=2, step="D", octave=4),
+        # Bar 2 beat 1: under sustain pedal (0.25q followed by next note at 0.50q) -> NO <staccato/>!
+        _qn("ped_note", 71, 4.0, 0.25, measure=2, bib=0.0, staff=1, voice=1, step="B", octave=4),
+        _qn("ped_next", 72, 4.5, 3.5, measure=2, bib=0.5, staff=1, voice=1, step="C", octave=5),
+    ]
+    peds_stac = [PedalLine(onset_beat=4.0, offset_beat=6.0, onset_quarter=4.0, offset_quarter=6.0)]
+    res_stac = ScoreResult(g_stac, 0, "major", notes_stac, peds_stac)
+    xr_stac = build_musicxml_tree(res_stac).getroot()
+    stac_pitches = [
+        n.findtext("pitch/step")
+        for n in xr_stac.findall(".//measure/note")
+        if n.find("notations/articulations/staccato") is not None
+    ]
+    assert stac_pitches == ["E"]
+
+    # 6. Astra P2 #1: build_measure_map(res, grid_v2=g) matches build_musicxml_tree(res) boundaries 100%
+    g_p21 = BeatGridV2(
+        [float(i) for i in range(13)],
+        [0, 4, 8, 12],
+        [
+            MetreSegment(0, 1, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0),
+            MetreSegment(1, 4, PULSE_GROUPING_TO_ID["3-sim"], WRITTEN_TS_TO_ID["3/4"], 1.0),
+        ],
+        pickup_beats=0,
+        tempo_bpm_median=60.0,
+    )
+    res_p21 = ScoreResult(
+        g_p21.to_legacy_beat_grid(),
+        0,
+        "major",
+        [_qn("hold11", 60, 0.0, 11.0, measure=1, bib=0.0, step="C", octave=4)],
+        [],
+    )
+    mmap_p21 = build_measure_map(res_p21, grid_v2=g_p21)
+    xml_p21 = build_musicxml_tree(res_p21).getroot()
+    xml_m_nums_p21 = [int(m.attrib["number"]) for m in xml_p21.findall("./part/measure")]
+    assert [int(r["measure"]) for r in mmap_p21] == xml_m_nums_p21
+
+    # 7. Astra P2 #2: Adjacent touching triplets (beats [0,24) and [24,48)) preserve BOTH tuplet brackets
+    g_adj = _simple_grid(num_bars=1, ts=TimeSignature(4, 4), bpm=120.0)
+    notes_adj = [_qn("v1_w", 60, 0.0, 4.0, measure=1, bib=0.0, staff=1, voice=1, step="C", octave=4)]
+    for t_i, d8 in enumerate([0, 8, 32, 40]):
+        oq = d8 / 24.0
+        notes_adj.append(
+            _qn(f"v2_adj_{t_i}", 64, oq, 8.0 / 24.0, measure=1, bib=oq, staff=1, voice=2, step="E", octave=4)
+        )
+    res_adj = ScoreResult(g_adj, 0, "major", notes_adj, [])
+    xml_adj = tmp_path / "memo_p22_adj_triplets.musicxml"
+    export_musicxml(res_adj, xml_adj, avoid_forward_in_tuplets=True)
+    assert validate_musicxml(xml_adj)["valid"] is True
+    root_adj = ET.parse(str(xml_adj)).getroot()
+    assert len(root_adj.findall(".//notations/tuplet[@type='start']")) == 2
+    assert len(root_adj.findall(".//notations/tuplet[@type='stop']")) == 2
+    v2_hidden_adj = [
+        int(n.findtext("duration"))
+        for n in root_adj.findall("./part/measure[@number='1']/note")
+        if n.findtext("voice") == "2" and n.get("print-object") == "no"
+    ]
+    assert v2_hidden_adj == [8, 8]
+
+    # 8. Astra P2 #3: Pickup m0 + overfull bar 1 (5/4) + bar 2 (4/4) preserves 5/4 without hiding overfull metre
+    g_over = BeatGridV2(
+        [float(i) for i in range(11)],
+        [1, 6, 10],
+        [MetreSegment(0, 3, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        pickup_beats=1,
+        tempo_bpm_median=60.0,
+    )
+    notes_over = [
+        _qn("ov0", 67, 0.0, 1.0, measure=0, bib=0.0, step="G", octave=4),
+        _qn("ov1", 60, 1.0, 5.0, measure=1, bib=0.0, step="C", octave=4),
+        _qn("ov2", 64, 6.0, 4.0, measure=2, bib=0.0, step="E", octave=4),
+    ]
+    res_over = ScoreResult(
+        g_over.to_legacy_beat_grid(), 0, "major", notes_over, [], metadata={"beat_grid_v2": g_over}
+    )
+    xml_over = tmp_path / "memo_p23_overfull_m1.musicxml"
+    export_musicxml(res_over, xml_over)
+    assert validate_musicxml(xml_over)["valid"] is True
+    r_over = ET.parse(str(xml_over)).getroot()
+    m0_ov = r_over.find("./part/measure[@number='0']")
+    m1_ov = r_over.find("./part/measure[@number='1']")
+    m2_ov = r_over.find("./part/measure[@number='2']")
+    assert m0_ov.attrib.get("implicit") == "yes"
+    assert m0_ov.findtext("attributes/time/beats") == "5"
+    assert m1_ov.attrib.get("implicit") is None
+    assert m1_ov.find("attributes/time") is None
+    assert m2_ov.findtext("attributes/time/beats") == "4"

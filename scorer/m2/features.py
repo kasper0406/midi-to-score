@@ -406,7 +406,7 @@ def encode_piece_frames(
             off_arr = safe_off[in_span]
             pit_arr = raw_pit[in_span]
             vel_arr = np.clip(raw_vel[in_span], 0.0, 127.0) / 127.0
-            order = np.argsort(on_arr, kind="mergesort")
+            order = np.argsort(on_arr, kind="stable")
             on_s = on_arr[order]
             dur_s = np.maximum(0.03, off_arr[order] - on_s)
             pit_s = pit_arr[order]
@@ -635,6 +635,8 @@ def encode_piece_frames(
                     cnt_pn > 0.0, np.clip((sim_p + sim_n) / np.maximum(1.0, cnt_pn), 0.0, 1.0), 0.0
                 ).astype(np.float32)
 
+    if np.any(x == 0.0):
+        x[x == 0.0] = 0.0
     return x
 
 
@@ -1118,7 +1120,7 @@ def encode_note_window_features(
             j += 1
         cnt = j - i
         if cnt > 1:
-            sub_order = np.argsort(pitches[i:j])
+            sub_order = np.argsort(pitches[i:j], kind="stable")
             chord_size[i:j] = float(cnt)
             chord_rank[i + sub_order] = np.arange(cnt, dtype=np.float32) / float(cnt - 1)
         i = j
@@ -1238,5 +1240,7 @@ def encode_note_window_features(
     f[:, 61] = (pitches < 55.0).astype(np.float32)
     f[:, 62] = (pitches >= 64.0).astype(np.float32)
     f[:, 63] = ((on_ped > 0.5) & (off_ped > 0.5)).astype(np.float32)
+    if np.any(f == 0.0):
+        f[f == 0.0] = 0.0
 
     return feats, mask

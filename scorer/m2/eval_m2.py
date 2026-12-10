@@ -36,7 +36,7 @@ from ..eval import (
     format_markdown_summary,
     select_and_export_examples,
 )
-from ..musicxml import estimate_tempo_segments
+from ..musicxml import build_measure_map, estimate_tempo_segments
 from ..pitch import (
     estimate_key_segments,
     estimate_key_signature,
@@ -66,9 +66,12 @@ from .beat_metre_nnx import (
 )
 from .beatgrid_v2 import BeatGridV2, MetreSegment, UserOverrideLock, shift_user_locks
 from .diagnostics import (
+    build_beat_level_confidence,
+    classify_piece_tempo_octave,
     compute_bar_preserving_placement_acc,
     compute_beat_octave_diagnostics,
     compute_metre_diagnostics,
+    summarize_tempo_octave_breakdown,
     work_level_bootstrap_ci,
 )
 from .features import encode_piece_frames
@@ -160,6 +163,7 @@ def score_piece_m2(
                 "pickup_quarters": 0.0,
                 "key_segments": [],
                 "tempo_segments": [],
+                "measure_map": [],
                 "trim_offset_sec": 0.0,
             },
         )
@@ -341,7 +345,12 @@ def score_piece_m2(
             qnotes, spell_pitches_ps13([n.pitch for n in qnotes], key_fifths=open_kf, note_key_fifths=note_kfs)
         ):
             qn.step, qn.alter, qn.octave = st, al, oc
-        fix_simultaneous_augmented_unisons(qnotes, default_fifths=open_kf, key_segments=key_segments)
+        fix_simultaneous_augmented_unisons(
+            qnotes,
+            default_fifths=open_kf,
+            default_mode=open_km,
+            key_segments=key_segments,
+        )
         plines = simplify_pedals(work_pedals, grid_v2)
         tempo_segments = estimate_tempo_segments(grid_v2)
         metre_qpb_segments = [
@@ -365,8 +374,28 @@ def score_piece_m2(
             },
         )
 
+    final_bm: Optional[Dict[str, np.ndarray]] = None
+    if beat_metre_model is not None and len(grid_v2.beats_sec) > 0:
+        final_bkey = beat_sequence_key(grid_v2.beats_sec)
+        final_bm = bm_cache.get(final_bkey) if beat_metre_model is not None else None
+        if final_bm is None:
+            final_bm = predict_beat_metre(
+                beat_metre_model,
+                work_notes,
+                work_pedals,
+                grid_v2.beats_sec,
+                m1_preds=emissions,
+            )
+
     grid_v2 = grid_v2.shift_time(trim_offset_sec)
     res = restore_score_timestamps(res, trim_offset_sec)
+    if isinstance(res.metadata, dict):
+        mmap = build_measure_map(res, grid_v2=grid_v2)
+        res.metadata["measure_map"] = mmap
+        if final_bm is not None and "octave_probs" in final_bm:
+            res.metadata["beat_level_confidence"] = build_beat_level_confidence(
+                grid_v2, final_bm["octave_probs"], measure_map=mmap
+            )
     return res, grid_v2
 
 
@@ -463,6 +492,7 @@ def run_m2_evaluation(
             results_by_key[(piece.piece_id, src)] = res
 
             oct_d = compute_beat_octave_diagnostics(piece.beats_sec, grid_v2.beats_sec)
+            oct_cls, oct_ratio = classify_piece_tempo_octave(piece.beats_sec, grid_v2.beats_sec)
             met_d = compute_metre_diagnostics(piece.beats_sec, piece.time_signatures, grid_v2)
 
             # Bar-preserving placement on matched pairs
@@ -508,6 +538,8 @@ def run_m2_evaluation(
                     "occ_half": oct_d.occ_half,
                     "occ_double": oct_d.occ_double,
                     "local_octave_flips": oct_d.local_octave_flips,
+                    "tempo_octave_class": oct_cls,
+                    "tempo_octave_ratio": oct_ratio,
                     "pulse_grouping_acc": met_d.pulse_grouping_acc,
                     "written_ts_acc": met_d.written_ts_acc,
                     "change_boundary_f1": met_d.change_boundary_f1,
@@ -559,6 +591,9 @@ def run_m2_evaluation(
             "occ_half": float(np.mean([d["occ_half"] for d in dlist])),
             "occ_double": float(np.mean([d["occ_double"] for d in dlist])),
             "mean_octave_flips": float(np.mean([d["local_octave_flips"] for d in dlist])),
+            "tempo_octave_breakdown": summarize_tempo_octave_breakdown(
+                [d["tempo_octave_class"] for d in dlist]
+            ),
             "pulse_grouping_acc": float(np.mean([d["pulse_grouping_acc"] for d in dlist])),
             "written_ts_acc": float(np.mean([d["written_ts_acc"] for d in dlist])),
             "change_boundary_f1": float(np.mean(chg_vals)) if chg_vals else None,

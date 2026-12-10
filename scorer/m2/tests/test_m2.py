@@ -1322,3 +1322,93 @@ def test_bet_b_stablehlo_mlir_op_audit_m1_284_and_bm_96(tmp_path):
     assert a_bm["while_ops"] == 0 and a_bm["dynamic_gather_ops"] == 0 and a_bm["scatter_ops"] == 0 and a_bm["custom_call_ops"] == 0
 
 
+def test_ios_memo_canonical_neg_zero_diagnostics_octave_and_confidence_metadata() -> None:
+    """Verify zero -0.0 in features, tempo-octave classifier, and beat_level_confidence / measure_map in score_piece_m2."""
+    from flax import nnx
+    from scorer.m2.beat_metre_nnx import BeatMetreConfig, BeatMetreTransformerNNX, extract_beat_sync_features
+    from scorer.m2.diagnostics import (
+        classify_piece_tempo_octave,
+        classify_tempo_octave,
+        summarize_tempo_octave_breakdown,
+    )
+    from scorer.m2.eval_m2 import score_piece_m2
+    from scorer.m2.features import encode_piece_frames
+    from scorer.m2.model1_nnx import Model1Config, SymbolicBeatTrackerNNX
+    from scorer.m2.vocab import BM_FEATURE_DIM_V4
+    from scorer.types import NoteEvent
+
+    # 1. Item #10: single-IOI-bin beats previously produced -0.0 after np.clip in BeatMetre ch 74/75/79/80
+    beats = np.array([0.5 * i for i in range(16)], dtype=np.float64)
+    uniform_notes = [NoteEvent(0.5 * i, 0.5 * i + 0.35, 60 + (i % 4), 80, f"u{i}") for i in range(16)]
+    f96 = extract_beat_sync_features(uniform_notes, [], beats, feature_dim=BM_FEATURE_DIM_V4)
+    zero_mask = f96 == 0.0
+    assert np.any(zero_mask)
+    assert not np.any(np.signbit(f96[zero_mask])), "Negative zero (-0.0) leaked into BeatMetre features!"
+
+    x_m1 = encode_piece_frames(uniform_notes, [], include_cluster_periodicity=True)
+    m1_zeros = x_m1 == 0.0
+    assert not np.any(np.signbit(x_m1[m1_zeros])), "Negative zero (-0.0) leaked into M1 frame features!"
+
+    # 2. Item #3: Tempo-octave classifier covers correct / half / double / third / triple / other
+    assert classify_tempo_octave(120.0, 120.0) == "correct"
+    assert classify_tempo_octave(120.0, 60.0) == "half"
+    assert classify_tempo_octave(120.0, 240.0) == "double"
+    assert classify_tempo_octave(120.0, 40.0) == "third"
+    assert classify_tempo_octave(60.0, 180.0) == "triple"
+    assert classify_tempo_octave(120.0, 165.0) == "other"
+    ref_b = [0.5 * k for k in range(8)]
+    est_2x = [0.25 * k for k in range(16)]
+    lbl_2x, rat_2x = classify_piece_tempo_octave(ref_b, est_2x)
+    assert lbl_2x == "double" and rat_2x == pytest.approx(2.0)
+    bkd = summarize_tempo_octave_breakdown(["correct", "correct", "half", "double", "third", "triple", "other"])
+    assert bkd["counts"] == {"correct": 2, "half": 1, "double": 1, "third": 1, "triple": 1, "other": 1}
+
+    # 3. Item #3 + #11a: score_piece_m2 populates beat_level_confidence and measure_map in metadata
+    tiny_m1 = SymbolicBeatTrackerNNX(Model1Config(d_model=32, num_heads=2, num_layers=1, dropout_rate=0.0), rngs=nnx.Rngs(0))
+    tiny_bm = BeatMetreTransformerNNX(BeatMetreConfig(feature_dim=BM_FEATURE_DIM_V4, d_model=32, num_heads=2, num_layers=1, dropout_rate=0.0), rngs=nnx.Rngs(1))
+    notes_pad = [NoteEvent(10.5 + 0.5 * k, 10.5 + 0.5 * k + 0.35, 60 + (k % 5), 80, f"p{k}") for k in range(16)]
+    res, grid_v2 = score_piece_m2(notes_pad, [], model1=tiny_m1, model1_extra={}, beat_metre_model=tiny_bm, trim_silence=True)
+    assert "measure_map" in res.metadata and len(res.metadata["measure_map"]) >= 1
+    assert "beat_level_confidence" in res.metadata
+    blc = res.metadata["beat_level_confidence"]
+    assert blc["overall"]["predicted_class"] in ("1x", "0.5x", "2x")
+    assert len(blc["sections"]) >= 1 and len(blc["bars"]) >= 1
+    assert blc["overall"]["p_half"] + blc["overall"]["p_1x"] + blc["overall"]["p_double"] == pytest.approx(1.0, abs=1e-3)
+    mmap_measures = {int(r["measure"]) for r in res.metadata["measure_map"]}
+    assert {int(b["measure"]) for b in blc["bars"]}.issubset(mmap_measures)
+
+    # 4. Astra P2 #7: Terminal barline downbeat at end of last note never emits a phantom absent measure in bars
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.m2.diagnostics import build_beat_level_confidence
+    from scorer.m2.vocab import PULSE_GROUPING_TO_ID, WRITTEN_TS_TO_ID
+    from scorer.musicxml import build_measure_map
+    from scorer.types import QuantizedNote, ScoreResult
+
+    g_term = BeatGridV2(
+        [float(i) for i in range(11)],
+        [1, 6, 10],
+        [MetreSegment(0, 3, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        pickup_beats=1,
+        tempo_bpm_median=60.0,
+    )
+    res_term = ScoreResult(
+        g_term.to_legacy_beat_grid(),
+        0,
+        "major",
+        [
+            QuantizedNote("t0", 60, 0.0, 1.0, 80, 0.0, 1.0, 0.0, 1.0, 0, 0.0, 4),
+            QuantizedNote("t1", 62, 1.0, 5.0, 80, 1.0, 5.0, 1.0, 5.0, 1, 0.0, 4),
+            QuantizedNote("t2", 64, 6.0, 4.0, 80, 6.0, 4.0, 6.0, 4.0, 2, 0.0, 4),
+        ],
+        [],
+        metadata={"beat_grid_v2": g_term},
+    )
+    mmap_term = build_measure_map(res_term, grid_v2=g_term)
+    probs_term = np.tile(np.array([[0.1, 0.8, 0.1]], dtype=np.float32), (11, 1))
+    blc_map = build_beat_level_confidence(g_term, probs_term, measure_map=mmap_term)
+    blc_nomap = build_beat_level_confidence(g_term, probs_term)
+    assert [int(b["measure"]) for b in blc_map["bars"]] == [0, 1, 2]
+    assert [int(b["measure"]) for b in blc_nomap["bars"]] == [0, 1, 2]
+    assert blc_map["sections"][-1]["end_measure"] == 2
+
+

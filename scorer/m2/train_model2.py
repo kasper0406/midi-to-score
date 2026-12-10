@@ -715,27 +715,40 @@ def _finalize_stitched_voice_log_probs(
     w_v_lb: np.ndarray,
     acc_v_spec: np.ndarray,
     w_node: np.ndarray,
+    *,
+    chunk_rows: int = 1024,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Normalize stitched relative voice logits (anchored to `new_voice`) once per note over legal classes.
 
     Prevents window-boundary inflation of `new_voice` / `chord_mate` when a note sits near the start of
     one overlapping window (few legal predecessors) and deep inside another (many legal predecessors).
+    Processes rows in chunks (`chunk_rows=1024`) so peak temporary memory stays constant O(1) wrt piece length.
     """
     n_total, v_lb_dim = acc_v_lb.shape
-    w_safe = np.maximum(w_node, 1e-6)
-    rel_spec = acc_v_spec / w_safe[:, None]  # [N, 2]
-    has_lag = w_v_lb > 0.0
-    rel_lb = np.where(has_lag, acc_v_lb / np.maximum(1e-6, w_v_lb), -1e9)  # [N, v_lb_dim]
+    stitched_v_lb = np.full((n_total, v_lb_dim), -1e9, dtype=np.float32)
+    stitched_v_spec = np.empty((n_total, 2), dtype=np.float32)
+    if n_total == 0:
+        return stitched_v_lb, stitched_v_spec
 
-    combined = np.concatenate([rel_lb, rel_spec], axis=-1)  # [N, v_lb_dim + 2]
-    valid_comb = np.concatenate([has_lag, np.ones((n_total, 2), dtype=bool)], axis=-1)
-    row_max = np.max(np.where(valid_comb, combined, -1e9), axis=-1, keepdims=True)
-    exp_v = np.where(valid_comb, np.exp(np.clip(combined - row_max, -80.0, 0.0)), 0.0)
-    log_z = row_max + np.log(np.maximum(1e-30, np.sum(exp_v, axis=-1, keepdims=True)))
-    log_p = combined - log_z
+    step = max(1, int(chunk_rows))
+    for r0 in range(0, n_total, step):
+        r1 = min(n_total, r0 + step)
+        w_safe = np.maximum(w_node[r0:r1], 1e-6)
+        rel_spec = acc_v_spec[r0:r1] / w_safe[:, None]  # [C, 2]
+        w_lb_c = w_v_lb[r0:r1]
+        has_lag = w_lb_c > 0.0
+        rel_lb = np.where(has_lag, acc_v_lb[r0:r1] / np.maximum(1e-6, w_lb_c), -1e9)  # [C, v_lb_dim]
 
-    stitched_v_lb = np.where(has_lag, log_p[:, :v_lb_dim], -1e9).astype(np.float32)
-    stitched_v_spec = log_p[:, v_lb_dim:].astype(np.float32)
+        combined = np.concatenate([rel_lb, rel_spec], axis=-1)  # [C, v_lb_dim + 2]
+        valid_comb = np.concatenate([has_lag, np.ones((r1 - r0, 2), dtype=bool)], axis=-1)
+        row_max = np.max(np.where(valid_comb, combined, -1e9), axis=-1, keepdims=True)
+        exp_v = np.where(valid_comb, np.exp(np.clip(combined - row_max, -80.0, 0.0)), 0.0)
+        log_z = row_max + np.log(np.maximum(1e-30, np.sum(exp_v, axis=-1, keepdims=True)))
+        log_p = combined - log_z
+
+        stitched_v_lb[r0:r1] = np.where(has_lag, log_p[:, :v_lb_dim], -1e9).astype(np.float32)
+        stitched_v_spec[r0:r1] = log_p[:, v_lb_dim:].astype(np.float32)
+
     return stitched_v_lb, stitched_v_spec
 
 
@@ -897,6 +910,9 @@ def predict_piece_model2(
     w_node = np.maximum(w_node, 1e-6)
     stitched_onset = acc_onset / w_node[:, None]
     stitched_staff = acc_staff / w_node[:, None]
+    del acc_onset, acc_staff, w_node
+    if shared_enc:
+        x1_windows.clear()
     mean_scale = scale_logit_sum / max(1.0, scale_w_sum)
     mean_scale -= np.max(mean_scale)
     scale_probs = np.exp(mean_scale)
@@ -1050,13 +1066,20 @@ def predict_piece_model2(
                 acc_v_lb[s : s + cnt] += vo_rel[idx_c, :cnt, :v_lb_dim] * w_lag
                 w_v_lb[s : s + cnt] += w_lag
 
+    x1_windows.clear()
+    h1_windows.clear()
+    m_windows.clear()
+    del extra_full
+
     w_node2 = np.maximum(w_node2, 1e-6)
     stitched_dur = acc_dur / w_node2[:, None]
     stitched_dur_log = acc_dur_log / w_node2
     stitched_spell = acc_spell / w_node2[:, None]
+    del acc_dur, acc_dur_log, acc_spell
     stitched_v_lb, stitched_v_spec = _finalize_stitched_voice_log_probs(
         acc_v_lb, w_v_lb, acc_v_spec, w_node2
     )
+    del acc_v_lb, w_v_lb, acc_v_spec, w_node2
 
     # Coupled Pass-2 decoding: top-3 duration candidates -> 3-lane voice beam -> lane-aware pedal duration refinement
     qnotes: List[QuantizedNote] = []
@@ -1130,7 +1153,12 @@ def predict_piece_model2(
         )
     for qn, (st_ch, al, oc) in zip(qnotes, spellings):
         qn.step, qn.alter, qn.octave = st_ch, al, oc
-    fix_simultaneous_augmented_unisons(qnotes, default_fifths=open_kf, key_segments=key_segments)
+    fix_simultaneous_augmented_unisons(
+        qnotes,
+        default_fifths=open_kf,
+        default_mode=open_km,
+        key_segments=key_segments,
+    )
 
     legacy_grid = eff_grid.to_legacy_beat_grid()
     pedal_lines = simplify_pedals(pedals, eff_grid)

@@ -503,7 +503,7 @@ def build_pass2_extra_features(
     ob_key = np.rint(ob * 48.0).astype(np.int64)
     same_pitch_next_b = np.full(n, 8.0, dtype=np.float64)
     # Process in ascending quantized-onset order so ties share the exact next distinct strike
-    time_order = np.argsort(ob_key, kind="mergesort")
+    time_order = np.argsort(ob_key, kind="stable")
     last_pitch_beat: Dict[int, float] = {}
     idx_pos = n - 1
     while idx_pos >= 0:

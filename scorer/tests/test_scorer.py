@@ -1010,5 +1010,83 @@ def test_silence_trimming_m1_noop_and_empty_piece(tmp_path: Path):
     assert validate_musicxml(xml_empty)["valid"] is True
 
 
+def test_late_chromatic_coda_key_guard_and_measure_map() -> None:
+    """13-bar chromatic post-silence/non-silence coda preserves G# minor while build_measure_map stays consistent."""
+    from scorer.musicxml import build_measure_map
+    from scorer.pitch import estimate_key_segments
+
+    # 48 bars in G# minor (+5: E F# G# A# B C# D# F##) followed by 13-bar 12-tone chromatic outro (m49..61)
+    gsharp_pcs = [56, 61, 63, 66, 68, 70, 71, 75]
+    notes_late: list[QuantizedNote] = []
+    for m in range(1, 49):
+        tb = (m - 1) * 4.0
+        for bi, p in enumerate(gsharp_pcs):
+            qn = QuantizedNote(
+                f"gs_{m}_{bi}", p, tb * 0.5 + 0.25 * bi, tb * 0.5 + 0.25 * bi + 0.2,
+                80, tb + 0.5 * bi, 0.5, tb + 0.5 * bi, 0.5, m, 0.5 * bi, 4, 1, 1,
+            )
+            notes_late.append(qn)
+    # 13-bar chromatic noisy outro (all 12 pitch classes, slight A major bias but dia < 0.80)
+    noisy_pcs = [60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71]
+    for idx_m, m in enumerate(range(50, 63)):
+        tb = (m - 1) * 4.0
+        for bi in range(12):
+            qn = QuantizedNote(
+                f"out_{m}_{bi}", noisy_pcs[(idx_m + bi) % 12],
+                50.0 + tb * 0.5 + 0.2 * bi, 50.0 + tb * 0.5 + 0.2 * bi + 0.15,
+                75, tb + 0.25 * bi, 0.25, tb + 0.25 * bi, 0.25, m, 0.25 * bi, 4, 1, 1,
+            )
+            notes_late.append(qn)
+
+    # Both with silence break AND with silence_break_sec=0.0, G# minor (+5) stays intact.
+    assert estimate_key_segments(notes_late, initial_key=(5, "minor"), num_bars=62) == [(0, 62, 5, "minor")]
+    assert estimate_key_segments(notes_late, initial_key=(5, "minor"), num_bars=62, silence_break_sec=0.0) == [(0, 62, 5, "minor")]
+
+    # Astra P2 #5: Rejecting a chromatic coda in DP preserves resolved[0] (C major) instead of initial_key (G major)
+    c_maj_pcs = [60, 62, 64, 65, 67, 69, 71, 60]
+    c_chr_notes: list[QuantizedNote] = []
+    for m in range(1, 49):
+        tb = (m - 1) * 4.0
+        for bi, p in enumerate(c_maj_pcs):
+            c_chr_notes.append(
+                QuantizedNote(f"cm_{m}_{bi}", p, tb * 0.5 + 0.25 * bi, tb * 0.5 + 0.25 * bi + 0.2,
+                              80, tb + 0.5 * bi, 0.5, tb + 0.5 * bi, 0.5, m, 0.5 * bi, 4, 1, 1)
+            )
+    for m in range(49, 62):
+        tb = (m - 1) * 4.0
+        for bi, p in enumerate(noisy_pcs + [61, 66, 68]):
+            c_chr_notes.append(
+                QuantizedNote(f"cc_{m}_{bi}", p, tb * 0.5 + 0.1 * bi, tb * 0.5 + 0.1 * bi + 0.08,
+                              80, tb + 0.2 * bi, 0.2, tb + 0.2 * bi, 0.2, m, 0.2 * bi, 4, 1, 1)
+            )
+    assert estimate_key_segments(c_chr_notes, initial_key=(1, "major"), num_bars=61, silence_break_sec=0.0) == [
+        (0, 61, 0, "major")
+    ]
+
+    # Purely diatonic uniform-scale 14-bar modulation (td = 2/7 = 0.286) IS accepted cleanly!
+    diatonic_mod_notes: list[QuantizedNote] = []
+    for m in range(1, 63):
+        pcs_m = [60, 64, 67, 60, 65, 69, 67, 71] if m < 49 else [66, 68, 70, 71, 73, 75, 77]
+        for j, p in enumerate(pcs_m):
+            tq = float((m - 1) * 4) + j * 0.125
+            diatonic_mod_notes.append(
+                QuantizedNote(f"dm_{m}_{j}", p, tq, tq + 0.125, 80, tq, 0.125, tq, 0.125, m, j * 0.125, 4)
+            )
+    assert estimate_key_segments(diatonic_mod_notes, initial_key=(1, "major")) == [
+        (0, 48, 0, "major"),
+        (48, 62, 6, "major"),
+    ]
+
+    # build_measure_map on rule-based score_piece matches full bar timeline cleanly
+    base_notes, base_peds, _ = _make_metronomic_4_4_piece(bpm=100.0, num_bars=4, with_pedal=False)
+    res = score_piece(base_notes, base_peds, trim_silence=True)
+    mmap = build_measure_map(res)
+    assert len(mmap) >= 4
+    assert mmap[0]["is_pickup"] is False and mmap[0]["measure"] == 1
+    assert mmap[0]["start_sec"] <= res.notes[0].onset_sec + 0.1
+    assert all(mmap[i]["end_beat"] == pytest.approx(mmap[i + 1]["start_beat"]) for i in range(len(mmap) - 1))
+
+
+
 
 
