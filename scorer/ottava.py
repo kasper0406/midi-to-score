@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -166,6 +167,160 @@ def _span_beats(a: int, b: int, layout: object) -> float:
     return acc
 
 
+@dataclass(frozen=True)
+class _RegisterGroup:
+    cls: int  # 0 = reads loco without ledger lines, 1 = high (the bracket helps), -1 = neither
+    start: int
+    end: int  # the next attack, or the group's last note-off when a rest of a beat or more follows
+    sound: int  # the group's last note-off minus `start`
+    room: int  # the next attack (or the end of the stretch) minus `start`
+    offsets: Tuple[int, ...]
+
+
+def _attack_register_class(
+    pitches: Sequence[int],
+    diats: Sequence[int],
+    clef: str,
+    treble_min_pitch: int,
+    bass_max_pitch: int,
+) -> int:
+    """Register class of one attack (all notes of a staff starting at one division).
+
+    `0` when every note sits inside the staff or in the space just above/below it loco (no ledger
+    line); `1` when every note is within the bracket's pitch limit and the attack's ledger score
+    (the cell score of the decoder) is strictly lower bracketed than loco; `-1` otherwise. The
+    comparison is done exactly in integers, so an exact tie is `-1` (the bracket does not help).
+    """
+    if clef == "treble":
+        ll_norm = [_ledger_lines(d, "treble") for d in diats]
+        if max(ll_norm) == 0:
+            return 0
+        if min(pitches) < treble_min_pitch:
+            return -1
+        ll_ott = [_ledger_lines(d - 7, "treble") for d in diats]
+    else:
+        ll_norm = [_ledger_lines(d, "bass") for d in diats]
+        if max(ll_norm) == 0:
+            return 0
+        if max(pitches) > bass_max_pitch:
+            return -1
+        ll_ott = [_ledger_lines(d + 7, "bass") for d in diats]
+    # 0.70*max + 0.30*mean + 1.15 (bracketed) < 0.70*max + 0.30*mean (loco), exactly in integers (x 20k)
+    k = len(diats)
+    gain = 14 * k * (max(ll_norm) - max(ll_ott)) + 6 * (sum(ll_norm) - sum(ll_ott))
+    return 1 if gain > 23 * k else -1
+
+
+def _register_alternation_cuts(
+    staff_notes: Sequence[_StaffNote],
+    hard_cuts: Sequence[int],
+    safe_points: Sequence[int],
+    clef_by_m: Mapping[int, str],
+    default_clef: str,
+    measure_layout: object,
+    total_start: int,
+    total_divs: int,
+    treble_min_pitch: int,
+    bass_max_pitch: int,
+) -> List[int]:
+    """Boundaries of regularly alternating register groups, where a bracket must close and reopen.
+
+    The staff's attacks (grace notes excluded) are grouped into maximal runs of one register class
+    (see `_attack_register_class`), within the stretches between existing hard cuts; a rest of at
+    least one beat also ends a group. A group ends at the next attack, or at its latest note-off
+    when a rest of a beat or more follows or nothing follows in the stretch.
+
+    An alternation window is two pairs of groups `(g0, g1), (g2, g3)`: g0 and g1 a loco and a high
+    group (in either order), g2 and g3 the same classes with the same attack offsets, and the same
+    rhythm: g1 starts as long after g0 as g3 after g2, and g3 has as long as g1 had before g2 starts
+    (the next attack comes exactly then, or g3 sounds as long as g1 and nothing else starts before
+    then). Each group's slot (to the next group of the window, and g3's slot taken as g1's) lasts
+    at least one beat. The starts of the four groups and g3's end become cuts when all five are
+    safe breakpoints (crossing-free, or already hard cuts), so each high group is decided on its
+    own (the ordinary switch cost and span guards apply) and a sustained passage after the
+    alternation cannot carry a bracket back into it.
+    """
+    if not staff_notes:
+        return []
+    bounds = sorted({int(total_start), int(total_divs)} | {int(h) for h in hard_cuts if total_start < int(h) < total_divs})
+    safe = set(int(t) for t in safe_points)
+    by_on: Dict[int, List[_StaffNote]] = defaultdict(list)
+    for n in staff_notes:
+        by_on[n.on_d].append(n)
+    attacks = sorted(by_on)
+
+    def _rest_before(sound_end: int, nxt: int) -> bool:
+        return sound_end < nxt and _span_beats(sound_end, nxt, measure_layout) >= 1.0 - 1e-9
+
+    def _long(start: int, length: int) -> bool:
+        return _span_beats(start, start + length, measure_layout) >= 1.0 - 1e-9
+
+    cuts = set()
+    for s_idx in range(len(bounds) - 1):
+        seg_a, seg_b = bounds[s_idx], bounds[s_idx + 1]
+        seg_attacks = attacks[bisect_left(attacks, seg_a):bisect_left(attacks, seg_b)]
+        if len(seg_attacks) < 4:
+            continue
+        classes: List[int] = []
+        for t in seg_attacks:
+            m_t, _ = measure_layout.div_to_measure_rel(t)  # type: ignore[attr-defined]
+            clef_t = clef_by_m[int(m_t)]
+            if clef_t not in ("treble", "bass"):
+                clef_t = default_clef
+            ns = by_on[t]
+            classes.append(
+                _attack_register_class(
+                    [n.pitch for n in ns], [n.diatonic for n in ns], clef_t, treble_min_pitch, bass_max_pitch
+                )
+            )
+        groups: List[_RegisterGroup] = []
+        k = 0
+        while k < len(seg_attacks):
+            sound_end = max(n.end_d for n in by_on[seg_attacks[k]])
+            j = k + 1
+            while (
+                j < len(seg_attacks)
+                and classes[j] == classes[k]
+                and not _rest_before(sound_end, seg_attacks[j])
+            ):
+                sound_end = max(sound_end, max(n.end_d for n in by_on[seg_attacks[j]]))
+                j += 1
+            g_start = seg_attacks[k]
+            sound_end = min(seg_b, sound_end)
+            nxt = seg_attacks[j] if j < len(seg_attacks) else seg_b
+            g_end = nxt if j < len(seg_attacks) and not _rest_before(sound_end, nxt) else sound_end
+            groups.append(
+                _RegisterGroup(
+                    cls=classes[k],
+                    start=g_start,
+                    end=g_end,
+                    sound=sound_end - g_start,
+                    room=nxt - g_start,
+                    offsets=tuple(t - g_start for t in seg_attacks[k:j]),
+                )
+            )
+            k = j
+
+        for i in range(len(groups) - 3):
+            g0, g1, g2, g3 = groups[i], groups[i + 1], groups[i + 2], groups[i + 3]
+            slot0, slot1 = g1.start - g0.start, g2.start - g1.start
+            if (
+                {g0.cls, g1.cls} == {0, 1}
+                and (g2.cls, g2.offsets) == (g0.cls, g0.offsets)
+                and (g3.cls, g3.offsets) == (g1.cls, g1.offsets)
+                and g3.start - g2.start == slot0
+                and (g3.room == slot1 or (g3.sound == g1.sound and g3.room >= slot1))
+                and _long(g0.start, slot0)
+                and _long(g1.start, slot1)
+                and _long(g2.start, slot0)
+                and _long(g3.start, slot1)
+            ):
+                window_cuts = [g0.start, g1.start, g2.start, g3.start, g3.end]
+                if all(c in safe for c in window_cuts):
+                    cuts.update(window_cuts)
+    return sorted(cuts)
+
+
 def _decode_staff_ottava_runs(cells: Sequence[_IntervalCell], switch_cost: float) -> List[Tuple[int, int]]:
     """Run 2-state Viterbi DP (0=normal, 1=ottava) returning `(cell_start, cell_end_excl)` runs."""
     n = len(cells)
@@ -271,7 +426,10 @@ def estimate_ottava_spans(
 
     Sounding note pitches are NEVER altered. Spans close cleanly before any clef change on
     that staff, before any `blocked_boundary_divs` (e.g., repeat/volta barline), and before
-    the end of the piece.
+    the end of the piece. Where a staff alternates regularly between loco and high groups of at
+    least one beat each (see `_register_alternation_cuts`), every group is decided on its own, so
+    identical statements are written identically and a sustained passage that follows cannot carry
+    its bracket back over the loco groups.
     """
     first_m = int(measure_layout.first_measure)  # type: ignore[attr-defined]
     last_m = int(measure_layout.last_measure)  # type: ignore[attr-defined]
@@ -352,6 +510,23 @@ def estimate_ottava_spans(
 
         if len(safe_bps) < 2:
             continue
+
+        # Regular register alternation (e.g. three loco eighths, three high eighths, repeated): every
+        # group boundary becomes a hard cut so identical figures get identical brackets.
+        hard_cuts.update(
+            _register_alternation_cuts(
+                staff_notes,
+                sorted(hard_cuts),
+                safe_bps,
+                clef_by_m,
+                def_clef,
+                measure_layout,
+                total_start,
+                total_divs,
+                treble_min_pitch,
+                bass_max_pitch,
+            )
+        )
 
         cells: List[_IntervalCell] = []
         n_idx = 0
