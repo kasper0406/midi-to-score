@@ -1593,10 +1593,28 @@ def _downbeat_overlap_ratio(a: Sequence[float], b: Sequence[float], tol_sec: flo
     return float(hits) / float(max(len(a), len(b)))
 
 
+def _point_recall(src: Sequence[float], dst: Sequence[float], tol_sec: float = 0.06) -> float:
+    if not src or not dst:
+        return 0.0
+    arr_dst = np.asarray(dst, dtype=np.float64)
+    hits = 0
+    for t in src:
+        idx = int(np.searchsorted(arr_dst, t))
+        d = 1e9
+        if idx < len(arr_dst):
+            d = min(d, abs(float(arr_dst[idx]) - float(t)))
+        if idx > 0:
+            d = min(d, abs(float(arr_dst[idx - 1]) - float(t)))
+        if d <= tol_sec:
+            hits += 1
+    return float(hits) / float(len(src))
+
+
 def _is_distinct_grid(cand: BeatGridV2, existing: Sequence[BeatGridV2]) -> bool:
-    """Return True iff `cand` differs meaningfully in tempo octave, grouping, written TS, or barlines."""
+    """Return True iff `cand` differs meaningfully in tempo octave, grouping, written TS, barlines, or opening phase."""
     c_seg = _dominant_segment(cand)
     c_bpm = max(cand.tempo_bpm_median, 1e-3)
+    c_ibi = 60.0 / c_bpm
     c_dbs = cand.downbeats_sec
     for ex in existing:
         e_seg = _dominant_segment(ex)
@@ -1611,8 +1629,254 @@ def _is_distinct_grid(cand: BeatGridV2, existing: Sequence[BeatGridV2]) -> bool:
             continue
         if _downbeat_overlap_ratio(c_dbs, ex.downbeats_sec) < 0.90:
             continue
+        n_open = min(6, len(cand.beats_sec), len(ex.beats_sec))
+        if n_open >= 2:
+            e_ibi = 60.0 / e_bpm
+            open_tol = min(0.06, 0.22 * min(c_ibi, e_ibi))
+            ext = min(max(len(cand.beats_sec), len(ex.beats_sec)), n_open + 4)
+            fwd = _point_recall(cand.beats_sec[:n_open], ex.beats_sec[:ext], tol_sec=open_tol)
+            rev = _point_recall(ex.beats_sec[:n_open], cand.beats_sec[:ext], tol_sec=open_tol)
+            if min(fwd, rev) < 0.75:
+                continue
         return False
     return True
+
+
+def _respects_user_locks(grid: BeatGridV2, locks: Sequence[UserOverrideLock]) -> bool:
+    """Return True iff `grid` satisfies all user beat, downbeat, grouping, and written_ts locks."""
+    if not locks:
+        return True
+    beats = np.asarray(grid.beats_sec, dtype=np.float64)
+    dbs = np.asarray(grid.downbeats_sec, dtype=np.float64)
+    for lk in locks:
+        t = float(lk.time_sec)
+        if lk.kind == "beat":
+            if beats.size == 0 or float(np.min(np.abs(beats - t))) > 0.05:
+                return False
+        elif lk.kind == "downbeat":
+            if dbs.size == 0 or float(np.min(np.abs(dbs - t))) > 0.05:
+                return False
+        elif lk.kind == "grouping" and lk.value is not None and beats.size > 0:
+            t_end = float(lk.end_time_sec) if lk.end_time_sec is not None else float(beats[-1]) + 1.0
+            for bi, bt in enumerate(grid.beats_sec):
+                if t - 0.03 <= bt < t_end - 0.03:
+                    if grid.segment_at_beat(bi).pulse_grouping_id != int(lk.value):
+                        return False
+        elif lk.kind == "written_ts" and lk.value is not None and beats.size > 0:
+            t_end = float(lk.end_time_sec) if lk.end_time_sec is not None else float(beats[-1]) + 1.0
+            for bi, bt in enumerate(grid.beats_sec):
+                if t - 0.03 <= bt < t_end - 0.03:
+                    if grid.segment_at_beat(bi).written_ts_id != int(lk.value):
+                        return False
+    return True
+
+
+def _analyze_opening_phase_context(
+    primary: BeatGridV2,
+    emissions: Dict[str, np.ndarray],
+    notes: Optional[Sequence[object]],
+    locks: Sequence[UserOverrideLock],
+) -> Optional[Tuple[BeatGridV2, float, float, float, float, bool]]:
+    """Evaluate local opening beat-phase ambiguity without triggering on clear openings or locked bars."""
+    n_frames = len(emissions.get("event_probs", ()))
+    if n_frames < 40 or len(primary.beats_sec) < 3:
+        return None
+
+    open_ref = (
+        prepend_opening_beats_for_notes(primary, notes, locks=locks)  # type: ignore[arg-type]
+        if (notes is not None and len(notes) > 0)
+        else primary
+    )
+    if len(open_ref.beats_sec) < 4:
+        return None
+
+    open_ibis = np.diff(np.asarray(open_ref.beats_sec[: min(8, len(open_ref.beats_sec))], dtype=np.float64))
+    pos_ibis = open_ibis[np.isfinite(open_ibis) & (open_ibis > 1e-3)]
+    ibi0 = float(np.median(pos_ibis)) if pos_ibis.size > 0 else 60.0 / max(primary.tempo_bpm_median, 20.0)
+    if not (MIN_IBI_FRAMES * FRAME_HOP_SEC <= ibi0 <= MAX_IBI_FRAMES * FRAME_HOP_SEC):
+        return None
+
+    open_guard_end = float(open_ref.beats_sec[min(4, len(open_ref.beats_sec) - 1)]) + 0.5 * max(0.25, ibi0)
+    for lk in locks:
+        if lk.kind in ("beat", "downbeat") and float(lk.time_sec) <= open_guard_end:
+            return None
+
+    skipped = len(open_ref.beats_sec) > len(primary.beats_sec)
+    if not skipped and notes is not None and len(notes) > 0:
+        finite_onsets = [float(getattr(n, "onset_sec", 0.0)) for n in notes]
+        if finite_onsets:
+            t_first = min(finite_onsets)
+            skipped = (float(primary.beats_sec[0]) - t_first) > max(0.35, 0.85 * ibi0)
+
+    ev = np.clip(np.asarray(emissions["event_probs"], dtype=np.float64), 1e-6, 1.0)
+    p_ev = ev[:, 1] + ev[:, 2]
+    lo_ev = np.log(np.clip(p_ev, 1e-6, 1.0)) - np.log(ev[:, 0])
+    ph_raw = emissions.get("phase_sc")
+    ph: Optional[np.ndarray] = None
+    if ph_raw is not None:
+        ph_arr = np.asarray(ph_raw, dtype=np.float64)
+        if ph_arr.ndim == 2 and ph_arr.shape == (n_frames, 2):
+            ph = ph_arr
+
+    lo_margins: List[float] = []
+    p_ons: List[float] = []
+    cos_ons: List[float] = []
+    cos_mids: List[float] = []
+    beats = open_ref.beats_sec
+    for i in range(min(4, len(beats) - 1)):
+        ta = float(beats[i])
+        tb = float(beats[i + 1])
+        dt = tb - ta
+        if tb < 0.05 or dt < 0.16:
+            continue
+        fa = max(0, min(n_frames - 1, int(round(ta * FRAME_RATE_HZ))))
+        f_lo = max(0, int(round((ta + 0.25 * dt) * FRAME_RATE_HZ)))
+        f_hi = min(n_frames, int(round((tb - 0.25 * dt) * FRAME_RATE_HZ)) + 1)
+        f_mid = max(0, min(n_frames - 1, int(round(0.5 * (ta + tb) * FRAME_RATE_HZ))))
+        lo_on = float(np.max(lo_ev[max(0, fa - 1) : min(n_frames, fa + 2)]))
+        lo_mid = float(np.max(lo_ev[f_lo:f_hi])) if f_hi > f_lo else -10.0
+        lo_margins.append(lo_on - lo_mid)
+        p_ons.append(float(np.max(p_ev[max(0, fa - 1) : min(n_frames, fa + 2)])))
+        if ph is not None:
+            cos_ons.append(float(ph[fa, 1]))
+            cos_mids.append(float(ph[f_mid, 1]))
+
+    if not lo_margins:
+        return None
+    m_lo = float(np.mean(lo_margins))
+    m_pon = float(np.mean(p_ons))
+    m_cos = float(np.mean(cos_ons)) if cos_ons else 1.0
+    m_cmid = float(np.mean(cos_mids)) if cos_mids else -1.0
+
+    triggered = bool(
+        (m_lo < 1.10 and (m_pon < 0.62 or (ph is not None and m_cos < 0.50)))
+        or (m_pon < 0.55 and m_lo < 2.0)
+        or (skipped and (m_lo < 1.80 or (ph is not None and m_cos < 0.65)))
+        or (ph is not None and m_cos < 0.50 and m_cmid > -0.35)
+    )
+    if not triggered:
+        return None
+    return open_ref, ibi0, m_lo, m_pon, m_cos, skipped
+
+
+def _build_opening_phase_half_shift_candidate(
+    primary: BeatGridV2,
+    open_ref: BeatGridV2,
+    ibi0: float,
+    emissions: Dict[str, np.ndarray],
+    locks: Sequence[UserOverrideLock],
+    config: ReconcilerConfig,
+    run_candidate_fn,
+) -> Optional[BeatGridV2]:
+    """Build a same-tempo opposite half-beat opening phase hypothesis via DP anchor locks."""
+    beats = open_ref.beats_sec
+    if len(beats) < 4:
+        return None
+
+    ev = np.clip(np.asarray(emissions["event_probs"], dtype=np.float64), 1e-6, 1.0)
+    p_ev = ev[:, 1] + ev[:, 2]
+    sf = np.asarray(emissions["subframe"], dtype=np.float64)
+    ph_raw = emissions.get("phase_sc")
+    ph = (
+        np.asarray(ph_raw, dtype=np.float64)
+        if ph_raw is not None and np.asarray(ph_raw).shape == (len(ev), 2)
+        else None
+    )
+    n_f = len(p_ev)
+    b0 = ibi_sec_to_bin(ibi0)
+
+    # Preserve beat 0 only when beat 0 itself is late enough and unambiguously confident.
+    start_i = 0
+    if beats[0] >= 0.05 and len(beats) >= 5:
+        f0 = max(0, min(n_f - 1, int(round(beats[0] * FRAME_RATE_HZ))))
+        p0 = float(np.max(p_ev[max(0, f0 - 1) : min(n_f, f0 + 2)]))
+        cos0 = float(ph[f0, 1]) if ph is not None else 0.0
+        if p0 >= 0.62 and cos0 >= 0.60:
+            start_i = 1
+
+    max_step_bins = min(4, max(1, int(config.max_ibi_delta_bins)))
+
+    def _can_append_anchor(acc: List[float], t_new: float, d_local: float) -> bool:
+        if t_new < 0.04 or t_new >= (n_f - 1) * FRAME_HOP_SEC:
+            return False
+        for lk in locks:
+            if lk.kind in ("beat", "downbeat"):
+                if abs(t_new - float(lk.time_sec)) < max(0.20, MIN_IBI_FRAMES * FRAME_HOP_SEC, 0.70 * d_local):
+                    return False
+        if not acc:
+            return True
+        f_prev = max(0, min(n_f - 1, int(round(acc[-1] * FRAME_RATE_HZ))))
+        f_cur = max(0, min(n_f - 1, int(round(t_new * FRAME_RATE_HZ))))
+        df = f_cur - f_prev
+        if not (MIN_IBI_FRAMES <= df <= MAX_IBI_FRAMES):
+            return False
+        d_sec = df * FRAME_HOP_SEC
+        if abs(ibi_sec_to_bin(d_sec) - b0) > 5:
+            return False
+        if len(acc) >= 2:
+            f_prev2 = max(0, min(n_f - 1, int(round(acc[-2] * FRAME_RATE_HZ))))
+            prev_df = f_prev - f_prev2
+            if prev_df > 0 and abs(ibi_sec_to_bin(d_sec) - ibi_sec_to_bin(prev_df * FRAME_HOP_SEC)) > max_step_bins:
+                return False
+        return True
+
+    anc_pk: List[float] = []
+    anc_ex: List[float] = []
+    for i in range(start_i, min(start_i + 4, len(beats) - 1)):
+        ta = float(beats[i])
+        tb = float(beats[i + 1])
+        dt = tb - ta
+        if dt < 0.16 or dt > 3.50:
+            break
+        t_ex = 0.5 * (ta + tb)
+        f_mid = max(0, min(n_f - 1, int(round(t_ex * FRAME_RATE_HZ))))
+        f_lo = max(0, int(round((ta + 0.25 * dt) * FRAME_RATE_HZ)))
+        f_hi = min(n_f - 1, int(round((tb - 0.25 * dt) * FRAME_RATE_HZ)))
+        t_pk = t_ex
+        if f_hi >= f_lo:
+            f_pk = f_lo + int(np.argmax(p_ev[f_lo : f_hi + 1]))
+            if float(p_ev[f_pk]) >= 0.28 and float(p_ev[f_pk]) >= float(p_ev[f_mid]) + 0.12:
+                cand_t = (float(f_pk) + float(sf[f_pk])) * FRAME_HOP_SEC
+                t_pk = min(tb - 0.20 * dt, max(ta + 0.20 * dt, cand_t))
+
+        if _can_append_anchor(anc_ex, t_ex, dt):
+            anc_ex.append(t_ex)
+        if _can_append_anchor(anc_pk, t_pk, dt):
+            anc_pk.append(t_pk)
+
+    shift_tol = min(0.06, 0.22 * ibi0)
+    prim_bpm = max(float(primary.tempo_bpm_median), 1e-3)
+    seen_seqs: set = set()
+    # Try 3 -> 2 -> 1 anchors without sorting by DP score (avoids 1-lock snap-back defeating 2/3-lock shifts).
+    for count in (3, 2, 1):
+        for anc_list in (anc_pk, anc_ex):
+            if len(anc_list) < count:
+                continue
+            anc_sub = anc_list[:count]
+            key = tuple(int(round(t * FRAME_RATE_HZ)) for t in anc_sub)
+            if key in seen_seqs:
+                continue
+            seen_seqs.add(key)
+
+            cand_locks = list(locks) + [UserOverrideLock(kind="beat", time_sec=float(t)) for t in anc_sub]
+            g = run_candidate_fn(cand_locks, config, "opening_phase_half_shift")
+            if g is None or len(g.beats_sec) < 3:
+                continue
+            if not _respects_user_locks(g, locks):
+                continue
+            cand_bpm = max(float(g.tempo_bpm_median), 1e-3)
+            if abs(math.log2(cand_bpm / prim_bpm)) >= 0.11:
+                continue
+            shifts = sum(
+                1
+                for b in g.beats_sec[:4]
+                if min(abs(float(b) - float(pb)) for pb in beats[: min(8, len(beats))]) > shift_tol
+            )
+            if shifts < min(2, count):
+                continue
+            if _is_distinct_grid(g, [primary]):
+                return g
+    return None
 
 
 def reconcile_beats_topk(
@@ -1788,9 +2052,30 @@ def reconcile_beats_topk(
                 if _is_distinct_grid(sib_grid, [primary]):
                     written_cands.append(sib_grid)
 
-    # Assemble diverse top-K list: primary -> best octave -> best grouping -> written sibling -> extras
+    # 5. Sparse/ambiguous opening opposite half-beat phase parity candidate (when warranted)
+    phase_cands: List[BeatGridV2] = []
+    phase_ctx = _analyze_opening_phase_context(primary, emissions, notes, locks)
+    if phase_ctx is not None:
+        open_ref, ibi0, _m_lo, _m_pon, _m_cos, _skipped = phase_ctx
+        p_grid = _build_opening_phase_half_shift_candidate(
+            primary,
+            open_ref,
+            ibi0,
+            emissions,
+            locks,
+            config,
+            _run_candidate,
+        )
+        if p_grid is not None:
+            phase_cands.append(p_grid)
+
+    # Assemble diverse top-K list: reserve slot 1 for `phase_cands` when triggered, then octave, grouping, written sibling
     selected: List[BeatGridV2] = [primary]
-    buckets: List[List[BeatGridV2]] = [octave_cands, grouping_cands, written_cands]
+    buckets: List[List[BeatGridV2]] = (
+        [phase_cands, octave_cands, grouping_cands, written_cands]
+        if phase_cands
+        else [octave_cands, grouping_cands, written_cands]
+    )
 
     # Round 1: pick the #1 candidate from each diverse family first
     for bucket in buckets:

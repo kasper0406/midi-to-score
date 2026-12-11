@@ -75,6 +75,9 @@ class RerankConfig:
     max_windows: int = 2
     window_notes: int = M2_WINDOW_NOTES
     normalize_dp_scores: bool = True
+    enable_disputed_windowing: bool = True
+    disputed_window_min_notes: int = 48
+    disputed_window_weight: float = 0.35
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,17 @@ def compute_beat_metre_candidate_score(
     return float(score)
 
 
+def _slice_pedals_for_notes(
+    ordered_pedals: Sequence[PedalInterval],
+    w_notes: Sequence[NoteEvent],
+) -> List[PedalInterval]:
+    if not ordered_pedals or not w_notes:
+        return []
+    t_lo = w_notes[0].onset_sec - 2.0
+    t_hi = max(x.offset_sec for x in w_notes) + 2.0
+    return [p for p in ordered_pedals if p.offset_sec >= t_lo and p.onset_sec <= t_hi]
+
+
 def select_representative_note_windows(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
@@ -186,16 +200,9 @@ def select_representative_note_windows(
     n = len(ordered)
     win = max(1, int(window_notes))
 
-    def _slice_pedals(w_notes: Sequence[NoteEvent]) -> List[PedalInterval]:
-        if not ordered_p or not w_notes:
-            return []
-        t_lo = w_notes[0].onset_sec - 2.0
-        t_hi = max(x.offset_sec for x in w_notes) + 2.0
-        return [p for p in ordered_p if p.offset_sec >= t_lo and p.onset_sec <= t_hi]
-
     if n <= win or max_windows <= 1:
         w0 = ordered[:win]
-        return [(w0, _slice_pedals(w0))]
+        return [(w0, _slice_pedals_for_notes(ordered_p, w0))]
 
     starts = [0]
     if max_windows >= 2:
@@ -211,8 +218,199 @@ def select_representative_note_windows(
     windows: List[Tuple[List[NoteEvent], List[PedalInterval]]] = []
     for s in starts[:max_windows]:
         w_notes = ordered[s : s + win]
-        windows.append((w_notes, _slice_pedals(w_notes)))
+        windows.append((w_notes, _slice_pedals_for_notes(ordered_p, w_notes)))
     return windows
+
+
+def _median_positive_ibi(beats: np.ndarray, tempo_bpm: float) -> float:
+    if len(beats) >= 2:
+        diffs = np.diff(beats[: min(16, len(beats))])
+        pos = diffs[np.isfinite(diffs) & (diffs > 1e-3)]
+        if pos.size > 0:
+            return float(np.median(pos))
+    return 60.0 / max(float(tempo_bpm), 20.0)
+
+
+def _nearest_distances(src: np.ndarray, dst_sorted: np.ndarray) -> np.ndarray:
+    idx = np.searchsorted(dst_sorted, src)
+    d = np.full(src.shape, 1e9, dtype=np.float64)
+    has_hi = idx < dst_sorted.size
+    if np.any(has_hi):
+        d[has_hi] = np.minimum(d[has_hi], np.abs(dst_sorted[idx[has_hi]] - src[has_hi]))
+    has_lo = idx > 0
+    if np.any(has_lo):
+        d[has_lo] = np.minimum(d[has_lo], np.abs(dst_sorted[idx[has_lo] - 1] - src[has_lo]))
+    return d
+
+
+def _detect_disputed_time_span(
+    candidate_grids: Sequence[BeatGridV2],
+) -> Optional[Tuple[float, float, float]]:
+    """Detect the earliest localized beat-disagreement span among same-tempo candidate grids."""
+    if len(candidate_grids) < 2:
+        return None
+
+    eligible: List[BeatGridV2] = [
+        g
+        for g in candidate_grids
+        if not str(g.debug.get("hypothesis_kind", "")).startswith(("octave_", "grouping_", "written_ts_"))
+        and len(g.beats_sec) >= 2
+    ]
+    if len(eligible) < 2:
+        return None
+
+    # Anchor on explicitly tagged `primary` when present, otherwise use earliest eligible grid
+    # and compare all same-tempo / same-grouping pairs so candidate ordering never masks disputes.
+    eligible_sorted = sorted(
+        eligible,
+        key=lambda g: (
+            0 if g.debug.get("hypothesis_kind") == "primary" else (1 if g.debug.get("hypothesis_kind") == "opening_phase_half_shift" else 2)
+        ),
+    )
+
+    best_span: Optional[Tuple[float, float, float]] = None
+    for idx_r, ref_grid in enumerate(eligible_sorted):
+        ref_beats = np.sort(np.asarray(ref_grid.beats_sec, dtype=np.float64))
+        ref_bpm = max(float(ref_grid.tempo_bpm_median), 1e-3)
+        ref_ibi = _median_positive_ibi(ref_beats, ref_bpm)
+        ref_seg = (
+            max(ref_grid.metre_segments, key=lambda s: max(1, s.end_bar - s.start_bar))
+            if ref_grid.metre_segments
+            else None
+        )
+        for cand in eligible_sorted[idx_r + 1 :]:
+            h_kind = str(cand.debug.get("hypothesis_kind", ""))
+            r_kind = str(ref_grid.debug.get("hypothesis_kind", ""))
+            c_beats = np.sort(np.asarray(cand.beats_sec, dtype=np.float64))
+            c_bpm = max(float(cand.tempo_bpm_median), 1e-3)
+            if abs(math.log2(c_bpm / ref_bpm)) >= 0.11:
+                continue
+            if (
+                "opening_phase_half_shift" not in (h_kind, r_kind)
+                and ref_seg is not None
+                and cand.metre_segments
+            ):
+                c_seg = max(cand.metre_segments, key=lambda s: max(1, s.end_bar - s.start_bar))
+                if c_seg.pulse_grouping_id != ref_seg.pulse_grouping_id:
+                    continue
+            c_ibi = _median_positive_ibi(c_beats, c_bpm)
+            tol = min(0.06, 0.22 * min(ref_ibi, c_ibi))
+
+            d_ref = _nearest_distances(ref_beats, c_beats)
+            d_c = _nearest_distances(c_beats, ref_beats)
+            disp_times = np.sort(np.concatenate([ref_beats[d_ref > tol], c_beats[d_c > tol]]))
+            if disp_times.size < 2:
+                continue
+
+            # Isolate first contiguous disputed cluster (breaks if gap > 4 beats)
+            max_gap = 4.0 * max(ref_ibi, c_ibi)
+            cl_lo = float(disp_times[0])
+            cl_hi = float(disp_times[0])
+            for t in disp_times[1:]:
+                tf = float(t)
+                if tf - cl_hi > max_gap:
+                    break
+                cl_hi = tf
+
+            span = (
+                cl_lo - 0.5 * max(ref_ibi, c_ibi),
+                cl_hi + 1.5 * max(ref_ibi, c_ibi),
+                ref_ibi,
+            )
+            if best_span is None or span[0] < best_span[0]:
+                best_span = span
+    return best_span
+
+
+def select_disputed_note_windows(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    candidate_grids: Sequence[BeatGridV2],
+    *,
+    window_notes: int = M2_WINDOW_NOTES,
+    max_windows: int = 2,
+    min_disputed_notes: int = 48,
+    disputed_weight: float = 0.35,
+) -> Tuple[List[Tuple[List[NoteEvent], List[PedalInterval]]], Optional[List[float]]]:
+    """Select up to `max_windows` windows focusing Window 0 on a localized disputed region when needed.
+
+    Falls back cleanly to `select_representative_note_windows` (with `window_weights=None`) when
+    candidates only differ globally (e.g., tempo octaves, written TS) or already fill the leading window.
+    """
+    rep_windows = select_representative_note_windows(
+        notes,
+        pedals,
+        window_notes=window_notes,
+        max_windows=max_windows,
+    )
+    if not notes or max_windows < 2 or len(candidate_grids) < 2:
+        return rep_windows, None
+
+    span = _detect_disputed_time_span(candidate_grids)
+    if span is None:
+        return rep_windows, None
+
+    ordered = sorted(notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
+    ordered_p = sorted(pedals, key=lambda p: (p.onset_sec, p.offset_sec)) if pedals else []
+    n = len(ordered)
+    win = max(1, int(window_notes))
+    if n < 24:
+        return rep_windows, None
+
+    t_lo, t_hi, ref_ibi = span
+    onsets = np.asarray([float(ev.onset_sec) for ev in ordered], dtype=np.float64)
+    i_lo = int(np.searchsorted(onsets, t_lo, side="left"))
+    i_hi = int(np.searchsorted(onsets, t_hi, side="right"))
+    if i_lo >= n or i_hi <= i_lo:
+        return rep_windows, None
+
+    # Anchor at note 0 when the dispute begins near the piece opening.
+    open_anchor_t = float(onsets[min(n - 1, 16)]) + 2.0 * ref_ibi
+    if t_lo <= open_anchor_t:
+        i_lo = 0
+
+    # Ensure dense fast openings still include >= 5.5s / 96 notes of local context,
+    # while genuine sparse openings (~6-18s across ~48 notes) stay tightly focused.
+    span_dur = max(0.0, t_hi - max(float(onsets[i_lo]), t_lo))
+    base_min_notes = int(min_disputed_notes) if span_dur >= 5.5 else max(int(min_disputed_notes), 96)
+    min_ctx = min(n, max(16, min(base_min_notes, n // 2)))
+    if i_hi - i_lo < min_ctx:
+        if i_lo == 0:
+            i_hi = min(n, min_ctx)
+        else:
+            pad = min_ctx - (i_hi - i_lo)
+            add_left = min(i_lo, pad // 2)
+            i_lo -= add_left
+            i_hi = min(n, i_hi + (pad - add_left))
+            if i_hi - i_lo < min_ctx and i_lo > 0:
+                i_lo = max(0, i_hi - min_ctx)
+    if i_hi - i_lo > win:
+        i_hi = i_lo + win
+
+    disp_len = i_hi - i_lo
+    lead_len = min(n, win)
+    # Only replace representative windowing if the disputed region is genuinely localized or past Window 0.
+    if n <= win:
+        if disp_len > int(0.75 * n):
+            return rep_windows, None
+    else:
+        if disp_len >= int(0.75 * lead_len) and i_lo <= win // 4:
+            return rep_windows, None
+
+    w0_notes = ordered[i_lo:i_hi]
+    if n <= win:
+        w1_notes = ordered[:win]
+    else:
+        mid_start = min(n - win, max(win // 2, (n - win) // 2))
+        w1_start = mid_start if i_lo < mid_start else 0
+        w1_notes = ordered[w1_start : w1_start + win]
+
+    w0 = min(0.95, max(0.05, float(disputed_weight)))
+    windows = [
+        (w0_notes, _slice_pedals_for_notes(ordered_p, w0_notes)),
+        (w1_notes, _slice_pedals_for_notes(ordered_p, w1_notes)),
+    ]
+    return windows, [w0, 1.0 - w0]
 
 
 def _parse_scale_probs(scale_probs: ScaleProbsType) -> Optional[Tuple[float, float, float]]:
@@ -345,6 +543,42 @@ def _encode_grid_window_for_model2(
     return feats, mask, snap_cls
 
 
+def _aggregate_candidate_window_metrics(
+    win_tuples: Sequence[Model2ScoreTuple],
+    note_counts: Sequence[float],
+    window_weights: Optional[Sequence[float]],
+) -> Model2ScoreTuple:
+    """Aggregate per-window Model 2 metrics (`window_weights` for onset/subdiv, `note_counts` for scale)."""
+    w_nll = 0.0
+    w_fb = 0.0
+    w_ext = 0.0
+    w_scale = np.zeros((3,), dtype=np.float64)
+    scale_weight_sum = 0.0
+    weight_sum = 0.0
+    for wi, (nll, fb, ext, sp_raw) in enumerate(win_tuples):
+        w_cnt = float(note_counts[wi])
+        m_w = float(window_weights[wi]) if window_weights is not None else w_cnt
+        sp = _parse_scale_probs(sp_raw)
+        w_nll += m_w * float(nll)
+        w_fb += m_w * float(fb)
+        w_ext += m_w * float(ext)
+        if sp is not None:
+            w_scale += w_cnt * np.asarray(sp, dtype=np.float64)
+            scale_weight_sum += w_cnt
+        weight_sum += m_w
+    inv_w = 1.0 / max(1e-9, weight_sum)
+    sp_agg: Optional[Tuple[float, float, float]] = (
+        (
+            float(w_scale[0] / scale_weight_sum),
+            float(w_scale[1] / scale_weight_sum),
+            float(w_scale[2] / scale_weight_sum),
+        )
+        if scale_weight_sum > 0.0
+        else None
+    )
+    return (w_nll * inv_w, w_fb * inv_w, w_ext * inv_w, sp_agg)
+
+
 class BatchedModel2GridScorer:
     """Single-forward-call batched Model 2 scorer for `<25 ms` top-K grid reranking."""
 
@@ -371,6 +605,8 @@ class BatchedModel2GridScorer:
         self,
         windows: Sequence[Tuple[Sequence[NoteEvent], Sequence[PedalInterval]]],
         candidate_grids: Sequence[BeatGridV2],
+        *,
+        window_weights: Optional[Sequence[float]] = None,
     ) -> List[Model2ScoreTuple]:
         """Evaluate all `(candidate_grid, window)` pairs in ONE batched forward call `[B, 512, D]`."""
         import jax.numpy as jnp
@@ -381,6 +617,8 @@ class BatchedModel2GridScorer:
             return []
         if n_wins == 0:
             return [(0.0, 0.0, 0.0, None) for _ in range(n_cands)]
+        if window_weights is not None and len(window_weights) != n_wins:
+            raise ValueError(f"window_weights length ({len(window_weights)}) != windows length ({n_wins})")
 
         batch_feats: List[np.ndarray] = []
         batch_masks: List[np.ndarray] = []
@@ -421,38 +659,21 @@ class BatchedModel2GridScorer:
         results: List[Model2ScoreTuple] = []
         idx = 0
         for _ci in range(n_cands):
-            w_nll = 0.0
-            w_fb = 0.0
-            w_ext = 0.0
-            w_scale = np.zeros((3,), dtype=np.float64)
-            scale_weight_sum = 0.0
-            weight_sum = 0.0
-
+            win_tuples: List[Model2ScoreTuple] = []
+            win_counts: List[float] = []
             for _wi in range(n_wins):
-                w_cnt = float(batch_weights[idx])
-                nll, fb, ext, sp = compute_model2_grid_metrics_from_logits(
-                    onset_all[idx],
-                    batch_masks[idx],
-                    batch_snaps[idx],
-                    duration_logits=dur_all[idx] if dur_all is not None else None,
-                    scale_logits=scale_all[idx] if scale_all is not None else None,
+                win_counts.append(float(batch_weights[idx]))
+                win_tuples.append(
+                    compute_model2_grid_metrics_from_logits(
+                        onset_all[idx],
+                        batch_masks[idx],
+                        batch_snaps[idx],
+                        duration_logits=dur_all[idx] if dur_all is not None else None,
+                        scale_logits=scale_all[idx] if scale_all is not None else None,
+                    )
                 )
-                w_nll += w_cnt * nll
-                w_fb += w_cnt * fb
-                w_ext += w_cnt * ext
-                if sp is not None:
-                    w_scale += w_cnt * np.asarray(sp, dtype=np.float64)
-                    scale_weight_sum += w_cnt
-                weight_sum += w_cnt
                 idx += 1
-
-            inv_w = 1.0 / max(1.0, weight_sum)
-            sp_agg = (
-                tuple(float(v) for v in (w_scale / scale_weight_sum))
-                if scale_weight_sum > 0.0
-                else None
-            )
-            results.append((w_nll * inv_w, w_fb * inv_w, w_ext * inv_w, sp_agg))  # type: ignore[arg-type]
+            results.append(_aggregate_candidate_window_metrics(win_tuples, win_counts, window_weights))
 
         return results
 
@@ -475,42 +696,49 @@ def _evaluate_model2_candidates(
     windows: Sequence[Tuple[Sequence[NoteEvent], Sequence[PedalInterval]]],
     candidate_grids: Sequence[BeatGridV2],
     model2_scorer_fn: Model2ScorerFn,
+    *,
+    window_weights: Optional[Sequence[float]] = None,
 ) -> List[Model2ScoreTuple]:
     """Run batched or per-window Model 2 scoring across all candidate grids."""
-    if hasattr(model2_scorer_fn, "score_batch") and callable(getattr(model2_scorer_fn, "score_batch")):
-        return list(model2_scorer_fn.score_batch(windows, candidate_grids))  # type: ignore[attr-defined]
+    if window_weights is not None and len(window_weights) != len(windows):
+        raise ValueError(f"window_weights length ({len(window_weights)}) != windows length ({len(windows)})")
 
-    m2_scores: List[Model2ScoreTuple] = []
-    for grid in candidate_grids:
-        w_nll = 0.0
-        w_fb = 0.0
-        w_ext = 0.0
-        w_scale = np.zeros((3,), dtype=np.float64)
-        scale_weight_sum = 0.0
-        weight_sum = 0.0
-        for w_notes, w_pedals in windows:
-            w_cnt = float(max(1, len(w_notes)))
-            nll, fb, ext, sp_raw = model2_scorer_fn(w_notes, w_pedals, grid)
-            sp = _parse_scale_probs(sp_raw)
-            w_nll += w_cnt * float(nll)
-            w_fb += w_cnt * float(fb)
-            w_ext += w_cnt * float(ext)
-            if sp is not None:
-                w_scale += w_cnt * np.asarray(sp, dtype=np.float64)
-                scale_weight_sum += w_cnt
-            weight_sum += w_cnt
-        inv_w = 1.0 / max(1.0, weight_sum)
-        sp_agg: Optional[Tuple[float, float, float]] = (
-            (
-                float(w_scale[0] / scale_weight_sum),
-                float(w_scale[1] / scale_weight_sum),
-                float(w_scale[2] / scale_weight_sum),
+    has_score_batch = hasattr(model2_scorer_fn, "score_batch") and callable(getattr(model2_scorer_fn, "score_batch"))
+    if has_score_batch:
+        score_batch_fn = getattr(model2_scorer_fn, "score_batch")
+        if window_weights is None:
+            return list(score_batch_fn(windows, candidate_grids))
+        supports_weights = False
+        try:
+            import inspect
+
+            supports_weights = "window_weights" in inspect.signature(score_batch_fn).parameters
+        except (TypeError, ValueError):
+            supports_weights = False
+        if supports_weights:
+            return list(score_batch_fn(windows, candidate_grids, window_weights=window_weights))
+
+    note_counts = [float(max(1, len(w_notes))) for w_notes, _w_pedals in windows]
+    if has_score_batch and window_weights is not None:
+        # Custom duck-typed batch scorer without `window_weights` kwarg: score each window in batch, then aggregate.
+        per_win = [list(model2_scorer_fn.score_batch([win], candidate_grids)) for win in windows]  # type: ignore[attr-defined]
+        return [
+            _aggregate_candidate_window_metrics(
+                [per_win[wi][ci] for wi in range(len(windows))],
+                note_counts,
+                window_weights,
             )
-            if scale_weight_sum > 0.0
-            else None
+            for ci in range(len(candidate_grids))
+        ]
+
+    return [
+        _aggregate_candidate_window_metrics(
+            [model2_scorer_fn(w_notes, w_pedals, grid) for w_notes, w_pedals in windows],
+            note_counts,
+            window_weights,
         )
-        m2_scores.append((w_nll * inv_w, w_fb * inv_w, w_ext * inv_w, sp_agg))
-    return m2_scores
+        for grid in candidate_grids
+    ]
 
 
 def _resolve_comparable_dp_norms(
@@ -758,14 +986,31 @@ def rerank_beatgrids_with_model2(
             f"beat_metre_preds length ({len(beat_metre_preds)}) != candidate_grids length ({n_cands})"
         )
 
-    windows = select_representative_note_windows(
-        notes,
-        pedals,
-        window_notes=config.window_notes,
-        max_windows=config.max_windows,
-    )
+    if config.enable_disputed_windowing and len(candidate_grids) >= 2:
+        windows, window_weights = select_disputed_note_windows(
+            notes,
+            pedals,
+            candidate_grids,
+            window_notes=config.window_notes,
+            max_windows=config.max_windows,
+            min_disputed_notes=config.disputed_window_min_notes,
+            disputed_weight=config.disputed_window_weight,
+        )
+    else:
+        windows = select_representative_note_windows(
+            notes,
+            pedals,
+            window_notes=config.window_notes,
+            max_windows=config.max_windows,
+        )
+        window_weights = None
 
-    m2_scores = _evaluate_model2_candidates(windows, candidate_grids, model2_scorer_fn)
+    m2_scores = _evaluate_model2_candidates(
+        windows,
+        candidate_grids,
+        model2_scorer_fn,
+        window_weights=window_weights,
+    )
     dp_norms = _resolve_comparable_dp_norms(
         candidate_grids,
         dp_scores,
