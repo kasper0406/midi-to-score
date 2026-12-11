@@ -608,3 +608,64 @@ def test_stretch_ends_inside_the_score_are_not_onsets(stretch_end: str) -> None:
         else:
             spans = estimate_ottava_spans(notes, {1: [(0, 2, "treble"), (2, 3, "bass")], 2: [(0, 3, "bass")]}, lay)
         assert [(sp.start_measure, sp.start_div, sp.end_measure, sp.end_div) for sp in spans] == expected
+
+
+def _spans(
+    rows: Sequence[Tuple[float, float, Sequence[int], int]],
+    bars: int,
+    *,
+    metadata: Optional[Dict[str, object]] = None,
+    **kwargs,
+) -> List[Tuple[int, int, int, int]]:
+    notes = _notes_from(rows)
+    lay = _build_measure_layout(ScoreResult(_simple_grid(bars), 0, "major", notes, [], metadata=metadata or {}))
+    clefs = {1: [(0, bars, "treble")], 2: [(0, bars, "bass")]}
+    return [
+        (sp.start_measure, sp.start_div, sp.end_measure, sp.end_div)
+        for sp in estimate_ottava_spans(notes, clefs, lay, **kwargs)
+    ]
+
+
+@pytest.mark.parametrize("staff", [1, 2])
+def test_a_shorter_restatement_is_not_a_repeat(staff: int) -> None:
+    # E5 quarter, three D7 eighths, E5 sixteenth (then three sixteenths' rest), three D7 eighths; on
+    # the bass staff G2 and C1. The two low groups attack alike but do not sound alike, so this is no
+    # repeated figure and the single bracket over both high runs stays (as without the rule).
+    low, high, other = ([76], [98], [48]) if staff == 1 else ([43], [24], [60])
+    rows = (
+        [(0.0, 1.0, low, staff)] + [(1.0 + 0.5 * e, 0.5, high, staff) for e in range(3)]
+        + [(2.5, 0.25, low, staff)] + [(3.5 + 0.5 * e, 0.5, high, staff) for e in range(3)]
+        + [(4.0 * b, 4.0, other, 3 - staff) for b in range(2)]
+    )
+    assert _spans(rows, 2) == [(1, 24, 2, 24)]
+
+
+@pytest.mark.parametrize("blocked", [[], [192]])
+def test_a_note_held_across_a_stretch_end_keeps_its_length(blocked: List[int]) -> None:
+    # From beat 3: four D7 eighths, an E5 quarter, four D7 eighths, an E5 half. The last E5 is held
+    # across a repeat barline at quarter 8 in one variant: it still sounds a half, not a quarter, so it
+    # is no restatement of the first E5 and the earlier 8va is the same with or without the barline.
+    rows = (
+        [(2.0 + 0.5 * e, 0.5, _D7, 1) for e in range(4)] + [(4.0, 1.0, _LOW8, 1)]
+        + [(5.0 + 0.5 * e, 0.5, _D7, 1) for e in range(4)] + [(7.0, 2.0, _LOW8, 1)]
+        + [(4.0 * b, 4.0, [48], 2) for b in range(3)]
+    )
+    assert _spans(rows, 3, blocked_boundary_divs=blocked) == [(1, 48, 2, 72)]
+
+
+def test_the_last_slot_must_last_a_beat_in_its_own_metre() -> None:
+    # A 4/4 bar of three D7 eighths, an E5 quarter, three D7 eighths; then 2/2: an E5 quarter (half a
+    # beat) and fourteen D7 eighths. The fourth group's slot is too short to count as a restatement,
+    # so the 8va covers all three high runs, as without the rule.
+    rows = (
+        [(0.5 * e, 0.5, _D7, 1) for e in range(3)] + [(1.5, 1.0, _LOW8, 1)]
+        + [(2.5 + 0.5 * e, 0.5, _D7, 1) for e in range(3)] + [(4.0, 1.0, _LOW8, 1)]
+        + [(5.0 + 0.5 * e, 0.5, _D7, 1) for e in range(14)]
+        + [(4.0 * b, 4.0, [48], 2) for b in range(3)]
+    )
+    metre = {"metre_segments": [(0, 1, TimeSignature(4, 4)), (1, 3, TimeSignature(2, 2))]}
+    assert _spans(rows, 3, metadata=metre) == [(1, 0, 3, 96)]
+
+
+def test_an_empty_staff_with_no_note_minimum() -> None:
+    assert _spans([(0.0, 1.0, _LOW8, 1)], 1, min_notes=0) == []

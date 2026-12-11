@@ -172,7 +172,7 @@ class _RegisterGroup:
     cls: int  # 0 = reads loco without ledger lines, 1 = high (the bracket helps), -1 = neither
     start: int
     end: int  # the next attack, or the group's last note-off when a rest of a beat or more follows
-    sound: int  # the group's last note-off minus `start`
+    sound: int  # the group's last note-off minus `start` (not clipped at the end of the stretch)
     offsets: Tuple[int, ...]
 
 
@@ -230,13 +230,14 @@ def _register_alternation_cuts(
     when a rest of a beat or more follows or nothing follows in the stretch.
 
     An alternation window is two pairs of groups `(g0, g1), (g2, g3)`: g0 and g1 a loco and a high
-    group (in either order); g2 of g0's class with g0's attack offsets, starting as long after g0
-    as g1 does; g3 of g1's class with g1's attack offsets, starting as long after g2 as g1 after
-    g0, and sounding exactly as long as g1 (what follows g3 is not compared, so the end of the
-    score, a clef change or a hard cut cannot make or break a match; a g3 that runs on into
-    following material of its register is a different group and is left to the decoder). Each
-    group's slot (to the next group of the window) lasts at least one beat where the group stands;
-    g3's slot is taken as g1's. The starts of the four groups and g3's end become cuts when all five are safe breakpoints (crossing-free,
+    group (in either order); g2 a restatement of g0 and g3 of g1: the same class and attack
+    offsets, sounding exactly as long (the actual last note-off, even past a stretch end), and
+    starting as long after the previous group as in the first pair. What follows g3 is not
+    compared, so the end of the score, a clef change or a hard cut cannot make or break a match; a
+    g3 that runs on into following material of its register is a different group and is left to
+    the decoder. Every slot lasts at least one beat in the metre where the group stands (g3's slot
+    is g1's length, counted on in the last bar's beats past the end of the score). The starts of
+    the four groups and g3's end become cuts when all five are safe breakpoints (crossing-free,
     or already hard cuts), so each high group is decided on its own (the ordinary switch cost and
     span guards apply) and a sustained passage after the alternation cannot carry a bracket back
     into it.
@@ -253,8 +254,16 @@ def _register_alternation_cuts(
     def _rest_before(sound_end: int, nxt: int) -> bool:
         return sound_end < nxt and _span_beats(sound_end, nxt, measure_layout) >= 1.0 - 1e-9
 
+    last_beat_divs = max(1, int(measure_layout.beat_divs_for(int(measure_layout.last_measure))))  # type: ignore[attr-defined]
+
     def _long(start: int, length: int) -> bool:
-        return _span_beats(start, start + length, measure_layout) >= 1.0 - 1e-9
+        """Whether `[start, start + length)` lasts at least one beat in the local metre (a slot that
+        runs past the end of the score counts on in the last bar's beats)."""
+        end = start + length
+        beats = _span_beats(start, min(end, int(total_divs)), measure_layout)
+        if end > total_divs:
+            beats += float(end - int(total_divs)) / float(last_beat_divs)
+        return beats >= 1.0 - 1e-9
 
     cuts = set()
     for s_idx in range(len(bounds) - 1):
@@ -287,11 +296,10 @@ def _register_alternation_cuts(
                 sound_end = max(sound_end, max(n.end_d for n in by_on[seg_attacks[j]]))
                 j += 1
             g_start = seg_attacks[k]
-            sound_end = min(seg_b, sound_end)
             if j < len(seg_attacks) and not _rest_before(sound_end, seg_attacks[j]):
                 g_end = seg_attacks[j]
             else:
-                g_end = sound_end
+                g_end = min(seg_b, sound_end)
             groups.append(
                 _RegisterGroup(
                     cls=classes[k],
@@ -308,12 +316,13 @@ def _register_alternation_cuts(
             slot0, slot1 = g1.start - g0.start, g2.start - g1.start
             if (
                 {g0.cls, g1.cls} == {0, 1}
-                and (g2.cls, g2.offsets) == (g0.cls, g0.offsets)
+                and (g2.cls, g2.offsets, g2.sound) == (g0.cls, g0.offsets, g0.sound)
                 and (g3.cls, g3.offsets, g3.sound) == (g1.cls, g1.offsets, g1.sound)
                 and g3.start - g2.start == slot0
                 and _long(g0.start, slot0)
                 and _long(g1.start, slot1)
                 and _long(g2.start, slot0)
+                and _long(g3.start, slot1)
             ):
                 window_cuts = [g0.start, g1.start, g2.start, g3.start, g3.end]
                 if all(c in safe for c in window_cuts):
@@ -499,6 +508,7 @@ def estimate_ottava_spans(
         # Sweepline over sorted breakpoints in O(N log N) to filter crossing-free points
         # and build interval cells without quadratic scans on long pieces.
         safe_bps: List[int] = []
+        crossing_at: Dict[int, List[_StaffNote]] = {}  # safe points that notes cross (forced cuts)
         n_idx_bp = 0
         active_bp: List[_StaffNote] = []
         for t in sorted(cand_bps):
@@ -510,6 +520,8 @@ def estimate_ottava_spans(
             active_bp = [n for n in active_bp if n.end_d > t]
             if t <= total_start or t >= total_divs or t in hard_cuts or not active_bp:
                 safe_bps.append(t)
+                if active_bp:
+                    crossing_at[t] = list(active_bp)
 
         if len(safe_bps) < 2:
             continue
@@ -533,15 +545,19 @@ def estimate_ottava_spans(
 
         # Range lookups for the span guards and the bridge (both lists are sorted by onset), so a
         # staff with many brackets is not rescanned once per bracket.
+        # Spans and bridge gaps start at safe points, where the only notes sounding across are those
+        # recorded at forced cuts.
         note_ons = [n.on_d for n in staff_notes]
         grace_ons = [g.on_d for g in staff_graces]
-        max_note_divs = max(n.end_d - n.on_d for n in staff_notes)
+        safe_set = set(safe_bps)
         sorted_cuts = sorted(hard_cuts)
 
         def _overlapping(a: int, b: int) -> List[_StaffNote]:
             """`[n for n in staff_notes if n.on_d < b and n.end_d > a]`, in the same order."""
-            lo = bisect_left(note_ons, a - max_note_divs + 1)
-            return [n for n in staff_notes[lo:bisect_left(note_ons, b)] if n.end_d > a]
+            if a not in safe_set:
+                return [n for n in staff_notes if n.on_d < b and n.end_d > a]
+            lo, hi = bisect_left(note_ons, a), bisect_left(note_ons, b)
+            return crossing_at.get(a, []) + [n for n in staff_notes[lo:hi] if n.end_d > a]
 
         def _cut_between(a: int, b: int) -> bool:
             """Whether a hard cut lies in `[a, b]`."""
