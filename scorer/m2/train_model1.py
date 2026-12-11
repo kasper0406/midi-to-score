@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import pickle
@@ -305,6 +306,314 @@ def load_pdmx_scores(
     return scores
 
 
+def extract_pdmx_ts_segments(
+    bars: Sequence[ScoreBar],
+) -> List[Tuple[Tuple[int, int], int, int]]:
+    """Return contiguous time-signature segments `((ts_num, ts_den), start_bar, end_bar_excl)`."""
+    if not bars:
+        return []
+    segs: List[Tuple[Tuple[int, int], int, int]] = []
+    cur_ts = (int(bars[0].ts_num), int(bars[0].ts_den))
+    cur_start = 0
+    for idx in range(1, len(bars)):
+        ts_k = (int(bars[idx].ts_num), int(bars[idx].ts_den))
+        if ts_k != cur_ts:
+            segs.append((cur_ts, cur_start, idx))
+            cur_ts = ts_k
+            cur_start = idx
+    segs.append((cur_ts, cur_start, len(bars)))
+    return segs
+
+
+def is_eligible_multi_ts_score(
+    bars: Sequence[ScoreBar],
+    *,
+    min_segment_bars: int = 2,
+    clean_spurious: bool = True,
+    require_all_segments: bool = True,
+) -> bool:
+    """Return True if a score has >=2 TS segments meeting contiguous `min_segment_bars`."""
+    from .synth import clean_spurious_short_ts_bars
+
+    use_bars = clean_spurious_short_ts_bars(bars) if clean_spurious else list(bars)
+    segs = extract_pdmx_ts_segments(use_bars)
+    if len(segs) < 2:
+        return False
+    min_b = max(1, int(min_segment_bars))
+    if require_all_segments:
+        return all((end_i - start_i) >= min_b for _ts, start_i, end_i in segs)
+    return any(
+        ((segs[k][2] - segs[k][1]) >= min_b and (segs[k + 1][2] - segs[k + 1][1]) >= min_b)
+        for k in range(len(segs) - 1)
+    )
+
+
+def get_pdmx_eligible_transition_quarters(
+    bars: Sequence[ScoreBar],
+    *,
+    min_segment_bars: int = 2,
+    clean_spurious: bool = True,
+) -> List[float]:
+    """Return quarter-note onset positions of TS boundaries with `>=min_segment_bars` on both sides."""
+    from .synth import clean_spurious_short_ts_bars
+
+    use_bars = clean_spurious_short_ts_bars(bars) if clean_spurious else list(bars)
+    segs = extract_pdmx_ts_segments(use_bars)
+    if len(segs) < 2:
+        return []
+    min_b = max(1, int(min_segment_bars))
+    out_q: List[float] = []
+    for k in range(len(segs) - 1):
+        len_prev = segs[k][2] - segs[k][1]
+        len_next = segs[k + 1][2] - segs[k + 1][1]
+        if len_prev >= min_b and len_next >= min_b:
+            out_q.append(float(use_bars[segs[k + 1][1]].start_q))
+    return out_q
+
+
+def canonical_pdmx_dedup_key(
+    bars: Sequence[ScoreBar],
+    notes: Sequence[ScoreNote],
+    metadata: Optional[dict] = None,
+) -> str:
+    """Compute canonical metadata or transposition-normalized structural dedup key for a PDMX score."""
+    from .pdmx_filter import _canonical_surname, _norm_text
+
+    if metadata is not None:
+        title_norm = _norm_text(str(metadata.get("title", "")))
+        composer_raw = str(metadata.get("composer", ""))
+        surname = _canonical_surname(composer_raw) if composer_raw.strip() else ""
+        wid = str(metadata.get("canonical_work_id", "")).strip()
+        if title_norm:
+            return f"ct:{surname}::{title_norm}" if surname else f"t:{title_norm}"
+        if wid:
+            # Ignore empty/untitled canonical_work_id placeholders like "::" or "chopin::"
+            wid_title_part = wid.split("::", 1)[1].strip() if "::" in wid else wid
+            if wid_title_part and _norm_text(wid_title_part):
+                return f"wid:{wid}"
+
+    segs = extract_pdmx_ts_segments(bars)
+    seg_sig = [(ts[0], ts[1], end_i - start_i) for ts, start_i, end_i in segs[:24]]
+    bar_sig = [(int(b.ts_num), int(b.ts_den), round(float(b.len_q), 2)) for b in bars[:24]]
+    sorted_notes = sorted(notes, key=lambda n: (float(n.onset_q), int(n.pitch), float(n.dur_q)))
+    p0 = int(sorted_notes[0].pitch) if sorted_notes else 0
+    note_sig = [
+        (round(float(n.onset_q), 3), round(float(n.dur_q), 3), int(n.pitch) - p0)
+        for n in sorted_notes[:64]
+    ]
+    raw_sig = json.dumps(
+        {
+            "n_bars": len(bars),
+            "n_notes": len(notes),
+            "segs": seg_sig,
+            "bars": bar_sig,
+            "notes": note_sig,
+        },
+        sort_keys=True,
+    )
+    digest = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+    return f"sig:{digest}"
+
+
+def filter_and_dedup_pdmx_scores(
+    scores: Sequence[Tuple[List[ScoreBar], List[ScoreNote], bool]],
+    *,
+    records_meta: Optional[Sequence[Optional[dict]]] = None,
+    multi_ts_only: bool = False,
+    min_segment_bars: int = 2,
+    dedup: bool = True,
+    clean_spurious: bool = True,
+) -> Tuple[List[Tuple[List[ScoreBar], List[ScoreNote], bool]], Dict[str, int]]:
+    """Filter PDMX multi-TS scores to `>=min_segment_bars` segments and deduplicate deterministically."""
+    from .synth import clean_spurious_short_ts_bars
+
+    kept_by_key: Dict[str, Tuple[int, Tuple[List[ScoreBar], List[ScoreNote], bool]]] = {}
+    passthrough: List[Tuple[List[ScoreBar], List[ScoreNote], bool]] = []
+    n_eligible_multi = 0
+    n_dropped_micro = 0
+    n_dedup_removed = 0
+
+    for idx, (bars, notes, is_rare) in enumerate(scores):
+        use_bars = clean_spurious_short_ts_bars(bars) if clean_spurious else list(bars)
+        segs = extract_pdmx_ts_segments(use_bars)
+        is_multi = len(segs) >= 2
+        if multi_ts_only and not is_multi:
+            continue
+        if is_multi:
+            if not is_eligible_multi_ts_score(
+                use_bars,
+                min_segment_bars=min_segment_bars,
+                clean_spurious=False,
+                require_all_segments=True,
+            ):
+                n_dropped_micro += 1
+                continue
+            n_eligible_multi += 1
+            meta = records_meta[idx] if (records_meta is not None and idx < len(records_meta)) else None
+            ts_set = {(b.ts_num, b.ts_den) for b in use_bars}
+            recomputed_rare = (len(ts_set) > 1) or any(t not in ((4, 4), (3, 4), (2, 4)) for t in ts_set)
+            entry = (use_bars, list(notes), bool(is_rare or recomputed_rare))
+            if dedup:
+                dkey = canonical_pdmx_dedup_key(use_bars, notes, meta)
+                prev = kept_by_key.get(dkey)
+                if prev is not None:
+                    n_dedup_removed += 1
+                    # Deterministically keep the fuller arrangement (more notes; earliest on tie)
+                    if len(notes) > len(prev[1][1]):
+                        kept_by_key[dkey] = (idx, entry)
+                else:
+                    kept_by_key[dkey] = (idx, entry)
+            else:
+                kept_by_key[f"idx:{idx}"] = (idx, entry)
+        else:
+            meta = records_meta[idx] if (records_meta is not None and idx < len(records_meta)) else None
+            entry = (use_bars, list(notes), bool(is_rare))
+            if dedup:
+                dkey = canonical_pdmx_dedup_key(use_bars, notes, meta)
+                prev = kept_by_key.get(dkey)
+                if prev is not None:
+                    n_dedup_removed += 1
+                    if len(notes) > len(prev[1][1]):
+                        kept_by_key[dkey] = (idx, entry)
+                else:
+                    kept_by_key[dkey] = (idx, entry)
+            else:
+                passthrough.append(entry)
+
+    out_entries = list(passthrough) + [item for _idx, item in sorted(kept_by_key.values(), key=lambda v: v[0])]
+    stats = {
+        "input": len(scores),
+        "eligible_multi_ts": n_eligible_multi,
+        "dropped_micro_split": n_dropped_micro,
+        "dedup_removed": n_dedup_removed,
+        "kept": len(out_entries),
+    }
+    return out_entries, stats
+
+
+def load_pdmx_multi_ts_scores(
+    pdmx_clean_dir: Path,
+    *,
+    manifest_path: Optional[Path] = None,
+    max_scores: Optional[int] = None,
+    min_segment_bars: int = 2,
+    dedup: bool = True,
+    multi_ts_only: bool = True,
+) -> List[Tuple[List[ScoreBar], List[ScoreNote], bool]]:
+    """Incrementally load filtered & canonical-deduplicated PDMX scores with bounded memory."""
+    from .pdmx_filter import resolve_pdmx_shards
+    from .synth import clean_spurious_short_ts_bars
+
+    pdmx_clean_dir = Path(pdmx_clean_dir)
+    if not pdmx_clean_dir.is_dir():
+        return []
+    cap = int(max_scores) if max_scores is not None else None
+    if cap is not None and cap <= 0:
+        return []
+
+    shard_paths = resolve_pdmx_shards(pdmx_clean_dir, manifest_path=manifest_path)
+    kept_by_key: Dict[str, Tuple[int, Tuple[List[ScoreBar], List[ScoreNote], bool]]] = {}
+    passthrough: List[Tuple[List[ScoreBar], List[ScoreNote], bool]] = []
+    idx = 0
+
+    for sp in shard_paths:
+        with gzip.open(sp, "rt", encoding="utf-8") as f:
+            for line in f:
+                rec = json.loads(line)
+                bars = [ScoreBar(float(b[0]), float(b[1]), int(b[2]), int(b[3])) for b in rec["bars"]]
+                use_bars = clean_spurious_short_ts_bars(bars)
+                segs = extract_pdmx_ts_segments(use_bars)
+                is_multi = len(segs) >= 2
+                if multi_ts_only and not is_multi:
+                    continue
+                if is_multi and not is_eligible_multi_ts_score(
+                    use_bars,
+                    min_segment_bars=min_segment_bars,
+                    clean_spurious=False,
+                    require_all_segments=True,
+                ):
+                    continue
+
+                notes = [ScoreNote(float(n[0]), float(n[1]), int(n[2]), int(n[3]), int(n[4])) for n in rec["notes"]]
+                ts_set = {(b.ts_num, b.ts_den) for b in use_bars}
+                is_rare = (len(ts_set) > 1) or any(t not in ((4, 4), (3, 4), (2, 4)) for t in ts_set)
+                entry = (use_bars, notes, bool(is_rare))
+
+                if dedup:
+                    meta = {
+                        "title": rec.get("title", ""),
+                        "composer": rec.get("composer", ""),
+                        "canonical_work_id": rec.get("canonical_work_id", ""),
+                    }
+                    dkey = canonical_pdmx_dedup_key(use_bars, notes, meta)
+                    prev = kept_by_key.get(dkey)
+                    if prev is not None:
+                        if len(notes) > len(prev[1][1]):
+                            kept_by_key[dkey] = (prev[0], entry)
+                    else:
+                        kept_by_key[dkey] = (idx, entry)
+                        idx += 1
+                        if cap is not None and len(kept_by_key) >= cap:
+                            return [item for _i, item in sorted(kept_by_key.values(), key=lambda v: v[0])]
+                else:
+                    passthrough.append(entry)
+                    if cap is not None and len(passthrough) >= cap:
+                        return passthrough
+
+    if dedup:
+        return [item for _i, item in sorted(kept_by_key.values(), key=lambda v: v[0])]
+    return passthrough
+
+
+def slice_score_window_centered(
+    bars: Sequence[ScoreBar],
+    notes: Sequence[ScoreNote],
+    rng: np.random.Generator,
+    *,
+    target_window_sec: float = 40.0,
+    min_segment_bars: int = 2,
+) -> Tuple[List[ScoreBar], List[ScoreNote]]:
+    """Slice a contiguous `(bars, notes)` window centered around an eligible TS boundary with offset jitter."""
+    if not bars:
+        return [], []
+    trans_q = get_pdmx_eligible_transition_quarters(bars, min_segment_bars=min_segment_bars, clean_spurious=False)
+    if not trans_q:
+        return list(bars), list(notes)
+
+    pick_q = float(trans_q[int(rng.integers(0, len(trans_q)))])
+    med_bar_q = float(np.median([max(1.0, float(b.len_q)) for b in bars]))
+    est_q_span = max(8.0 * med_bar_q, float(target_window_sec) * 1.75)
+    total_q_span = float(bars[-1].start_q + bars[-1].len_q) - float(bars[0].start_q)
+    if total_q_span <= est_q_span:
+        return list(bars), list(notes)
+
+    left_frac = float(rng.uniform(0.25, 0.75))
+    q_lo = max(float(bars[0].start_q), pick_q - left_frac * est_q_span)
+    q_hi = min(float(bars[-1].start_q + bars[-1].len_q), q_lo + est_q_span)
+    q_lo = max(float(bars[0].start_q), q_hi - est_q_span)
+
+    sel_bars = [
+        b for b in bars if (float(b.start_q + b.len_q) > q_lo + 1e-4 and float(b.start_q) < q_hi - 1e-4)
+    ]
+    if len(sel_bars) < max(2, 2 * min_segment_bars):
+        return list(bars), list(notes)
+
+    q_base = float(sel_bars[0].start_q)
+    q_end = float(sel_bars[-1].start_q + sel_bars[-1].len_q)
+    rebased_bars = [
+        ScoreBar(float(b.start_q) - q_base, float(b.len_q), int(b.ts_num), int(b.ts_den))
+        for b in sel_bars
+    ]
+    rebased_notes: List[ScoreNote] = []
+    for n in notes:
+        n_on = float(n.onset_q)
+        if q_base - 1e-4 <= n_on < q_end - 1e-4:
+            on_r = max(0.0, n_on - q_base)
+            dur_r = max(0.05, min(float(n.dur_q), (q_end - q_base) - on_r))
+            rebased_notes.append(ScoreNote(on_r, dur_r, int(n.pitch), int(n.staff), int(n.voice)))
+    return rebased_bars, rebased_notes
+
+
 def _protected_global_bin_range(
     local_start_frame: int,
     *,
@@ -485,15 +794,190 @@ def _encode_and_slice_model1_window(
     return xw, mw, tw, None, None
 
 
+def _build_piece_rubato_warp_map(
+    beats_sec: Sequence[float],
+    downbeats_sec: Sequence[float],
+    rng: np.random.Generator,
+    *,
+    config: Optional[object] = None,
+):
+    """Build strictly monotonic 1C piece-level tempo-curve warp `(b_new, fwd_fn, inv_fn)`."""
+    from .rubato_aug import (
+        RubatoTrajectoryConfig,
+        integrate_beats_sec,
+        sample_accelerando_rubato_ibis,
+        sample_fermata_recovery_ibis,
+    )
+
+    b_orig = np.asarray(beats_sec, dtype=np.float64).copy()
+    n_b = len(b_orig)
+    if n_b < 6:
+        ident = lambda t: float(t)  # noqa: E731
+        return b_orig, ident, ident
+
+    # Guarantee strict monotonicity for exact inverse interpolation
+    for idx in range(1, n_b):
+        if b_orig[idx] <= b_orig[idx - 1] + 1e-4:
+            b_orig[idx] = b_orig[idx - 1] + 1e-4
+
+    cfg = config if isinstance(config, RubatoTrajectoryConfig) else RubatoTrajectoryConfig(mode="mixed")
+    beat_qs = np.arange(n_b, dtype=np.float64)
+    if downbeats_sec:
+        db_arr = np.sort(np.asarray(downbeats_sec, dtype=np.float64))
+        ins = np.searchsorted(db_arr, b_orig)
+        dl = np.where(ins > 0, np.abs(b_orig - db_arr[np.maximum(0, ins - 1)]), 1e9)
+        dr = np.where(ins < db_arr.size, np.abs(b_orig - db_arr[np.minimum(db_arr.size - 1, ins)]), 1e9)
+        is_db = (np.minimum(dl, dr) <= 0.025).tolist()
+    else:
+        is_db = [False] * n_b
+
+    base_ibi = float(np.median(np.maximum(0.10, np.diff(b_orig))))
+    mode = cfg.mode
+    if mode == "mixed" or mode not in ("accelerando", "rubato_arch", "fermata_recovery", "composite"):
+        mode = ("accelerando", "rubato_arch", "fermata_recovery", "composite")[int(rng.integers(0, 4))]
+
+    if mode in ("accelerando", "rubato_arch"):
+        ibis, _ = sample_accelerando_rubato_ibis(beat_qs, is_db, base_ibi, rng, mode=mode, config=cfg)
+    elif mode == "fermata_recovery":
+        ibis, _ = sample_fermata_recovery_ibis(beat_qs, is_db, base_ibi, rng, config=cfg)
+    else:
+        ibis_a, _ = sample_accelerando_rubato_ibis(beat_qs, is_db, base_ibi, rng, mode="rubato_arch", config=cfg)
+        ibis_f, _ = sample_fermata_recovery_ibis(beat_qs, is_db, base_ibi, rng, config=cfg)
+        ibis = np.clip(
+            ibis_a * (ibis_f / max(0.10, base_ibi)),
+            float(cfg.min_ibi_sec),
+            float(cfg.fermata_max_ibi_sec),
+        )
+
+    b_new = integrate_beats_sec(beat_qs, ibis, t0=float(b_orig[0]), min_step_sec=0.10)
+    slope_lo = max(0.25, min(4.0, (b_new[1] - b_new[0]) / max(1e-4, b_orig[1] - b_orig[0])))
+    slope_hi = max(0.25, min(4.0, (b_new[-1] - b_new[-2]) / max(1e-4, b_orig[-1] - b_orig[-2])))
+    t0_o, t1_o = float(b_orig[0]), float(b_orig[-1])
+    t0_n, t1_n = float(b_new[0]), float(b_new[-1])
+
+    def fwd(t: float) -> float:
+        tf = float(t)
+        if tf < t0_o:
+            return t0_n + (tf - t0_o) * slope_lo
+        if tf > t1_o:
+            return t1_n + (tf - t1_o) * slope_hi
+        return float(np.interp(tf, b_orig, b_new))
+
+    def inv(u: float) -> float:
+        uf = float(u)
+        if uf < t0_n:
+            return t0_o + (uf - t0_n) / slope_lo
+        if uf > t1_n:
+            return t1_o + (uf - t1_n) / slope_hi
+        return float(np.interp(uf, b_new, b_orig))
+
+    return b_new, fwd, inv
+
+
+def warp_performance_with_rubato_curve(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    beats_sec: Sequence[float],
+    downbeats_sec: Sequence[float],
+    time_signatures: Sequence[Tuple[float, TimeSignature, int]],
+    rng: np.random.Generator,
+    *,
+    config: Optional[object] = None,
+) -> Tuple[
+    List[NoteEvent],
+    List[PedalInterval],
+    List[float],
+    List[float],
+    List[Tuple[float, TimeSignature, int]],
+]:
+    """Apply piece-level 1C tempo-curve warping with exact `(notes, pedals, beats, downbeats, TS)` alignment."""
+    if len(beats_sec) < 6:
+        return (
+            list(notes),
+            list(pedals),
+            [float(b) for b in beats_sec],
+            [float(d) for d in downbeats_sec],
+            list(time_signatures),
+        )
+    _b_new, fwd, _inv = _build_piece_rubato_warp_map(beats_sec, downbeats_sec, rng, config=config)
+    w_beats = [fwd(float(b)) for b in beats_sec]
+    w_dbs = [fwd(float(d)) for d in downbeats_sec]
+    w_ts = [(max(0.0, fwd(float(t_s))), ts_o, int(bpb)) for (t_s, ts_o, bpb) in time_signatures]
+    w_notes: List[NoteEvent] = []
+    for n in notes:
+        on_w = max(0.0, fwd(float(n.onset_sec)))
+        off_src = n.offset_sec if math.isfinite(n.offset_sec) else (n.onset_sec + 0.1)
+        off_w = max(on_w + 0.02, fwd(float(off_src)))
+        w_notes.append(NoteEvent(on_w, off_w, int(n.pitch), int(n.velocity), n.note_id))
+    w_peds: List[PedalInterval] = []
+    for p in pedals:
+        ps = max(0.0, fwd(float(p.onset_sec)))
+        pe = max(ps + 0.02, fwd(float(p.offset_sec)))
+        w_peds.append(PedalInterval(ps, pe, int(p.value)))
+    return w_notes, w_peds, w_beats, w_dbs, w_ts
+
+
+def apply_sparse_opening_thinning(
+    notes: Sequence[NoteEvent],
+    beats_sec: Sequence[float],
+    rng: np.random.Generator,
+    *,
+    window_start_sec: float = 0.0,
+    max_sparse_beats: int = 3,
+) -> List[NoteEvent]:
+    """Hold earliest anchor attack(s) smoothly across opening `1..max_sparse_beats` beats without mid-piece corruption."""
+    win_beats = sorted(float(b) for b in beats_sec if float(b) >= float(window_start_sec) - 0.05)
+    if len(win_beats) < 8 or len(notes) < 10:
+        return list(notes)
+    max_k = min(max(1, int(max_sparse_beats)), len(win_beats) - 5)
+    if max_k < 1:
+        return list(notes)
+    k = int(rng.integers(1, max_k + 1))
+    open_lo = win_beats[0] - 0.05
+    open_hi = win_beats[k] - 0.02
+    in_open = [n for n in notes if open_lo <= n.onset_sec < open_hi]
+    outside = [n for n in notes if not (open_lo <= n.onset_sec < open_hi)]
+    if len(in_open) < 2 or sum(1 for n in outside if n.onset_sec >= open_hi) < 8:
+        return list(notes)
+    in_open_sorted = sorted(in_open, key=lambda n: (float(n.onset_sec), int(n.pitch)))
+    earliest_t = float(in_open_sorted[0].onset_sec)
+    first_chord = [n for n in in_open_sorted if abs(float(n.onset_sec) - earliest_t) <= 0.03]
+    keep = [first_chord[0]] if len(first_chord) == 1 else [first_chord[0], first_chord[-1]]
+    sustained_keep = [
+        NoteEvent(
+            float(n.onset_sec),
+            max(float(n.offset_sec), open_hi),
+            int(n.pitch),
+            int(n.velocity),
+            n.note_id,
+        )
+        for n in keep
+    ]
+    out_notes = outside + sustained_keep
+    out_notes.sort(key=lambda n: (float(n.onset_sec), int(n.pitch)))
+    return out_notes
+
+
 def _sample_window_from_cached(
     item: CachedPieceData,
     rng: np.random.Generator,
     *,
     global_tokens: int = 0,
     include_cluster_periodicity: bool = False,
+    boundary_crop_prob: float = 0.0,
+    rubato_aug_prob: float = 0.0,
+    sparse_opening_prob: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
     """Sample a 30.72 s training window (plus optional ~123 s centered global context) with online augmentations."""
     win_sec = M1_WINDOW_FRAMES * FRAME_HOP_SEC  # 30.72 s
+
+    # Optional 1C continuous piece-level expressive tempo-curve warping before window slicing
+    warp_fn = None
+    inv_warp_fn = None
+    eff_duration_sec = float(item.duration_sec)
+    if rubato_aug_prob > 0.0 and rng.random() < float(rubato_aug_prob) and len(item.beats_sec) >= 6:
+        _b_new, warp_fn, inv_warp_fn = _build_piece_rubato_warp_map(item.beats_sec, item.downbeats_sec, rng)
+        eff_duration_sec = max(0.5, float(warp_fn(item.duration_sec)))
 
     # 80% time-stretch in [0.78x, 1.30x], 20% exact 1.0x
     if rng.random() < 0.80:
@@ -508,16 +992,22 @@ def _sample_window_from_cached(
     warp_phase = float(rng.uniform(0.0, 2.0 * math.pi))
 
     src_span = win_sec / stretch
-    if item.duration_sec <= src_span:
+    if eff_duration_sec <= src_span:
         t_lo = 0.0
+    elif boundary_crop_prob > 0.0 and len(item.time_signatures) > 1 and rng.random() < float(boundary_crop_prob):
+        sorted_ts_raw = sorted(item.time_signatures, key=lambda z: z[0])
+        pick_chg = sorted_ts_raw[int(rng.integers(1, len(sorted_ts_raw)))]
+        t_chg = float(warp_fn(pick_chg[0])) if warp_fn is not None else float(pick_chg[0])
+        frac = float(rng.uniform(0.20, 0.80))
+        t_lo = max(0.0, min(eff_duration_sec - src_span, t_chg - frac * src_span))
     else:
-        t_lo = float(rng.uniform(0.0, item.duration_sec - src_span))
+        t_lo = float(rng.uniform(0.0, eff_duration_sec - src_span))
     t_hi = t_lo + src_span
 
     # Piecewise-smooth local hesitation / fermata / phrase-end ritard warp (25% of samples, gentler amplitude)
     hesitations: List[Tuple[float, float, float]] = []  # (center_u, width_u, delay_sec)
     if rng.random() < 0.25:
-        eff_win_sec = min(win_sec, max(2.0, (item.duration_sec - t_lo) * stretch))
+        eff_win_sec = min(win_sec, max(2.0, (eff_duration_sec - t_lo) * stretch))
         n_hes = int(rng.integers(1, 3))
         for k in range(n_hes):
             if n_hes == 1:
@@ -545,7 +1035,8 @@ def _sample_window_from_cached(
         tail_sec = 0.0
 
     def map_t(t: float) -> float:
-        u0 = (t - t_lo) * stretch
+        tw = warp_fn(t) if warp_fn is not None else t
+        u0 = (tw - t_lo) * stretch
         u = u0
         if use_warp:
             # Smooth strictly monotonic warp (derivative 1 + warp_amp * cos(...) >= 0.94 > 0)
@@ -582,8 +1073,10 @@ def _sample_window_from_cached(
         hand_async = 0.0
         roll_slope = 0.0
 
-    src_lo = t_lo - (lead_sec + 2.0 + total_hes_delay) / stretch
-    src_hi = t_hi + (tail_sec + 2.0) / stretch
+    w_src_lo = t_lo - (lead_sec + 2.0 + total_hes_delay) / stretch
+    w_src_hi = t_hi + (tail_sec + 2.0) / stretch
+    src_lo = float(inv_warp_fn(w_src_lo)) if inv_warp_fn is not None else w_src_lo
+    src_hi = float(inv_warp_fn(w_src_hi)) if inv_warp_fn is not None else w_src_hi
     max_out_sec = lead_sec + win_sec + tail_sec
 
     stumble_offsets = (-2, -1, -1, 1, 1, 2, -12, 12)
@@ -632,10 +1125,12 @@ def _sample_window_from_cached(
 
     # Map beats, downbeats, beat_types keeping 1-beat context before/after local window for clean IBI & phase!
     beat_src_pad = (5.0 + total_hes_delay) / stretch
+    w_beat_lo = float(inv_warp_fn(t_lo - beat_src_pad)) if inv_warp_fn is not None else (t_lo - beat_src_pad)
+    w_beat_hi = float(inv_warp_fn(t_hi + beat_src_pad)) if inv_warp_fn is not None else (t_hi + beat_src_pad)
     w_beats: List[float] = []
     w_btypes: List[str] = []
     for i, b in enumerate(item.beats_sec):
-        if t_lo - beat_src_pad <= b <= t_hi + beat_src_pad:
+        if w_beat_lo <= b <= w_beat_hi:
             bt = map_t(b)
             if lead_sec - 3.0 <= bt <= lead_sec + win_sec + 3.0:
                 w_beats.append(bt)
@@ -643,10 +1138,13 @@ def _sample_window_from_cached(
 
     w_dbs: List[float] = []
     for db in item.downbeats_sec:
-        if t_lo - beat_src_pad <= db <= t_hi + beat_src_pad:
+        if w_beat_lo <= db <= w_beat_hi:
             dbt = map_t(db)
             if lead_sec - 3.0 <= dbt <= lead_sec + win_sec + 3.0:
                 w_dbs.append(dbt)
+
+    if sparse_opening_prob > 0.0 and rng.random() < float(sparse_opening_prob):
+        w_notes = apply_sparse_opening_thinning(w_notes, w_beats, rng, window_start_sec=lead_sec)
 
     # Preserve active time signature at local window start (lead_sec) plus any mid-window TS changes
     w_ts: List[Tuple[float, TimeSignature, int]] = []
@@ -690,6 +1188,9 @@ def _sample_window_from_pdmx(
     pdmx_common_indices: Optional[Sequence[int]] = None,
     rare_metre_prob: float = 0.48,
     include_cluster_periodicity: bool = False,
+    boundary_crop_prob: float = 0.0,
+    rubato_aug_prob: float = 0.0,
+    sparse_opening_prob: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
     # Sample 45-50% rare/compound/non-4/4 metres from PDMX instead of discarding `is_rare`!
     if pdmx_rare_indices is None or pdmx_common_indices is None:
@@ -710,19 +1211,52 @@ def _sample_window_from_pdmx(
         idx = int(rng.integers(0, len(pdmx_scores)))
     bars, notes, _is_rare = pdmx_scores[idx]
     tgt_sec = (global_tokens * M1_GLOBAL_STRIDE * FRAME_HOP_SEC + 2.0) if global_tokens > 0 else (M1_WINDOW_FRAMES * FRAME_HOP_SEC)
-    perf = synthesize_expressive_performance(
-        bars, notes, rng, rubato_bank=rubato_bank, target_window_sec=tgt_sec
-    )
+    use_b_crop = bool(boundary_crop_prob > 0.0 and rng.random() < float(boundary_crop_prob))
+    eff_tgt_sec: Optional[float] = tgt_sec
+    if use_b_crop and get_pdmx_eligible_transition_quarters(bars):
+        bars, notes = slice_score_window_centered(bars, notes, rng, target_window_sec=max(40.0, tgt_sec))
+        eff_tgt_sec = None
+
+    if rubato_aug_prob > 0.0 and rng.random() < float(rubato_aug_prob):
+        from .rubato_aug import RubatoTrajectoryConfig
+
+        perf = synthesize_expressive_performance(
+            bars,
+            notes,
+            rng,
+            rubato_bank=rubato_bank,
+            target_window_sec=eff_tgt_sec,
+            rubato_aug_config=RubatoTrajectoryConfig(mode="mixed"),
+            corrupt_transcription=False,
+            corruption_config=None,
+        )
+    else:
+        perf = synthesize_expressive_performance(
+            bars, notes, rng, rubato_bank=rubato_bank, target_window_sec=eff_tgt_sec
+        )
     max_t = max(
         float(perf.beats_sec[-1]) if perf.beats_sec else 0.0,
         max((n.offset_sec for n in perf.notes), default=0.0),
         max((p.offset_sec for p in perf.pedals), default=0.0),
     )
     total_f = max(16, int(math.ceil((max_t + 0.5) * FRAME_RATE_HZ)))
-    start = 0 if total_f <= M1_WINDOW_FRAMES else int(rng.integers(0, total_f - M1_WINDOW_FRAMES + 1))
+    if total_f <= M1_WINDOW_FRAMES:
+        start = 0
+    elif use_b_crop and len(perf.time_signatures) > 1:
+        ts_pick = perf.time_signatures[int(rng.integers(1, len(perf.time_signatures)))][0]
+        chg_f = int(round(float(ts_pick) * FRAME_RATE_HZ))
+        win_frac = float(rng.uniform(0.20, 0.80))
+        start = max(0, min(total_f - M1_WINDOW_FRAMES, chg_f - int(round(win_frac * M1_WINDOW_FRAMES))))
+    else:
+        start = int(rng.integers(0, total_f - M1_WINDOW_FRAMES + 1))
     start = start - (start % M1_STRIDE)
+    p_notes = list(perf.notes)
+    if sparse_opening_prob > 0.0 and rng.random() < float(sparse_opening_prob):
+        p_notes = apply_sparse_opening_thinning(
+            p_notes, perf.beats_sec, rng, window_start_sec=float(start) * FRAME_HOP_SEC
+        )
     return _encode_and_slice_model1_window(
-        perf.notes,
+        p_notes,
         perf.pedals,
         perf.beats_sec,
         perf.downbeats_sec,
@@ -759,6 +1293,9 @@ def sample_training_batch(
     pdmx_common_indices: Optional[Sequence[int]] = None,
     rare_metre_prob: float = 0.48,
     include_cluster_periodicity: bool = False,
+    boundary_crop_prob: float = 0.0,
+    rubato_aug_prob: float = 0.0,
+    sparse_opening_prob: float = 0.0,
 ) -> Dict[str, np.ndarray]:
     """Sample a work-balanced batch of `[B, 1536, 272/284]` windows (plus optional global context with 40% dropout)."""
     if pdmx_scores and (pdmx_rare_indices is None or pdmx_common_indices is None):
@@ -821,6 +1358,9 @@ def sample_training_batch(
                 pdmx_common_indices=pdmx_common_indices,
                 rare_metre_prob=rare_metre_prob,
                 include_cluster_periodicity=include_cluster_periodicity,
+                boundary_crop_prob=boundary_crop_prob,
+                rubato_aug_prob=rubato_aug_prob,
+                sparse_opening_prob=sparse_opening_prob,
             )
         else:
             if work_buckets is not None and src in work_buckets and work_buckets[src]:
@@ -835,6 +1375,9 @@ def sample_training_batch(
                 rng,
                 global_tokens=global_tokens,
                 include_cluster_periodicity=include_cluster_periodicity,
+                boundary_crop_prob=boundary_crop_prob,
+                rubato_aug_prob=rubato_aug_prob,
+                sparse_opening_prob=sparse_opening_prob,
             )
         xs.append(xw)
         masks.append(mw)
@@ -881,6 +1424,9 @@ def _m1_fork_worker(
         pdmx_rare_indices=_M1_FORK_CTX.get("pdmx_rare_indices"),  # type: ignore[arg-type]
         pdmx_common_indices=_M1_FORK_CTX.get("pdmx_common_indices"),  # type: ignore[arg-type]
         include_cluster_periodicity=include_cluster_periodicity,
+        boundary_crop_prob=float(_M1_FORK_CTX.get("boundary_crop_prob", 0.0)),  # type: ignore[arg-type]
+        rubato_aug_prob=float(_M1_FORK_CTX.get("rubato_aug_prob", 0.0)),  # type: ignore[arg-type]
+        sparse_opening_prob=float(_M1_FORK_CTX.get("sparse_opening_prob", 0.0)),  # type: ignore[arg-type]
     )
 
 
@@ -1546,6 +2092,11 @@ def train_model1(
     pdmx_mix: float = 0.50,
     global_tokens: int = M1_GLOBAL_TOKENS,
     include_cluster_periodicity: bool = False,
+    boundary_crop_prob: float = 0.0,
+    rubato_aug_prob: float = 0.0,
+    sparse_opening_prob: float = 0.0,
+    filter_pdmx_multi_ts: bool = False,
+    min_segment_bars: int = 2,
     grad_accum: int = 1,
     num_workers: int = 12,
     seed: int = 42,
@@ -1613,7 +2164,19 @@ def train_model1(
         f"external={len(work_buckets['train_external'])} works ({len(pools['train_external'])} perfs, license={external_license})",
         flush=True,
     )
-    pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path) if pdmx_clean_dir else []
+    if pdmx_clean_dir:
+        if filter_pdmx_multi_ts:
+            pdmx_scores = load_pdmx_multi_ts_scores(
+                pdmx_clean_dir,
+                manifest_path=manifest_path,
+                min_segment_bars=int(min_segment_bars),
+                dedup=True,
+                multi_ts_only=False,
+            )
+        else:
+            pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path)
+    else:
+        pdmx_scores = []
     pdmx_rare_indices = [i for i, sc in enumerate(pdmx_scores) if sc[2]]
     pdmx_common_indices = [i for i, sc in enumerate(pdmx_scores) if not sc[2]]
     rubato_bank = extract_rubato_bank([it.beats_sec for it in pools["train_clean"]])
@@ -1629,6 +2192,9 @@ def train_model1(
     _M1_FORK_CTX["pdmx_rare_indices"] = pdmx_rare_indices
     _M1_FORK_CTX["pdmx_common_indices"] = pdmx_common_indices
     _M1_FORK_CTX["rubato_bank"] = rubato_bank
+    _M1_FORK_CTX["boundary_crop_prob"] = float(boundary_crop_prob)
+    _M1_FORK_CTX["rubato_aug_prob"] = float(rubato_aug_prob)
+    _M1_FORK_CTX["sparse_opening_prob"] = float(sparse_opening_prob)
 
     mp_ctx = mp.get_context("fork")
     proc_pool = mp_ctx.Pool(processes=max(1, num_workers))
@@ -1907,6 +2473,11 @@ def main() -> None:
     p.add_argument("--pdmx-mix", type=float, default=0.45)
     p.add_argument("--global-tokens", type=int, default=M1_GLOBAL_TOKENS)
     p.add_argument("--include-cluster-periodicity", action="store_true", help="Enable 12-lag rubato-invariant onset-cluster periodicity (284-dim Model 1 v7).")
+    p.add_argument("--boundary-crop-prob", type=float, default=0.0, help="Probability of centering training crops around TS boundaries.")
+    p.add_argument("--rubato-aug-prob", type=float, default=0.0, help="Probability of applying 1C expressive tempo-curve warping.")
+    p.add_argument("--sparse-opening-prob", type=float, default=0.0, help="Probability of sparse sustained-opening window diversity.")
+    p.add_argument("--filter-pdmx-multi-ts", action="store_true", help="Filter PDMX multi-TS scores to >=min-segment-bars contiguous segments and deduplicate.")
+    p.add_argument("--min-segment-bars", type=int, default=2, help="Minimum contiguous bars per TS segment for multi-TS eligibility.")
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--num-workers", type=int, default=12)
     args = p.parse_args()
@@ -1940,6 +2511,11 @@ def main() -> None:
         pdmx_mix=args.pdmx_mix,
         global_tokens=args.global_tokens,
         include_cluster_periodicity=bool(args.include_cluster_periodicity),
+        boundary_crop_prob=float(args.boundary_crop_prob),
+        rubato_aug_prob=float(args.rubato_aug_prob),
+        sparse_opening_prob=float(args.sparse_opening_prob),
+        filter_pdmx_multi_ts=bool(args.filter_pdmx_multi_ts),
+        min_segment_bars=int(args.min_segment_bars),
         grad_accum=args.grad_accum,
         num_workers=args.num_workers,
     )
