@@ -822,10 +822,10 @@ def test_silence_trimming_m2_invariance_pickup_locks_and_empty(tmp_path, monkeyp
     tiny_m1 = SymbolicBeatTrackerNNX(cfg, rngs=nnx.Rngs(0))
 
     res_clean, g_clean = score_piece_m2(
-        clean_notes, clean_pedals, model1=tiny_m1, model1_extra={}, title="M2 Sync", trim_silence=False
+        clean_notes, clean_pedals, model1=tiny_m1, model1_extra={}, title="M2 Sync"
     )
     res_pad, g_pad = score_piece_m2(
-        padded_notes, padded_pedals, model1=tiny_m1, model1_extra={}, title="M2 Sync", trim_silence=True
+        padded_notes, padded_pedals, model1=tiny_m1, model1_extra={}, title="M2 Sync"
     )
 
     assert res_clean.metadata["trim_offset_sec"] == 0.0
@@ -860,7 +860,7 @@ def test_silence_trimming_m2_invariance_pickup_locks_and_empty(tmp_path, monkeyp
 
     # 2. Zero-shift no-op (first onset at 0.1 s) & empty piece (model1 not even invoked!)
     near_notes = [NoteEvent(0.1 + 0.5 * k, 0.5 + 0.5 * k, 60 + (k % 5), 80, f"z{k}") for k in range(8)]
-    res_z, _ = score_piece_m2(near_notes, [], model1=tiny_m1, model1_extra={}, trim_silence=True)
+    res_z, _ = score_piece_m2(near_notes, [], model1=tiny_m1, model1_extra={})
     assert res_z.metadata["trim_offset_sec"] == 0.0
 
     res_empty, g_empty = score_piece_m2([], [PedalInterval(1.0, 2.0, 1.0)], model1=None, model1_extra={}, title="Empty M2")
@@ -920,7 +920,6 @@ def test_silence_trimming_m2_invariance_pickup_locks_and_empty(tmp_path, monkeyp
         model1_extra={},
         locks=locks,
         title="M2 Pickup",
-        trim_silence=True,
     )
     assert res_pu.metadata["trim_offset_sec"] == pytest.approx(pickup_pad, abs=1e-9)
     assert g_pu.pickup_beats == 1
@@ -969,7 +968,6 @@ def test_silence_trimming_m2_invariance_pickup_locks_and_empty(tmp_path, monkeyp
             UserOverrideLock(kind="downbeat", time_sec=float("nan")),
             UserOverrideLock(kind="downbeat", time_sec=99.0),
         ],
-        trim_silence=True,
     )
     assert called_refine["count"] == 0
     assert any(abs(t - target_db_orig) < 1e-6 for t in g_bm_lock.downbeats_sec)
@@ -985,7 +983,6 @@ def test_silence_trimming_m2_invariance_pickup_locks_and_empty(tmp_path, monkeyp
         model1=None,
         model1_extra={},
         locks=[UserOverrideLock(kind="downbeat", time_sec=75.0), UserOverrideLock(kind="downbeat", time_sec=float("nan"))],
-        trim_silence=True,
     )
     assert res_z_lock.metadata["trim_offset_sec"] == 0.0
     assert g_z_lock.locks == []
@@ -1367,7 +1364,7 @@ def test_ios_memo_canonical_neg_zero_diagnostics_octave_and_confidence_metadata(
     tiny_m1 = SymbolicBeatTrackerNNX(Model1Config(d_model=32, num_heads=2, num_layers=1, dropout_rate=0.0), rngs=nnx.Rngs(0))
     tiny_bm = BeatMetreTransformerNNX(BeatMetreConfig(feature_dim=BM_FEATURE_DIM_V4, d_model=32, num_heads=2, num_layers=1, dropout_rate=0.0), rngs=nnx.Rngs(1))
     notes_pad = [NoteEvent(10.5 + 0.5 * k, 10.5 + 0.5 * k + 0.35, 60 + (k % 5), 80, f"p{k}") for k in range(16)]
-    res, grid_v2 = score_piece_m2(notes_pad, [], model1=tiny_m1, model1_extra={}, beat_metre_model=tiny_bm, trim_silence=True)
+    res, grid_v2 = score_piece_m2(notes_pad, [], model1=tiny_m1, model1_extra={}, beat_metre_model=tiny_bm)
     assert "measure_map" in res.metadata and len(res.metadata["measure_map"]) >= 1
     assert "beat_level_confidence" in res.metadata
     blc = res.metadata["beat_level_confidence"]

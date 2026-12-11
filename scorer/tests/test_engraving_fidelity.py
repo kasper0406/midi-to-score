@@ -975,20 +975,12 @@ def test_incomplete_tuplet_does_not_emit_misleading_bracket(tmp_path: Path) -> N
         _qn("q1", 67, 1.0, 3.0, measure=1, bib=1.0),
     ]
     res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
-    xml_path = tmp_path / "incomplete_tuplet.musicxml"
-    export_musicxml(res, xml_path, tidy_micro_rests=False)
-
-    val = validate_musicxml(xml_path)
+    # Default micro-rest tidying absorbs the 2-tick post-release gap and completes the triplet cleanly
+    xml_tidy = tmp_path / "completed_tuplet.musicxml"
+    export_musicxml(res, xml_tidy)
+    val = validate_musicxml(xml_tidy)
     assert val["valid"] is True
     assert val["notes_dtd_valid"] is True
-
-    root = ET.parse(str(xml_path)).getroot()
-    assert len(root.findall(".//notations/tuplet")) == 0
-
-    # With default tidy_micro_rests=True, the 2-tick post-release gap completes the triplet cleanly
-    xml_tidy = tmp_path / "completed_tuplet.musicxml"
-    export_musicxml(res, xml_tidy, tidy_micro_rests=True)
-    assert validate_musicxml(xml_tidy)["valid"] is True
     assert len(ET.parse(str(xml_tidy)).getroot().findall(".//notations/tuplet")) == 2
 
 
@@ -1249,8 +1241,8 @@ def test_compound_and_beat_aware_note_tie_splitting(tmp_path: Path) -> None:
     assert [int(n.findtext("duration")) for n in m2_44] == [24]
 
 
-def test_tidy_micro_rests_cleanup_staccato_and_literal_opt_out(tmp_path: Path) -> None:
-    """Micro-rest tidying absorbs tiny inter-note/barline gaps, marks <55% IOIs staccato, leaves ScoreResult unmutated, and supports opt-out."""
+def test_tidy_micro_rests_cleanup_and_staccato(tmp_path: Path) -> None:
+    """Micro-rest tidying absorbs tiny inter-note/barline gaps, marks <55% IOIs staccato, and leaves ScoreResult unmutated."""
     grid = _simple_grid(num_bars=2, ts=TimeSignature(6, 8), bpm=60.0)
     # 6/8 beat = 1.5q = 36 divs; eighth = 0.5q = 12 divs; 16th = 0.25q = 6 divs
     notes = [
@@ -1289,20 +1281,6 @@ def test_tidy_micro_rests_cleanup_staccato_and_literal_opt_out(tmp_path: Path) -
     ]
     assert len(m1_stac) == 3  # only the three 50%-held (< 55%) notes get staccato!
     assert [int(n.findtext("duration")) for n in m1_stac] == [12, 12, 12]
-
-    # Literal opt-out tidy_micro_rests=False preserves raw gaps & emits zero staccatos
-    xml_lit = tmp_path / "tidy_off.musicxml"
-    export_musicxml(res, xml_lit, tidy_micro_rests=False)
-    assert validate_musicxml(xml_lit)["valid"] is True
-    root_lit = ET.parse(str(xml_lit)).getroot()
-    m1_rests_lit = [
-        int(n.findtext("duration"))
-        for n in root_lit.find("./part/measure[@number='1']").findall("note")
-        if n.find("rest") is not None
-    ]
-    assert m1_rests_lit.count(6) >= 2
-    assert 1 in m1_rests_lit
-    assert root_lit.findall(".//notations/articulations/staccato") == []
 
 
 def test_dense_same_pitch_and_cursor_collision_preserves_all_notes(tmp_path: Path) -> None:
@@ -1511,7 +1489,7 @@ def test_astra_regression_edge_cases_ties_tempo_pickups_and_tuplets(tmp_path: Pa
         _qn("c_reatt", 60, 1.5, 2.0, measure=1, bib=1.5, staff=1, voice=1),   # [36..48) + [48..84)
     ]
     xml_p1_1 = tmp_path / "p1_1_live_cont.musicxml"
-    export_musicxml(ScoreResult(beat_grid=grid_tie, key_fifths=0, key_mode="major", notes=notes_p1_1, pedal_lines=[]), xml_p1_1, tidy_micro_rests=False)
+    export_musicxml(ScoreResult(beat_grid=grid_tie, key_fifths=0, key_mode="major", notes=notes_p1_1, pedal_lines=[]), xml_p1_1)
     v_p1_1 = validate_musicxml(xml_p1_1)
     assert v_p1_1["valid"] is True
     assert v_p1_1["partitura_notes"] == 2
@@ -1525,7 +1503,7 @@ def test_astra_regression_edge_cases_ties_tempo_pickups_and_tuplets(tmp_path: Pa
         _qn("g5_m3", 79, 8.0, 4.0, measure=3, bib=0.0, staff=1, voice=1, step="G", octave=5),  # m3 [0..4) in v1 (untouched!)
     ]
     xml_p1_2 = tmp_path / "p1_2_cross_bar_ovf.musicxml"
-    export_musicxml(ScoreResult(beat_grid=grid_3b, key_fifths=0, key_mode="major", notes=notes_p1_2, pedal_lines=[]), xml_p1_2, tidy_micro_rests=False)
+    export_musicxml(ScoreResult(beat_grid=grid_3b, key_fifths=0, key_mode="major", notes=notes_p1_2, pedal_lines=[]), xml_p1_2)
     v_p1_2 = validate_musicxml(xml_p1_2)
     assert v_p1_2["valid"] is True
     assert v_p1_2["partitura_notes"] == 3
@@ -1663,7 +1641,7 @@ def test_astra_regression_edge_cases_ties_tempo_pickups_and_tuplets(tmp_path: Pa
         },
     )
     xml_rep = tmp_path / "p2_8_repeat_grace.musicxml"
-    export_musicxml(res_rep, xml_rep, detect_repeats=False)
+    export_musicxml(res_rep, xml_rep)
     assert validate_musicxml(xml_rep)["valid"] is True
     assert len(ET.parse(str(xml_rep)).getroot().findall("./part/measure[@number='1']/note/grace")) == 1
 
@@ -1847,7 +1825,7 @@ def test_astra_round3_overflow_chord_sparse_overfull_subdiv_clock_tuplets_and_dm
         _qn("e5_v2", 76, 4.0, 5.0, measure=2, bib=0.0, staff=1, voice=2, step="E", octave=5),
     ]
     xml_ovf3 = tmp_path / "r3_overflow_chord.musicxml"
-    export_musicxml(ScoreResult(grid_3b, 0, "major", notes_ovf3, []), xml_ovf3, tidy_micro_rests=False)
+    export_musicxml(ScoreResult(grid_3b, 0, "major", notes_ovf3, []), xml_ovf3)
     v_ovf3 = validate_musicxml(xml_ovf3)
     assert v_ovf3["valid"] is True
     assert v_ovf3["partitura_notes"] == 3
@@ -1957,7 +1935,7 @@ def test_astra_round4_cross_bar_future_lane_explicit_bar_clock_and_subdiv_pickup
         _qn("e5", 76, 8.5, 1.0, measure=3, bib=0.5, staff=1, voice=2, step="E", octave=5),
     ]
     xml_r4 = tmp_path / "r4_future_lane.musicxml"
-    export_musicxml(ScoreResult(grid_3b, 0, "major", notes_r4, []), xml_r4, tidy_micro_rests=False)
+    export_musicxml(ScoreResult(grid_3b, 0, "major", notes_r4, []), xml_r4)
     v_r4 = validate_musicxml(xml_r4)
     assert v_r4["valid"] is True
     assert v_r4["partitura_notes"] == 3
@@ -2016,7 +1994,7 @@ def test_astra_round5_stage_a_tail_chord_short_grid_pickup_and_mixed_clock(tmp_p
         _qn("d4", 62, 4.0, 6.0, measure=2, bib=0.0, staff=1, voice=1, step="D"),
     ]
     xml_st = tmp_path / "r5_stage_a_chord.musicxml"
-    export_musicxml(ScoreResult(grid_3b, 0, "major", notes_st, []), xml_st, tidy_micro_rests=False)
+    export_musicxml(ScoreResult(grid_3b, 0, "major", notes_st, []), xml_st)
     v_st = validate_musicxml(xml_st)
     assert v_st["valid"] is True
     assert v_st["partitura_notes"] == 2
@@ -2086,7 +2064,7 @@ def test_astra_round6_9_8_multibar_chord_zero_barstart_omitted_pickup_clock_and_
         _qn("d4_98", 62, 4.5, 6.5, measure=2, bib=0.0, staff=1, voice=1, step="D"),
     ]
     xml_98_ch = tmp_path / "r6_9_8_chord.musicxml"
-    export_musicxml(ScoreResult(grid_98, 0, "major", notes_98_ch, []), xml_98_ch, tidy_micro_rests=False)
+    export_musicxml(ScoreResult(grid_98, 0, "major", notes_98_ch, []), xml_98_ch)
     v_98 = validate_musicxml(xml_98_ch)
     assert v_98["valid"] is True
     assert v_98["partitura_notes"] == 2
@@ -2169,7 +2147,7 @@ def test_astra_round7_stage_a_interior_release_single_barstart_mixed_legacy_and_
         _qn("d4_98i", 62, 4.5, 2.0, measure=2, bib=0.0, staff=1, voice=1, step="D"),
     ]
     xml_98_int = tmp_path / "r7_9_8_interior.musicxml"
-    export_musicxml(ScoreResult(grid_98, 0, "major", notes_98_int, []), xml_98_int, tidy_micro_rests=False)
+    export_musicxml(ScoreResult(grid_98, 0, "major", notes_98_int, []), xml_98_int)
     v_98 = validate_musicxml(xml_98_int)
     assert v_98["valid"] is True
     assert v_98["partitura_notes"] == 2
@@ -2447,7 +2425,7 @@ def test_astra_round9_open_bar_38_clock_switch_v2_timestamps_and_folded_tempos(t
         metadata={"metre_qpb_segments": [(0, 2, 2.0), (2, 6, 1.0)]},
     )
     assert detect_repeat_sections(res_v2)["folded"] is False
-    tree_v2 = build_musicxml_tree(res_v2, detect_repeats=True)
+    tree_v2 = build_musicxml_tree(res_v2)
     sounds_v2 = {
         int(m.attrib["number"]): m.find("direction/sound").attrib["tempo"]
         for m in tree_v2.findall("./part/measure")
@@ -2472,7 +2450,7 @@ def test_astra_round9_open_bar_38_clock_switch_v2_timestamps_and_folded_tempos(t
         metadata={"metre_qpb_segments": [(0, 8, 2.0)], "bar_start_quarters": db_8},
     )
     assert detect_repeat_sections(res_8)["folded"] is False
-    tree_8 = build_musicxml_tree(res_8, detect_repeats=True)
+    tree_8 = build_musicxml_tree(res_8)
     sounds_8 = {
         int(m.attrib["number"]): m.find("direction/sound").attrib["tempo"]
         for m in tree_8.findall("./part/measure")
@@ -2504,8 +2482,10 @@ def test_astra_round9_open_bar_38_clock_switch_v2_timestamps_and_folded_tempos(t
         [],
         metadata={"metre_qpb_segments": [(0, 13, 2.0)], "bar_start_quarters": db_13},
     )
-    t_unfolded_13 = build_musicxml_tree(res_13, detect_repeats=False)
-    t_folded_13 = build_musicxml_tree(res_13, detect_repeats=True)
+    import copy
+    from scorer.repeats import RepeatConfig
+    t_unfolded_13 = build_musicxml_tree(copy.deepcopy(res_13), repeat_config=RepeatConfig(min_bars=9999))
+    t_folded_13 = build_musicxml_tree(res_13)
     assert len(t_folded_13.findall("./part/measure")) == 9
     unf_sounds = [el.attrib["tempo"] for el in t_unfolded_13.findall(".//direction/sound")]
     fld_sounds = [el.attrib["tempo"] for el in t_folded_13.findall(".//direction/sound")]
@@ -2529,16 +2509,15 @@ def test_astra_round10_superseded_lookahead_closed_38_matched_pulse_and_pickup_t
         _qn("c_old", 60, 2.0, 3.25, measure=1, bib=2.0, staff=1, voice=1, step="C"),
         _qn("c_new", 60, 4.0, 4.0, measure=2, bib=0.0, staff=1, voice=1, step="C"),
     ]
-    for tidy_flag in (True, False):
-        xml_sup = tmp_path / f"r10_sup_{tidy_flag}.musicxml"
-        export_musicxml(ScoreResult(g_sup, 0, "major", notes_sup, []), xml_sup, tidy_micro_rests=tidy_flag)
-        assert validate_musicxml(xml_sup)["valid"] is True
-        m2_durs = [
-            int(n.findtext("duration"))
-            for n in ET.parse(str(xml_sup)).getroot().findall("./part/measure[@number='2']/note")
-            if n.find("pitch") is not None
-        ]
-        assert m2_durs == [96]
+    xml_sup = tmp_path / "r10_sup.musicxml"
+    export_musicxml(ScoreResult(g_sup, 0, "major", notes_sup, []), xml_sup)
+    assert validate_musicxml(xml_sup)["valid"] is True
+    m2_durs = [
+        int(n.findtext("duration"))
+        for n in ET.parse(str(xml_sup)).getroot().findall("./part/measure[@number='2']/note")
+        if n.find("pitch") is not None
+    ]
+    assert m2_durs == [96]
 
     # 2. Closed 3/8 grid (beats=[0..1], dbs=[0,3], qpb=1.5) with C4 [0, 2.0) -> two 3/8 bars, not 9/8
     g_closed_38 = BeatGrid(
@@ -2572,7 +2551,7 @@ def test_astra_round10_superseded_lookahead_closed_38_matched_pulse_and_pickup_t
     ]
     res_mp = ScoreResult(g_mp, 0, "major", notes_mp, [], metadata={"bar_start_quarters": db_mp})
     assert detect_repeat_sections(res_mp)["folded"] is False
-    tree_mp = build_musicxml_tree(res_mp, detect_repeats=True)
+    tree_mp = build_musicxml_tree(res_mp)
     sounds_mp = {
         int(m.attrib["number"]): m.find("direction/sound").attrib["tempo"]
         for m in tree_mp.findall("./part/measure")
@@ -2683,7 +2662,7 @@ def test_ios_memo_osmd_time_tuplet_grace_measure_map_minor_leading_tone_and_stac
     assert mmap[1]["start_quarter"] == pytest.approx(1.5) and mmap[1]["end_quarter"] == pytest.approx(4.5)
     assert mmap[1]["start_sec"] == pytest.approx(1.5) and mmap[1]["end_sec"] == pytest.approx(4.5)
 
-    # 2. Item #7b: avoid_forward_in_tuplets=True replaces <forward> inside tuplet span with invisible <rest>
+    # 2. Item #7b: secondary voices replace <forward> inside tuplet span with invisible <rest>
     g_tup = _simple_grid(num_bars=1, ts=TimeSignature(2, 4), bpm=120.0)
     notes_tup = [
         _qn("v1_h", 72, 0.0, 2.0, measure=1, bib=0.0, staff=1, voice=1, step="C", octave=5),
@@ -2693,7 +2672,7 @@ def test_ios_memo_osmd_time_tuplet_grace_measure_map_minor_leading_tone_and_stac
     ]
     res_tup = ScoreResult(g_tup, 0, "major", notes_tup, [])
     xml_tup_on = tmp_path / "memo_7b_tup_on.musicxml"
-    export_musicxml(res_tup, xml_tup_on, avoid_forward_in_tuplets=True)
+    export_musicxml(res_tup, xml_tup_on)
     assert validate_musicxml(xml_tup_on)["valid"] is True
     root_tup = ET.parse(str(xml_tup_on)).getroot()
     v2_elems = [
@@ -2707,15 +2686,6 @@ def test_ios_memo_osmd_time_tuplet_grace_measure_map_minor_leading_tone_and_stac
     assert sum(1 for tag, *_ in v2_tags if tag == "forward") == 1
     assert len(root_tup.findall(".//notations/tuplet[@type='start']")) == 1
     assert len(root_tup.findall(".//notations/tuplet[@type='stop']")) == 1
-
-    # Opt-out avoid_forward_in_tuplets=False emits raw <forward>8 inside the tuplet
-    tree_tup_off = build_musicxml_tree(res_tup, avoid_forward_in_tuplets=False)
-    v2_fws_off = [
-        int(fw.findtext("duration"))
-        for fw in tree_tup_off.getroot().findall("./part/measure[@number='1']/forward")
-        if fw.findtext("voice") == "2"
-    ]
-    assert v2_fws_off == [24, 8]
 
     # 3. Item #7c: Grace note strictly inside a held same-voice note emits at exact onset (not late!)
     g_gr = _simple_grid(num_bars=1, ts=TimeSignature(4, 4), bpm=60.0)
@@ -2833,7 +2803,7 @@ def test_ios_memo_osmd_time_tuplet_grace_measure_map_minor_leading_tone_and_stac
         )
     res_adj = ScoreResult(g_adj, 0, "major", notes_adj, [])
     xml_adj = tmp_path / "memo_p22_adj_triplets.musicxml"
-    export_musicxml(res_adj, xml_adj, avoid_forward_in_tuplets=True)
+    export_musicxml(res_adj, xml_adj)
     assert validate_musicxml(xml_adj)["valid"] is True
     root_adj = ET.parse(str(xml_adj)).getroot()
     assert len(root_adj.findall(".//notations/tuplet[@type='start']")) == 2

@@ -90,12 +90,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=5,
         help="Number of representative pieces to export as validated MusicXML files.",
     )
-    p.add_argument(
-        "--detect-repeats",
-        action="store_true",
-        default=False,
-        help="Detect verbatim repeated sections and emit MusicXML repeat/volta notation.",
-    )
     return p
 
 
@@ -116,7 +110,6 @@ def main(argv: Optional[list[str]] = None) -> None:
         batch_size=args.batch_size,
         transcribe_workers=args.transcribe_workers,
         export_examples_count=args.examples,
-        detect_repeats=args.detect_repeats,
         verbose=True,
     )
 

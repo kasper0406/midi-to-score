@@ -176,22 +176,35 @@ def restore_score_timestamps(result: ScoreResult, trim_offset_sec: float) -> Sco
 
     meta = dict(result.metadata) if isinstance(result.metadata, dict) else {}
     raw_repeat_map = meta.get("repeat_map")
-    if isinstance(raw_repeat_map, dict) and isinstance(raw_repeat_map.get("playthrough_timeline"), list):
+    if isinstance(raw_repeat_map, dict):
+        def _shift_seg_times(seg_dict: dict) -> dict:
+            out = dict(seg_dict)
+            for k_sec in ("start_sec", "end_sec"):
+                v_sec = out.get(k_sec)
+                if isinstance(v_sec, (int, float)) and not isinstance(v_sec, bool) and math.isfinite(v_sec):
+                    out[k_sec] = float(v_sec + d)
+            return out
+
         new_rm = dict(raw_repeat_map)
-        new_timeline = []
-        for seg in raw_repeat_map["playthrough_timeline"]:
-            if isinstance(seg, dict):
-                new_seg = dict(seg)
-                s_val = new_seg.get("start_sec")
-                if isinstance(s_val, (int, float)) and not isinstance(s_val, bool) and math.isfinite(s_val):
-                    new_seg["start_sec"] = float(s_val + d)
-                e_val = new_seg.get("end_sec")
-                if isinstance(e_val, (int, float)) and not isinstance(e_val, bool) and math.isfinite(e_val):
-                    new_seg["end_sec"] = float(e_val + d)
-                new_timeline.append(new_seg)
-            else:
-                new_timeline.append(seg)
-        new_rm["playthrough_timeline"] = new_timeline
+        if isinstance(raw_repeat_map.get("playthrough_timeline"), list):
+            new_rm["playthrough_timeline"] = [
+                _shift_seg_times(seg) if isinstance(seg, dict) else seg
+                for seg in raw_repeat_map["playthrough_timeline"]
+            ]
+        if isinstance(raw_repeat_map.get("visual_measure_times"), list):
+            new_vmt = []
+            for entry in raw_repeat_map["visual_measure_times"]:
+                if isinstance(entry, dict):
+                    new_entry = dict(entry)
+                    if isinstance(entry.get("passes"), list):
+                        new_entry["passes"] = [
+                            _shift_seg_times(p) if isinstance(p, dict) else p
+                            for p in entry["passes"]
+                        ]
+                    new_vmt.append(new_entry)
+                else:
+                    new_vmt.append(entry)
+            new_rm["visual_measure_times"] = new_vmt
         meta["repeat_map"] = new_rm
     meta["trim_offset_sec"] = d
 

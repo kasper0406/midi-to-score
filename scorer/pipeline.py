@@ -33,7 +33,6 @@ def score_piece(
     *,
     title: str = "",
     composer: str = "",
-    trim_silence: bool = True,
     lead_margin_sec: float = DEFAULT_LEAD_MARGIN_SEC,
     tail_margin_sec: float = DEFAULT_TAIL_MARGIN_SEC,
 ) -> ScoreResult:
@@ -57,15 +56,12 @@ def score_piece(
         key=lambda p: (p.onset_sec, p.offset_sec),
     )
 
-    if trim_silence:
-        work_notes, work_pedals, trim_offset_sec = trim_performance_silence(
-            ordered_notes,
-            ordered_pedals,
-            lead_margin_sec=lead_margin_sec,
-            tail_margin_sec=tail_margin_sec,
-        )
-    else:
-        work_notes, work_pedals, trim_offset_sec = ordered_notes, ordered_pedals, 0.0
+    work_notes, work_pedals, trim_offset_sec = trim_performance_silence(
+        ordered_notes,
+        ordered_pedals,
+        lead_margin_sec=lead_margin_sec,
+        tail_margin_sec=tail_margin_sec,
+    )
 
     if not work_notes:
         empty_grid = BeatGrid(

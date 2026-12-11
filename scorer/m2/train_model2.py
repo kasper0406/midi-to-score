@@ -25,7 +25,6 @@ from ..pitch import (
     estimate_key_signature,
     fix_simultaneous_augmented_unisons,
     key_fifths_for_notes,
-    key_signature_pc_to_step_id,
     spell_pitches_ps13,
 )
 from ..quantize import simplify_pedals
@@ -38,7 +37,6 @@ from .m2_decode import (
     decode_durations_and_voices_coupled,
     decode_durations_structured,
     decode_onsets_structured,
-    decode_pitch_spelling_neural,
     decode_staves_viterbi,
     extract_note_grid_inputs,
 )
@@ -822,7 +820,6 @@ def predict_piece_model2(
     composer: str = "",
     batch_size: int = 16,
     return_diagnostics: bool = False,
-    use_neural_spelling: bool = False,
 ) -> Union[ScoreResult, Tuple[ScoreResult, Dict[str, object]]]:
     """Run Two-Pass Model 2 across overlapping 512-note windows with structured Pass-1 & Pass-2 decoding."""
     ordered = sorted(notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
@@ -1129,28 +1126,12 @@ def predict_piece_model2(
 
     key_segments = estimate_key_segments(qnotes, initial_key=(kf, km))
     open_kf, open_km = (key_segments[0][2], key_segments[0][3]) if key_segments else (kf, km)
-    if use_neural_spelling:
-        spell_logits_eff = stitched_spell
-        if len(key_segments) > 1:
-            note_kfs = key_fifths_for_notes(qnotes, key_segments, default_fifths=open_kf)
-            spell_logits_eff = stitched_spell.copy()
-            step_tables: Dict[int, Tuple[int, ...]] = {}
-            for idx_n, (qn, loc_kf) in enumerate(zip(qnotes, note_kfs)):
-                if loc_kf != kf:
-                    tbl = step_tables.get(loc_kf)
-                    if tbl is None:
-                        tbl = key_signature_pc_to_step_id(loc_kf)
-                        step_tables[loc_kf] = tbl
-                    # Gentle local-key diatonic tie-break for low-margin enharmonics in modulated sections
-                    spell_logits_eff[idx_n, tbl[qn.pitch % 12]] += 0.75
-        spellings = decode_pitch_spelling_neural([qn.pitch for qn in qnotes], spell_logits_eff, key_fifths=open_kf)
-    else:
-        note_kfs = key_fifths_for_notes(qnotes, key_segments, default_fifths=open_kf) if len(key_segments) > 1 else None
-        spellings = spell_pitches_ps13(
-            [qn.pitch for qn in qnotes],
-            key_fifths=open_kf,
-            note_key_fifths=note_kfs,
-        )
+    note_kfs = key_fifths_for_notes(qnotes, key_segments, default_fifths=open_kf) if len(key_segments) > 1 else None
+    spellings = spell_pitches_ps13(
+        [qn.pitch for qn in qnotes],
+        key_fifths=open_kf,
+        note_key_fifths=note_kfs,
+    )
     for qn, (st_ch, al, oc) in zip(qnotes, spellings):
         qn.step, qn.alter, qn.octave = st_ch, al, oc
     fix_simultaneous_augmented_unisons(
@@ -1167,6 +1148,23 @@ def predict_piece_model2(
         (int(seg.start_bar), int(seg.end_bar), float(seg.quarters_per_beat))
         for seg in eff_grid.metre_segments
     ]
+    bar_start_quarters = [
+        float(eff_grid.beat_to_quarter(float(db)))
+        for db in eff_grid.downbeat_indices
+    ]
+    m2_metadata = {
+        "model2_decoded": True,
+        "model2_two_pass": True,
+        "scale_probs": [float(x) for x in scale_probs],
+        "num_segments": len(eff_grid.metre_segments),
+        "metre_segments": eff_grid.measure_time_signatures(),
+        "metre_qpb_segments": metre_qpb_segments,
+        "pickup_quarters": float(eff_grid.beat_to_quarter(float(eff_grid.pickup_beats))),
+        "key_segments": key_segments,
+        "tempo_segments": tempo_segments,
+    }
+    if bar_start_quarters:
+        m2_metadata["bar_start_quarters"] = bar_start_quarters
     res = ScoreResult(
         beat_grid=legacy_grid,
         key_fifths=open_kf,
@@ -1175,17 +1173,7 @@ def predict_piece_model2(
         pedal_lines=pedal_lines,
         title=title,
         composer=composer,
-        metadata={
-            "model2_decoded": True,
-            "model2_two_pass": True,
-            "scale_probs": [float(x) for x in scale_probs],
-            "num_segments": len(eff_grid.metre_segments),
-            "metre_segments": eff_grid.measure_time_signatures(),
-            "metre_qpb_segments": metre_qpb_segments,
-            "pickup_quarters": float(eff_grid.beat_to_quarter(float(eff_grid.pickup_beats))),
-            "key_segments": key_segments,
-            "tempo_segments": tempo_segments,
-        },
+        metadata=m2_metadata,
     )
     if return_diagnostics:
         diag: Dict[str, object] = {
@@ -1214,7 +1202,6 @@ def decode_piece_with_model2(
     title: str = "",
     composer: str = "",
     batch_size: int = 16,
-    use_neural_spelling: bool = False,
     return_effective_grid: bool = False,
 ) -> ScoreResult | Tuple[ScoreResult, BeatGridV2]:
     """Clean alias returning `ScoreResult` (or `(ScoreResult, eff_grid)`) from Two-Pass Model 2 inference."""
@@ -1228,7 +1215,6 @@ def decode_piece_with_model2(
         composer=composer,
         batch_size=batch_size,
         return_diagnostics=return_effective_grid,
-        use_neural_spelling=use_neural_spelling,
     )
     if return_effective_grid:
         assert isinstance(out, tuple)
