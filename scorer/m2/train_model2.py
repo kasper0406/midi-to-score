@@ -1722,6 +1722,31 @@ def load_oof_prod_grid_cache(
     if not isinstance(payload, Mapping):
         raise ValueError(f"Invalid OOF production grid cache payload in {cache_path}")
 
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    protected_pids = {
+        str(r.get("piece_id", ""))
+        for r in manifest.get("rows", [])
+        if str(r.get("split", "")) in ("heldout_eval", "excluded_overlap")
+    }
+
+    # Accept 1A `build_oof_production_grid_cache` provenance schema directly
+    if isinstance(payload.get("provenance"), Mapping) and isinstance(payload.get("items"), (list, tuple)):
+        from .beat_metre_nnx import validate_oof_production_grid_cache
+
+        validate_oof_production_grid_cache(dict(payload), manifest_path=Path(manifest_path))
+        out: Dict[Tuple[str, str], BeatGridV2] = {}
+        for it in payload.get("items", ()):
+            if not isinstance(it, Mapping):
+                continue
+            pid = str(it.get("piece_id", ""))
+            skind = str(it.get("source_kind", "asap_clean")).strip() or "asap_clean"
+            if pid in protected_pids:
+                raise ValueError(f"OOF grid cache contains protected piece_id {pid!r}; refusing leaky cache!")
+            bg = _beatgrid_from_cache_entry(it.get("pred_grid"))
+            if bg is not None and len(bg.beats_sec) >= 4:
+                out[(pid, skind)] = bg
+        return out
+
     exp_fp = compute_protected_works_fingerprint(Path(manifest_path))
     act_fp = str(payload.get("protected_manifest_sha256", ""))
     if act_fp != exp_fp:
@@ -1729,13 +1754,6 @@ def load_oof_prod_grid_cache(
             f"OOF grid cache anti-leakage fingerprint mismatch ({act_fp[:12]} != {exp_fp[:12]}) "
             f"against split manifest {manifest_path}"
         )
-
-    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    protected_pids = {
-        str(r.get("piece_id", ""))
-        for r in manifest.get("rows", [])
-        if str(r.get("split", "")) in ("heldout_eval", "excluded_overlap")
-    }
 
     raw_grids = payload.get("grids", {})
     out: Dict[Tuple[str, str], BeatGridV2] = {}

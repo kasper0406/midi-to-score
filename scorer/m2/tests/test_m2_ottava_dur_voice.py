@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections import Counter
 from pathlib import Path
 import tempfile
@@ -59,6 +60,8 @@ from scorer.m2.vocab import (
     OTTAVA_8VA,
     OTTAVA_8VB,
     OTTAVA_LOCO,
+    PULSE_GROUPING_TO_ID,
+    WRITTEN_TS_TO_ID,
     ottava_shift_to_class,
 )
 from scorer.musicxml import export_musicxml, validate_musicxml
@@ -1224,3 +1227,104 @@ def test_pedal_sweep_duplicate_ids_rel_bias_cfg_and_ottava_label_edge_cases(tmp_
     ids_out = [qn.note_id for qn in res_dup.notes]
     assert len(set(ids_out)) == len(dup_notes) == len(res_dup.note_ottava_probs)
     assert all(nid in res_dup.note_ottava_probs for nid in ids_out)
+
+
+def test_convert_coreml_resolves_v3_and_legacy_output_names(tmp_path: Path) -> None:
+    import convert_coreml as ccm
+
+    # Legacy behavior when runtime_config.json is absent
+    in_leg, out_leg = ccm._resolve_model_io_names(
+        tmp_path, "model2_pass2", ccm.MODEL2_PASS2_INPUT_NAMES, ccm.MODEL2_PASS2_OUTPUT_NAMES
+    )
+    assert in_leg == ccm.MODEL2_PASS2_INPUT_NAMES
+    assert out_leg == ["duration_log_q", "duration_logits", "spelling_logits", "voice_logits"]
+
+    # v3 behavior when runtime_config.json provides output_names including ottava_logits
+    v3_out = ["duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"]
+    (tmp_path / "runtime_config.json").write_text(
+        json.dumps({"models": {"model2_pass2": {"output_names": v3_out}}}),
+        encoding="utf-8",
+    )
+    in_v3, out_v3 = ccm._resolve_model_io_names(
+        tmp_path, "model2_pass2", ccm.MODEL2_PASS2_INPUT_NAMES, ccm.MODEL2_PASS2_OUTPUT_NAMES
+    )
+    assert in_v3 == ccm.MODEL2_PASS2_INPUT_NAMES
+    assert out_v3 == v3_out
+
+
+def test_load_oof_prod_grid_cache_accepts_1a_provenance_schema(tmp_path: Path) -> None:
+    import pickle
+    from scorer.m2.beat_metre_nnx import build_oof_production_grid_cache
+    from scorer.m2.train_model2 import load_oof_prod_grid_cache
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "rows": [
+                    {"piece_id": "train_p1", "canonical_work_id": "w_train", "split": "train"},
+                    {"piece_id": "dev_p1", "canonical_work_id": "w_dev", "split": "internal_dev"},
+                    {"piece_id": "hold_p1", "canonical_work_id": "w_hold", "split": "heldout_eval"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    beats = [0.5 * i for i in range(16)]
+    dbs = [0, 4, 8, 12]
+    notes = [NoteEvent(0.5 * i, 0.5 * i + 0.3, 60 + (i % 5), 64, f"o_{i}") for i in range(16)]
+    ts_list = [(0.0, TimeSignature(4, 4), 4)]
+    pg = BeatGridV2(
+        beats_sec=beats,
+        downbeat_indices=dbs,
+        metre_segments=[MetreSegment(0, 4, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        tempo_bpm_median=120.0,
+        beat_confidences=[0.95] * len(beats),
+    )
+
+    cache_path = tmp_path / "oof_1a.pkl"
+    build_oof_production_grid_cache(
+        manifest_path=manifest_path,
+        output_path=cache_path,
+        fold_id="fold_0",
+        fold_piece_ids=["train_p1", "dev_p1"],
+        items=[
+            {
+                "piece_id": "train_p1",
+                "work_id": "w_train",
+                "split": "train",
+                "source_kind": "asap_v050_fr",
+                "notes": notes,
+                "pedals": [],
+                "beats_sec": beats,
+                "downbeats_sec": [beats[i] for i in dbs],
+                "time_signatures": ts_list,
+                "pred_grid": pg,
+            },
+            {
+                "piece_id": "dev_p1",
+                "work_id": "w_dev",
+                "split": "internal_dev",
+                "source_kind": "asap_clean",
+                "notes": notes,
+                "pedals": [],
+                "beats_sec": beats,
+                "downbeats_sec": [beats[i] for i in dbs],
+                "time_signatures": ts_list,
+                "pred_grid": pg,
+            },
+        ],
+        allowed_splits=("train", "internal_dev"),
+    )
+
+    loaded = load_oof_prod_grid_cache(cache_path, manifest_path=manifest_path)
+    assert set(loaded.keys()) == {("train_p1", "asap_v050_fr"), ("dev_p1", "asap_clean")}
+    assert len(loaded[("train_p1", "asap_v050_fr")].beats_sec) == 16
+
+    # Rejects tampered manifest hash or heldout leakage
+    payload = pickle.loads(cache_path.read_bytes())
+    payload["provenance"]["split_manifest_sha256"] = "0" * 64
+    bad_path = tmp_path / "bad_oof.pkl"
+    bad_path.write_bytes(pickle.dumps(payload))
+    with pytest.raises(ValueError):
+        load_oof_prod_grid_cache(bad_path, manifest_path=manifest_path)

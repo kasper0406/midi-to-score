@@ -11,8 +11,9 @@ Example:
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
-from typing import Sequence
+from typing import List, Sequence, Tuple
 
 MODEL1_INPUT_NAMES = ["x", "valid_mask", "x_global", "global_mask"]
 MODEL1_OUTPUT_NAMES = [
@@ -48,6 +49,34 @@ MODEL2_PASS2_OUTPUT_NAMES = [
     "spelling_logits",
     "voice_logits",
 ]
+
+
+def _resolve_model_io_names(
+    mlir_dir: Path,
+    model_key: str,
+    default_inputs: Sequence[str],
+    default_outputs: Sequence[str],
+) -> Tuple[List[str], List[str]]:
+    """Resolve model tensor names from `runtime_config.json` when available, else use defaults."""
+    in_names = list(default_inputs)
+    out_names = list(default_outputs)
+    cfg_path = mlir_dir / "runtime_config.json"
+    if not cfg_path.is_file():
+        return in_names, out_names
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    models = cfg.get("models", {})
+    if not isinstance(models, dict):
+        return in_names, out_names
+    meta = models.get(model_key, {})
+    if not isinstance(meta, dict):
+        return in_names, out_names
+    raw_in = meta.get("input_names")
+    if isinstance(raw_in, list) and raw_in and all(isinstance(x, str) and bool(x) for x in raw_in):
+        in_names = [str(x) for x in raw_in]
+    raw_out = meta.get("output_names")
+    if isinstance(raw_out, list) and raw_out and all(isinstance(x, str) and bool(x) for x in raw_out):
+        out_names = [str(x) for x in raw_out]
+    return in_names, out_names
 
 
 def convert_mlir_to_mlpackage(
@@ -122,8 +151,9 @@ def main() -> None:
     for mlir_name, pkg_name, in_names, out_names, _req in specs:
         mp = args.mlir_dir / mlir_name
         if mp.is_file():
+            eff_in, eff_out = _resolve_model_io_names(args.mlir_dir, mp.stem, in_names, out_names)
             convert_mlir_to_mlpackage(
-                mp, args.output_dir / pkg_name, input_names=in_names, output_names=out_names, fp16=fp16
+                mp, args.output_dir / pkg_name, input_names=eff_in, output_names=eff_out, fp16=fp16
             )
 
 
