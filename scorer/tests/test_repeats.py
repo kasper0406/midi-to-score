@@ -1,4 +1,4 @@
-"""Comprehensive tests for opt-in repeat section detection and MusicXML 3.1 repeat/volta engraving."""
+"""Comprehensive tests for automatic repeat section detection and MusicXML 3.1 repeat/volta engraving."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from scorer.musicxml import (
     export_musicxml,
     validate_musicxml,
 )
-from scorer.repeats import RepeatConfig, RepeatSection, detect_repeat_sections
+from scorer.repeats import REPEAT_MAP_SCHEMA_VERSION, RepeatConfig, RepeatSection, detect_repeat_sections
 from scorer.silence import restore_score_timestamps
 from scorer.types import BeatGrid, PedalLine, QuantizedNote, ScoreResult, TimeSignature
 
@@ -220,13 +220,12 @@ def test_plain_8bar_repeat_detection_and_roundtrip(tmp_path: Path) -> None:
     motif = _motif_a_bars()
     exact_res = _build_score_from_bars(motif + motif, title="Plain 8-Bar Exact")
 
-    # Verify default detect_repeats=False produces bit-for-bit identical output and does not mutate result
+    # Verify repeat detection is non-mutating & fast, and unfolded export via min_repeat_bars works cleanly
     notes_snap = copy.deepcopy(exact_res.notes)
     beats_snap = list(exact_res.beat_grid.beats_sec)
-    xml_default = tmp_path / "default_unfolded.musicxml"
-    export_musicxml(exact_res, xml_default)
-    assert "repeat_map" not in exact_res.metadata
-    assert len(ET.parse(xml_default).findall(".//measure")) == 16
+    xml_unfolded = tmp_path / "default_unfolded.musicxml"
+    export_musicxml(copy.deepcopy(exact_res), xml_unfolded, repeat_config=RepeatConfig(min_bars=9999))
+    assert len(ET.parse(xml_unfolded).findall(".//measure")) == 16
 
     # Run repeat detection directly and verify non-mutation & speed
     t0 = time.perf_counter()
@@ -246,9 +245,9 @@ def test_plain_8bar_repeat_detection_and_roundtrip(tmp_path: Path) -> None:
     assert rep["times"] == 2
     assert json.loads(json.dumps(rm)) == rm
 
-    # Export with detect_repeats=True -> 8 visual bars + valid MusicXML 3.1 barlines
+    # Default export automatically folds -> 8 visual bars + valid MusicXML 3.1 barlines
     xml_folded = tmp_path / "plain_folded.musicxml"
-    export_musicxml(exact_res, xml_folded, detect_repeats=True)
+    export_musicxml(exact_res, xml_folded)
     root = ET.parse(xml_folded).getroot()
     measures = root.findall(".//measure")
     assert [m.get("number") for m in measures] == [str(i) for i in range(1, 9)]
@@ -277,12 +276,12 @@ def test_plain_8bar_repeat_detection_and_roundtrip(tmp_path: Path) -> None:
     # Round-trip unfold via BOTH partitura (unfold_part_maximal) AND music21 (expandRepeats)!
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        pt_unfolded_ref = pt.score.merge_parts(pt.load_score(str(xml_default)))
+        pt_unfolded_ref = pt.score.merge_parts(pt.load_score(str(xml_unfolded)))
         pt_folded = pt.score.merge_parts(pt.load_score(str(xml_folded)))
         pt_expanded = pt.score.unfold_part_maximal(pt_folded)
         assert _partitura_note_sequence(pt_expanded) == _partitura_note_sequence(pt_unfolded_ref)
 
-        m21_ref = music21.converter.parse(str(xml_default))
+        m21_ref = music21.converter.parse(str(xml_unfolded))
         m21_folded = music21.converter.parse(str(xml_folded))
         m21_expanded = m21_folded.expandRepeats()
         assert _m21_note_sequence(m21_expanded) == _m21_note_sequence(m21_ref)
@@ -337,8 +336,8 @@ def test_volta_1st_2nd_endings_and_unfold(
 
     xml_unfolded = tmp_path / f"volta_{volta_bars}_{with_coda}_unfolded.musicxml"
     xml_folded = tmp_path / f"volta_{volta_bars}_{with_coda}_folded.musicxml"
-    export_musicxml(res, xml_unfolded, detect_repeats=False)
-    export_musicxml(res, xml_folded, detect_repeats=True)
+    export_musicxml(copy.deepcopy(res), xml_unfolded, repeat_config=RepeatConfig(min_bars=9999))
+    export_musicxml(res, xml_folded)
 
     rm = res.metadata["repeat_map"]
     assert rm["folded"] is True
@@ -493,7 +492,7 @@ def test_pedal_clipping_across_repeat_and_volta_boundaries(tmp_path: Path) -> No
     ]
     res = _build_score_from_bars(motif + motif, pedals=pedals, title="Pedal Clipping Repeat")
     xml_path = tmp_path / "pedal_clipped.musicxml"
-    export_musicxml(res, xml_path, detect_repeats=True)
+    export_musicxml(res, xml_path)
 
     val = validate_musicxml(xml_path)
     assert val["valid"] is True
@@ -522,7 +521,7 @@ def test_clef_reset_at_repeat_start(tmp_path: Path) -> None:
 
     res = _build_score_from_bars(intro + rep_body + rep_body, title="Clef Reset Repeat")
     xml_path = tmp_path / "clef_reset.musicxml"
-    export_musicxml(res, xml_path, detect_repeats=True, auto_clefs=True)
+    export_musicxml(res, xml_path)
 
     val = validate_musicxml(xml_path)
     assert val["valid"] is True
@@ -641,8 +640,8 @@ def test_aabb_binary_form_and_pickup_measure_repeat(tmp_path: Path) -> None:
     res_aabb = _build_score_from_bars(motif_a + motif_a + motif_b + motif_b, title="AABB Binary")
     u_path = tmp_path / "aabb_unfolded.musicxml"
     f_path = tmp_path / "aabb_folded.musicxml"
-    export_musicxml(res_aabb, u_path, detect_repeats=False)
-    export_musicxml(res_aabb, f_path, detect_repeats=True)
+    export_musicxml(copy.deepcopy(res_aabb), u_path, repeat_config=RepeatConfig(min_bars=9999))
+    export_musicxml(res_aabb, f_path)
 
     rm = res_aabb.metadata["repeat_map"]
     assert rm["folded"] is True
@@ -733,7 +732,7 @@ def test_aabb_binary_form_and_pickup_measure_repeat(tmp_path: Path) -> None:
         metadata={"pickup_quarters": 1.0},
     )
     pu_xml = tmp_path / "pickup_folded.musicxml"
-    export_musicxml(res_pu, pu_xml, detect_repeats=True)
+    export_musicxml(res_pu, pu_xml)
     val_pu = validate_musicxml(pu_xml)
     assert val_pu["valid"] is True
     assert val_pu["barlines_dtd_valid"] is True
@@ -744,20 +743,15 @@ def test_aabb_binary_form_and_pickup_measure_repeat(tmp_path: Path) -> None:
     assert pu_measures[1][0].get("location") == "left"
 
 
-def test_cli_detect_repeats_flags_default_false() -> None:
-    """Both score_midi.py and scorer.cli expose --detect-repeats with default=False."""
+def test_cli_parsers_have_no_detect_repeats_opt_in_flag() -> None:
+    """Both score_midi.py and scorer.cli run repeat detection unconditionally without --detect-repeats."""
     import score_midi
     from scorer import cli as scorer_cli
 
-    args_sm_default = score_midi.build_parser().parse_args(["dummy.mid"])
-    assert args_sm_default.detect_repeats is False
-    args_sm_on = score_midi.build_parser().parse_args(["dummy.mid", "--detect-repeats"])
-    assert args_sm_on.detect_repeats is True
-
-    args_cli_default = scorer_cli.build_parser().parse_args([])
-    assert args_cli_default.detect_repeats is False
-    args_cli_on = scorer_cli.build_parser().parse_args(["--detect-repeats"])
-    assert args_cli_on.detect_repeats is True
+    args_sm = score_midi.build_parser().parse_args(["dummy.mid"])
+    assert not hasattr(args_sm, "detect_repeats")
+    args_cli = scorer_cli.build_parser().parse_args([])
+    assert not hasattr(args_cli, "detect_repeats")
 
 
 def _musicxml_to_score_result(xml_path: Path) -> ScoreResult:
@@ -935,8 +929,8 @@ def _musicxml_to_score_result(xml_path: Path) -> ScoreResult:
     )
 
 
-def test_real_piano_examples_zero_false_positives_and_default_bit_identical(tmp_path: Path) -> None:
-    """Real piano recordings have 0 false positives and detect_repeats=False stays bit-for-bit identical."""
+def test_real_piano_examples_zero_false_positives_and_valid_repeats(tmp_path: Path) -> None:
+    """Real piano recordings have 0 false positives and any real repeat unfolds losslessly."""
     import music21
     import partitura as pt
 
@@ -962,25 +956,21 @@ def test_real_piano_examples_zero_false_positives_and_default_bit_identical(tmp_
         assert len(rm["repeats"]) == 0
         assert elapsed_ms < 50.0
 
-        # Verify detect_repeats=False and detect_repeats=True produce bit-for-bit identical XML
+        # Verify unfolded baseline and default export produce bit-for-bit identical XML
         p_off = tmp_path / f"{xml_path.stem}_off.musicxml"
         p_on = tmp_path / f"{xml_path.stem}_on.musicxml"
-        export_musicxml(res, p_off, detect_repeats=False)
-        export_musicxml(res, p_on, detect_repeats=True)
+        export_musicxml(copy.deepcopy(res), p_off, repeat_config=RepeatConfig(min_bars=9999))
+        export_musicxml(res, p_on)
         assert p_off.read_bytes() == p_on.read_bytes()
 
-    # RUSH E: check default export has no repeats/barlines, and any detected repeat is a genuine
-    # 100% verbatim repeat that validates and unfolds losslessly via partitura + music21.
+    # RUSH E: any detected repeat must be a genuine 100% verbatim repeat that validates
+    # and unfolds losslessly via partitura + music21.
     rush_e_path = examples_dir / "RUSH_E_m2.musicxml"
     if rush_e_path.is_file():
         res_re = _musicxml_to_score_result(rush_e_path)
-        p_off1 = tmp_path / "rush_e_off1.musicxml"
-        p_off2 = tmp_path / "rush_e_off2.musicxml"
-        export_musicxml(res_re, p_off1)
-        export_musicxml(res_re, p_off2, detect_repeats=False)
-        assert p_off1.read_bytes() == p_off2.read_bytes()
-        assert "repeat_map" not in res_re.metadata
-        assert len(ET.parse(p_off1).findall(".//barline")) == 0
+        p_unf = tmp_path / "rush_e_unf.musicxml"
+        export_musicxml(copy.deepcopy(res_re), p_unf, repeat_config=RepeatConfig(min_bars=9999))
+        assert len(ET.parse(p_unf).findall(".//barline")) == 0
 
         rm_re = detect_repeat_sections(res_re)
         for rep in rm_re["repeats"]:
@@ -991,15 +981,96 @@ def test_real_piano_examples_zero_false_positives_and_default_bit_identical(tmp_
 
         if rm_re["folded"]:
             p_on = tmp_path / "rush_e_on.musicxml"
-            export_musicxml(res_re, p_on, detect_repeats=True)
+            export_musicxml(res_re, p_on)
             val = validate_musicxml(p_on)
             assert val["valid"] is True
             assert val["barlines_dtd_valid"] is True
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                pt_u = pt.score.merge_parts(pt.load_score(str(p_off1)))
+                pt_u = pt.score.merge_parts(pt.load_score(str(p_unf)))
                 pt_f = pt.score.unfold_part_maximal(pt.score.merge_parts(pt.load_score(str(p_on))))
                 assert len(pt_f.note_array()) == len(pt_u.note_array())
-                m_u = music21.converter.parse(str(p_off1))
+                m_u = music21.converter.parse(str(p_unf))
                 m_f = music21.converter.parse(str(p_on)).expandRepeats()
                 assert len(_m21_note_sequence(m_f)) == len(_m21_note_sequence(m_u))
+
+
+def test_repeat_map_schema_v1_visual_times_short_bar_and_volta_j0_gate(tmp_path: Path) -> None:
+    """Verify repeat_map schema_version=1, visual_measure_times + silence restore, nominal-TS is_full_bar, and v=2 j=0 distinctness."""
+    motif = _motif_a_bars()
+
+    # 1. Plain repeat schema_version, visual_measure_times, and non-mutating timestamp shift
+    res_plain = _build_score_from_bars(motif + motif, title="Visual Times Plain")
+    rm_plain = detect_repeat_sections(res_plain)
+    assert rm_plain["schema_version"] == REPEAT_MAP_SCHEMA_VERSION == 1
+    assert json.loads(json.dumps(rm_plain)) == rm_plain
+    vmt = rm_plain["visual_measure_times"]
+    assert [row["visual_measure"] for row in vmt] == list(range(1, 9))
+    assert vmt[0]["unfolded_measures"] == [1, 9]
+    assert vmt[0]["passes"] == [
+        {"pass_index": 1, "unfolded_measure": 1, "start_sec": pytest.approx(0.0), "end_sec": pytest.approx(2.0)},
+        {"pass_index": 2, "unfolded_measure": 9, "start_sec": pytest.approx(16.0), "end_sec": pytest.approx(18.0)},
+    ]
+
+    res_plain.metadata["repeat_map"] = rm_plain
+    snap = copy.deepcopy(rm_plain)
+    restored = restore_score_timestamps(res_plain, 3.5)
+    assert res_plain.metadata["repeat_map"] == snap
+    rest_vmt = restored.metadata["repeat_map"]["visual_measure_times"]
+    assert rest_vmt[0]["passes"][0]["start_sec"] == pytest.approx(3.5)
+    assert rest_vmt[0]["passes"][0]["end_sec"] == pytest.approx(5.5)
+    assert rest_vmt[0]["passes"][1]["start_sec"] == pytest.approx(19.5)
+    assert rest_vmt[0]["passes"][1]["end_sec"] == pytest.approx(21.5)
+
+    # 2. Unfolded result also includes schema_version=1 and 1-to-1 visual_measure_times
+    res_unf = _build_score_from_bars(motif[:4], title="Unfolded")
+    rm_unf = detect_repeat_sections(res_unf)
+    assert rm_unf["schema_version"] == 1
+    assert rm_unf["folded"] is False
+    assert [r["visual_measure"] for r in rm_unf["visual_measure_times"]] == [1, 2, 3, 4]
+    assert all(len(r["passes"]) == 1 for r in rm_unf["visual_measure_times"])
+
+    # 3. Bogus v=2 volta inflation blocked when bar j=0 matches while j=1 differs:
+    # Build 4 body bars + 2 ending bars where j=0 (bars 5 and 11) match closely and j=1 (bars 6 and 12) differ.
+    # Wait: if bars 1..5 == bars 7..11, it can fold L=5, v=1 cleanly, NEVER L=4, v=2 absorbing bar 5/11!
+    shared_j0 = ([(0.0, 1.0, 69), (1.0, 1.0, 72), (2.0, 1.0, 76), (3.0, 1.0, 79)], [(0.0, 2.0, 45), (2.0, 2.0, 52)])
+    diff_v1_j1 = ([(0.0, 1.0, 67), (1.0, 1.0, 71), (2.0, 1.0, 74), (3.0, 1.0, 77)], [(0.0, 4.0, 43)])
+    diff_v2_j1 = ([(0.0, 1.0, 72), (1.0, 1.0, 76), (2.0, 1.0, 79), (3.0, 1.0, 84)], [(0.0, 4.0, 36)])
+    res_j0_match = _build_score_from_bars(motif[:4] + [shared_j0, diff_v1_j1] + motif[:4] + [shared_j0, diff_v2_j1])
+    rm_j0 = detect_repeat_sections(res_j0_match)
+    if rm_j0["folded"]:
+        rep0 = rm_j0["repeats"][0]
+        assert rep0["unfolded_pass1"] == [1, 5]
+        assert rep0["volta1_unfolded"] == [6, 6]
+        assert rep0["volta2_unfolded"] == [12, 12]
+
+    # When L=4 would require a 2-bar volta whose j=0 shares identical pitch content with slightly shifted onset
+    # and distinct j=1, volta_j0 gate blocks both v=1 and bogus v=2 absorption.
+    v1_j0_same_pitch = ([(0.0, 1.0, 65), (1.0, 1.0, 69), (2.0, 1.0, 72), (3.0, 1.0, 77)], [(0.0, 4.0, 41)])
+    v2_j0_same_pitch = ([(0.5, 0.5, 65), (1.5, 0.5, 69), (2.5, 0.5, 72), (3.5, 0.5, 77)], [(0.5, 3.5, 41)])
+    res_j0_block = _build_score_from_bars(
+        motif[:4] + [v1_j0_same_pitch, diff_v1_j1] + motif[:4] + [v2_j0_same_pitch, diff_v2_j1]
+    )
+    rm_j0_block = detect_repeat_sections(res_j0_block)
+    assert rm_j0_block["folded"] is False
+
+    # 4. Shortened irregular transition bar inside nominal 4/4 segment (bar_start_quarters resynced to 3/4)
+    # must NOT count as a full bar or allow a repeat spanning through it.
+    bars_4 = motif[:4]
+    res_nom = _build_score_from_bars(bars_4 + bars_4, title="Nominal TS Short Bar")
+    # Shorten bar 4 (4th bar, unfolded measure 4) and bar 8 to 3.0q while nominal segment says 4/4 -> 3/4 resync
+    bar_starts = [0.0, 4.0, 8.0, 12.0, 15.0, 19.0, 23.0, 27.0, 30.0]
+    res_nom.metadata["bar_start_quarters"] = bar_starts
+    res_nom.metadata["metre_segments"] = [(0, 8, TimeSignature(4, 4))]
+    rm_short = detect_repeat_sections(res_nom)
+    assert rm_short["folded"] is False
+
+    # 5. Custom repeat_config export must NOT pollute subsequent default exports via metadata["repeat_map"]
+    res_cust = _build_score_from_bars(bars_4[:2] + bars_4[:2], title="Custom Config Isolation")
+    p_custom = tmp_path / "custom_fold.musicxml"
+    p_default = tmp_path / "default_unfolded.musicxml"
+    export_musicxml(res_cust, p_custom, repeat_config=RepeatConfig(min_bars=2, min_total_notes_per_pass=8))
+    assert len(ET.parse(p_custom).findall(".//measure")) == 2
+    assert "repeat_map" not in res_cust.metadata
+    export_musicxml(res_cust, p_default)
+    assert len(ET.parse(p_default).findall(".//measure")) == 4

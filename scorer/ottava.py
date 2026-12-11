@@ -258,7 +258,7 @@ def estimate_ottava_spans(
     *,
     blocked_boundary_divs: Optional[Sequence[int]] = None,
     min_notes: int = 4,
-    min_beats: float = 1.5,
+    min_quarters: float = 1.5,
     treble_min_pitch: int = 72,
     treble_high_median: int = 86,
     treble_high_peak: int = 88,
@@ -366,8 +366,7 @@ def estimate_ottava_spans(
             clef_k = clef_by_m[int(m_a)]
             if clef_k not in ("treble", "bass"):
                 clef_k = def_clef
-            b_divs = max(1, int(measure_layout.beat_divs_for(int(m_a))))  # type: ignore[attr-defined]
-            dur_beats = float(b - a) / float(b_divs)
+            dur_beats = _span_beats(a, b, measure_layout)
             hard_cut_before = a in hard_cuts
 
             while n_idx < len(staff_notes) and staff_notes[n_idx].on_d < b:
@@ -460,8 +459,8 @@ def estimate_ottava_spans(
                 a_span = cells[cs].a
                 b_span = cells[ce - 1].b
                 clef_span = cells[cs].clef
-                span_beats = sum(cells[k].dur_beats for k in range(cs, ce))
-                if span_beats + 1e-9 < min_beats:
+                span_quarters = float(b_span - a_span) / float(DIVISIONS_PER_QUARTER)
+                if span_quarters + 1e-9 < min_quarters:
                     continue
 
                 span_notes = [n for n in staff_notes if n.on_d < b_span and n.end_d > a_span]

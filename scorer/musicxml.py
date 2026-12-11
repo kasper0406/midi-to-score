@@ -4666,7 +4666,6 @@ def _build_sv_reachability(
     m_len: int,
     *,
     is_secondary_voice: bool,
-    avoid_forward_in_tuplets: bool,
     sec_events: Optional[Sequence[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]]],
 ) -> Tuple[Set[int], List[Tuple[int, int]], List[Tuple[int, int]]]:
     """Collect exact cursor boundaries, primary-rest gaps, and secondary `<forward>` gaps."""
@@ -4679,7 +4678,7 @@ def _build_sv_reachability(
 
     rest_gaps: List[Tuple[int, int]] = []
     forward_gaps: List[Tuple[int, int]] = []
-    if is_secondary_voice and avoid_forward_in_tuplets and sec_events is not None:
+    if is_secondary_voice and sec_events is not None:
         for ekind, eon, edur, _ech, _eridx in sec_events:
             if ekind == "forward" and edur > 0:
                 forward_gaps.append((int(eon), int(eon + edur)))
@@ -4903,7 +4902,6 @@ def _schedule_measure_directions(
     ottava_spans_out: Sequence[OttavaSpan],
     *,
     arpeggio_text_events: Sequence[Tuple[int, int, int]] = (),
-    avoid_forward_in_tuplets: bool,
 ) -> Tuple[
     Dict[int, List[Tuple[int, int]]],
     Dict[Tuple[int, int, int], Tuple[List[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]], List[bool], List[bool], Dict[int, int]]],
@@ -4945,7 +4943,7 @@ def _schedule_measure_directions(
             g_onsets = sorted(grace_by_msv.get((m, st, vo), {}).keys())
             is_sec = vo > 1
             sec_events: Optional[List[Tuple[str, int, int, Optional[List[_MeasureNoteSeg]], int]]] = None
-            if is_sec and avoid_forward_in_tuplets:
+            if is_sec:
                 plan = _plan_secondary_voice_events(recs, g_onsets, m_len, beat_divs, ts_m, is_pickup_m, phase_off)
                 sec_plan_by_msv[(m, st, vo)] = plan
                 sec_events = plan[0]
@@ -4954,7 +4952,6 @@ def _schedule_measure_directions(
                 g_onsets,
                 m_len,
                 is_secondary_voice=is_sec,
-                avoid_forward_in_tuplets=avoid_forward_in_tuplets,
                 sec_events=sec_events,
             )
 
@@ -5115,28 +5112,27 @@ def _schedule_measure_directions(
 
     # Re-plan secondary voices that host interior non-pedal directions so `_plan_secondary_voice_gap`
     # guards triplet cuts with `hidden_rest` instead of splitting `<forward>` into unsafe durations.
-    if avoid_forward_in_tuplets:
-        for (m, st, vo), d_evs in dir_events_by_msv.items():
-            if vo <= 1 or (m, st, vo) not in sec_plan_by_msv:
-                continue
-            m_len_m = layout.length(m)
-            cuts = sorted(
-                {ev_div for ev_div, _rk, kind, _pl, _ev_st in d_evs if 0 < ev_div < m_len_m and kind != "pedal"}
-            )
-            if not cuts:
-                continue
-            recs = records_by_msv.get((m, st, vo), [])
-            g_onsets = sorted(grace_by_msv.get((m, st, vo), {}).keys())
-            sec_plan_by_msv[(m, st, vo)] = _plan_secondary_voice_events(
-                recs,
-                g_onsets,
-                m_len_m,
-                layout.beat_divs_for(m),
-                layout.time_sigs[m],
-                (m == 0),
-                layout.phase_offset_for(m),
-                dir_cut_divs=cuts,
-            )
+    for (m, st, vo), d_evs in dir_events_by_msv.items():
+        if vo <= 1 or (m, st, vo) not in sec_plan_by_msv:
+            continue
+        m_len_m = layout.length(m)
+        cuts = sorted(
+            {ev_div for ev_div, _rk, kind, _pl, _ev_st in d_evs if 0 < ev_div < m_len_m and kind != "pedal"}
+        )
+        if not cuts:
+            continue
+        recs = records_by_msv.get((m, st, vo), [])
+        g_onsets = sorted(grace_by_msv.get((m, st, vo), {}).keys())
+        sec_plan_by_msv[(m, st, vo)] = _plan_secondary_voice_events(
+            recs,
+            g_onsets,
+            m_len_m,
+            layout.beat_divs_for(m),
+            layout.time_sigs[m],
+            (m == 0),
+            layout.phase_offset_for(m),
+            dir_cut_divs=cuts,
+        )
 
     return sv_order_by_m, sec_plan_by_msv, dir_events_by_msv
 
@@ -5217,15 +5213,8 @@ def _apply_arpeggio_detection(
 
 def build_musicxml_tree(
     result: ScoreResult,
-    auto_clefs: bool = True,
-    detect_repeats: bool = False,
     repeat_config: Optional[RepeatConfig] = None,
-    tidy_micro_rests: bool = True,
-    avoid_forward_in_tuplets: bool = True,
     *,
-    emit_dynamics: bool = True,
-    emit_ottava: bool = True,
-    detect_arpeggios: bool = True,
     arpeggio_config: Optional[RolledChordConfig] = None,
     simplify: Optional[str] = None,
     simplify_config: Optional[SimplifyConfig] = None,
@@ -5238,12 +5227,9 @@ def build_musicxml_tree(
 
     pre_simp_res: Optional[ScoreResult] = None
     pre_gid_by_idx: Optional[Dict[int, int]] = None
-    if detect_arpeggios and has_simplify:
-        pre_simp_res, _, pre_gid_by_idx = _apply_arpeggio_detection(orig_result, arpeggio_config)
-        work_result = pre_simp_res
-
     if has_simplify:
-        work_result = simplify_score_result(work_result, mode=eff_mode, config=simplify_config)
+        pre_simp_res, _, pre_gid_by_idx = _apply_arpeggio_detection(orig_result, arpeggio_config)
+        work_result = simplify_score_result(pre_simp_res, mode=eff_mode, config=simplify_config)
 
     def _note_moved(a: QuantizedNote, b: QuantizedNote) -> bool:
         return (
@@ -5300,74 +5286,71 @@ def build_musicxml_tree(
             reverted_keys,
         )
 
-    arpeggiate_by_index: Optional[Dict[int, str]] = None
-    arpeggiate_group_by_index: Optional[Dict[int, int]] = None
-    if detect_arpeggios:
-        pre_res = work_result
-        work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
-            work_result, arpeggio_config
+    pre_res = work_result
+    work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
+        work_result, arpeggio_config
+    )
+
+    # If simplification caused a pre-snapped roll group to collapse or be suppressed (e.g.,
+    # merging voices into a partial-chord collision or reducing a 3-note roll to <=2 notes),
+    # restore ONLY those non-surviving pre-snapped groups back to original unsimplified timing
+    # and re-run simplify so chord-density and hand-span choices use the preserved separate attacks.
+    if has_simplify and pre_simp_res is not None and pre_gid_by_idx:
+        rebuilt_pre, _ = _rollback_non_surviving_rolls(
+            orig_result, pre_simp_res, pre_gid_by_idx, work_result, arpeggiate_by_index
         )
-
-        # If simplification caused a pre-snapped roll group to collapse or be suppressed (e.g.,
-        # merging voices into a partial-chord collision or reducing a 3-note roll to <=2 notes),
-        # restore ONLY those non-surviving pre-snapped groups back to original unsimplified timing
-        # and re-run simplify so chord-density and hand-span choices use the preserved separate attacks.
-        if has_simplify and pre_simp_res is not None and pre_gid_by_idx:
-            rebuilt_pre, _ = _rollback_non_surviving_rolls(
-                orig_result, pre_simp_res, pre_gid_by_idx, work_result, arpeggiate_by_index
+        if rebuilt_pre is not None:
+            work_result = simplify_score_result(rebuilt_pre, mode=eff_mode, config=simplify_config)
+            pre_res = work_result
+            work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
+                work_result, arpeggio_config
             )
-            if rebuilt_pre is not None:
-                work_result = simplify_score_result(rebuilt_pre, mode=eff_mode, config=simplify_config)
-                pre_res = work_result
-                work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
-                    work_result, arpeggio_config
-                )
 
-        if has_simplify and arpeggiate_by_index:
-            moved = any(_note_moved(a, b) for a, b in zip(pre_res.notes, work_result.notes))
-            if moved:
-                snapped_res = work_result
-                snapped_gids = arpeggiate_group_by_index
-                work_result = simplify_score_result(snapped_res, mode=eff_mode, config=simplify_config)
-                work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
-                    work_result, arpeggio_config
-                )
-                rolled_back, reverted_keys = _rollback_non_surviving_rolls(
-                    pre_res, snapped_res, snapped_gids, work_result, arpeggiate_by_index
-                )
-                if rolled_back is not None:
-                    base_post = simplify_score_result(rolled_back, mode=eff_mode, config=simplify_config)
-                    cand_res, cand_arp, cand_gid = _apply_arpeggio_detection(base_post, arpeggio_config)
-                    if cand_arp and cand_gid and reverted_keys:
-                        drop_gids = {
-                            gid_c
-                            for idx_c, gid_c in cand_gid.items()
-                            if 0 <= idx_c < len(base_post.notes) and _nkey(base_post.notes[idx_c]) in reverted_keys
-                        }
-                        if drop_gids:
-                            kept_notes = list(cand_res.notes)
-                            new_arp = dict(cand_arp)
-                            new_gid = dict(cand_gid)
-                            for idx_c, gid_c in list(new_gid.items()):
-                                if gid_c in drop_gids:
-                                    kept_notes[idx_c] = base_post.notes[idx_c]
-                                    new_arp.pop(idx_c, None)
-                                    new_gid.pop(idx_c, None)
-                            cand_res = ScoreResult(
-                                beat_grid=base_post.beat_grid,
-                                key_fifths=base_post.key_fifths,
-                                key_mode=base_post.key_mode,
-                                notes=kept_notes,
-                                pedal_lines=base_post.pedal_lines,
-                                title=base_post.title,
-                                composer=base_post.composer,
-                                metadata=base_post.metadata,
-                            )
-                            cand_arp = new_arp or None
-                            cand_gid = new_gid or None
-                    work_result = cand_res
-                    arpeggiate_by_index = cand_arp
-                    arpeggiate_group_by_index = cand_gid
+    if has_simplify and arpeggiate_by_index:
+        moved = any(_note_moved(a, b) for a, b in zip(pre_res.notes, work_result.notes))
+        if moved:
+            snapped_res = work_result
+            snapped_gids = arpeggiate_group_by_index
+            work_result = simplify_score_result(snapped_res, mode=eff_mode, config=simplify_config)
+            work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
+                work_result, arpeggio_config
+            )
+            rolled_back, reverted_keys = _rollback_non_surviving_rolls(
+                pre_res, snapped_res, snapped_gids, work_result, arpeggiate_by_index
+            )
+            if rolled_back is not None:
+                base_post = simplify_score_result(rolled_back, mode=eff_mode, config=simplify_config)
+                cand_res, cand_arp, cand_gid = _apply_arpeggio_detection(base_post, arpeggio_config)
+                if cand_arp and cand_gid and reverted_keys:
+                    drop_gids = {
+                        gid_c
+                        for idx_c, gid_c in cand_gid.items()
+                        if 0 <= idx_c < len(base_post.notes) and _nkey(base_post.notes[idx_c]) in reverted_keys
+                    }
+                    if drop_gids:
+                        kept_notes = list(cand_res.notes)
+                        new_arp = dict(cand_arp)
+                        new_gid = dict(cand_gid)
+                        for idx_c, gid_c in list(new_gid.items()):
+                            if gid_c in drop_gids:
+                                kept_notes[idx_c] = base_post.notes[idx_c]
+                                new_arp.pop(idx_c, None)
+                                new_gid.pop(idx_c, None)
+                        cand_res = ScoreResult(
+                            beat_grid=base_post.beat_grid,
+                            key_fifths=base_post.key_fifths,
+                            key_mode=base_post.key_mode,
+                            notes=kept_notes,
+                            pedal_lines=base_post.pedal_lines,
+                            title=base_post.title,
+                            composer=base_post.composer,
+                            metadata=base_post.metadata,
+                        )
+                        cand_arp = new_arp or None
+                        cand_gid = new_gid or None
+                work_result = cand_res
+                arpeggiate_by_index = cand_arp
+                arpeggiate_group_by_index = cand_gid
 
     result = work_result
     unfolded_layout = _build_measure_layout(result)
@@ -5388,43 +5371,33 @@ def build_musicxml_tree(
     existing_rm = None if has_simplify else meta.get("repeat_map")
     active_repeat_map: Optional[Mapping[str, object]] = None
     cached_dyn_compatible = True
-    if emit_dynamics and isinstance(existing_rm, Mapping) and existing_rm.get("folded"):
+    if isinstance(existing_rm, Mapping) and existing_rm.get("folded"):
         from .repeats import repeat_map_violates_velocity_contrast
 
         if repeat_map_violates_velocity_contrast(result, unfolded_layout, existing_rm, max_bar_vel_diff=28.0):
             cached_dyn_compatible = False
-    if detect_repeats:
-        if (
-            repeat_config is None
-            and not arpeggiate_by_index
-            and cached_dyn_compatible
-            and isinstance(existing_rm, Mapping)
-            and existing_rm.get("folded")
-            and isinstance(existing_rm.get("repeats"), Sequence)
-        ):
-            active_repeat_map = existing_rm
-        else:
-            from .repeats import RepeatConfig as _RepeatConfig, detect_repeat_sections
-
-            cfg = repeat_config if repeat_config is not None else _RepeatConfig()
-            computed_rm = detect_repeat_sections(
-                result,
-                config=cfg,
-                arpeggiate_by_index=arpeggiate_by_index,
-                max_bar_vel_diff=28.0 if emit_dynamics else None,
-            )
-            if isinstance(result.metadata, dict) and (
-                "repeat_map" not in result.metadata or repeat_config is not None or not cached_dyn_compatible
-            ):
-                result.metadata["repeat_map"] = computed_rm
-            active_repeat_map = computed_rm
-    elif (
-        cached_dyn_compatible
+    if (
+        repeat_config is None
+        and not arpeggiate_by_index
+        and cached_dyn_compatible
         and isinstance(existing_rm, Mapping)
         and existing_rm.get("folded")
         and isinstance(existing_rm.get("repeats"), Sequence)
     ):
         active_repeat_map = existing_rm
+    else:
+        from .repeats import RepeatConfig as _RepeatConfig, detect_repeat_sections
+
+        cfg = repeat_config if repeat_config is not None else _RepeatConfig()
+        computed_rm = detect_repeat_sections(
+            result,
+            config=cfg,
+            arpeggiate_by_index=arpeggiate_by_index,
+            max_bar_vel_diff=28.0,
+        )
+        if not has_simplify and repeat_config is None and isinstance(orig_result.metadata, dict):
+            orig_result.metadata["repeat_map"] = computed_rm
+        active_repeat_map = computed_rm
 
     raw_repeats = active_repeat_map.get("repeats") if active_repeat_map is not None else None
     is_folded = bool(
@@ -5463,14 +5436,13 @@ def build_musicxml_tree(
         else:
             merged_pedal_divs.append((on_d, off_d))
 
-    if tidy_micro_rests:
-        _tidy_micro_rests(
-            unfolded_records_by_msv,
-            unfolded_grace_by_msv,
-            unfolded_layout,
-            blocked_cross_bar_measures=blocked_cross_bar,
-            pedal_divs=merged_pedal_divs,
-        )
+    _tidy_micro_rests(
+        unfolded_records_by_msv,
+        unfolded_grace_by_msv,
+        unfolded_layout,
+        blocked_cross_bar_measures=blocked_cross_bar,
+        pedal_divs=merged_pedal_divs,
+    )
 
     _relocate_grace_notes_inside_held_notes(
         unfolded_records_by_msv,
@@ -5507,7 +5479,7 @@ def build_musicxml_tree(
         first_m, last_m = unfolded_first_m, unfolded_last_m
 
         auto_clef_segs: Optional[Dict[int, List[Tuple[int, int, str]]]] = None
-        if auto_clefs and len(explicit_clef_segs) < 2:
+        if len(explicit_clef_segs) < 2:
             auto_clef_segs = estimate_clef_segments(
                 result.notes,
                 layout=layout,
@@ -5719,7 +5691,7 @@ def build_musicxml_tree(
 
         # Estimate clefs on the kept/folded visual measures
         auto_clef_segs = None
-        if auto_clefs and len(explicit_clef_segs) < 2:
+        if len(explicit_clef_segs) < 2:
             auto_clef_segs = estimate_clef_segments(
                 result.notes,
                 layout=layout,
@@ -5794,108 +5766,105 @@ def build_musicxml_tree(
 
     dyn_events_out: List[DynamicEvent] = []
     wedge_events_out: List[WedgeEvent] = []
-    if emit_dynamics:
-        if not is_folded:
-            dyn_events_out, wedge_events_out = estimate_dynamics_and_wedges(
-                result.notes,
-                layout,
-            )
-        else:
-            unf_dyns, unf_wedges = estimate_dynamics_and_wedges(
-                result.notes,
-                unfolded_layout,
-                blocked_boundary_divs=sorted_boundaries,
-            )
-            # Track active unfolded dynamic marking at every unfolded measure entry & exit
-            unf_dyn_by_m: Dict[int, List[DynamicEvent]] = defaultdict(list)
-            for de in unf_dyns:
-                unf_dyn_by_m[de.measure].append(de)
-            unf_entry_marking: Dict[int, Optional[str]] = {}
-            unf_exit_marking: Dict[int, Optional[str]] = {}
-            cur_mk: Optional[str] = None
-            for um in range(unfolded_first_m, unfolded_last_m + 1):
-                unf_entry_marking[um] = cur_mk
-                for de in sorted(unf_dyn_by_m.get(um, ()), key=lambda x: x.onset_div):
-                    cur_mk = de.marking
-                unf_exit_marking[um] = cur_mk
+    if not is_folded:
+        dyn_events_out, wedge_events_out = estimate_dynamics_and_wedges(
+            result.notes,
+            layout,
+        )
+    else:
+        unf_dyns, unf_wedges = estimate_dynamics_and_wedges(
+            result.notes,
+            unfolded_layout,
+            blocked_boundary_divs=sorted_boundaries,
+        )
+        # Track active unfolded dynamic marking at every unfolded measure entry & exit
+        unf_dyn_by_m: Dict[int, List[DynamicEvent]] = defaultdict(list)
+        for de in unf_dyns:
+            unf_dyn_by_m[de.measure].append(de)
+        unf_entry_marking: Dict[int, Optional[str]] = {}
+        unf_exit_marking: Dict[int, Optional[str]] = {}
+        cur_mk: Optional[str] = None
+        for um in range(unfolded_first_m, unfolded_last_m + 1):
+            unf_entry_marking[um] = cur_mk
+            for de in sorted(unf_dyn_by_m.get(um, ()), key=lambda x: x.onset_div):
+                cur_mk = de.marking
+            unf_exit_marking[um] = cur_mk
 
-            kept_u_by_v = {v_m: um_k for v_m, um_k in kept_pairs}
-            for de in unf_dyns:
-                v_m = unfolded_to_kept_visual.get(de.measure)
-                if v_m is not None:
-                    dyn_events_out.append(
-                        DynamicEvent(
-                            measure=int(v_m),
-                            onset_div=int(de.onset_div),
-                            staff=int(de.staff),
-                            marking=de.marking,
-                        )
+        kept_u_by_v = {v_m: um_k for v_m, um_k in kept_pairs}
+        for de in unf_dyns:
+            v_m = unfolded_to_kept_visual.get(de.measure)
+            if v_m is not None:
+                dyn_events_out.append(
+                    DynamicEvent(
+                        measure=int(v_m),
+                        onset_div=int(de.onset_div),
+                        staff=int(de.staff),
+                        marking=de.marking,
                     )
-            # Restore entry dynamics across visual repeat seams (e.g., pass-2 change before
-            # continuation) and loop-back boundaries.
-            kept_dyn_by_vm: Dict[int, List[DynamicEvent]] = defaultdict(list)
-            for de in dyn_events_out:
-                kept_dyn_by_vm[de.measure].append(de)
-            vis_active_marking: Optional[str] = None
-            for v_m, um_k in kept_pairs:
-                prev_u = prev_u_for_v.get(v_m)
-                seam_before = (prev_u is None and um_k > unfolded_first_m) or (
-                    prev_u is not None and prev_u != um_k - 1
                 )
-                reset_src = repeat_clef_reset_src.get(v_m)
+        # Restore entry dynamics across visual repeat seams (e.g., pass-2 change before
+        # continuation) and loop-back boundaries.
+        kept_dyn_by_vm: Dict[int, List[DynamicEvent]] = defaultdict(list)
+        for de in dyn_events_out:
+            kept_dyn_by_vm[de.measure].append(de)
+        vis_active_marking: Optional[str] = None
+        for v_m, um_k in kept_pairs:
+            prev_u = prev_u_for_v.get(v_m)
+            seam_before = (prev_u is None and um_k > unfolded_first_m) or (
+                prev_u is not None and prev_u != um_k - 1
+            )
+            reset_src = repeat_clef_reset_src.get(v_m)
 
-                m_evs = sorted(kept_dyn_by_vm.get(v_m, ()), key=lambda d: d.onset_div)
-                has_start_dyn = any(d.onset_div == 0 for d in m_evs)
-                desired_entry = unf_entry_marking.get(um_k)
+            m_evs = sorted(kept_dyn_by_vm.get(v_m, ()), key=lambda d: d.onset_div)
+            has_start_dyn = any(d.onset_div == 0 for d in m_evs)
+            desired_entry = unf_entry_marking.get(um_k)
 
-                need_restate = False
-                if not has_start_dyn and desired_entry is not None:
-                    if seam_before and vis_active_marking != desired_entry:
-                        need_restate = True
-                    elif reset_src is not None:
-                        u_src = kept_u_by_v.get(reset_src)
-                        if u_src is not None:
-                            mk_exit = unf_exit_marking.get(u_src)
-                            if mk_exit is not None and desired_entry != mk_exit:
-                                need_restate = True
-                if need_restate and desired_entry is not None:
-                    ev_restate = DynamicEvent(measure=int(v_m), onset_div=0, staff=1, marking=desired_entry)
-                    dyn_events_out.append(ev_restate)
-                    m_evs = [ev_restate] + m_evs
+            need_restate = False
+            if not has_start_dyn and desired_entry is not None:
+                if seam_before and vis_active_marking != desired_entry:
+                    need_restate = True
+                elif reset_src is not None:
+                    u_src = kept_u_by_v.get(reset_src)
+                    if u_src is not None:
+                        mk_exit = unf_exit_marking.get(u_src)
+                        if mk_exit is not None and desired_entry != mk_exit:
+                            need_restate = True
+            if need_restate and desired_entry is not None:
+                ev_restate = DynamicEvent(measure=int(v_m), onset_div=0, staff=1, marking=desired_entry)
+                dyn_events_out.append(ev_restate)
+                m_evs = [ev_restate] + m_evs
 
-                for de in m_evs:
-                    vis_active_marking = de.marking
+            for de in m_evs:
+                vis_active_marking = de.marking
 
-            for w in unf_wedges:
-                v_sm = unfolded_to_kept_visual.get(w.start_measure)
-                v_em = unfolded_to_kept_visual.get(w.end_measure)
-                if v_sm is None or v_em is None or v_sm > v_em:
-                    continue
-                if all(kept_u_by_v.get(vk + 1) == (kept_u_by_v.get(vk, -999) + 1) for vk in range(v_sm, v_em)):
-                    wedge_events_out.append(
-                        WedgeEvent(
-                            start_measure=int(v_sm),
-                            start_div=int(w.start_div),
-                            end_measure=int(v_em),
-                            end_div=int(w.end_div),
-                            kind=w.kind,
-                        )
+        for w in unf_wedges:
+            v_sm = unfolded_to_kept_visual.get(w.start_measure)
+            v_em = unfolded_to_kept_visual.get(w.end_measure)
+            if v_sm is None or v_em is None or v_sm > v_em:
+                continue
+            if all(kept_u_by_v.get(vk + 1) == (kept_u_by_v.get(vk, -999) + 1) for vk in range(v_sm, v_em)):
+                wedge_events_out.append(
+                    WedgeEvent(
+                        start_measure=int(v_sm),
+                        start_div=int(w.start_div),
+                        end_measure=int(v_em),
+                        end_div=int(w.end_div),
+                        kind=w.kind,
                     )
+                )
 
-    ottava_spans_out: List[OttavaSpan] = []
-    if emit_ottava:
-        rec_qnotes = _build_reconciled_qnotes_for_layout(
-            records_by_msv,
-            grace_by_msv,
-            layout,
-            blocked_boundary_divs=visual_blocked_boundaries,
-        )
-        ottava_spans_out = estimate_ottava_spans(
-            rec_qnotes,
-            eff_clef_segs_for_ottava,
-            layout,
-            blocked_boundary_divs=visual_blocked_boundaries,
-        )
+    rec_qnotes = _build_reconciled_qnotes_for_layout(
+        records_by_msv,
+        grace_by_msv,
+        layout,
+        blocked_boundary_divs=visual_blocked_boundaries,
+    )
+    ottava_spans_out = estimate_ottava_spans(
+        rec_qnotes,
+        eff_clef_segs_for_ottava,
+        layout,
+        blocked_boundary_divs=visual_blocked_boundaries,
+    )
 
     _assign_measure_accidentals(
         records_by_msv,
@@ -5918,7 +5887,6 @@ def build_musicxml_tree(
         wedge_events_out,
         ottava_spans_out,
         arpeggio_text_events=arpeggio_text_events,
-        avoid_forward_in_tuplets=avoid_forward_in_tuplets,
     )
 
     # Assign distinct MusicXML <arpeggiate number="1..6"> whenever 2+ independent roll groups share (measure, onset_div)
@@ -6073,7 +6041,7 @@ def build_musicxml_tree(
             is_secondary_voice = voice > 1
             is_pickup_m = (m == 0)
 
-            if is_secondary_voice and avoid_forward_in_tuplets:
+            if is_secondary_voice:
                 sec_events, t_starts_ev, t_stops_ev, timed_ev_map = sec_plan_by_msv[(m, staff, voice)]
 
                 cur = 0
@@ -6339,15 +6307,8 @@ def build_musicxml_tree(
 def export_musicxml(
     result: ScoreResult,
     output_path: Path,
-    auto_clefs: bool = True,
-    detect_repeats: bool = False,
     repeat_config: Optional[RepeatConfig] = None,
-    tidy_micro_rests: bool = True,
-    avoid_forward_in_tuplets: bool = True,
     *,
-    emit_dynamics: bool = True,
-    emit_ottava: bool = True,
-    detect_arpeggios: bool = True,
     arpeggio_config: Optional[RolledChordConfig] = None,
     simplify: Optional[str] = None,
     simplify_config: Optional[SimplifyConfig] = None,
@@ -6357,14 +6318,7 @@ def export_musicxml(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tree = build_musicxml_tree(
         result,
-        auto_clefs=auto_clefs,
-        detect_repeats=detect_repeats,
         repeat_config=repeat_config,
-        tidy_micro_rests=tidy_micro_rests,
-        avoid_forward_in_tuplets=avoid_forward_in_tuplets,
-        emit_dynamics=emit_dynamics,
-        emit_ottava=emit_ottava,
-        detect_arpeggios=detect_arpeggios,
         arpeggio_config=arpeggio_config,
         simplify=simplify,
         simplify_config=simplify_config,

@@ -417,7 +417,8 @@ def test_key_segments_sustained_modulation_c_to_e_and_accidentals(tmp_path: Path
     )
 
     xml_path = tmp_path / "c_to_e_mod.musicxml"
-    export_musicxml(res, xml_path)
+    from scorer.repeats import RepeatConfig
+    export_musicxml(res, xml_path, repeat_config=RepeatConfig(min_bars=9999))
     val = validate_musicxml(xml_path)
     assert val["valid"] is True
     assert val["max_attributes_per_measure"] == 1
@@ -534,7 +535,8 @@ def test_tempo_segments_sustained_shift_vs_rubato_and_fermata(tmp_path: Path):
         metadata={"tempo_segments": tsegs},
     )
     xml_path = tmp_path / "tempo_shift.musicxml"
-    export_musicxml(res, xml_path)
+    from scorer.repeats import RepeatConfig
+    export_musicxml(res, xml_path, repeat_config=RepeatConfig(min_bars=9999))
     val = validate_musicxml(xml_path)
     assert val["valid"] is True
 
@@ -910,8 +912,8 @@ def test_silence_trimming_m1_invariance_and_audio_sync(tmp_path: Path):
         + [PedalInterval(45.0, 47.0, 1.0)]
     )
 
-    res_clean = score_piece(clean_notes, clean_pedals, title="Sync Test", composer="Unit", trim_silence=False)
-    res_padded = score_piece(padded_notes, padded_pedals, title="Sync Test", composer="Unit", trim_silence=True)
+    res_clean = score_piece(clean_notes, clean_pedals, title="Sync Test", composer="Unit")
+    res_padded = score_piece(padded_notes, padded_pedals, title="Sync Test", composer="Unit")
 
     assert res_clean.metadata["trim_offset_sec"] == 0.0
     assert res_padded.metadata["trim_offset_sec"] == pytest.approx(lead_pad, abs=1e-9)
@@ -959,7 +961,7 @@ def test_silence_trimming_m1_preserves_pickup_anacrusis(tmp_path: Path):
 
     lead_pad = 10.0
     notes, ibi = _make_pickup_4_4_piece(bpm=100.0, num_full_bars=10, start_sec=0.35 + lead_pad)
-    res = score_piece(notes, [PedalInterval(0.5, 2.0, 1.0)], title="Pickup Test", trim_silence=True)
+    res = score_piece(notes, [PedalInterval(0.5, 2.0, 1.0)], title="Pickup Test")
 
     assert res.metadata["trim_offset_sec"] == pytest.approx(lead_pad, abs=1e-9)
     assert res.beat_grid.time_signature == TimeSignature(4, 4)
@@ -991,13 +993,8 @@ def test_silence_trimming_m1_noop_and_empty_piece(tmp_path: Path):
         NoteEvent(n.onset_sec + shift, n.offset_sec + shift, n.pitch, n.velocity, n.note_id)
         for n in base_notes
     ]
-    res_trim = score_piece(near_notes, [], trim_silence=True)
-    res_raw = score_piece(near_notes, [], trim_silence=False)
+    res_trim = score_piece(near_notes, [])
     assert res_trim.metadata["trim_offset_sec"] == 0.0
-    assert res_trim.beat_grid.beats_sec == res_raw.beat_grid.beats_sec
-    assert [(n.onset_sec, n.offset_sec, n.measure, n.onset_quarter) for n in res_trim.notes] == [
-        (n.onset_sec, n.offset_sec, n.measure, n.onset_quarter) for n in res_raw.notes
-    ]
 
     # Empty note list returns a valid empty ScoreResult and exports valid MusicXML
     res_empty = score_piece([], [PedalInterval(1.0, 2.0, 1.0)], title="Empty")
@@ -1079,7 +1076,7 @@ def test_late_chromatic_coda_key_guard_and_measure_map() -> None:
 
     # build_measure_map on rule-based score_piece matches full bar timeline cleanly
     base_notes, base_peds, _ = _make_metronomic_4_4_piece(bpm=100.0, num_bars=4, with_pedal=False)
-    res = score_piece(base_notes, base_peds, trim_silence=True)
+    res = score_piece(base_notes, base_peds)
     mmap = build_measure_map(res)
     assert len(mmap) >= 4
     assert mmap[0]["is_pickup"] is False and mmap[0]["measure"] == 1

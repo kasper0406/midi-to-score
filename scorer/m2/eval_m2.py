@@ -61,7 +61,6 @@ from .beat_metre_nnx import (
     load_beat_metre_checkpoint,
     predict_beat_metre,
     refine_grid_with_beat_metre,
-    repair_grid_local_octaves_two_pass,
     score_candidate_grid_with_beat_metre,
 )
 from .beatgrid_v2 import BeatGridV2, MetreSegment, UserOverrideLock, shift_user_locks
@@ -87,7 +86,6 @@ from .rerank import (
     beat_sequence_key,
     make_model2_scorer_fn,
     rerank_beatgrids_with_model2,
-    select_best_written_scale_sibling,
 )
 from .splits import canonical_work_id
 from .train_model1 import load_model1_checkpoint, predict_piece_model1
@@ -108,15 +106,12 @@ def score_piece_m2(
     model2=None,
     beat_metre_model=None,
     topk_rerank: int = 1,
-    written_scale_check: bool = False,
-    local_octave_repair: bool = False,
     rerank_cfg: Optional[RerankConfig] = None,
     offset_semantics: float = 0.0,
     reconciler_cfg: Optional[ReconcilerConfig] = None,
     locks: Sequence[UserOverrideLock] = (),
     title: str = "",
     composer: str = "",
-    trim_silence: bool = True,
     lead_margin_sec: float = DEFAULT_LEAD_MARGIN_SEC,
     tail_margin_sec: float = DEFAULT_TAIL_MARGIN_SEC,
 ) -> Tuple[ScoreResult, BeatGridV2]:
@@ -130,15 +125,12 @@ def score_piece_m2(
         key=lambda p: (p.onset_sec, p.offset_sec),
     )
 
-    if trim_silence:
-        work_notes, work_pedals, trim_offset_sec = trim_performance_silence(
-            ordered,
-            ordered_p,
-            lead_margin_sec=lead_margin_sec,
-            tail_margin_sec=tail_margin_sec,
-        )
-    else:
-        work_notes, work_pedals, trim_offset_sec = ordered, ordered_p, 0.0
+    work_notes, work_pedals, trim_offset_sec = trim_performance_silence(
+        ordered,
+        ordered_p,
+        lead_margin_sec=lead_margin_sec,
+        tail_margin_sec=tail_margin_sec,
+    )
 
     if not work_notes:
         empty_grid_v2 = BeatGridV2(
@@ -236,33 +228,15 @@ def score_piece_m2(
             if has_metre_or_phase_lock or hyp.startswith("written_ts_") or hyp.startswith("grouping_"):
                 g_ref = g
             else:
-                g_cur = g
-                bm_cur = bm_preds
-                if local_octave_repair and hyp == "primary":
-                    g_rep, bm_rep, did_repair = repair_grid_local_octaves_two_pass(
-                        g_cur,
-                        bm_cur,
-                        emissions,
-                        work_notes,
-                        work_pedals,
-                        beat_metre_model,
-                        reconciler_cfg,
-                        locks=work_locks,
-                    )
-                    if did_repair:
-                        g_cur = g_rep
-                        bm_cur = bm_rep
-                        bm_cache[beat_sequence_key(g_cur.beats_sec)] = bm_cur
-                g_ref = refine_grid_with_beat_metre(g_cur, bm_cur, m1_preds=emissions)
-                g_ref.debug["dp_score"] = g_cur.debug.get("dp_score", 0.0)
-                if "dp_score_per_beat" in g_cur.debug:
-                    g_ref.debug["dp_score_per_beat"] = g_cur.debug["dp_score_per_beat"]
+                g_ref = refine_grid_with_beat_metre(g, bm_preds, m1_preds=emissions, notes=work_notes)
+                g_ref.debug["dp_score"] = g.debug.get("dp_score", 0.0)
+                if "dp_score_per_beat" in g.debug:
+                    g_ref.debug["dp_score_per_beat"] = g.debug["dp_score_per_beat"]
                 g_ref.debug["hypothesis_kind"] = hyp
                 if len(cand_grids) > 1:
                     comp_tot, comp_pb = score_beatgrid_under_emissions(g_ref, emissions, reconciler_cfg)
                     g_ref.debug["comparable_dp_score"] = comp_tot
                     g_ref.debug["comparable_dp_score_per_beat"] = comp_pb
-                bm_preds = bm_cur
             # Score the candidate's ACTUAL assigned phase, grouping, written TS, and 1x octave!
             bm_scores.append(score_candidate_grid_with_beat_metre(g_ref, bm_preds))
             refined_cands.append(g_ref)
@@ -283,15 +257,6 @@ def score_piece_m2(
         grid_v2 = cand_grids[best_idx]
     else:
         grid_v2 = cand_grids[0]
-        if written_scale_check and scorer_fn is not None and not has_metre_or_phase_lock and len(grid_v2.beats_sec) >= 2:
-            grid_v2, _wdiag = select_best_written_scale_sibling(
-                work_notes,
-                work_pedals,
-                grid_v2,
-                scorer_fn,
-                emissions=emissions,
-                config=rerank_cfg if rerank_cfg is not None else RerankConfig(),
-            )
 
     # Ensure nonempty ultra-short pieces have a valid beat grid anchor so restored timestamps stay consistent
     if not grid_v2.beats_sec:
@@ -357,6 +322,19 @@ def score_piece_m2(
             (int(seg.start_bar), int(seg.end_bar), float(seg.quarters_per_beat))
             for seg in grid_v2.metre_segments
         ]
+        bar_start_quarters = [
+            float(grid_v2.beat_to_quarter(float(db)))
+            for db in grid_v2.downbeat_indices
+        ]
+        m1_metadata = {
+            "metre_segments": grid_v2.measure_time_signatures(),
+            "metre_qpb_segments": metre_qpb_segments,
+            "pickup_quarters": float(grid_v2.beat_to_quarter(float(grid_v2.pickup_beats))),
+            "key_segments": key_segments,
+            "tempo_segments": tempo_segments,
+        }
+        if bar_start_quarters:
+            m1_metadata["bar_start_quarters"] = bar_start_quarters
         res = ScoreResult(
             legacy_grid,
             open_kf,
@@ -365,13 +343,7 @@ def score_piece_m2(
             plines,
             title=title,
             composer=composer,
-            metadata={
-                "metre_segments": grid_v2.measure_time_signatures(),
-                "metre_qpb_segments": metre_qpb_segments,
-                "pickup_quarters": float(grid_v2.beat_to_quarter(float(grid_v2.pickup_beats))),
-                "key_segments": key_segments,
-                "tempo_segments": tempo_segments,
-            },
+            metadata=m1_metadata,
         )
 
     final_bm: Optional[Dict[str, np.ndarray]] = None
@@ -405,7 +377,6 @@ def run_m2_evaluation(
     model2_ckpt: Optional[Path],
     beat_metre_ckpt: Optional[Path] = None,
     topk_rerank: int = 1,
-    written_scale_check: bool = False,
     asap_dir: Path,
     maestro_dir: Path,
     v040_cache_dir: Path,
@@ -481,7 +452,6 @@ def run_m2_evaluation(
                 model2=model2,
                 beat_metre_model=beat_metre_model,
                 topk_rerank=topk_rerank,
-                written_scale_check=written_scale_check,
                 offset_semantics=sem,
                 title=f"{piece.title} (M2 {src})",
                 composer=piece.composer,
@@ -632,7 +602,6 @@ def run_m2_evaluation(
             "model2_ckpt": str(model2_ckpt) if model2_ckpt is not None else None,
             "beat_metre_ckpt": str(beat_metre_ckpt) if beat_metre_ckpt is not None else None,
             "topk_rerank": int(topk_rerank),
-            "written_scale_check": bool(written_scale_check),
             "splits": list(splits),
         },
         "summary": summary,
@@ -660,7 +629,6 @@ def main() -> None:
     p.add_argument("--model2-ckpt", type=Path, default=None)
     p.add_argument("--beat-metre-ckpt", type=Path, default=None)
     p.add_argument("--topk-rerank", type=int, default=1)
-    p.add_argument("--written-scale-check", action="store_true")
     p.add_argument("--asap-dir", type=Path, default=Path("./datasets/asap-dataset"))
     p.add_argument("--maestro-dir", type=Path, default=Path("./datasets/maestro-v3.0.0"))
     p.add_argument("--a2m-cache", "--v040-cache", dest="v040_cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v050_fr")
@@ -675,7 +643,6 @@ def main() -> None:
         model2_ckpt=args.model2_ckpt,
         beat_metre_ckpt=args.beat_metre_ckpt,
         topk_rerank=args.topk_rerank,
-        written_scale_check=args.written_scale_check,
         asap_dir=args.asap_dir,
         maestro_dir=args.maestro_dir,
         v040_cache_dir=args.v040_cache,

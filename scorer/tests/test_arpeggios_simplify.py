@@ -151,10 +151,11 @@ def test_rolled_chord_wide_lh_3_and_4_note_up_and_down_and_non_mutation(tmp_path
         assert arp.adjusted_notes[idx].onset_quarter == pytest.approx(2.0)
         assert arp.arpeggiate_by_index[idx] == "down"
 
-    # Export with detect_arpeggios=True (default)
+    # Export always runs arpeggio detection without mutating notes or beat_grid
     xml_on = tmp_path / "rolls_on.musicxml"
-    export_musicxml(res, xml_on, detect_arpeggios=True)
-    assert res == res_snap
+    export_musicxml(res, xml_on)
+    assert res.notes == res_snap.notes
+    assert res.beat_grid == res_snap.beat_grid
     val_on = validate_musicxml(xml_on)
     assert val_on["valid"] is True
     assert val_on["notes_dtd_valid"] is True
@@ -166,15 +167,6 @@ def test_rolled_chord_wide_lh_3_and_4_note_up_and_down_and_non_mutation(tmp_path
     down_arps = root_on.findall(".//note/notations/arpeggiate[@direction='down']")
     assert len(up_arps) == 4
     assert len(down_arps) == 3
-
-    # Verify opt-out detect_arpeggios=False emits zero <arpeggiate> and keeps staggered ticks
-    xml_off = tmp_path / "rolls_off.musicxml"
-    export_musicxml(res, xml_off, detect_arpeggios=False)
-    val_off = validate_musicxml(xml_off)
-    assert val_off["valid"] is True
-    root_off = ET.parse(str(xml_off)).getroot()
-    assert len(root_off.findall(".//arpeggiate")) == 0
-    assert res == res_snap
 
 
 def test_rolled_chord_tied_and_cross_bar_and_multi_voice_dtd_order(tmp_path: Path) -> None:
@@ -458,8 +450,8 @@ def test_simplify_clean_vs_easy_chord_density_hand_span_voices_and_metadata(tmp_
             assert xml_voices_s2 <= {5, 6}
 
 
-def test_simplify_and_arpeggios_with_detect_repeats(tmp_path: Path) -> None:
-    """Verify rolled chords + simplify ('clean' and 'easy') compose cleanly with detect_repeats=True."""
+def test_simplify_and_arpeggios_with_repeats(tmp_path: Path) -> None:
+    """Verify rolled chords + simplify ('clean' and 'easy') compose cleanly with automatic repeat folding."""
     # Build an 8-bar repeated piece (bars 1..4 repeated verbatim at bars 5..8 -> 4 visual bars)
     grid = _make_grid(num_bars=8, bpm=100.0)
     notes: List[QuantizedNote] = []
@@ -488,7 +480,7 @@ def test_simplify_and_arpeggios_with_detect_repeats(tmp_path: Path) -> None:
 
     for simp in (None, "clean", "easy"):
         xml_p = tmp_path / f"rep_{simp or 'none'}.musicxml"
-        export_musicxml(res, xml_p, detect_repeats=True, simplify=simp)
+        export_musicxml(res, xml_p, simplify=simp)
         val = validate_musicxml(xml_p)
         assert val["valid"] is True
         root = ET.parse(str(xml_p)).getroot()
@@ -503,7 +495,7 @@ def test_simplify_and_arpeggios_with_detect_repeats(tmp_path: Path) -> None:
     # Input ScoreResult remained unmutated when repeat_map wasn't mutated on simplify runs;
     # run export with simplify="easy" on a clean copy and confirm zero mutation of caller's object
     res2 = copy.deepcopy(res_snap)
-    export_musicxml(res2, tmp_path / "rep_easy_pure.musicxml", detect_repeats=True, simplify="easy")
+    export_musicxml(res2, tmp_path / "rep_easy_pure.musicxml", simplify="easy")
     assert res2 == res_snap
 
 
@@ -545,7 +537,7 @@ def test_ghost_unblocked_roll_preserves_easy_one_voice_invariant(tmp_path: Path)
     ]
     res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
     xml_p = tmp_path / "ghost_unblocked_easy.musicxml"
-    export_musicxml(res, xml_p, simplify="easy", detect_arpeggios=True)
+    export_musicxml(res, xml_p, simplify="easy")
     val = validate_musicxml(xml_p)
     assert val["valid"] is True
     root = ET.parse(str(xml_p)).getroot()
@@ -576,7 +568,7 @@ def test_repeat_folding_respects_arpeggio_direction(tmp_path: Path) -> None:
 
     res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
     xml_p = tmp_path / "rep_mixed_arp_dir.musicxml"
-    export_musicxml(res, xml_p, detect_repeats=True, detect_arpeggios=True)
+    export_musicxml(res, xml_p)
     val = validate_musicxml(xml_p)
     assert val["valid"] is True
     root = ET.parse(str(xml_p)).getroot()
@@ -813,10 +805,6 @@ def test_all_musician_features_combined_valid_and_osmd_safe(tmp_path: Path) -> N
         export_musicxml(
             res,
             xml_p,
-            detect_repeats=True,
-            emit_dynamics=True,
-            emit_ottava=True,
-            detect_arpeggios=True,
             simplify=simp,
         )
         val = validate_musicxml(xml_p)
@@ -871,7 +859,7 @@ def test_ottava_and_arpeggio_preserve_sounding_pitches(tmp_path: Path) -> None:
 
     res = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
     xml_p = tmp_path / "ottava_arp_pitch.musicxml"
-    export_musicxml(res, xml_p, emit_dynamics=True, emit_ottava=True, detect_arpeggios=True)
+    export_musicxml(res, xml_p)
     val = validate_musicxml(xml_p)
     assert val["valid"] is True
     root = ET.parse(str(xml_p)).getroot()
@@ -909,13 +897,13 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
     res_shared = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=notes_p1, pedal_lines=[])
     res_fresh = copy.deepcopy(res_shared)
 
-    # First run unsimplified export with detect_repeats=True (populates repeat_map on res_shared.metadata)
-    export_musicxml(res_shared, tmp_path / "p2_1_unsimp.musicxml", detect_repeats=True)
+    # First run unsimplified export (populates repeat_map on res_shared.metadata)
+    export_musicxml(res_shared, tmp_path / "p2_1_unsimp.musicxml")
     # Then run clean export on BOTH res_shared and fresh copy: they must be byte-for-byte identical!
     p_shared_clean = tmp_path / "p2_1_shared_clean.musicxml"
     p_fresh_clean = tmp_path / "p2_1_fresh_clean.musicxml"
-    export_musicxml(res_shared, p_shared_clean, detect_repeats=True, simplify="clean")
-    export_musicxml(res_fresh, p_fresh_clean, detect_repeats=True, simplify="clean")
+    export_musicxml(res_shared, p_shared_clean, simplify="clean")
+    export_musicxml(res_fresh, p_fresh_clean, simplify="clean")
     assert p_shared_clean.read_bytes() == p_fresh_clean.read_bytes()
     assert validate_musicxml(p_shared_clean)["valid"] is True
 
@@ -936,7 +924,7 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
             nid += 1
     res_p2 = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=notes_p2, pedal_lines=[])
     p_easy_rep = tmp_path / "p2_2_easy_rep.musicxml"
-    export_musicxml(res_p2, p_easy_rep, detect_repeats=True, simplify="easy")
+    export_musicxml(res_p2, p_easy_rep, simplify="easy")
     assert validate_musicxml(p_easy_rep)["valid"] is True
     root_p2 = ET.parse(str(p_easy_rep)).getroot()
     assert len(root_p2.findall(".//measure")) == 8  # Not folded!
@@ -944,7 +932,7 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
     assert "p" in dyn_tags and "ff" in dyn_tags
 
     # 2b. Melody-only velocity jump (42 -> 99) over constant soft LH accompaniment (45) must NOT fold,
-    # and cached repeat_map from emit_dynamics=False or standalone detect_repeat_sections must not poison dynamics!
+    # and cached repeat_map from standalone detect_repeat_sections(max_bar_vel_diff=None) must not poison dynamics!
     from scorer.repeats import detect_repeat_sections
 
     mel_acc_notes: List[QuantizedNote] = []
@@ -963,29 +951,29 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
                 )
             )
     res_ma = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=mel_acc_notes, pedal_lines=[])
-    r_ma_fresh = build_musicxml_tree(copy.deepcopy(res_ma), detect_repeats=True)
+    r_ma_fresh = build_musicxml_tree(copy.deepcopy(res_ma))
     assert len(r_ma_fresh.findall(".//measure")) == 8
     assert [x.tag for x in r_ma_fresh.findall(".//dynamics/*")] == ["p", "ff"]
 
-    # Standalone detect_repeat_sections cached in metadata must still unfold when emit_dynamics=True
+    # Standalone detect_repeat_sections cached in metadata must still unfold during export
     res_ma_cached = copy.deepcopy(res_ma)
     res_ma_cached.metadata["repeat_map"] = detect_repeat_sections(res_ma_cached)
-    r_ma_c = build_musicxml_tree(res_ma_cached, detect_repeats=True, emit_dynamics=True)
+    r_ma_c = build_musicxml_tree(res_ma_cached)
     assert len(r_ma_c.findall(".//measure")) == 8
     assert [x.tag for x in r_ma_c.findall(".//dynamics/*")] == ["p", "ff"]
 
-    # emit_dynamics=False followed by emit_dynamics=True followed by default export must not fold back
+    # Cached velocity-unaware fold must be unfolded by default export and must not fold back
     res_ma_seq = copy.deepcopy(res_ma)
-    r_nod = build_musicxml_tree(res_ma_seq, detect_repeats=True, emit_dynamics=False)
-    assert len(r_nod.findall(".//measure")) == 4
-    r_dyn = build_musicxml_tree(res_ma_seq, detect_repeats=True, emit_dynamics=True)
+    res_ma_seq.metadata["repeat_map"] = detect_repeat_sections(res_ma_seq, max_bar_vel_diff=None)
+    assert res_ma_seq.metadata["repeat_map"]["folded"] is True  # type: ignore[index]
+    r_dyn = build_musicxml_tree(res_ma_seq)
     assert len(r_dyn.findall(".//measure")) == 8
     r_def = build_musicxml_tree(res_ma_seq)
     assert len(r_def.findall(".//measure")) == 8
     assert [x.tag for x in r_def.findall(".//dynamics/*")] == ["p", "ff"]
 
     # 2c. Moving LH sixteenth accompaniment (3 intervening notes/beat at vel 45) must NOT dilute RH melody jump (42 -> 99);
-    # and a steady-velocity fold cached under emit_dynamics=False remains folded on subsequent default export!
+    # and a steady-velocity fold remains folded on subsequent default export!
     mov_notes: List[QuantizedNote] = []
     steady_notes: List[QuantizedNote] = []
     for i in range(32):
@@ -995,15 +983,15 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
             off = (j + 1) * 0.25
             mov_notes.append(_qn(f"mv_{i}_{j}", 40 + 4 * j, float(i) + off, 0.25, velocity=45, staff=2, voice=1, bpm=100.0))
             steady_notes.append(_qn(f"st_{i}_{j}", 40 + 4 * j, float(i) + off, 0.25, velocity=45, staff=2, voice=1, bpm=100.0))
-    r_mov = build_musicxml_tree(ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=mov_notes, pedal_lines=[]), detect_repeats=True)
+    r_mov = build_musicxml_tree(ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=mov_notes, pedal_lines=[]))
     assert len(r_mov.findall(".//measure")) == 8
     assert [x.tag for x in r_mov.findall(".//dynamics/*")] == ["p", "ff"]
 
     res_steady = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=steady_notes, pedal_lines=[])
-    r_st_nod = build_musicxml_tree(res_steady, detect_repeats=True, emit_dynamics=False)
-    assert len(r_st_nod.findall(".//measure")) == 4
+    r_st_first = build_musicxml_tree(res_steady)
+    assert len(r_st_first.findall(".//measure")) == 4
     r_st_def = build_musicxml_tree(res_steady)
-    assert len(r_st_def.findall(".//measure")) == 4  # Valid steady fold preserved on default export!
+    assert len(r_st_def.findall(".//measure")) == 4  # Valid steady fold preserved on subsequent export!
     assert res_steady.metadata["repeat_map"]["folded"] is True  # type: ignore[index]
 
     # 2d. Top RH melody jump (42 -> 99) over loud constant lower RH chord tones (84) + LH (45) must NOT fold!
@@ -1013,19 +1001,19 @@ def test_astra_integration_p2_regressions(tmp_path: Path) -> None:
         for j, (p, v, s) in enumerate([(76 + (i % 4), 42 if i < 16 else 99, 1), (64 + (i % 2), 84, 1), (60, 84, 1), (48, 45, 2)])
     ]
     res_il = ScoreResult(beat_grid=grid8, key_fifths=0, key_mode="major", notes=inner_loud_notes, pedal_lines=[])
-    r_il_fresh = build_musicxml_tree(copy.deepcopy(res_il), detect_repeats=True)
+    r_il_fresh = build_musicxml_tree(copy.deepcopy(res_il))
     assert len(r_il_fresh.findall(".//measure")) == 8
     assert [x.tag for x in r_il_fresh.findall(".//dynamics/*")] == ["p", "ff"]
-    build_musicxml_tree(res_il, detect_repeats=True, emit_dynamics=False)
+    res_il.metadata["repeat_map"] = detect_repeat_sections(res_il, max_bar_vel_diff=None)
     r_il_def = build_musicxml_tree(res_il)
     assert len(r_il_def.findall(".//measure")) == 8
     assert [x.tag for x in r_il_def.findall(".//dynamics/*")] == ["p", "ff"]
 
-    # 3. Keyword-only guard: passing 7th positional arg to build_musicxml_tree / 8th to export_musicxml raises TypeError
+    # 3. Keyword-only guard: passing 3rd positional arg to build_musicxml_tree / 4th to export_musicxml raises TypeError
     with pytest.raises(TypeError):
-        build_musicxml_tree(res_p2, True, False, None, True, True, False)  # type: ignore[misc]
+        build_musicxml_tree(res_p2, None, None)  # type: ignore[misc]
     with pytest.raises(TypeError):
-        export_musicxml(res_p2, tmp_path / "bad_pos.musicxml", True, False, None, True, True, False)  # type: ignore[misc]
+        export_musicxml(res_p2, tmp_path / "bad_pos.musicxml", None, None)  # type: ignore[misc]
 
 
 def test_osmd_faithful_rolls_cross_voice_arp_and_simultaneous_companions(tmp_path: Path) -> None:
@@ -1110,16 +1098,14 @@ def test_cluster_first_atomic_invariants_and_order_invariance() -> None:
     ]
     assert detect_rolled_chords(chained_bad, beat_grid=grid).groups == ()
 
-    # 3. Overlapping overlong component (>160ms total span) rejected atomically (0 marks, byte-identical to detect_arpeggios=False)
+    # 3. Overlapping overlong component (>160ms total span) rejected atomically (0 <arpeggiate> marks)
     overlong = [
         _qn(f"ov{k}", p, 0.0, 1.0, onset_sec=ms / 1000.0, offset_sec=0.600, staff=1, voice=1, bpm=100.0)
         for k, (p, ms) in enumerate([(48, 0), (55, 45), (60, 90), (67, 130), (72, 168)])
     ]
     res_ov = ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=overlong, pedal_lines=[])
-    t_on = build_musicxml_tree(res_ov, auto_clefs=False, detect_arpeggios=True)
-    t_off = build_musicxml_tree(res_ov, auto_clefs=False, detect_arpeggios=False)
+    t_on = build_musicxml_tree(res_ov)
     assert len(t_on.findall(".//arpeggiate")) == 0
-    assert ET.tostring(t_on.getroot()) == ET.tostring(t_off.getroot())
 
     # 4. Input permutation invariance (simultaneous + rolled notes produce identical XML under any shuffle)
     perm_notes = [
@@ -1129,14 +1115,14 @@ def test_cluster_first_atomic_invariants_and_order_invariance() -> None:
         _qn("p3", 54, 0.0, 1.0, onset_sec=0.045, offset_sec=0.600, staff=2, voice=1, bpm=100.0),
     ]
     base_xml = ET.tostring(
-        build_musicxml_tree(ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=perm_notes, pedal_lines=[]), auto_clefs=False).getroot()
+        build_musicxml_tree(ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=perm_notes, pedal_lines=[])).getroot()
     )
     rng = random.Random(42)
     for _ in range(5):
         shuf = list(perm_notes)
         rng.shuffle(shuf)
         shuf_xml = ET.tostring(
-            build_musicxml_tree(ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=shuf, pedal_lines=[]), auto_clefs=False).getroot()
+            build_musicxml_tree(ScoreResult(beat_grid=grid, key_fifths=0, key_mode="major", notes=shuf, pedal_lines=[])).getroot()
         )
         assert shuf_xml == base_xml
 

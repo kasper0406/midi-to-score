@@ -63,12 +63,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--title", type=str, default=None, help="Optional score title metadata.")
     p.add_argument("--composer", type=str, default="Unknown", help="Optional composer metadata.")
     p.add_argument(
-        "--detect-repeats",
-        action="store_true",
-        default=False,
-        help="Detect verbatim repeated sections (with optional 1st/2nd endings) and emit MusicXML repeat/volta notation.",
-    )
-    p.add_argument(
         "--simplify",
         type=str,
         choices=("clean", "easy"),
@@ -127,7 +121,6 @@ def main() -> None:
     export_musicxml(
         score_result,
         out_path,
-        detect_repeats=args.detect_repeats,
         simplify=args.simplify,
     )
     segs = ", ".join(

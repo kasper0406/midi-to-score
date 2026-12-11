@@ -11,6 +11,7 @@ from typing import List, Optional, Sequence
 from ..musicxml import export_musicxml, validate_musicxml
 from ..transcribe import AudioTranscriber, load_cached_transcription, save_cached_transcription
 from .beat_metre_nnx import load_beat_metre_checkpoint
+from .diagnostics import compute_repeat_writing_inconsistency
 from .eval_m2 import score_piece_m2
 from .train_model1 import load_model1_checkpoint
 from .train_model2 import load_model2_checkpoint
@@ -71,7 +72,6 @@ def run_piano_examples(
     output_dir: Path,
     cache_dir: Path,
     finger_release: bool = True,
-    detect_repeats: bool = False,
     filenames: Optional[Sequence[str]] = None,
 ) -> List[dict]:
     output_dir = Path(output_dir)
@@ -130,8 +130,9 @@ def run_piano_examples(
 
         slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in ap.stem)
         xml_path = output_dir / f"{slug}_m2.musicxml"
-        export_musicxml(res, xml_path, detect_repeats=detect_repeats)
+        export_musicxml(res, xml_path)
         val = validate_musicxml(xml_path)
+        repeat_inconsistency = compute_repeat_writing_inconsistency(res)
 
         segs = [
             {
@@ -158,6 +159,7 @@ def run_piano_examples(
             "transcribe_sec": round(t_tx, 2),
             "score_sec": round(t_sc, 2),
             "musicxml": str(xml_path),
+            "repeat_writing_inconsistency": repeat_inconsistency,
             "validation": val,
         }
         reports.append(rec)
@@ -181,7 +183,6 @@ def main() -> None:
     p.add_argument("--topk-rerank", type=int, default=1)
     p.add_argument("--a2m-ckpt", "--v040-ckpt", dest="a2m_ckpt", type=Path, default=Path("./audio_to_midi_checkpoints"))
     p.add_argument("--no-finger-release", action="store_true", help="Use acoustic sustain-extended decoding instead of v0.5.0 --finger-release.")
-    p.add_argument("--detect-repeats", action="store_true", help="Enable opt-in repeat/volta folding during MusicXML export.")
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/piano_examples_v050"))
     p.add_argument("--cache-dir", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "piano_examples_v050_fr")
     args = p.parse_args()
@@ -196,7 +197,6 @@ def main() -> None:
         output_dir=args.output_dir,
         cache_dir=args.cache_dir,
         finger_release=not args.no_finger_release,
-        detect_repeats=args.detect_repeats,
     )
 
 

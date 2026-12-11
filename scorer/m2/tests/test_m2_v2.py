@@ -734,3 +734,369 @@ def test_ios_memo_determinism_stable_sort_seq_mean_and_chunked_stitching() -> No
     np.testing.assert_array_equal(sp_1, sp_c)
 
 
+def test_compute_repeat_writing_inconsistency() -> None:
+    """Verify non-overlapping repeat-writing inconsistency metric across octave, voice, and bar position."""
+    from scorer.m2.diagnostics import compute_repeat_writing_inconsistency
+    from scorer.types import BeatGrid, ScoreResult, TimeSignature
+
+    g4 = BeatGrid([0.5 * i for i in range(17)], [0.0, 2.0, 4.0, 6.0], [0, 4, 8, 12], TimeSignature(4, 4), 0, 120.0)
+
+    def _fig(prefix: str, q_start: float, ps=(60, 64, 67, 72), voice: int = 1):
+        out = []
+        for idx, p in enumerate(ps):
+            q = q_start + 0.5 * idx
+            m = int(q // 4.0) + 1
+            bib = q - (m - 1) * 4.0
+            out.append(
+                QuantizedNote(
+                    f"{prefix}_{idx}", p, q * 0.5, q * 0.5 + 0.25, 80,
+                    q, 0.5, q, 0.5, m, bib, 4, 1, voice,
+                    "C", 0, (p // 12) - 1,
+                )
+            )
+        return out
+
+    # 1. Consistent repeated 4-attack figure + consecutive repeating ostinato (non-overlapping check prevents self-match noise)
+    consistent_notes = _fig("a", 0.0) + _fig("b", 4.0)
+    inc_ok = compute_repeat_writing_inconsistency(ScoreResult(g4, 0, "major", consistent_notes, []))
+    assert inc_ok["total_repeated_figures"] == 1
+    assert inc_ok["any_inconsistent"] == 0
+
+    g24 = BeatGrid([0.5 * i for i in range(17)], [0.0, 1.0, 2.0, 3.0, 4.0], [0, 2, 4, 6, 8], TimeSignature(2, 4), 0, 120.0)
+    ostinato_notes = (
+        _fig("o0", 0.0, ps=(60, 64, 60, 64))
+        + _fig("o1", 2.0, ps=(60, 64, 60, 64))
+        + _fig("o2", 4.0, ps=(60, 64, 60, 64))
+    )
+    inc_ost = compute_repeat_writing_inconsistency(ScoreResult(g24, 0, "major", ostinato_notes, []))
+    assert inc_ost["total_repeated_figures"] >= 2
+    assert inc_ost["bar_pos_inconsistent"] == 0
+    assert inc_ost["any_inconsistent"] == 0
+
+    # 2. Voice divergence
+    voice_diff_notes = _fig("a", 0.0, voice=1) + _fig("b", 4.0, voice=2)
+    inc_v = compute_repeat_writing_inconsistency(ScoreResult(g4, 0, "major", voice_diff_notes, []))
+    assert inc_v["voice_inconsistent"] == 1
+    assert inc_v["octave_inconsistent"] == 0
+    assert inc_v["bar_pos_inconsistent"] == 0
+
+    # 3. Bar-position shift divergence
+    pos_diff_notes = _fig("a", 0.0) + _fig("b", 4.5)
+    inc_p = compute_repeat_writing_inconsistency(ScoreResult(g4, 0, "major", pos_diff_notes, []))
+    assert inc_p["bar_pos_inconsistent"] == 1
+    assert inc_p["any_inconsistent"] == 1
+
+    # 4. Octave shift on second statement: sustained low C4 on staff 1 blocks 8va in m1, then 8va triggers in m2-m3
+    high_ps = (90, 92, 94, 96)
+    oct_notes = (
+        [QuantizedNote("low_lock", 60, 0.0, 2.0, 80, 0.0, 4.0, 0.0, 4.0, 1, 0.0, 4, 1, 2, "C", 0, 4)]
+        + _fig("a", 0.5, ps=high_ps)
+        + _fig("b", 4.5, ps=high_ps)
+        + _fig("c", 8.5, ps=high_ps)
+    )
+    inc_o = compute_repeat_writing_inconsistency(ScoreResult(g4, 0, "major", oct_notes, []))
+    assert inc_o["octave_inconsistent"] >= 1
+    assert inc_o["any_inconsistent"] >= 1
+
+
+def test_beat_metre_incomplete_transition_bar_and_bar_start_quarters(tmp_path: Path) -> None:
+    """DP incomplete-bar cross-grouping transition preserves clean shortened bar + bar_start_quarters MusicXML sync."""
+    from scorer.m2.beat_metre_nnx import refine_grid_with_beat_metre
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.m2.vocab import NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS, PULSE_GROUPING_TO_ID, WRITTEN_TS_TO_ID
+    from scorer.musicxml import export_musicxml, validate_musicxml
+    from scorer.types import NoteEvent, QuantizedNote, ScoreResult
+
+    # 8 bars of 4/4 (32 beats) + 1 shortened 2-beat cadence bar (beats 32..34) + 8 bars of 3/4 (24 beats) = 58 beats
+    n_b = 58
+    beats_sec = [0.5 * i for i in range(n_b)]
+    g4 = PULSE_GROUPING_TO_ID["4-sim"]
+    g3 = PULSE_GROUPING_TO_ID["3-sim"]
+    w44 = WRITTEN_TS_TO_ID["4/4"]
+    w34 = WRITTEN_TS_TO_ID["3/4"]
+
+    true_dbs = list(range(0, 32, 4)) + [32] + list(range(34, n_b, 3))
+    inc_grid = BeatGridV2(
+        beats_sec=beats_sec,
+        downbeat_indices=list(range(0, n_b, 4)),
+        metre_segments=[MetreSegment(0, len(list(range(0, n_b, 4))), g4, w44, 1.0)],
+        pickup_beats=0,
+        tempo_bpm_median=120.0,
+    )
+
+    db_p = np.full((n_b,), 0.02, dtype=np.float32)
+    db_p[true_dbs] = 0.96
+    db_lg = np.log(db_p / (1.0 - db_p))
+    grp_lg = np.full((n_b, NUM_PULSE_GROUPINGS), -6.0, dtype=np.float32)
+    grp_lg[:34, g4] = 5.0
+    grp_lg[34:, g3] = 5.0
+    wts_lg = np.full((n_b, NUM_WRITTEN_TS), -6.0, dtype=np.float32)
+    wts_lg[:34, w44] = 5.0
+    wts_lg[34:, w34] = 5.0
+    oct_lg = np.tile(np.array([-5.0, 5.0, -5.0], dtype=np.float32), (n_b, 1))
+    bm_preds = {
+        "downbeat_logits": db_lg,
+        "downbeat_probs": db_p,
+        "grouping_logits": grp_lg,
+        "grouping_probs": np.exp(grp_lg - np.max(grp_lg, axis=-1, keepdims=True)),
+        "written_ts_logits": wts_lg,
+        "written_ts_probs": np.exp(wts_lg - np.max(wts_lg, axis=-1, keepdims=True)),
+        "octave_logits": oct_lg,
+        "octave_probs": np.tile(np.array([0.01, 0.98, 0.01], dtype=np.float32), (n_b, 1)),
+    }
+    bm_preds["grouping_probs"] /= np.sum(bm_preds["grouping_probs"], axis=-1, keepdims=True)
+    bm_preds["written_ts_probs"] /= np.sum(bm_preds["written_ts_probs"], axis=-1, keepdims=True)
+
+    # M1 strong ts_change peak at beat 34
+    n_tok = int(round(beats_sec[-1] * 25.0)) + 16
+    ts_chg = np.zeros((n_tok,), dtype=np.float32)
+    tok34 = int(round(beats_sec[34] * 25.0))
+    ts_chg[max(0, tok34 - 2) : min(n_tok, tok34 + 3)] = 0.85
+    m1_preds = {"ts_change_probs": ts_chg}
+
+    ref_inf = refine_grid_with_beat_metre(
+        inc_grid, bm_preds, m1_preds=m1_preds, incomplete_bar_switch_cost=1e6
+    )
+    assert ref_inf.downbeat_indices != true_dbs
+
+    ref_ok = refine_grid_with_beat_metre(inc_grid, bm_preds, m1_preds=m1_preds)
+    assert ref_ok.downbeat_indices == true_dbs
+    assert [(s.start_bar, s.end_bar, s.time_signature.label) for s in ref_ok.metre_segments] == [
+        (0, 9, "4/4"),
+        (9, 17, "3/4"),
+    ]
+
+    bar_start_quarters = [float(ref_ok.beat_to_quarter(float(db))) for db in ref_ok.downbeat_indices]
+    assert len(bar_start_quarters) == len(true_dbs)
+    qnotes = [
+        QuantizedNote("n0", 60, 0.0, 0.5, 80, 0.0, 1.0, 0.0, 1.0, 1, 0.0, 4, 1, 1, "C", 0, 4),
+        QuantizedNote("n_short", 64, 16.0, 16.5, 80, 32.0, 2.0, 32.0, 2.0, 9, 0.0, 4, 1, 1, "E", 0, 4),
+        QuantizedNote("n_34", 67, 17.0, 17.5, 80, 34.0, 3.0, 34.0, 3.0, 10, 0.0, 4, 1, 1, "G", 0, 4),
+    ]
+    res = ScoreResult(
+        ref_ok.to_legacy_beat_grid(),
+        0,
+        "major",
+        qnotes,
+        [],
+        metadata={
+            "metre_segments": ref_ok.measure_time_signatures(),
+            "metre_qpb_segments": [(s.start_bar, s.end_bar, s.quarters_per_beat) for s in ref_ok.metre_segments],
+            "bar_start_quarters": bar_start_quarters,
+            "pickup_quarters": 0.0,
+        },
+    )
+    xml_path = tmp_path / "incomplete_bar_sync.xml"
+    export_musicxml(res, xml_path)
+    val_rep = validate_musicxml(xml_path)
+    assert val_rep["valid"], f"validate_musicxml failed: {val_rep}"
+    xml_s = xml_path.read_text(encoding="utf-8")
+    assert '<measure number="9"' in xml_s and '<beats>2</beats>' in xml_s and '<beats>3</beats>' in xml_s
+
+
+def test_refine_metre_boundaries_locally_compound_simple() -> None:
+    """Local note onset-grid refinement fixes smeared compound<->simple boundary (eighths and compound 16ths)."""
+    from scorer.m2.beat_metre_nnx import refine_grid_with_beat_metre
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.m2.vocab import NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS, PULSE_GROUPING_TO_ID, WRITTEN_TS_TO_ID
+    from scorer.types import NoteEvent
+
+    g2c = PULSE_GROUPING_TO_ID["2-cmp"]
+    g4s = PULSE_GROUPING_TO_ID["4-sim"]
+    w68 = WRITTEN_TS_TO_ID["6/8"]
+    w44 = WRITTEN_TS_TO_ID["4/4"]
+
+    # 8 bars of 6/8 (0.9s/beat, 16 beats) -> 8 bars of 4/4 (0.45s/beat, 32 beats)
+    beats_sec: List[float] = []
+    t = 0.0
+    for _ in range(16):
+        beats_sec.append(t)
+        t += 0.90
+    for _ in range(32):
+        beats_sec.append(t)
+        t += 0.45
+    n_b = len(beats_sec)
+    true_dbs = list(range(0, 16, 2)) + list(range(16, n_b, 4))
+
+    for sub_pattern, is_sextuplet in [([0.0, 1.0 / 3.0, 2.0 / 3.0], False), ([0.0, 1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6], True)]:
+        notes: List[NoteEvent] = []
+        nid = 0
+        for b in range(n_b):
+            ibi = 0.90 if b < 16 else 0.45
+            subs = sub_pattern if b < 16 else ([0.0, 0.5] if is_sextuplet else [0.0, 0.25, 0.5, 0.75])
+            for phi in subs:
+                on = beats_sec[b] + phi * ibi
+                pitch = 48 if (b < 16 and abs(phi) < 1e-6) else 72
+                notes.append(NoteEvent(on, on + 0.1, pitch, 80, note_id=f"n{nid}"))
+                nid += 1
+
+        # Deliberately smear grouping_logits 1 bar early into bar 7 (beats 14..16 = 4-sim slight pref)
+        db_p = np.full((n_b,), 0.02, dtype=np.float32)
+        db_p[true_dbs] = 0.95
+        grp_lg = np.full((n_b, NUM_PULSE_GROUPINGS), -6.0, dtype=np.float32)
+        grp_lg[:12, g2c] = 5.0
+        grp_lg[12:16, g2c] = 0.2
+        grp_lg[12:16, g4s] = 0.6  # Smeared early across beats 12..16!
+        grp_lg[16:, g4s] = 5.0
+        wts_lg = np.full((n_b, NUM_WRITTEN_TS), -6.0, dtype=np.float32)
+        wts_lg[:16, w68] = 5.0
+        wts_lg[16:, w44] = 5.0
+        bm_preds = {
+            "downbeat_logits": np.log(db_p / (1.0 - db_p)),
+            "downbeat_probs": db_p,
+            "grouping_logits": grp_lg,
+            "grouping_probs": np.exp(grp_lg - np.max(grp_lg, axis=-1, keepdims=True)),
+            "written_ts_logits": wts_lg,
+            "written_ts_probs": np.exp(wts_lg - np.max(wts_lg, axis=-1, keepdims=True)),
+            "octave_logits": np.tile(np.array([-5.0, 5.0, -5.0], dtype=np.float32), (n_b, 1)),
+            "octave_probs": np.tile(np.array([0.01, 0.98, 0.01], dtype=np.float32), (n_b, 1)),
+        }
+        bm_preds["grouping_probs"] /= np.sum(bm_preds["grouping_probs"], axis=-1, keepdims=True)
+        bm_preds["written_ts_probs"] /= np.sum(bm_preds["written_ts_probs"], axis=-1, keepdims=True)
+
+        inc_grid = BeatGridV2(
+            beats_sec=beats_sec,
+            downbeat_indices=true_dbs,
+            metre_segments=[MetreSegment(0, 6, g2c, w68, 1.5), MetreSegment(6, len(true_dbs), g4s, w44, 1.0)],
+            pickup_beats=0,
+            tempo_bpm_median=120.0,
+        )
+        # Note-assisted local boundary refinement recovers beat 16 (bar 8)
+        ref_notes = refine_grid_with_beat_metre(inc_grid, bm_preds, notes=notes)
+        segs_n = [(s.start_bar, s.end_bar, s.time_signature.label) for s in ref_notes.metre_segments]
+        assert segs_n == [(0, 8, "6/8"), (8, 16, "4/4")], f"Expected boundary at bar 8 (is_sextuplet={is_sextuplet}), got {segs_n}"
+
+
+def test_export_nnx_refiner_defaults_includes_step4_scalars() -> None:
+    """Export refiner defaults stays JSON-serializable and includes Step 4 scalar knobs without `notes`."""
+    import json as _json
+    from scorer.m2.export_nnx import _extract_beat_metre_refiner_defaults
+
+    d = _extract_beat_metre_refiner_defaults()
+    assert "incomplete_bar_switch_cost" in d
+    assert "local_boundary_max_shift_bars" in d
+    assert "notes" not in d
+    _json.dumps(d)
+
+
+def test_train_beat_metre_es_reward_and_head_step() -> None:
+    """Smoke-test ES sequence reward, trunk-head stitch equivalence, and head-only ES step keeping octave_head frozen."""
+    from flax import nnx
+    from scorer.m2.beat_metre_nnx import (
+        BeatMetreConfig,
+        BeatMetreTransformerNNX,
+        _predict_beat_metre_from_feats,
+    )
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    from scorer.m2.train_beat_metre_es import (
+        apply_head_weights_numpy,
+        apply_head_weights_to_model,
+        centered_rank_utilities,
+        compute_smooth_boundary_proximity,
+        compute_trunk_hidden_stitched,
+        evaluate_refined_grid_reward,
+        extract_head_weights_dict,
+        head_es_step,
+    )
+    from scorer.m2.vocab import PULSE_GROUPING_TO_ID, WRITTEN_TS_TO_ID
+    from scorer.types import TimeSignature
+
+    # 1. Boundary proximity & reward tests
+    beats_sec = [0.5 * i for i in range(16)]
+    dbs = [0, 4, 8, 12]
+    g4 = PULSE_GROUPING_TO_ID["4-sim"]
+    g3 = PULSE_GROUPING_TO_ID["3-sim"]
+    w44 = WRITTEN_TS_TO_ID["4/4"]
+    w34 = WRITTEN_TS_TO_ID["3/4"]
+    ref_ts_const = [(0.0, TimeSignature(4, 4), 4)]
+    ref_ts_multi = [(0.0, TimeSignature(4, 4), 4), (4.0, TimeSignature(3, 4), 3)]
+    ref_dbs = np.asarray([0.0, 2.0, 4.0, 6.0], dtype=np.float64)
+
+    grid_exact = BeatGridV2(beats_sec, dbs, [MetreSegment(0, 2, g4, w44, 1.0), MetreSegment(2, 4, g3, w34, 1.0)], 0, 120.0)
+    grid_shift = BeatGridV2(beats_sec, [0, 4, 9, 12], [MetreSegment(0, 2, g4, w44, 1.0), MetreSegment(2, 4, g3, w34, 1.0)], 0, 120.0)
+    grid_split_const = BeatGridV2(beats_sec, dbs, [MetreSegment(0, 2, g4, w44, 1.0), MetreSegment(2, 4, g4, w44, 1.0)], 0, 120.0)
+    grid_single = BeatGridV2(beats_sec, dbs, [MetreSegment(0, 4, g4, w44, 1.0)], 0, 120.0)
+
+    assert compute_smooth_boundary_proximity(beats_sec, ref_ts_const, grid_single) is None
+    assert compute_smooth_boundary_proximity(beats_sec, ref_ts_const, grid_split_const) == 0.0
+    assert compute_smooth_boundary_proximity(beats_sec, ref_ts_multi, grid_exact) == pytest.approx(1.0)
+    prox_shift = compute_smooth_boundary_proximity(beats_sec, ref_ts_multi, grid_shift)
+    assert prox_shift is not None and 0.3 < prox_shift < 0.99
+
+    m_const_clean = evaluate_refined_grid_reward("w", beats_sec, ref_dbs, ref_ts_const, grid_single)
+    m_const_split = evaluate_refined_grid_reward("w", beats_sec, ref_dbs, ref_ts_const, grid_split_const)
+    assert m_const_split.reward == pytest.approx(m_const_clean.reward - 0.03)
+
+    # 2. Tiny model trunk-head equivalence + 1 synthetic ES step keeping octave_head frozen
+    cfg = BeatMetreConfig(max_beats=32, feature_dim=48, d_model=16, num_heads=2, num_layers=1)
+    model = BeatMetreTransformerNNX(cfg, rngs=nnx.Rngs(0))
+    rng = np.random.default_rng(7)
+    feats = rng.normal(0.0, 1.0, size=(20, 48)).astype(np.float32)
+
+    full_pred = _predict_beat_metre_from_feats(model, feats, batch_size=2)
+    h_st = compute_trunk_hidden_stitched(model, feats, batch_size=2)
+    theta0 = extract_head_weights_dict(model)
+    head_pred = apply_head_weights_numpy(h_st, theta0, full_pred["octave_probs"])
+
+    assert float(np.max(np.abs(head_pred["downbeat_logits"] - full_pred["downbeat_logits"]))) < 1e-4
+    assert float(np.max(np.abs(head_pred["grouping_logits"] - full_pred["grouping_logits"]))) < 1e-4
+    assert float(np.max(np.abs(head_pred["written_ts_logits"] - full_pred["written_ts_logits"]))) < 1e-4
+
+    # Remember original octave_head weights before ES update
+    _, p_before, _ = nnx.split(model, nnx.Param, ...)
+    pd_before = nnx.to_pure_dict(p_before)
+    oct_k0 = np.asarray(pd_before["octave_head"]["kernel"], dtype=np.float32).copy()
+    oct_b0 = np.asarray(pd_before["octave_head"]["bias"], dtype=np.float32).copy()
+
+    adam_m = {k: np.zeros_like(v, dtype=np.float64) for k, v in theta0.items()}
+    adam_v = {k: np.zeros_like(v, dtype=np.float64) for k, v in theta0.items()}
+    noises = [{k: rng.normal(0.0, 1.0, size=v.shape).astype(np.float32) for k, v in theta0.items()} for _ in range(2)]
+    theta1, drift = head_es_step(
+        theta0,
+        theta0,
+        noises,
+        plus_rewards=[0.8, 0.7],
+        minus_rewards=[0.5, 0.6],
+        adam_m=adam_m,
+        adam_v=adam_v,
+        step_idx=1,
+        sigma=0.02,
+        lr=0.01,
+        l2_anchor=1e-3,
+    )
+    assert math.isfinite(drift) and drift > 0.0
+    for k, arr in theta1.items():
+        assert np.all(np.isfinite(arr))
+        assert not np.array_equal(arr, theta0[k])
+
+    updated_model = apply_head_weights_to_model(model, theta1)
+    _, p_after, _ = nnx.split(updated_model, nnx.Param, ...)
+    pd_after = nnx.to_pure_dict(p_after)
+    np.testing.assert_array_equal(np.asarray(pd_after["octave_head"]["kernel"], dtype=np.float32), oct_k0)
+    np.testing.assert_array_equal(np.asarray(pd_after["octave_head"]["bias"], dtype=np.float32), oct_b0)
+
+    # 3. Tied ES rewards must yield exact equal rank utilities and zero gradient step
+    np.testing.assert_allclose(centered_rank_utilities([0.5, 0.5, 0.5, 0.5]), np.zeros(4), atol=1e-12)
+    u_tie = centered_rank_utilities([1.0, 2.0, 2.0, 4.0])
+    assert u_tie[1] == pytest.approx(u_tie[2])
+    assert u_tie[1] == pytest.approx(0.0)
+    theta_tie, drift_tie = head_es_step(
+        theta0,
+        theta0,
+        noises,
+        plus_rewards=[0.75, 0.75],
+        minus_rewards=[0.75, 0.75],
+        adam_m={k: np.zeros_like(v, dtype=np.float64) for k, v in theta0.items()},
+        adam_v={k: np.zeros_like(v, dtype=np.float64) for k, v in theta0.items()},
+        step_idx=1,
+        sigma=0.02,
+        lr=0.01,
+        l2_anchor=0.0,
+    )
+    assert drift_tie == 0.0
+    for k in theta0:
+        np.testing.assert_array_equal(theta_tie[k], theta0[k])
+
+
+
+

@@ -102,9 +102,6 @@ python score_midi.py input.mid --output output.musicxml --validate
 
 # MIDI produced by audio-to-midi acoustic mode (sustain-extended sounding offsets)
 python score_midi.py transcribed.mid --sustain-extended --output output.musicxml
-
-# Optional: fold exact repeated sections (|: ... :| and 1st/2nd volta endings)
-python score_midi.py input.mid --detect-repeats --output output.musicxml --validate
 ```
 
 ### Core ML Export (iOS / Apple Neural Engine)

@@ -478,19 +478,14 @@ def test_opening_non_default_clef_and_pickup_measure(tmp_path: Path):
     }
 
 
-def test_metadata_override_auto_clefs_flag_and_validation(tmp_path: Path):
-    """Verify metadata['clef_segments'] precedence, auto_clefs=False, rest-only staff change, and invalid input rejection."""
+def test_metadata_override_clefs_and_validation(tmp_path: Path):
+    """Verify metadata['clef_segments'] precedence, rest-only staff change, and invalid input rejection."""
     notes: List[QuantizedNote] = []
     for b in range(8):
         notes.extend(_bar_quarters(b, [64, 67, 72, 76], staff=1, prefix="rh"))
         notes.extend(_bar_quarters(b, [64, 67, 72, 79] if b >= 4 else [36, 43, 48, 55], staff=2, prefix="lh"))
 
-    # 1. auto_clefs=False suppresses automatic clef switching
-    res_auto_off = ScoreResult(beat_grid=_make_grid(8), key_fifths=0, key_mode="major", notes=notes, pedal_lines=[])
-    tree_off = build_musicxml_tree(res_auto_off, auto_clefs=False)
-    assert _extract_xml_clefs(tree_off.getroot()) == {1: [(1, "G", "2"), (2, "F", "4")]}
-
-    # 2. Explicit metadata overrides even when auto_clefs=False, and works on a rest-only staff 2
+    # 1. Explicit metadata overrides automatic clefs on a rest-only staff 2
     rh_only_notes = [qn for b in range(6) for qn in _bar_quarters(b, [64, 67, 72, 76], staff=1, prefix="rh")]
     res_rest_clef = ScoreResult(
         beat_grid=_make_grid(6),
@@ -501,7 +496,7 @@ def test_metadata_override_auto_clefs_flag_and_validation(tmp_path: Path):
         metadata={"clef_segments": {2: [(0, 3, "bass"), (3, 6, "treble")]}},
     )
     xml_rest = tmp_path / "explicit_rest_staff_clef.musicxml"
-    export_musicxml(res_rest_clef, xml_rest, auto_clefs=False)
+    export_musicxml(res_rest_clef, xml_rest)
     val = validate_musicxml(xml_rest)
     assert val["valid"] is True
     assert val["attributes_dtd_valid"] is True
@@ -513,7 +508,7 @@ def test_metadata_override_auto_clefs_flag_and_validation(tmp_path: Path):
     assert pt_clefs == [(0, 1, "G", 2), (0, 2, "F", 4), (3 * 96, 2, "G", 2)]
     assert m21_by_staff[2] == [(1, 0.0, "F", 4), (4, 0.0, "G", 2)]
 
-    # 2b. Partial clef override with auto_clefs=True: override staff 1 explicitly while staff 2 auto-switches
+    # 2. Partial clef override: override staff 1 explicitly while staff 2 auto-switches
     res_partial = ScoreResult(
         beat_grid=_make_grid(8),
         key_fifths=0,
@@ -522,7 +517,7 @@ def test_metadata_override_auto_clefs_flag_and_validation(tmp_path: Path):
         pedal_lines=[],
         metadata={"clef_segments": {1: [(0, 2, "treble"), (2, 12, "bass")]}},  # overhanging end >= 8 accepted
     )
-    tree_partial = build_musicxml_tree(res_partial, auto_clefs=True)
+    tree_partial = build_musicxml_tree(res_partial)
     assert _extract_xml_clefs(tree_partial.getroot()) == {
         1: [(1, "G", "2"), (2, "F", "4")],
         3: [(1, "F", "4")],

@@ -53,6 +53,7 @@ from .vocab import (
     NUM_PULSE_GROUPINGS,
     NUM_WRITTEN_TS,
     PULSE_GROUPING_BEATS_PER_BAR,
+    PULSE_GROUPING_IS_COMPOUND,
     WRITTEN_TS_NAMES,
     compatible_written_ts_ids,
     ibi_sec_to_bin,
@@ -1181,6 +1182,280 @@ def repair_grid_local_octaves_two_pass(
     return g2, bm_preds2, True
 
 
+def _contiguous_bar_runs(bar_groupings: Sequence[int]) -> List[Tuple[int, int, int]]:
+    """Split bar-level grouping IDs into contiguous `(start_bar, end_bar, grouping_id)` runs."""
+    if not bar_groupings:
+        return []
+    runs: List[Tuple[int, int, int]] = []
+    cur_s = 0
+    cur_g = int(bar_groupings[0])
+    for b in range(1, len(bar_groupings)):
+        g_b = int(bar_groupings[b])
+        if g_b != cur_g:
+            runs.append((cur_s, b, cur_g))
+            cur_s = b
+            cur_g = g_b
+    runs.append((cur_s, len(bar_groupings), cur_g))
+    return runs
+
+
+def _extract_local_beat_onset_stats(
+    beats_sec: Sequence[float],
+    notes: Sequence[NoteEvent],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-beat non-smeared note onset statistics `(subdiv_cmp_minus_sim, log_ibi, atk_cnt, bass_cnt)`."""
+    n_b = len(beats_sec)
+    if n_b == 0:
+        z = np.zeros((0,), dtype=np.float64)
+        return z, z, z, z
+
+    b_arr = np.asarray(beats_sec, dtype=np.float64)
+    med_ibi = max(0.05, float(np.median(np.diff(b_arr)))) if n_b >= 2 else 0.5
+    b_end = np.empty((n_b,), dtype=np.float64)
+    if n_b >= 2:
+        b_end[:-1] = b_arr[1:]
+    b_end[-1] = b_arr[-1] + med_ibi
+    ibi_arr = np.maximum(0.05, b_end - b_arr)
+    log_ibi = np.log(ibi_arr)
+
+    subdiv = np.zeros((n_b,), dtype=np.float64)
+    atk_cnt = np.zeros((n_b,), dtype=np.float64)
+    bass_cnt = np.zeros((n_b,), dtype=np.float64)
+    if not notes:
+        return subdiv, log_ibi, atk_cnt, bass_cnt
+
+    # Cluster simultaneous chord onsets within 20 ms without smearing adjacent beats
+    raw_pairs = sorted((float(n.onset_sec), int(n.pitch)) for n in notes)
+    atk_t_list: List[float] = []
+    atk_bass_list: List[bool] = []
+    cur_t = raw_pairs[0][0]
+    cur_bass = raw_pairs[0][1] <= 59
+    for on_t, p in raw_pairs[1:]:
+        if on_t - cur_t <= 0.020:
+            if p <= 59:
+                cur_bass = True
+        else:
+            atk_t_list.append(cur_t)
+            atk_bass_list.append(cur_bass)
+            cur_t = on_t
+            cur_bass = p <= 59
+    atk_t_list.append(cur_t)
+    atk_bass_list.append(cur_bass)
+
+    atk_times = np.asarray(atk_t_list, dtype=np.float64)
+    atk_bass = np.asarray(atk_bass_list, dtype=bool)
+
+    tri_pts = np.array([[1.0 / 3.0, 2.0 / 3.0]], dtype=np.float64)
+    dup_pts = np.array([[0.25, 0.50, 0.75]], dtype=np.float64)
+    sex_pts = np.array([[1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0, 4.0 / 6.0, 5.0 / 6.0]], dtype=np.float64)
+    sex_edge_pts = np.array([[1.0 / 6.0, 5.0 / 6.0]], dtype=np.float64)
+    oct_pts = (np.arange(1, 8, dtype=np.float64) / 8.0)[None, :]
+
+    # Share a single boundary cutoff between adjacent beats so attacks never double-count or drop
+    cut_t = np.empty((n_b + 1,), dtype=np.float64)
+    cut_t[0] = float(b_arr[0]) - min(0.03, 0.06 * float(ibi_arr[0]))
+    for k in range(1, n_b):
+        tol_k = min(0.03, 0.06 * min(float(ibi_arr[k - 1]), float(ibi_arr[k])))
+        cut_t[k] = float(b_arr[k]) - tol_k
+    cut_t[n_b] = float(b_end[-1]) - min(0.03, 0.06 * float(ibi_arr[-1]))
+    cut_idxs = np.searchsorted(atk_times, cut_t, side="left")
+
+    for i in range(n_b):
+        t0 = float(b_arr[i])
+        ibi = float(ibi_arr[i])
+        lo = int(cut_idxs[i])
+        hi = int(cut_idxs[i + 1])
+        if hi <= lo:
+            continue
+        atk_cnt[i] = float(hi - lo)
+        bass_cnt[i] = float(np.count_nonzero(atk_bass[lo:hi]))
+        rel = (atk_times[lo:hi] - t0) / ibi
+        off = rel[(rel >= 0.08) & (rel <= 0.92)]
+        if off.size == 0:
+            continue
+        off_col = off[:, None]
+        tri_hit = float(np.mean(np.min(np.abs(off_col - tri_pts), axis=1) <= 0.07))
+        dup_hit = float(np.mean(np.min(np.abs(off_col - dup_pts), axis=1) <= 0.07))
+        sc = tri_hit - dup_hit
+        if off.size >= 4:
+            # Distinguish compound sixteenths (6/8, 6 notes/beat) from duple 16ths/32nds
+            err6 = float(np.mean(np.min(np.abs(off_col - sex_pts), axis=1)))
+            err4 = float(np.mean(np.min(np.abs(off_col - dup_pts), axis=1)))
+            err8 = float(np.mean(np.min(np.abs(off_col - oct_pts), axis=1)))
+            sixth_edge = float(np.mean(np.min(np.abs(off_col - sex_edge_pts), axis=1) <= 0.055))
+            if (err6 + 0.01 < min(err4, err8)) and sixth_edge >= 0.20:
+                sc = max(sc, min(1.0, 2.0 * (err4 - err6) / 0.06))
+        subdiv[i] = float(np.clip(sc, -1.0, 1.0))
+    return subdiv, log_ibi, atk_cnt, bass_cnt
+
+
+def _refine_metre_boundaries_locally(
+    downbeat_indices: Sequence[int],
+    bar_groupings: Sequence[int],
+    beats_sec: Sequence[float],
+    grp_lp: np.ndarray,
+    log_db: np.ndarray,
+    log_not_db: np.ndarray,
+    notes: Optional[Sequence[NoteEvent]],
+    *,
+    local_onset_stats: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
+    eff_switch_cost: Optional[np.ndarray] = None,
+    grouping_weight: float = 1.0,
+    downbeat_weight: float = 1.2,
+    incomplete_bar_switch_cost: float = 9.0,
+    max_shift_bars: int = 2,
+    min_score_margin: float = 2.0,
+) -> Tuple[List[int], List[int]]:
+    """Locally refine compound<->simple grouping change boundaries using non-smeared note onsets."""
+    dbs = [int(x) for x in downbeat_indices]
+    grps = [int(x) for x in bar_groupings]
+    n_b = len(beats_sec)
+    has_stats = local_onset_stats is not None and len(local_onset_stats) == 4 and len(local_onset_stats[0]) == n_b
+    has_notes = notes is not None and len(notes) > 0
+    if (
+        (not has_notes and not has_stats)
+        or int(max_shift_bars) <= 0
+        or len(dbs) < 3
+        or len(dbs) != len(grps)
+        or n_b < 4
+    ):
+        return dbs, grps
+
+    subdiv, log_ibi, atk_cnt, bass_cnt = (
+        local_onset_stats if has_stats else _extract_local_beat_onset_stats(beats_sec, notes or ())
+    )
+    incomp_cost = float(incomplete_bar_switch_cost)
+    shift_w = max(1, int(max_shift_bars))
+
+    r_idx = 0
+    while True:
+        runs = _contiguous_bar_runs(grps)
+        if r_idx + 1 >= len(runs):
+            break
+        s_left, b_chg, g_left = runs[r_idx]
+        _, e_right, g_right = runs[r_idx + 1]
+        r_idx += 1
+
+        if bool(PULSE_GROUPING_IS_COMPOUND[g_left]) == bool(PULSE_GROUPING_IS_COMPOUND[g_right]):
+            continue
+        w_lo = max(s_left + 1, b_chg - shift_w)
+        w_hi = min(e_right - 1, b_chg + shift_w)
+        if w_lo >= w_hi:
+            continue
+
+        beat_w_lo = dbs[w_lo]
+        beat_w_hi = dbs[w_hi]
+        if beat_w_lo >= beat_w_hi:
+            continue
+
+        bpb_l = PULSE_GROUPING_BEATS_PER_BAR[g_left]
+        bpb_r = PULSE_GROUPING_BEATS_PER_BAR[g_right]
+        cmp_l = 1.0 if PULSE_GROUPING_IS_COMPOUND[g_left] else -1.0
+        cmp_r = 1.0 if PULSE_GROUPING_IS_COMPOUND[g_right] else -1.0
+
+        # Anchor texture medians immediately outside [w_lo, w_hi)
+        l_anchor_s = dbs[max(s_left, w_lo - 8)]
+        l_anchor_e = beat_w_lo
+        r_anchor_s = beat_w_hi
+        r_anchor_e = dbs[e_right] if e_right < len(dbs) else n_b
+        if e_right > w_hi + 8:
+            r_anchor_e = dbs[w_hi + 8]
+        has_anchors = (l_anchor_e > l_anchor_s) and (r_anchor_e > r_anchor_s)
+        if has_anchors:
+            med_ibi_l = float(np.median(log_ibi[l_anchor_s:l_anchor_e]))
+            med_ibi_r = float(np.median(log_ibi[r_anchor_s:r_anchor_e]))
+            med_atk_l = float(np.median(atk_cnt[l_anchor_s:l_anchor_e]))
+            med_atk_r = float(np.median(atk_cnt[r_anchor_s:r_anchor_e]))
+            med_bass_l = float(np.median(bass_cnt[l_anchor_s:l_anchor_e]))
+            med_bass_r = float(np.median(bass_cnt[r_anchor_s:r_anchor_e]))
+            d_ibi = abs(med_ibi_l - med_ibi_r)
+            d_atk = abs(med_atk_l - med_atk_r)
+            d_bass = abs(med_bass_l - med_bass_r)
+        else:
+            med_ibi_l = med_ibi_r = med_atk_l = med_atk_r = med_bass_l = med_bass_r = 0.0
+            d_ibi = d_atk = d_bass = 0.0
+
+        # Precompute per-beat score for belonging to g_left vs g_right (independent of downbeat placement)
+        beat_assign_l = np.empty((beat_w_hi - beat_w_lo,), dtype=np.float64)
+        beat_assign_r = np.empty((beat_w_hi - beat_w_lo,), dtype=np.float64)
+        for off_i, i in enumerate(range(beat_w_lo, beat_w_hi)):
+            sl = float(grouping_weight) * float(grp_lp[i, g_left]) + 1.5 * cmp_l * float(subdiv[i])
+            sr = float(grouping_weight) * float(grp_lp[i, g_right]) + 1.5 * cmp_r * float(subdiv[i])
+            if has_anchors:
+                if d_ibi > 0.18:
+                    diff_ibi = abs(float(log_ibi[i]) - med_ibi_r) - abs(float(log_ibi[i]) - med_ibi_l)
+                    t_ibi = 1.2 * max(-0.6, min(0.6, diff_ibi))
+                    sl += t_ibi
+                    sr -= t_ibi
+                if d_atk > 0.7:
+                    diff_atk = (abs(float(atk_cnt[i]) - med_atk_r) - abs(float(atk_cnt[i]) - med_atk_l)) / max(1.0, d_atk)
+                    t_atk = 0.9 * max(-0.6, min(0.6, diff_atk))
+                    sl += t_atk
+                    sr -= t_atk
+                if d_bass > 0.4:
+                    diff_bass = (abs(float(bass_cnt[i]) - med_bass_r) - abs(float(bass_cnt[i]) - med_bass_l)) / max(0.5, d_bass)
+                    t_bass = 0.7 * max(-0.6, min(0.6, diff_bass))
+                    sl += t_bass
+                    sr -= t_bass
+            beat_assign_l[off_i] = sl
+            beat_assign_r[off_i] = sr
+
+        def _score_window(cand_dbs: List[int], cand_grps: List[int], cut_beat: int) -> float:
+            sc = 0.0
+            if eff_switch_cost is not None and 0 <= cut_beat < len(eff_switch_cost):
+                sc -= float(eff_switch_cost[cut_beat])
+            db_local = set(cand_dbs)
+            for j, db_s in enumerate(cand_dbs):
+                db_e = cand_dbs[j + 1] if (j + 1 < len(cand_dbs)) else beat_w_hi
+                g_bar = cand_grps[j]
+                exp_bpb = bpb_l if g_bar == g_left else bpb_r
+                is_left = (g_bar == g_left)
+                if (db_e - db_s) != exp_bpb:
+                    sc -= incomp_cost
+                for i in range(db_s, db_e):
+                    off_i = i - beat_w_lo
+                    sc += float(beat_assign_l[off_i] if is_left else beat_assign_r[off_i])
+                    sc += float(downbeat_weight) * float(log_db[i] if i in db_local else log_not_db[i])
+            return sc
+
+        base_dbs = dbs[w_lo:w_hi]
+        base_grps = grps[w_lo:w_hi]
+        base_cut = dbs[b_chg] if b_chg < len(dbs) else beat_w_hi
+        base_sc = _score_window(base_dbs, base_grps, base_cut)
+        best_sc = base_sc
+        best_dbs = base_dbs
+        best_grps = base_grps
+
+        candidates: List[Tuple[List[int], List[int], int]] = []
+        if bpb_l == bpb_r:
+            for b_cut in range(w_lo, w_hi + 1):
+                c_grps = [g_left] * (b_cut - w_lo) + [g_right] * (w_hi - b_cut)
+                cb = dbs[b_cut] if b_cut < len(dbs) else beat_w_hi
+                candidates.append((list(base_dbs), c_grps, cb))
+        else:
+            for cut_b in range(beat_w_lo, beat_w_hi + 1):
+                if cut_b < beat_w_hi and ((beat_w_hi - cut_b) % bpb_r) != 0:
+                    continue
+                l_dbs = list(range(beat_w_lo, cut_b, bpb_l))
+                r_dbs = list(range(cut_b, beat_w_hi, bpb_r))
+                candidates.append((l_dbs + r_dbs, [g_left] * len(l_dbs) + [g_right] * len(r_dbs), cut_b))
+
+        for c_dbs, c_grps, c_cut in candidates:
+            if not c_dbs or (c_dbs == base_dbs and c_grps == base_grps):
+                continue
+            c_sc = _score_window(c_dbs, c_grps, c_cut)
+            if c_sc > best_sc:
+                best_sc = c_sc
+                best_dbs = c_dbs
+                best_grps = c_grps
+
+        if best_sc > base_sc + float(min_score_margin) and (best_dbs != base_dbs or best_grps != base_grps):
+            dbs[w_lo:w_hi] = best_dbs
+            grps[w_lo:w_hi] = best_grps
+
+    return dbs, grps
+
+
 def refine_grid_with_beat_metre(
     grid: BeatGridV2,
     bm_preds: Dict[str, np.ndarray],
@@ -1195,6 +1470,10 @@ def refine_grid_with_beat_metre(
     grouping_weight: float = 1.0,
     downbeat_weight: float = 1.2,
     bm_wts_weight: float = 0.75,
+    incomplete_bar_switch_cost: float = 9.0,
+    notes: Optional[Sequence[NoteEvent]] = None,
+    local_boundary_max_shift_bars: int = 2,
+    local_onset_stats: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
 ) -> BeatGridV2:
     """Refine a candidate `BeatGridV2`'s bar phase, pulse grouping & written TS via dwell- & boundary-gated Viterbi.
 
@@ -1215,6 +1494,7 @@ def refine_grid_with_beat_metre(
     grp_lg = bm_preds["grouping_logits"].astype(np.float64)
     grp_lg = grp_lg - np.max(grp_lg, axis=-1, keepdims=True)
     grp_lp = grp_lg - np.log(np.sum(np.exp(grp_lg), axis=-1, keepdims=True))
+    grp_p = np.exp(grp_lp)
 
     # Per-beat Model 1 ts_change boundary peak and boundary-gated switch penalty
     ts_chg = _extract_beat_ts_change_peaks(beats_sec, m1_preds)
@@ -1297,7 +1577,7 @@ def refine_grid_with_beat_metre(
                         prev_g = inc_g[prev_db_i]
                         exp_bpb = PULSE_GROUPING_BEATS_PER_BAR[prev_g]
                         if (i - prev_db_i) != exp_bpb:
-                            inc_sc -= 9.0
+                            inc_sc -= float(incomplete_bar_switch_cost)
                     prev_db_i = i
             inc_bar_groupings = [inc_g[di] for di in inc_dbs]
 
@@ -1347,29 +1627,68 @@ def refine_grid_with_beat_metre(
         # (c) Cross-grouping metre switch at bar boundary (ph == 0) into dwell=1
         strong_peak = bool(ts_chg[i] >= strong_boundary_thresh)
         sw_cost = float(eff_switch_cost[i])
+        incomp_pen_val = float(incomplete_bar_switch_cost)
         rem_beats = n_b - i
+
+        e1_sc = -1e18
+        e1_flat = 0
+        e1_g = -1
+        e2_sc = -1e18
+        e2_flat = 0
+        a1_sc = -1e18
+        a1_flat = 0
+        a1_g = -1
+        a2_sc = -1e18
+        a2_flat = 0
+        min_d_incomp = min(dwell_cap, 2)
+        for g_prev in BM_DP_GROUPINGS:
+            bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[g_prev]
+            eob_s_p = eob_state_of_g[g_prev]
+            d_eob = (1 + int(np.argmax(dp_prev[eob_s_p, 1:]))) if strong_peak else dwell_cap
+            cand_eob = float(dp_prev[eob_s_p, d_eob]) - sw_cost
+            flat_eob = eob_s_p * n_d + d_eob
+            if cand_eob > e1_sc:
+                e2_sc, e2_flat = e1_sc, e1_flat
+                e1_sc, e1_flat, e1_g = cand_eob, flat_eob, g_prev
+            elif cand_eob > e2_sc:
+                e2_sc, e2_flat = cand_eob, flat_eob
+
+            best_g_sc = cand_eob
+            best_g_flat = flat_eob
+            if incomp_pen_val < 1e5:
+                for ph_prev in range(bpb_prev - 1):
+                    prev_s = state_to_idx[(g_prev, ph_prev)]
+                    min_d_req = min_d_incomp if strong_peak else dwell_cap
+                    if min_d_req < dwell_cap:
+                        d_prev = min_d_req + int(np.argmax(dp_prev[prev_s, min_d_req:]))
+                    else:
+                        d_prev = dwell_cap
+                    cand_inc = float(dp_prev[prev_s, d_prev]) - sw_cost - incomp_pen_val
+                    if cand_inc > best_g_sc:
+                        best_g_sc = cand_inc
+                        best_g_flat = prev_s * n_d + d_prev
+            if best_g_sc > a1_sc:
+                a2_sc, a2_flat = a1_sc, a1_flat
+                a1_sc, a1_flat, a1_g = best_g_sc, best_g_flat, g_prev
+            elif best_g_sc > a2_sc:
+                a2_sc, a2_flat = best_g_sc, best_g_flat
+
+        db_p_i = float(db_p[i])
         for g_new in BM_DP_GROUPINGS:
             bpb_new = PULSE_GROUPING_BEATS_PER_BAR[g_new]
             if (not strong_peak) and (rem_beats < dwell_cap * bpb_new):
                 continue
+            allow_incomp = strong_peak or (db_p_i >= 0.90 and float(grp_p[i, g_new]) >= 0.85)
+            if allow_incomp:
+                best_sw_sc = a2_sc if g_new == a1_g else a1_sc
+                best_sw_flat = a2_flat if g_new == a1_g else a1_flat
+            else:
+                best_sw_sc = e2_sc if g_new == e1_g else e1_sc
+                best_sw_flat = e2_flat if g_new == e1_g else e1_flat
+            if best_sw_sc <= -1e17:
+                continue
             db_s = db_state_of_g[g_new]
-            em_v = em_mat[i, db_s]
-            best_sw_sc = -1e18
-            best_sw_flat = 0
-            for g_prev in BM_DP_GROUPINGS:
-                if g_prev == g_new:
-                    continue
-                eob_prev = eob_state_of_g[g_prev]
-                if strong_peak:
-                    d_prev = 1 + int(np.argmax(dp_prev[eob_prev, 1:]))
-                    cand = float(dp_prev[eob_prev, d_prev]) - sw_cost
-                else:
-                    d_prev = dwell_cap
-                    cand = float(dp_prev[eob_prev, dwell_cap]) - sw_cost
-                if cand > best_sw_sc:
-                    best_sw_sc = cand
-                    best_sw_flat = eob_prev * n_d + d_prev
-            total_cand = best_sw_sc + em_v
+            total_cand = best_sw_sc + em_mat[i, db_s]
             if total_cand > float(dp_cur[db_s, 1]):
                 dp_cur[db_s, 1] = total_cand
                 bp[i, db_s, 1] = best_sw_flat
@@ -1410,6 +1729,26 @@ def refine_grid_with_beat_metre(
         best_sc = dp_sc
         downbeat_indices = dp_db_indices
         bar_groupings = dp_bar_groupings
+
+    has_local_notes_or_stats = (notes is not None and len(notes) > 0) or (
+        local_onset_stats is not None and len(local_onset_stats) == 4 and len(local_onset_stats[0]) == n_b
+    )
+    if has_local_notes_or_stats and int(local_boundary_max_shift_bars) > 0:
+        downbeat_indices, bar_groupings = _refine_metre_boundaries_locally(
+            downbeat_indices,
+            bar_groupings,
+            beats_sec,
+            grp_lp,
+            log_db,
+            log_not_db,
+            notes,
+            local_onset_stats=local_onset_stats,
+            eff_switch_cost=eff_switch_cost,
+            grouping_weight=float(grouping_weight),
+            downbeat_weight=float(downbeat_weight),
+            incomplete_bar_switch_cost=float(incomplete_bar_switch_cost),
+            max_shift_bars=int(local_boundary_max_shift_bars),
+        )
 
     # Bar-level written TS Viterbi over compatible written signatures per contiguous grouping run
     # (with written-TS minimum dwell, ts_change boundary gating, and constant-TS contention!)

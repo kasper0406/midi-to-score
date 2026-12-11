@@ -20,6 +20,7 @@ from scorer.musicxml import (
     validate_musicxml,
 )
 from scorer.ottava import OttavaSpan, estimate_ottava_spans
+from scorer.repeats import RepeatConfig
 from scorer.types import BeatGrid, QuantizedNote, ScoreResult, TimeSignature
 
 _PC_TO_SPELLING: Tuple[Tuple[str, int], ...] = (
@@ -174,18 +175,12 @@ def test_dynamics_quiet_vs_loud_melody_weighting_and_opt_out(tmp_path: Path) -> 
     dyns_mel, _ = estimate_dynamics_and_wedges(res_mel.notes, _build_measure_layout(res_mel))
     assert dyns_mel[0].marking in ("mf", "f")
 
-    # 4. emit_dynamics=False opt-out emits zero <dynamics> and zero <wedge>
+    # 4. Exported MusicXML emits <dynamics> with placement="below" and staff="1"
     xml_on = tmp_path / "dyn_on.musicxml"
-    xml_off = tmp_path / "dyn_off.musicxml"
-    export_musicxml(res_l, xml_on, emit_dynamics=True)
-    export_musicxml(res_l, xml_off, emit_dynamics=False)
+    export_musicxml(res_l, xml_on)
     assert validate_musicxml(xml_on)["valid"] is True
-    assert validate_musicxml(xml_off)["valid"] is True
     root_on = ET.parse(str(xml_on)).getroot()
-    root_off = ET.parse(str(xml_off)).getroot()
     assert len(root_on.findall(".//direction/direction-type/dynamics")) >= 3
-    assert len(root_off.findall(".//direction/direction-type/dynamics")) == 0
-    assert len(root_off.findall(".//direction/direction-type/wedge")) == 0
     # Verify exact grand-staff placement="below" & staff=1 on emitted dynamics
     for d_el in root_on.findall(".//direction"):
         if d_el.find("direction-type/dynamics") is not None:
@@ -313,7 +308,7 @@ def test_ottava_8va_8vb_sounding_pitch_roundtrip_and_guards(tmp_path: Path) -> N
 
     res = ScoreResult(_simple_grid(6), 0, "major", notes, [], title="Ottava Roundtrip")
     xml_path = tmp_path / "ottava_rt.musicxml"
-    export_musicxml(res, xml_path, auto_clefs=False, emit_ottava=True)
+    export_musicxml(res, xml_path)
 
     val = validate_musicxml(xml_path)
     assert val["valid"] is True
@@ -365,12 +360,6 @@ def test_ottava_8va_8vb_sounding_pitch_roundtrip_and_guards(tmp_path: Path) -> N
     m21_otts = list(m21_score.recurse().getElementsByClass(music21.spanner.Ottava))
     assert sorted(sp.type for sp in m21_otts) == ["8va", "8vb"]
 
-    # Verify emit_ottava=False opt-out
-    xml_off = tmp_path / "ottava_off.musicxml"
-    export_musicxml(res, xml_off, auto_clefs=False, emit_ottava=False)
-    assert validate_musicxml(xml_off)["valid"] is True
-    assert len(ET.parse(str(xml_off)).getroot().findall(".//octave-shift")) == 0
-
     # 2. Wrong clef: staff=1 in bass clef or staff=2 in treble clef NEVER triggers mismatched 8va/8vb
     wrong_clef_notes = (
         _bar_notes(0, [(float(i), 1.0, 96, 80) for i in range(4)], [(float(i), 1.0, 24, 80) for i in range(4)])
@@ -394,7 +383,7 @@ def test_ottava_8va_8vb_sounding_pitch_roundtrip_and_guards(tmp_path: Path) -> N
         metadata={"clef_segments": {1: [(0, 2, "treble"), (2, 4, "bass")], 2: [(0, 4, "bass")]}},
     )
     xml_cc = tmp_path / "ottava_clef_stop.musicxml"
-    export_musicxml(res_cc, xml_cc, auto_clefs=False)
+    export_musicxml(res_cc, xml_cc)
     assert validate_musicxml(xml_cc)["valid"] is True
     root_cc = ET.parse(str(xml_cc)).getroot()
     m2_shifts = [s.get("type") for s in root_cc.findall("./part/measure[@number='2']//octave-shift")]
@@ -407,7 +396,7 @@ def test_ottava_8va_8vb_sounding_pitch_roundtrip_and_guards(tmp_path: Path) -> N
         eop_notes.extend(_bar_notes(b, [(float(i), 1.0, 96 + i, 80) for i in range(4)], [(0.0, 4.0, 48, 70)]))
     res_eop = ScoreResult(_simple_grid(2), 0, "major", eop_notes, [])
     xml_eop = tmp_path / "ottava_eop.musicxml"
-    export_musicxml(res_eop, xml_eop, auto_clefs=False)
+    export_musicxml(res_eop, xml_eop)
     val_eop = validate_musicxml(xml_eop)
     assert val_eop["valid"] is True
     assert val_eop["octave_shift_starts"] == val_eop["octave_shift_stops"] == 1
@@ -437,8 +426,9 @@ def test_repeat_folding_and_osmd_tuplet_safety_and_determinism(tmp_path: Path) -
     res_rep = ScoreResult(_simple_grid(8), 0, "major", rep_notes, [], title="Repeat Dyn Ottava")
     xml_unf = tmp_path / "rep_unfolded.musicxml"
     xml_fld = tmp_path / "rep_folded.musicxml"
-    export_musicxml(res_rep, xml_unf, auto_clefs=False, detect_repeats=False)
-    export_musicxml(res_rep, xml_fld, auto_clefs=False, detect_repeats=True)
+    import copy
+    export_musicxml(copy.deepcopy(res_rep), xml_unf, repeat_config=RepeatConfig(min_bars=9999))
+    export_musicxml(res_rep, xml_fld)
 
     val_unf = validate_musicxml(xml_unf)
     val_fld = validate_musicxml(xml_fld)
@@ -469,7 +459,7 @@ def test_repeat_folding_and_osmd_tuplet_safety_and_determinism(tmp_path: Path) -
 
     res_volta = ScoreResult(_simple_grid(12), 0, "major", volta_notes, [], title="Volta Dyn Ottava")
     xml_volta = tmp_path / "volta_folded.musicxml"
-    export_musicxml(res_volta, xml_volta, auto_clefs=False, detect_repeats=True)
+    export_musicxml(res_volta, xml_volta)
     val_v = validate_musicxml(xml_volta)
     assert val_v["valid"] is True
     assert val_v["barlines_dtd_valid"] is True
@@ -504,7 +494,7 @@ def test_repeat_folding_and_osmd_tuplet_safety_and_determinism(tmp_path: Path) -
 
     res_osmd = ScoreResult(_simple_grid(4), 0, "major", osmd_notes, [])
     xml_osmd = tmp_path / "osmd_tuplet.musicxml"
-    export_musicxml(res_osmd, xml_osmd, auto_clefs=False, avoid_forward_in_tuplets=True)
+    export_musicxml(res_osmd, xml_osmd)
     assert validate_musicxml(xml_osmd)["valid"] is True
     root_osmd = ET.parse(str(xml_osmd)).getroot()
     # Check ZERO <forward> elements sit inside tuplet spans (per-voice interval + depth check) or off-triplet ticks
@@ -553,8 +543,8 @@ def test_repeat_folding_and_osmd_tuplet_safety_and_determinism(tmp_path: Path) -
     res_shuf = ScoreResult(_simple_grid(8), 0, "major", shuffled, [], title="Determinism")
     p_orig = tmp_path / "det_orig.musicxml"
     p_shuf = tmp_path / "det_shuf.musicxml"
-    export_musicxml(res_orig, p_orig, auto_clefs=False)
-    export_musicxml(res_shuf, p_shuf, auto_clefs=False)
+    export_musicxml(res_orig, p_orig)
+    export_musicxml(res_shuf, p_shuf)
     b_orig = p_orig.read_bytes()
     b_shuf = p_shuf.read_bytes()
     assert b_orig == b_shuf
@@ -576,7 +566,7 @@ def test_repeat_folding_and_osmd_tuplet_safety_and_determinism(tmp_path: Path) -
     ]
     res_pu = ScoreResult(pu_grid, 0, "major", pu_notes, [], title="Pickup Ottava")
     xml_pu = tmp_path / "pickup_dyn_ott.musicxml"
-    export_musicxml(res_pu, xml_pu, auto_clefs=False)
+    export_musicxml(res_pu, xml_pu)
     val_pu = validate_musicxml(xml_pu)
     assert val_pu["valid"] is True
     assert val_pu["octave_shift_starts"] == val_pu["octave_shift_stops"] == 1
@@ -598,7 +588,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
         )
     res_conc = ScoreResult(_simple_grid(4), 0, "major", conc_notes, [], title="Simultaneous Ottava")
     xml_conc = tmp_path / "simultaneous_ott.musicxml"
-    export_musicxml(res_conc, xml_conc, auto_clefs=False)
+    export_musicxml(res_conc, xml_conc)
     val_conc = validate_musicxml(xml_conc)
     assert val_conc["valid"] is True
     assert val_conc["directions_dtd_valid"] is True
@@ -644,7 +634,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
         rep_dyn_notes.extend(_bar_notes(m - 1, [(float(b), 1.0, p, vel) for b, p in enumerate(ps)], []))
     res_rd = ScoreResult(_simple_grid(10), 0, "major", rep_dyn_notes, [], title="Repeat Dynamic Seam")
     xml_rd = tmp_path / "repeat_dyn_seam.musicxml"
-    export_musicxml(res_rd, xml_rd, auto_clefs=False, detect_repeats=True)
+    export_musicxml(res_rd, xml_rd)
     assert validate_musicxml(xml_rd)["valid"] is True
     root_rd = ET.parse(str(xml_rd)).getroot()
     dyn_by_bar = {
@@ -661,7 +651,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
     ]
     res_trip = ScoreResult(_simple_grid(1), 0, "major", trip_notes, [], title="Offbeat Dynamic")
     xml_trip = tmp_path / "offbeat_dyn.musicxml"
-    export_musicxml(res_trip, xml_trip, auto_clefs=False)
+    export_musicxml(res_trip, xml_trip)
     assert validate_musicxml(xml_trip)["valid"] is True
     sc_trip = pt.load_musicxml(str(xml_trip))[0]
     pt_dyns = [(int(d.start.t), d.text, int(d.staff or 0)) for d in sc_trip.iter_all(pt.score.ConstantLoudnessDirection)]
@@ -674,7 +664,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
     ]
     res_v2 = ScoreResult(_simple_grid(1), 0, "major", v2_notes, [], title="Voice 2 Ottava")
     xml_v2 = tmp_path / "voice2_ott.musicxml"
-    export_musicxml(res_v2, xml_v2, auto_clefs=False)
+    export_musicxml(res_v2, xml_v2)
     assert validate_musicxml(xml_v2)["valid"] is True
     m1_els = list(ET.parse(str(xml_v2)).getroot().find("./part/measure[@number='1']"))
     seq_tags = [
@@ -733,7 +723,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
         ]
     ):
         px = tmp_path / f"{cname}_{idx_case}.musicxml"
-        export_musicxml(ScoreResult(_simple_grid(nb), 0, "major", cnotes, []), px, auto_clefs=False, avoid_forward_in_tuplets=True)
+        export_musicxml(ScoreResult(_simple_grid(nb), 0, "major", cnotes, []), px)
         assert validate_musicxml(px)["valid"] is True
         sc_x = pt.load_musicxml(str(px))[0]
         assert [(int(o.start.t), int(o.end.t), o.shift_type) for o in sc_x.iter_all(pt.score.OctaveShiftDirection)] == [
@@ -755,7 +745,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
         "repeats": [{"unfolded_pass1": [1, 4], "unfolded_pass2": [5, 8], "kept_pass": 2, "volta1_unfolded": None, "volta2_unfolded": None}],
     }
     px_kp2 = tmp_path / "kp2.musicxml"
-    export_musicxml(ScoreResult(_simple_grid(8), 0, "major", kp2_notes, [], metadata={"repeat_map": rmap_kp2}), px_kp2, auto_clefs=False, detect_repeats=True)
+    export_musicxml(ScoreResult(_simple_grid(8), 0, "major", kp2_notes, [], metadata={"repeat_map": rmap_kp2}), px_kp2)
     assert validate_musicxml(px_kp2)["valid"] is True
     assert [k.tag for k in ET.parse(str(px_kp2)).getroot().findall(".//dynamics/*")] == ["p"]
 
@@ -797,7 +787,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
             )
         )
     px_acc = tmp_path / "ottava_written_acc.musicxml"
-    export_musicxml(ScoreResult(_simple_grid(1), 0, "major", acc_notes, []), px_acc, auto_clefs=False)
+    export_musicxml(ScoreResult(_simple_grid(1), 0, "major", acc_notes, []), px_acc)
     assert validate_musicxml(px_acc)["valid"] is True
     root_acc = ET.parse(str(px_acc)).getroot()
     assert len(root_acc.findall(".//octave-shift[@type='down']")) == 1
@@ -812,13 +802,13 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
     for tail_v, expected_last in ((120, "ff"), (127, "ff")):
         vs_ext = [40] * 20 + [70] * 20 + [tail_v] * 4
         ns_ext = [n for b_i, vel in enumerate(vs_ext) for n in _bar_notes(b_i, [(0.0, 4.0, 72, vel)], [])]
-        tree_ext = build_musicxml_tree(ScoreResult(_simple_grid(len(vs_ext)), 0, "major", ns_ext, []), auto_clefs=False)
+        tree_ext = build_musicxml_tree(ScoreResult(_simple_grid(len(vs_ext)), 0, "major", ns_ext, []))
         marks_ext = [d.tag for d in tree_ext.findall(".//direction/direction-type/dynamics/*")]
         assert marks_ext == ["p", "mf", expected_last]
 
     vs_pp = [90] * 20 + [60] * 20 + [1] * 4
     ns_pp = [n for b_i, vel in enumerate(vs_pp) for n in _bar_notes(b_i, [(0.0, 4.0, 72, vel)], [])]
-    tree_pp = build_musicxml_tree(ScoreResult(_simple_grid(len(vs_pp)), 0, "major", ns_pp, []), auto_clefs=False)
+    tree_pp = build_musicxml_tree(ScoreResult(_simple_grid(len(vs_pp)), 0, "major", ns_pp, []))
     assert [d.tag for d in tree_pp.findall(".//direction/direction-type/dynamics/*")] == ["f", "mp", "pp"]
 
     # Single extreme 1-bar spikes & adjacent-level tails never hijack adjacent bars or spawn false hairpins
@@ -834,7 +824,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
         ([100] * 6 + [1] + [100] * 6, ["ff"]),
     ):
         ns_sp = [n for b_i, vel in enumerate(spike_seq) for n in _bar_notes(b_i, [(0.0, 4.0, 72, vel)], [])]
-        tree_sp = build_musicxml_tree(ScoreResult(_simple_grid(len(spike_seq)), 0, "major", ns_sp, []), auto_clefs=False)
+        tree_sp = build_musicxml_tree(ScoreResult(_simple_grid(len(spike_seq)), 0, "major", ns_sp, []))
         assert [d.tag for d in tree_sp.findall(".//direction/direction-type/dynamics/*")] == expected_tag
         assert tree_sp.findall(".//wedge") == []
 
@@ -845,7 +835,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
     ):
         nb_b = len(beat_vels) // 4
         ns_bv = [nt for bi in range(nb_b) for nt in _bar_notes(bi, [(float(j), 1.0, 72, beat_vels[bi * 4 + j]) for j in range(4)], [])]
-        tree_bv = build_musicxml_tree(ScoreResult(_simple_grid(nb_b), 0, "major", ns_bv, []), auto_clefs=False)
+        tree_bv = build_musicxml_tree(ScoreResult(_simple_grid(nb_b), 0, "major", ns_bv, []))
         assert [d.tag for d in tree_bv.findall(".//direction/direction-type/dynamics/*")] == [mk for _, mk in expected_events]
         assert tree_bv.findall(".//wedge") == []
 
@@ -884,7 +874,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
     assert [(d.measure, d.onset_div, d.marking) for d in d_eighth] == [(1, 0, "p"), (4, 60, "f")]
     assert w_eighth == []
     px_eighth = tmp_path / "eighth_offbeat_dyn.musicxml"
-    export_musicxml(res_eighth, px_eighth, auto_clefs=False)
+    export_musicxml(res_eighth, px_eighth)
     assert validate_musicxml(px_eighth)["valid"] is True
     sc_eighth = pt.load_musicxml(str(px_eighth))[0]
     assert [(int(d.start.t), d.text) for d in sc_eighth.iter_all(pt.score.ConstantLoudnessDirection)] == [
@@ -899,7 +889,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
         for bi in range(6)
         for nt in _bar_notes(bi, [(0.5 * j, 0.5, 72 + (j % 4), cresc_8_vels[bi * 8 + j]) for j in range(8)], [])
     ]
-    tree_cresc_8 = build_musicxml_tree(ScoreResult(_simple_grid(6), 0, "major", ns_cresc_8, []), auto_clefs=False)
+    tree_cresc_8 = build_musicxml_tree(ScoreResult(_simple_grid(6), 0, "major", ns_cresc_8, []))
     assert [d.tag for d in tree_cresc_8.findall(".//direction/direction-type/dynamics/*")] == ["p", "f"]
     assert [w.get("type") for w in tree_cresc_8.findall(".//wedge")] == ["crescendo", "stop"]
 
@@ -910,7 +900,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
         rh_b = [(float(j), 0.5, 72 + (j % 4), mel_vels[bi * 4 + j]) for j in range(4)]
         lh_b = [(float(j) + 0.5, 0.5, 48 + (j % 2) * 4, 35) for j in range(4)]
         ns_mel_lh.extend(_bar_notes(bi, rh_b, lh_b))
-    tree_mel_lh = build_musicxml_tree(ScoreResult(_simple_grid(8), 0, "major", ns_mel_lh, []), auto_clefs=False)
+    tree_mel_lh = build_musicxml_tree(ScoreResult(_simple_grid(8), 0, "major", ns_mel_lh, []))
     mel_marks = [d.tag for d in tree_mel_lh.findall(".//direction/direction-type/dynamics/*")]
     assert len(mel_marks) == 2 and mel_marks[0] == "p" and mel_marks[1] in ("mf", "f")
     assert [w.get("type") for w in tree_mel_lh.findall(".//wedge")] == ["crescendo", "stop"]
@@ -920,7 +910,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
         _qn(f"hv2_{i}", 91 + i, float(i), 0.5, bib=float(i), velocity=76, voice=2) for i in (1, 2, 3)
     ]
     px_hv2 = tmp_path / "held_v1_late_v2_ott.musicxml"
-    export_musicxml(ScoreResult(_simple_grid(1), 0, "major", held_v2_notes, []), px_hv2, auto_clefs=False)
+    export_musicxml(ScoreResult(_simple_grid(1), 0, "major", held_v2_notes, []), px_hv2)
     assert validate_musicxml(px_hv2)["valid"] is True
     m1_hv2 = ET.parse(str(px_hv2)).getroot().find("./part/measure[@number='1']")
     assert m1_hv2 is not None
@@ -1030,7 +1020,7 @@ def test_concurrent_ottava_repeat_seams_offsets_and_voice2(tmp_path: Path) -> No
         _qn("v2gr", 95, 3.0, 0.0, bib=3.0, velocity=76, voice=2, is_grace=True),
     ]
     px_gro = tmp_path / "grace_v2_ott_stop.musicxml"
-    export_musicxml(ScoreResult(_simple_grid(1), 0, "major", gr_ott_notes, []), px_gro, auto_clefs=False)
+    export_musicxml(ScoreResult(_simple_grid(1), 0, "major", gr_ott_notes, []), px_gro)
     assert validate_musicxml(px_gro)["valid"] is True
     m1_gro = ET.parse(str(px_gro)).getroot().find("./part/measure[@number='1']")
     assert m1_gro is not None
@@ -1180,7 +1170,7 @@ def test_wedges_trim_two_staff_silence_and_flat_leading_and_ottava_short_gap_bri
 
     # Verify MusicXML export of bridged ottava preserves exact sounding MIDI pitches
     px_br = tmp_path / "ottava_bridged.musicxml"
-    export_musicxml(res_br, px_br, auto_clefs=False)
+    export_musicxml(res_br, px_br)
     val_br = validate_musicxml(px_br)
     assert val_br["valid"] is True
     assert val_br["octave_shift_starts"] == val_br["octave_shift_stops"] == 2
@@ -1226,3 +1216,91 @@ def test_wedges_trim_two_staff_silence_and_flat_leading_and_ottava_short_gap_bri
     )
     assert len([sp for sp in spans_custom if sp.staff == 1]) == 2
     assert len([sp for sp in spans_custom if sp.staff == 2]) == 2
+
+
+def test_ottava_metre_change_span_and_min_quarters(tmp_path: Path) -> None:
+    """Ottava handles chords spanning a 4/4 -> 6/8 metre change and enforces min_quarters uniformly across metres."""
+    from scorer.ottava import _span_beats
+
+    # Bar 1: 4/4 (0..4q), Bar 2: 6/8 (4..7q), Bar 3: 6/8 (7..10q)
+    beats = [0.0, 1.0, 2.0, 3.0, 4.0, 5.5, 7.0, 8.5, 10.0]
+    g_mix = BeatGrid(
+        beats_sec=beats,
+        downbeats_sec=[0.0, 4.0, 7.0],
+        downbeat_indices=[0, 4, 6],
+        time_signature=TimeSignature(4, 4),
+        pickup_beats=0,
+        tempo_bpm_median=60.0,
+    )
+    notes_mix = [
+        # Bar 1 low then beat 4 (q=3.0..5.5, crosses 4/4 -> 6/8 boundary!) high chord + bar 2..3 high run
+        _qn("m1_a", 64, 0.0, 2.0, velocity=80, measure=1, bib=0.0, staff=1, voice=1),
+        _qn("m1_b", 67, 2.0, 1.0, velocity=80, measure=1, bib=2.0, staff=1, voice=1),
+        _qn("cross_1", 93, 3.0, 2.5, velocity=80, measure=1, bib=3.0, staff=1, voice=1),
+        _qn("cross_2", 100, 3.0, 2.5, velocity=80, measure=1, bib=3.0, staff=1, voice=1),
+        _qn("m2_b", 96, 5.5, 1.5, velocity=80, measure=2, bib=1.0, staff=1, voice=1),
+        _qn("m3_a", 95, 7.0, 1.5, velocity=80, measure=3, bib=0.0, staff=1, voice=1),
+        _qn("m3_b", 93, 8.5, 1.5, velocity=80, measure=3, bib=1.0, staff=1, voice=1),
+        _qn("lh1", 48, 0.0, 4.0, velocity=70, measure=1, bib=0.0, staff=2, voice=1),
+        _qn("lh2", 48, 4.0, 3.0, velocity=70, measure=2, bib=0.0, staff=2, voice=1),
+        _qn("lh3", 48, 7.0, 3.0, velocity=70, measure=3, bib=0.0, staff=2, voice=1),
+    ]
+    res_mix = ScoreResult(
+        g_mix,
+        0,
+        "major",
+        notes_mix,
+        [],
+        metadata={"metre_segments": [(0, 1, TimeSignature(4, 4)), (1, 3, TimeSignature(6, 8))]},
+    )
+    lay_mix = _build_measure_layout(res_mix)
+    # 24 divs in 4/4 (=1.0 beat) + 36 divs in 6/8 (=1.0 beat) -> exactly 2.0 metrical beats
+    assert _span_beats(72, 132, lay_mix) == pytest.approx(2.0)
+    spans_mix = estimate_ottava_spans(notes_mix, {1: [(0, 3, "treble")], 2: [(0, 3, "bass")]}, lay_mix)
+    assert [(sp.staff, sp.shift_type, sp.start_measure, sp.start_div) for sp in spans_mix] == [
+        (1, "down", 1, 72)
+    ]
+
+    px_mix = tmp_path / "ottava_metre_change.musicxml"
+    export_musicxml(res_mix, px_mix)
+    val_mix = validate_musicxml(px_mix)
+    assert val_mix["valid"] is True
+    assert val_mix["octave_shift_starts"] == val_mix["octave_shift_stops"] == 1
+
+    # Equal-quarter high group after 4/4 -> 6/8 switch: 1.5 quarters (only 1.0 dotted-quarter beat in 6/8!)
+    # still passes min_quarters=1.5 uniformly whereas old beat-based min_beats=1.5 dropped it.
+    notes_eq_q = [
+        _qn("eq1_0", 60, 0.0, 4.0, velocity=80, measure=1, bib=0.0, staff=1, voice=1),
+        _qn("eq2_0", 96, 4.0, 0.375, velocity=80, measure=2, bib=0.0, staff=1, voice=1),
+        _qn("eq2_1", 98, 4.375, 0.375, velocity=80, measure=2, bib=0.25, staff=1, voice=1),
+        _qn("eq2_2", 100, 4.75, 0.375, velocity=80, measure=2, bib=0.5, staff=1, voice=1),
+        _qn("eq2_3", 103, 5.125, 0.375, velocity=80, measure=2, bib=0.75, staff=1, voice=1),
+        _qn("eq2_end", 64, 5.5, 4.5, velocity=80, measure=2, bib=1.0, staff=1, voice=1),
+    ]
+    lay_eq = _build_measure_layout(
+        ScoreResult(
+            g_mix,
+            0,
+            "major",
+            notes_eq_q,
+            [],
+            metadata={"metre_segments": [(0, 1, TimeSignature(4, 4)), (1, 3, TimeSignature(6, 8))]},
+        )
+    )
+    spans_eq = estimate_ottava_spans(
+        notes_eq_q,
+        {1: [(0, 3, "treble")], 2: [(0, 3, "bass")]},
+        lay_eq,
+        min_quarters=1.5,
+        switch_cost=1.0,
+    )
+    assert len(spans_eq) == 1
+    assert (spans_eq[0].start_measure, spans_eq[0].start_div, spans_eq[0].end_measure, spans_eq[0].end_div) == (2, 0, 2, 36)
+    spans_eq_strict = estimate_ottava_spans(
+        notes_eq_q,
+        {1: [(0, 3, "treble")], 2: [(0, 3, "bass")]},
+        lay_eq,
+        min_quarters=2.0,
+        switch_cost=1.0,
+    )
+    assert spans_eq_strict == []

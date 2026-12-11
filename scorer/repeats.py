@@ -18,10 +18,13 @@ from .quantize import DIVISIONS_PER_QUARTER
 from .types import ScoreResult, TimeSignature
 
 __all__ = [
+    "REPEAT_MAP_SCHEMA_VERSION",
     "RepeatConfig",
     "RepeatSection",
     "detect_repeat_sections",
 ]
+
+REPEAT_MAP_SCHEMA_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -184,6 +187,7 @@ def _build_repeat_map_payload(
 
     unfolded_to_visual: Dict[str, int] = {}
     visual_to_unfolded: Dict[str, List[int]] = {}
+    visual_measure_times: List[Dict[str, Any]] = []
     repeats_out: List[Dict[str, Any]] = []
     timeline: List[Dict[str, Any]] = []
 
@@ -194,6 +198,20 @@ def _build_repeat_map_payload(
     if first_m == 0:
         unfolded_to_visual["0"] = 0
         visual_to_unfolded["0"] = [0]
+        visual_measure_times.append(
+            {
+                "visual_measure": 0,
+                "unfolded_measures": [0],
+                "passes": [
+                    {
+                        "pass_index": 1,
+                        "unfolded_measure": 0,
+                        "start_sec": float(starts_sec[0]),
+                        "end_sec": float(ends_sec[0]),
+                    }
+                ],
+            }
+        )
 
     # Walk unfolded measures 1..last_m sequentially to compute exact visual mapping & timeline
     plain_run_u_start: Optional[int] = None
@@ -232,6 +250,20 @@ def _build_repeat_map_payload(
             next_visual += 1
             unfolded_to_visual[str(m)] = v_m
             visual_to_unfolded[str(v_m)] = [m]
+            visual_measure_times.append(
+                {
+                    "visual_measure": v_m,
+                    "unfolded_measures": [m],
+                    "passes": [
+                        {
+                            "pass_index": 1,
+                            "unfolded_measure": m,
+                            "start_sec": float(starts_sec[m]),
+                            "end_sec": float(ends_sec[m]),
+                        }
+                    ],
+                }
+            )
             if plain_run_u_start is None:
                 plain_run_u_start = m
                 plain_run_v_start = v_m
@@ -259,6 +291,26 @@ def _build_repeat_map_payload(
             unfolded_to_visual[str(u1)] = v_k
             unfolded_to_visual[str(u2)] = v_k
             visual_to_unfolded[str(v_k)] = [u1, u2]
+            visual_measure_times.append(
+                {
+                    "visual_measure": v_k,
+                    "unfolded_measures": [u1, u2],
+                    "passes": [
+                        {
+                            "pass_index": 1,
+                            "unfolded_measure": u1,
+                            "start_sec": float(starts_sec[u1]),
+                            "end_sec": float(ends_sec[u1]),
+                        },
+                        {
+                            "pass_index": 2,
+                            "unfolded_measure": u2,
+                            "start_sec": float(starts_sec[u2]),
+                            "end_sec": float(ends_sec[u2]),
+                        },
+                    ],
+                }
+            )
 
         vis_v1: Optional[List[int]] = None
         if v1 is not None:
@@ -272,6 +324,20 @@ def _build_repeat_map_payload(
                 v_k = vis_v1_s + k
                 unfolded_to_visual[str(u_k)] = v_k
                 visual_to_unfolded[str(v_k)] = [u_k]
+                visual_measure_times.append(
+                    {
+                        "visual_measure": v_k,
+                        "unfolded_measures": [u_k],
+                        "passes": [
+                            {
+                                "pass_index": 1,
+                                "unfolded_measure": u_k,
+                                "start_sec": float(starts_sec[u_k]),
+                                "end_sec": float(ends_sec[u_k]),
+                            }
+                        ],
+                    }
+                )
 
         vis_v2: Optional[List[int]] = None
         if v2 is not None:
@@ -285,6 +351,20 @@ def _build_repeat_map_payload(
                 v_k = vis_v2_s + k
                 unfolded_to_visual[str(u_k)] = v_k
                 visual_to_unfolded[str(v_k)] = [u_k]
+                visual_measure_times.append(
+                    {
+                        "visual_measure": v_k,
+                        "unfolded_measures": [u_k],
+                        "passes": [
+                            {
+                                "pass_index": 2,
+                                "unfolded_measure": u_k,
+                                "start_sec": float(starts_sec[u_k]),
+                                "end_sec": float(ends_sec[u_k]),
+                            }
+                        ],
+                    }
+                )
 
         repeats_out.append(
             {
@@ -347,9 +427,11 @@ def _build_repeat_map_payload(
     _flush_plain_run()
 
     return {
+        "schema_version": REPEAT_MAP_SCHEMA_VERSION,
         "folded": bool(len(repeats_out) > 0),
         "repeats": repeats_out,
         "playthrough_timeline": timeline,
+        "visual_measure_times": visual_measure_times,
         "unfolded_to_visual": unfolded_to_visual,
         "visual_to_unfolded": visual_to_unfolded,
     }
@@ -487,6 +569,7 @@ def detect_repeat_sections(
         _key_for_bar,
         _metronome_beat_unit,
         _resolve_tempo_by_measure,
+        _time_sig_for_bar,
     )
 
     layout = _build_measure_layout(result)
@@ -494,6 +577,25 @@ def detect_repeat_sections(
     last_m = layout.last_measure
 
     meta = result.metadata if isinstance(result.metadata, dict) else {}
+
+    raw_segs = meta.get("metre_segments")
+    grid_v2_obj = meta.get("beat_grid_v2")
+    if (
+        grid_v2_obj is None
+        and hasattr(result.beat_grid, "beat_to_quarter")
+        and hasattr(result.beat_grid, "metre_segments")
+    ):
+        grid_v2_obj = result.beat_grid
+    if not raw_segs and grid_v2_obj is not None and hasattr(grid_v2_obj, "measure_time_signatures"):
+        raw_segs = grid_v2_obj.measure_time_signatures()
+    nominal_metre_segments: Optional[List[Tuple[int, int, TimeSignature]]] = None
+    if raw_segs:
+        nominal_metre_segments = []
+        for item in raw_segs:
+            s_b, e_b, seg_ts = item
+            if isinstance(seg_ts, str):
+                seg_ts = TimeSignature.parse(seg_ts)
+            nominal_metre_segments.append((int(s_b), int(e_b), seg_ts))
 
     raw_key_segs = meta.get("key_segments")
     key_segments: Optional[List[Tuple[int, int, int, str]]] = None
@@ -530,8 +632,11 @@ def detect_repeat_sections(
     struct_sig: List[Optional[Tuple[Any, ...]]] = [None] * (num_bars + 1)
     for m in range(1, num_bars + 1):
         ts_m: TimeSignature = layout.time_sigs[m]
+        nom_ts_m: TimeSignature = _time_sig_for_bar(m - 1, result.beat_grid.time_signature, nominal_metre_segments)
         nom_divs = max(1, int(round(ts_m.quarters_per_bar * DIVISIONS_PER_QUARTER)))
-        is_full_bar[m] = layout.length(m) == nom_divs
+        seg_nom_divs = max(1, int(round(nom_ts_m.quarters_per_bar * DIVISIONS_PER_QUARTER)))
+        m_len = layout.length(m)
+        is_full_bar[m] = (m_len == nom_divs) and (m_len == seg_nom_divs)
 
         bar_0 = m - 1
         kf_m, km_m = _key_for_bar(bar_0, result.key_fifths, result.key_mode, key_segments)
@@ -859,10 +964,14 @@ def detect_repeat_sections(
                 if lh_mean_n >= config.min_mean_notes_per_bar and mean_lh < config.per_staff_f1_thresh:
                     continue
 
-                # Volta distinctness gate (when v > 0)
+                # Volta distinctness gate (when v > 0): bar j=0 itself must be distinct in both pitch
+                # and pitch-onset F1 so a matching bar cannot be absorbed into a v=2 volta ending.
                 if v > 0:
-                    volta_p_sum = 0.0
-                    for j in range(v):
+                    vpo_f1_0, vp_f1_0, _, _ = _pair_metrics(b_p1_end, b_p2_end)
+                    if vp_f1_0 >= config.volta_distinct_f1_max or vpo_f1_0 >= config.volta_distinct_f1_max:
+                        continue
+                    volta_p_sum = vp_f1_0
+                    for j in range(1, v):
                         _, vp_f1, _, _ = _pair_metrics(b_p1_end + j, b_p2_end + j)
                         volta_p_sum += vp_f1
                     volta_pitch_f1 = volta_p_sum / float(v)

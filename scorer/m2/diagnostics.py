@@ -8,7 +8,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..types import QuantizedNote, ScoreNoteRef, TimeSignature
+from ..types import QuantizedNote, ScoreNoteRef, ScoreResult, TimeSignature
 from .beatgrid_v2 import BeatGridV2
 from .vocab import ts_to_pulse_grouping_id, ts_to_written_id
 
@@ -414,4 +414,165 @@ def build_beat_level_confidence(
         "overall": overall,
         "sections": sections,
         "bars": bars,
+    }
+
+
+def compute_repeat_writing_inconsistency(
+    res: ScoreResult,
+    *,
+    window_bars: int = 2,
+    ioi_tol_quarters: float = 0.05,
+    figure_len: int = 4,
+) -> Dict[str, object]:
+    """Measure how often repeated 4-attack figures within 2 bars are written inconsistently per staff.
+
+    Compares displayed octave (notation octave + clef + post-decoding 8va/8vb shift), pre-export
+    `qn.voice` assignment on `ScoreResult.notes`, and bar-relative onset offset across nearby
+    occurrences sharing identical sounding pitches and IOIs. (Export-time unequal-duration chord
+    voice splitting during XML serialization is not included.)
+    """
+    from collections import defaultdict
+
+    from ..musicxml import _build_measure_layout, _parse_clef_segments_metadata, estimate_clef_segments
+    from ..ottava import _clef_for_bar, estimate_ottava_spans
+    from ..quantize import DIVISIONS_PER_QUARTER
+
+    layout = _build_measure_layout(res)
+    first_m = int(layout.first_measure)
+    last_m = int(layout.last_measure)
+    total_start = int(layout.starts[first_m]) if last_m >= first_m else 0
+    total_divs = int(layout.total_divs)
+
+    if not res.notes or last_m < first_m or total_divs <= total_start:
+        return {
+            "total_figures": 0,
+            "total_repeated_figures": 0,
+            "octave_inconsistent": 0,
+            "voice_inconsistent": 0,
+            "bar_pos_inconsistent": 0,
+            "any_inconsistent": 0,
+            "octave_inconsistent_rate": 0.0,
+            "voice_inconsistent_rate": 0.0,
+            "bar_pos_inconsistent_rate": 0.0,
+            "any_inconsistent_rate": 0.0,
+        }
+
+    meta = res.metadata if isinstance(res.metadata, dict) else {}
+    explicit_clefs = _parse_clef_segments_metadata(meta.get("clef_segments"), last_m)
+    auto_clefs = estimate_clef_segments(res.notes, layout=layout) if len(explicit_clefs) < 2 else {}
+    clef_segs: Dict[int, List[Tuple[int, int, str]]] = {}
+    for st in (1, 2):
+        if st in explicit_clefs:
+            clef_segs[st] = explicit_clefs[st]
+        elif st in auto_clefs:
+            clef_segs[st] = auto_clefs[st]
+        else:
+            clef_segs[st] = [(0, max(1, last_m), "treble" if st == 1 else "bass")]
+
+    ottava_spans = estimate_ottava_spans(res.notes, clef_segs, layout)
+    ott_intervals_by_staff: Dict[int, List[Tuple[int, int, int]]] = {1: [], 2: []}
+    for sp in ottava_spans:
+        s_d = int(layout.starts[int(sp.start_measure)]) + int(sp.start_div)
+        e_d = int(layout.starts[int(sp.end_measure)]) + int(sp.end_div)
+        shift_oct = -1 if sp.shift_type == "down" else 1
+        ott_intervals_by_staff.setdefault(int(sp.staff), []).append((s_d, e_d, shift_oct))
+
+    attacks_raw: Dict[int, Dict[int, List[Tuple[int, int, int]]]] = {1: defaultdict(list), 2: defaultdict(list)}
+    for qn in res.notes:
+        if getattr(qn, "is_grace", False):
+            continue
+        st = int(qn.staff)
+        if st not in (1, 2):
+            continue
+        on_d = max(total_start, min(total_divs - 1, int(round(float(qn.onset_quarter) * DIVISIONS_PER_QUARTER))))
+        ott_shift = 0
+        for s_d, e_d, sh in ott_intervals_by_staff.get(st, ()):
+            if s_d <= on_d < e_d:
+                ott_shift = sh
+                break
+        disp_oct = int(getattr(qn, "octave", 4)) + ott_shift
+        attacks_raw[st][on_d].append((int(qn.pitch), disp_oct, int(qn.voice)))
+
+    tol_divs = max(0, int(round(float(ioi_tol_quarters) * DIVISIONS_PER_QUARTER)))
+    fig_k = max(2, int(figure_len))
+    win_bars = max(0, int(window_bars))
+
+    total_figures = 0
+    total_repeated = 0
+    oct_inc = 0
+    voice_inc = 0
+    pos_inc = 0
+    any_inc = 0
+
+    for st in (1, 2):
+        on_ticks = sorted(attacks_raw[st].keys())
+        if len(on_ticks) < fig_k:
+            continue
+
+        attacks = []
+        for on_d in on_ticks:
+            m_i, rel_i = layout.div_to_measure_rel(on_d)
+            clef_i = _clef_for_bar(max(0, int(m_i) - 1), "treble" if st == 1 else "bass", clef_segs[st])
+            grp = sorted(attacks_raw[st][on_d])
+            p_tup = tuple(x[0] for x in grp)
+            o_tup = tuple((x[1], clef_i) for x in grp)
+            v_tup = tuple(x[2] for x in grp)
+            attacks.append((on_d, int(m_i), int(rel_i), p_tup, o_tup, v_tup))
+
+        seen_by_pitches: Dict[tuple, List[Tuple[int, int, Tuple[int, ...], tuple, tuple, tuple]]] = defaultdict(list)
+        for idx in range(len(attacks) - fig_k + 1):
+            window = attacks[idx : idx + fig_k]
+            start_m = window[0][1]
+            p_key = tuple(a[3] for a in window)
+            iois = tuple(window[k + 1][0] - window[k][0] for k in range(fig_k - 1))
+            oct_key = tuple(a[4] for a in window)
+            voice_key = tuple(a[5] for a in window)
+            pos_key = tuple(a[2] for a in window)
+            total_figures += 1
+
+            prev_list = seen_by_pitches.get(p_key)
+            if prev_list:
+                matches = []
+                for p_idx, p_m, p_iois, p_o, p_v, p_pos in reversed(prev_list):
+                    bar_dist = start_m - p_m
+                    if bar_dist > win_bars:
+                        break
+                    if (
+                        p_idx + fig_k <= idx
+                        and bar_dist >= 0
+                        and all(abs(d1 - d2) <= tol_divs for d1, d2 in zip(iois, p_iois))
+                    ):
+                        matches.append((p_o, p_v, p_pos))
+                if matches:
+                    total_repeated += 1
+                    has_oct = any(p_o == oct_key for p_o, _p_v, _p_pos in matches)
+                    has_voice = any(p_v == voice_key for _p_o, p_v, _p_pos in matches)
+                    has_pos = any(p_pos == pos_key for _p_o, _p_v, p_pos in matches)
+                    has_all = any(
+                        p_o == oct_key and p_v == voice_key and p_pos == pos_key
+                        for p_o, p_v, p_pos in matches
+                    )
+                    if not has_oct:
+                        oct_inc += 1
+                    if not has_voice:
+                        voice_inc += 1
+                    if not has_pos:
+                        pos_inc += 1
+                    if not has_all:
+                        any_inc += 1
+
+            seen_by_pitches[p_key].append((idx, start_m, iois, oct_key, voice_key, pos_key))
+
+    denom = float(total_repeated) if total_repeated > 0 else 1.0
+    return {
+        "total_figures": int(total_figures),
+        "total_repeated_figures": int(total_repeated),
+        "octave_inconsistent": int(oct_inc),
+        "voice_inconsistent": int(voice_inc),
+        "bar_pos_inconsistent": int(pos_inc),
+        "any_inconsistent": int(any_inc),
+        "octave_inconsistent_rate": float(oct_inc / denom) if total_repeated > 0 else 0.0,
+        "voice_inconsistent_rate": float(voice_inc / denom) if total_repeated > 0 else 0.0,
+        "bar_pos_inconsistent_rate": float(pos_inc / denom) if total_repeated > 0 else 0.0,
+        "any_inconsistent_rate": float(any_inc / denom) if total_repeated > 0 else 0.0,
     }
