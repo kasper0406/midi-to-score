@@ -28,21 +28,37 @@ import numpy as np
 from flax import nnx
 
 from ..pitch import estimate_key_signature
-from ..types import NoteEvent
+from ..types import NoteEvent, PedalInterval
 from .beatgrid_v2 import BeatGridV2
 from .model1_nnx import CoreMLTransformerBlock, precompute_rope_cos_sin, resolve_jnp_dtype
 from .vocab import (
     M2_PASS1_DIM,
     M2_PASS2_DIM,
+    M2_PASS2_DIM_V3,
     M2_PASS2_EXTRA_DIM,
+    M2_PASS2_EXTRA_DIM_V3,
     M2_VOICE_LOOKBACK,
     M2_WINDOW_NOTES,
     NUM_DURATION_CLASSES,
     NUM_ONSET_CLASSES,
+    NUM_OTTAVA_CLASSES,
     NUM_SPELLING_STEPS,
 )
 
 NUM_SCALE_CLASSES: int = 3  # 0 = 0.5x, 1 = 1.0x, 2 = 2.0x
+
+# Static quarter-note onset gap buckets for pairwise voice relational bias (v3)
+VOICE_GAP_BUCKETS: tuple[tuple[float, Optional[float]], ...] = (
+    (-1.0, 0.025),    # 0: simultaneous (|donset| <= 0.025q)
+    (0.025, 0.255),   # 1: 16th / tuplets
+    (0.255, 0.55),    # 2: eighth
+    (0.55, 1.05),     # 3: quarter
+    (1.05, 2.05),     # 4: half
+    (2.05, 4.05),     # 5: 1 bar
+    (4.05, 8.05),     # 6: 2 bars
+    (8.05, None),     # 7: distant
+)
+NUM_VOICE_GAP_BUCKETS: int = len(VOICE_GAP_BUCKETS)
 
 # Log-spaced causal distance buckets `d = i - j >= 1` for full-window `[B, 512, 514]` voice pointer
 VOICE_DIST_BUCKETS: tuple[tuple[int, int], ...] = (
@@ -94,6 +110,17 @@ class Model2Pass2Config:
     dropout_rate: float = 0.12
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
+    enable_ottava_head: bool = False
+    use_v3_dur_features: bool = False
+    use_voice_rel_bias: bool = False
+    pass2_extra_dim: int = M2_PASS2_EXTRA_DIM
+
+    def __post_init__(self) -> None:
+        if self.use_voice_rel_bias and (not self.use_v3_dur_features or int(self.pass2_extra_dim) < 33):
+            raise ValueError(
+                "Model2Pass2Config: use_voice_rel_bias=True requires use_v3_dur_features=True "
+                "with pass2_extra_dim >= 33 for real pitch and onset coordinates."
+            )
 
 
 @dataclass(frozen=True)
@@ -115,6 +142,28 @@ class Model2Config:
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
     shared_encoder: bool = False
+    enable_ottava_head: bool = False
+    use_v3_dur_features: bool = False
+    use_voice_rel_bias: bool = False
+
+    def __post_init__(self) -> None:
+        if self.use_voice_rel_bias and not self.use_v3_dur_features:
+            raise ValueError(
+                "Model2Config: use_voice_rel_bias=True requires use_v3_dur_features=True "
+                "so pitch and onset coordinates are valid in both standard and shared-encoder modes."
+            )
+
+    @property
+    def effective_extra_dim(self) -> int:
+        return M2_PASS2_EXTRA_DIM_V3 if self.use_v3_dur_features else M2_PASS2_EXTRA_DIM
+
+    @property
+    def effective_pass2_input_dim(self) -> int:
+        if self.shared_encoder:
+            return self.d_model + self.effective_extra_dim
+        if self.use_v3_dur_features and self.pass2_input_dim == M2_PASS2_DIM:
+            return M2_PASS2_DIM_V3
+        return self.pass2_input_dim
 
     @property
     def pass1_config(self) -> Model2Pass1Config:
@@ -133,7 +182,8 @@ class Model2Config:
 
     @property
     def pass2_config(self) -> Model2Pass2Config:
-        p2_in = (self.d_model + M2_PASS2_EXTRA_DIM) if self.shared_encoder else self.pass2_input_dim
+        p2_extra = self.effective_extra_dim
+        p2_in = self.effective_pass2_input_dim
         return Model2Pass2Config(
             window_notes=self.window_notes,
             input_dim=p2_in,
@@ -147,6 +197,10 @@ class Model2Config:
             dropout_rate=self.dropout_rate,
             base_rope_theta=self.base_rope_theta,
             compute_dtype=self.compute_dtype,
+            enable_ottava_head=self.enable_ottava_head,
+            use_v3_dur_features=self.use_v3_dur_features,
+            use_voice_rel_bias=self.use_voice_rel_bias,
+            pass2_extra_dim=p2_extra,
         )
 
 
@@ -252,10 +306,15 @@ class NoteRefinerPass2NNX(nnx.Module):
         )
         self.out_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
 
-        # Duration & pitch spelling heads
+        # Duration, pitch spelling & optional v3 ottava heads
         self.duration_head = nnx.Linear(d, NUM_DURATION_CLASSES, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.duration_log_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.spelling_head = nnx.Linear(d, NUM_SPELLING_STEPS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.ottava_head = (
+            nnx.Linear(d, NUM_OTTAVA_CLASSES, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+            if config.enable_ottava_head
+            else None
+        )
 
         # Bilinear voice affinity head (zero dynamic gathers!)
         vd = config.voice_dim
@@ -265,6 +324,12 @@ class NoteRefinerPass2NNX(nnx.Module):
             self.voice_dist_bias = nnx.Param(jnp.zeros((NUM_VOICE_DIST_BUCKETS,), dtype=jnp.float32))
         else:
             self.voice_rel_bias = nnx.Param(jnp.zeros((config.voice_lookback,), dtype=jnp.float32))
+        if config.use_voice_rel_bias:
+            self.voice_rel_pair_w = nnx.Param(jnp.zeros((5,), dtype=jnp.float32))
+            self.voice_rel_gap_bias = nnx.Param(jnp.zeros((NUM_VOICE_GAP_BUCKETS,), dtype=jnp.float32))
+        else:
+            self.voice_rel_pair_w = None
+            self.voice_rel_gap_bias = None
         self.voice_special_head = nnx.Linear(d, 2, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)  # [new_voice, chord_mate]
 
         cos, sin = precompute_rope_cos_sin(
@@ -272,6 +337,48 @@ class NoteRefinerPass2NNX(nnx.Module):
         )
         self.rope_cos = nnx.Variable(cos)
         self.rope_sin = nnx.Variable(sin)
+
+    def _compute_rel_pair_and_gap_bias(
+        self,
+        staff_i: jax.Array,
+        staff_j: jax.Array,
+        p_i: jax.Array,
+        p_j: jax.Array,
+        oc_i: jax.Array,
+        oc_j: jax.Array,
+        of_i: jax.Array,
+        of_j: jax.Array,
+        dtype: Any,
+    ) -> Tuple[jax.Array, jax.Array]:
+        """Compute same-staff boolean mask and zero-initialized pairwise + onset-gap relational bias."""
+        same_staff = staff_i == staff_j
+        dp = p_i - p_j
+        abs_dp = jnp.abs(dp)
+        signed_dp_norm = jnp.clip(dp / jnp.asarray(24.0, dtype=dtype), -1.5, 1.5)
+        neg_abs_dp_norm = -jnp.clip(abs_dp / jnp.asarray(24.0, dtype=dtype), 0.0, 2.0)
+        abs_dp_le12 = (abs_dp <= jnp.asarray(12.2, dtype=dtype)).astype(dtype)
+
+        df_raw = jnp.abs(of_i - of_j)
+        df = jnp.minimum(df_raw, jnp.asarray(2.0, dtype=dtype) - df_raw)
+        d_coarse = jnp.abs(oc_i - oc_j)
+        donset_q = jnp.where(d_coarse < jnp.asarray(0.75, dtype=dtype), df, d_coarse)
+        is_simul = (donset_q <= jnp.asarray(0.025, dtype=dtype)).astype(dtype)
+
+        pw = self.voice_rel_pair_w[...].astype(dtype)
+        pair_bias = (
+            pw[0] * same_staff.astype(dtype)
+            + pw[1] * signed_dp_norm
+            + pw[2] * neg_abs_dp_norm
+            + pw[3] * abs_dp_le12
+            + pw[4] * is_simul
+        )
+        gw = self.voice_rel_gap_bias[...].astype(dtype)
+        gap_bias = jnp.zeros_like(donset_q, dtype=dtype)
+        for g_i, (glo, ghi) in enumerate(VOICE_GAP_BUCKETS):
+            ge_lo = donset_q >= jnp.asarray(glo, dtype=dtype)
+            in_g = ge_lo if ghi is None else (ge_lo & (donset_q < jnp.asarray(ghi, dtype=dtype)))
+            gap_bias = jnp.where(in_g, gw[g_i], gap_bias)
+        return same_staff, pair_bias + gap_bias
 
     def __call__(
         self,
@@ -305,6 +412,19 @@ class NoteRefinerPass2NNX(nnx.Module):
         neg_val = jnp.asarray(-1e4, dtype=h.dtype)
         aff_special = self.voice_special_head(h)  # [B, N, 2] -> [new_voice, chord_mate]
 
+        if self.config.use_voice_rel_bias:
+            extra_dim = int(self.config.pass2_extra_dim)
+            if (not self.config.use_v3_dur_features) or extra_dim < 33:
+                raise ValueError(
+                    "NoteRefinerPass2NNX requires use_v3_dur_features=True and pass2_extra_dim >= 33 "
+                    "when use_voice_rel_bias=True."
+                )
+            extra_f = x2[..., -extra_dim:].astype(h.dtype)
+            staff_b = extra_f[..., 0] >= jnp.asarray(0.5, dtype=h.dtype)
+            pitch_semis = extra_f[..., 30] * jnp.asarray(32.0, dtype=h.dtype) + jnp.asarray(60.0, dtype=h.dtype)
+            on_coarse_q = extra_f[..., 31] * jnp.asarray(128.0, dtype=h.dtype)
+            on_fine_q = extra_f[..., 32]
+
         if self.config.full_window_voice_pointer:
             # Causal full-window bilinear voice pointer: `[B, N, N]` + `[B, N, 2]` -> `[B, N, N + 2]`
             # Uses pure einsum + static distance-bucket broadcast (zero while/gather/scatter/custom_call!).
@@ -316,13 +436,33 @@ class NoteRefinerPass2NNX(nnx.Module):
             for b_i, (lo, hi) in enumerate(VOICE_DIST_BUCKETS):
                 rel_bias = jnp.where((diff >= lo) & (diff <= hi), dbias[b_i], rel_bias)
             causal_valid = (diff[None, :, :] > 0) & mask_b[:, None, :]
-            aff_ptr = jnp.where(causal_valid, raw_aff + rel_bias[None, :, :], neg_val)
+            if self.config.use_voice_rel_bias:
+                same_staff, pg_bias = self._compute_rel_pair_and_gap_bias(
+                    staff_b[:, :, None],
+                    staff_b[:, None, :],
+                    pitch_semis[:, :, None],
+                    pitch_semis[:, None, :],
+                    on_coarse_q[:, :, None],
+                    on_coarse_q[:, None, :],
+                    on_fine_q[:, :, None],
+                    on_fine_q[:, None, :],
+                    h.dtype,
+                )
+                valid_ptr = causal_valid & same_staff
+                aff_ptr = jnp.where(valid_ptr, raw_aff + rel_bias[None, :, :] + pg_bias, neg_val)
+            else:
+                aff_ptr = jnp.where(causal_valid, raw_aff + rel_bias[None, :, :], neg_val)
             voice_logits = jnp.concatenate([aff_ptr, aff_special], axis=-1)  # [B, 512, 514]
         else:
             # Static shifted bilinear voice affinity: `[B, N, 32]` + `[B, N, 2]` -> `[B, N, 34]`
             lb = self.config.voice_lookback
             vk_pad = jnp.pad(vk, ((0, 0), (lb, 0), (0, 0)), mode="constant")
             vm_pad = jnp.pad(mask_b, ((0, 0), (lb, 0)), mode="constant", constant_values=False)
+            if self.config.use_voice_rel_bias:
+                st_pad = jnp.pad(staff_b, ((0, 0), (lb, 0)), mode="constant", constant_values=False)
+                p_pad = jnp.pad(pitch_semis, ((0, 0), (lb, 0)), mode="constant")
+                oc_pad = jnp.pad(on_coarse_q, ((0, 0), (lb, 0)), mode="constant")
+                of_pad = jnp.pad(on_fine_q, ((0, 0), (lb, 0)), mode="constant")
 
             bias = self.voice_rel_bias[...].astype(h.dtype)
 
@@ -332,18 +472,35 @@ class NoteRefinerPass2NNX(nnx.Module):
                 k_shift = vk_pad[:, start : start + n, :]
                 m_shift = vm_pad[:, start : start + n]
                 score_r = jnp.sum(vq * k_shift, axis=-1) * scale + bias[r - 1]
+                if self.config.use_voice_rel_bias:
+                    same_st_r, pg_bias_r = self._compute_rel_pair_and_gap_bias(
+                        staff_b,
+                        st_pad[:, start : start + n],
+                        pitch_semis,
+                        p_pad[:, start : start + n],
+                        on_coarse_q,
+                        oc_pad[:, start : start + n],
+                        on_fine_q,
+                        of_pad[:, start : start + n],
+                        h.dtype,
+                    )
+                    m_shift = m_shift & same_st_r
+                    score_r = score_r + pg_bias_r
                 score_r = jnp.where(m_shift, score_r, neg_val)
                 aff_slices.append(score_r)
 
             aff_lookback = jnp.stack(aff_slices, axis=-1)  # [B, N, 32]
             voice_logits = jnp.concatenate([aff_lookback, aff_special], axis=-1)  # [B, N, 34]
 
-        return {
+        out = {
             "duration_logits": self.duration_head(h),             # [B, 512, 25]
             "duration_log_q": self.duration_log_head(h)[..., 0],  # [B, 512]
             "voice_logits": voice_logits,                         # [B, 512, 34] or [B, 512, 514]
             "spelling_logits": self.spelling_head(h),             # [B, 512, 7]
         }
+        if self.ottava_head is not None:
+            out["ottava_logits"] = self.ottava_head(h)            # [B, 512, 3]
+        return out
 
 
 class TwoPassNoteRefinerNNX(nnx.Module):
@@ -410,45 +567,15 @@ def build_pass2_extra_features(
     key_fifths: Optional[int] = None,
     key_mode: Optional[str] = None,
     window_size: Optional[int] = M2_WINDOW_NOTES,
+    use_v3_dur_features: bool = False,
+    pedals: Optional[Sequence[PedalInterval]] = None,
 ) -> np.ndarray:
-    """Compute 20-dim Pass-2 extra features conditioned on Pass-1 quantized onsets & staff IDs.
-
-    Args:
-        notes: Time-ordered sequence of `NoteEvent`.
-        grid: Active `BeatGridV2`.
-        onset_beats: Quantized onset positions in continuous beats (length >= len(notes)).
-        staff_ids: Staff assignments in `{0, 1}` where `0 = RH (treble)` and `1 = LH (bass)`.
-        key_fifths: Optional Temperley estimated key signature fifths in `[-7, +7]`.
-        key_mode: Optional `'major'` or `'minor'`.
-        window_size: If an `int` (default `512`), returns `[window_size, 20]` zero-padded/truncated;
-            if `None`, returns `[len(notes), 20]` for full-piece inference without window truncation.
-
-    Feature layout (20 dims, all bounded and FP16-safe):
-      0. `staff_id` (0.0 RH / 1.0 LH)
-      1. `quant_onset_frac_beat` (onset mod 1 beat)
-      2. `beats_to_bar_end` (normalized by local `bpb`)
-      3. `dp_prev_same_staff` (semitone delta / 24, clipped [-1, 1])
-      4. `dp_next_same_staff` (semitone delta / 24, clipped [-1, 1])
-      5. `ioi_prev_same_staff` (log1p(beats) / 3)
-      6. `ioi_next_same_staff` (log1p(beats) / 3)
-      7. `gap_to_next_same_staff_onset_sec` (log1p(sec) / 2)
-      8. `same_pitch_next_onset_beats` (beats until next identical MIDI pitch, capped 8 / 8)
-      9. `next_bass_onset_beats` (beats until next low-register <55 onset, capped 8 / 8)
-     10. `chord_size_same_staff` (min(size, 6) / 6)
-     11. `chord_rank_same_staff` (0..1 bottom-to-top within simultaneous same-staff chord)
-     12. `is_chord_top_same_staff` (0/1)
-     13. `is_chord_bottom_same_staff` (0/1)
-     14. `dur_over_ioi_next_same_staff` (ratio of sounding dur to next same-staff IOI, clipped [0, 4] / 4)
-     15. `onset_in_bar_frac` (beat_in_bar / bpb)
-     16. `is_downbeat_quant` (0/1 if quantized onset on bar beat 0)
-     17. `is_onbeat_quant` (0/1 if quantized onset on integer beat)
-     18. `piece_key_fifths_norm` (Temperley key_fifths / 7.0)
-     19. `piece_key_mode` (0.0 major / 1.0 minor)
-    """
+    """Compute 20-dim (or 33-dim v3) Pass-2 extra features conditioned on Pass-1 quantized onsets & staff IDs."""
     n_notes = len(notes)
     n = n_notes if window_size is None else min(n_notes, int(window_size))
     out_rows = n_notes if window_size is None else int(window_size)
-    extra = np.zeros((out_rows, M2_PASS2_EXTRA_DIM), dtype=np.float32)
+    out_dim = M2_PASS2_EXTRA_DIM_V3 if use_v3_dur_features else M2_PASS2_EXTRA_DIM
+    extra = np.zeros((out_rows, out_dim), dtype=np.float32)
     if n == 0:
         return extra
 
@@ -679,5 +806,149 @@ def build_pass2_extra_features(
     f[:, 17] = (dist_int < 1e-3).astype(np.float32)
     f[:, 18] = kf_norm
     f[:, 19] = km_val
+
+    if use_v3_dur_features:
+        on_q = np.array([grid.beat_to_quarter(float(ob[i])) for i in range(n)], dtype=np.float64)
+        perf_dur_q = np.array(
+            [
+                max(
+                    1.0 / 64.0,
+                    grid.beat_to_quarter(grid.sec_to_beat(float(off_sec[i])))
+                    - grid.beat_to_quarter(grid.sec_to_beat(float(on_sec[i]))),
+                )
+                for i in range(n)
+            ],
+            dtype=np.float64,
+        )
+
+        # Local bar quarters_per_beat for remaining quarters in bar
+        bar_qpb = np.full(max(1, num_bars), float(max(0.25, seg0.quarters_per_beat)), dtype=np.float64)
+        for seg in grid.metre_segments:
+            lo_b = max(0, seg.start_bar)
+            hi_b = min(num_bars, seg.end_bar)
+            if hi_b > lo_b:
+                bar_qpb[lo_b:hi_b] = float(max(0.25, seg.quarters_per_beat))
+        note_qpb = np.empty(n, dtype=np.float64)
+        if np.any(neg_bar):
+            note_qpb[neg_bar] = float(max(0.25, seg0.quarters_per_beat))
+        if np.any(pos_bar):
+            b_cl_q = np.minimum(bar_idx[pos_bar], num_bars - 1)
+            note_qpb[pos_bar] = bar_qpb[b_cl_q]
+        bar_rem_q = np.maximum(1.0 / 32.0, np.maximum(0.0, bpb - bib) * note_qpb)
+
+        next_same_staff_gap_q = np.full(n, 4.0, dtype=np.float64)
+        next_prox_gap_q = np.full(n, 4.0, dtype=np.float64)
+        has_next_same = np.zeros(n, dtype=np.float64)
+
+        for s_id in (0, 1):
+            s_idx = np.flatnonzero(st == s_id)
+            if s_idx.size == 0:
+                continue
+            sub_ord = np.lexsort((pitches[s_idx], ob_key[s_idx]))
+            s_idx = s_idx[sub_ord]
+            s_keys = ob_key[s_idx]
+            m_s = s_idx.size
+            split_pts = np.flatnonzero(np.diff(s_keys) != 0) + 1
+            starts = np.concatenate(([0], split_pts))
+            ends = np.concatenate((split_pts, [m_s]))
+            n_grp = starts.size
+            grp_id = np.repeat(np.arange(n_grp, dtype=np.int64), ends - starts)
+            grp_q = np.array(
+                [grid.beat_to_quarter(float(np.mean(ob[s_idx[starts[g] : ends[g]]]))) for g in range(n_grp)],
+                dtype=np.float64,
+            )
+
+            if n_grp > 1:
+                g_gap_next = np.maximum(1.0 / 32.0, np.diff(grp_q))
+                mask_next = grp_id < (n_grp - 1)
+                idx_next = s_idx[mask_next]
+                gid_next = grp_id[mask_next]
+                next_same_staff_gap_q[idx_next] = g_gap_next[gid_next]
+                has_next_same[idx_next] = 1.0
+
+                # Nearest future pitch-proximate (|dp| <= 7 or octave) onset gap on same staff
+                grp_pitch_lists = [pitches[s_idx[starts[g] : ends[g]]] for g in range(n_grp)]
+                for g in range(n_grp - 1):
+                    q_cur = grp_q[g]
+                    a0, a1 = int(starts[g]), int(ends[g])
+                    max_g2 = min(n_grp, g + 33)
+                    for pos_s in range(a0, a1):
+                        ni = int(s_idx[pos_s])
+                        p_i = int(pitches[ni])
+                        found_q = next_same_staff_gap_q[ni]
+                        for g2 in range(g + 1, max_g2):
+                            dq_cand = grp_q[g2] - q_cur
+                            if dq_cand > 32.0:
+                                break
+                            p_cand = grp_pitch_lists[g2]
+                            dp_c = np.abs(p_cand - p_i)
+                            if np.any((dp_c <= 7) | ((dp_c > 0) & ((dp_c % 12) == 0))):
+                                found_q = max(1.0 / 32.0, dq_cand)
+                                break
+                        next_prox_gap_q[ni] = found_q
+
+        ped_ov = np.zeros(n, dtype=np.float64)
+        if pedals:
+            t_min = float(np.min(on_sec)) - 5.0
+            t_max = float(np.max(off_sec)) + 5.0
+            loc_p = sorted(
+                (
+                    (float(p.onset_sec), float(p.offset_sec))
+                    for p in pedals
+                    if p.offset_sec >= t_min and p.onset_sec <= t_max and p.offset_sec > p.onset_sec
+                ),
+                key=lambda iv: (iv[0], iv[1]),
+            )
+            if loc_p:
+                import heapq
+
+                order = np.argsort(on_sec, kind="mergesort")
+                active: List[Tuple[float, float]] = []
+                p_idx = 0
+                n_p = len(loc_p)
+                for ni_np in order:
+                    ni = int(ni_np)
+                    ns = float(on_sec[ni])
+                    ne = float(off_sec[ni])
+                    if ne <= ns:
+                        continue
+                    while active and active[0][0] <= ns:
+                        heapq.heappop(active)
+                    while p_idx < n_p and loc_p[p_idx][0] < ne:
+                        po_s, po_e = loc_p[p_idx]
+                        p_idx += 1
+                        if po_e > ns:
+                            heapq.heappush(active, (po_e, po_s))
+                    if active:
+                        ov_sum = 0.0
+                        for po_e, po_s in active:
+                            lo = ns if ns > po_s else po_s
+                            hi = ne if ne < po_e else po_e
+                            if hi > lo:
+                                ov_sum += hi - lo
+                        ped_ov[ni] = min(1.0, ov_sum / max(0.02, float(dur_sec[ni])))
+
+        on0_q = float(on_q[0]) if n > 0 else 0.0
+        f[:, 20] = (np.log2(np.clip(next_same_staff_gap_q, 1.0 / 32.0, 32.0)) / 5.0).astype(np.float32)
+        f[:, 21] = (np.log2(np.clip(next_prox_gap_q, 1.0 / 32.0, 32.0)) / 5.0).astype(np.float32)
+        f[:, 22] = (np.log2(np.clip(bar_rem_q, 1.0 / 32.0, 16.0)) / 4.0).astype(np.float32)
+        f[:, 23] = np.sin(2.0 * np.pi * ob_frac).astype(np.float32)
+        f[:, 24] = np.cos(2.0 * np.pi * ob_frac).astype(np.float32)
+        f[:, 25] = (np.abs(ob_frac - 0.5) <= 0.08).astype(np.float32)
+        f[:, 26] = (np.minimum(np.abs(ob_frac - 0.25), np.abs(ob_frac - 0.75)) <= 0.08).astype(np.float32)
+        f[:, 27] = (
+            np.clip(np.log2(np.maximum(1.0 / 64.0, perf_dur_q) / np.maximum(0.05, next_same_staff_gap_q)), -4.0, 4.0)
+            / 4.0
+        ).astype(np.float32)
+        f[:, 28] = ped_ov.astype(np.float32)
+        f[:, 29] = has_next_same.astype(np.float32)
+        f[:, 30] = ((pitches.astype(np.float64) - 60.0) / 32.0).astype(np.float32)
+        # Keep whole-piece (`window_size=None`) coarse onset unclipped so window slicing resets origin past 1,024q
+        f[:, 31] = (
+            np.maximum(0.0, (on_q - on0_q) / 128.0).astype(np.float32)
+            if window_size is None
+            else np.clip((on_q - on0_q) / 128.0, 0.0, 8.0).astype(np.float32)
+        )
+        f[:, 32] = (np.mod(on_q, 2.0) - 1.0).astype(np.float32)
 
     return extra

@@ -4469,6 +4469,7 @@ def _build_reconciled_qnotes_for_layout(
     grace_by_msv: Mapping[Tuple[int, int, int], Mapping[int, Sequence[_MeasureGraceNote]]],
     layout: _MeasureLayout,
     blocked_boundary_divs: Sequence[int] = (),
+    source_notes: Optional[Sequence[QuantizedNote]] = None,
 ) -> List[QuantizedNote]:
     """Build reconciled `QuantizedNote` spans matching `layout` and `records_by_msv` exactly."""
     blocked_set = {int(b) for b in blocked_boundary_divs}
@@ -4505,9 +4506,14 @@ def _build_reconciled_qnotes_for_layout(
             m_on, _ = layout.div_to_measure_rel(g_on)
             dur_q = max(1, g_end - g_on) / div_q
             on_q = g_on / div_q
+            rec_id = (
+                str(source_notes[gid].note_id)
+                if (source_notes is not None and 0 <= gid < len(source_notes))
+                else f"rec_{gid}_{sp_idx}"
+            )
             out.append(
                 QuantizedNote(
-                    note_id=f"rec_{gid}_{sp_idx}",
+                    note_id=rec_id,
                     pitch=int(pitch),
                     onset_sec=0.0,
                     offset_sec=0.0,
@@ -4536,9 +4542,14 @@ def _build_reconciled_qnotes_for_layout(
         for g_on_rel in sorted(gmap.keys()):
             for g in gmap[g_on_rel]:
                 on_q = (m_start + int(g.onset_div)) / div_q
+                gr_id = (
+                    str(source_notes[g.order_idx].note_id)
+                    if (source_notes is not None and 0 <= g.order_idx < len(source_notes))
+                    else f"rec_gr_{m}_{staff}_{voice}_{g.order_idx}"
+                )
                 out.append(
                     QuantizedNote(
-                        note_id=f"rec_gr_{m}_{staff}_{voice}_{g.order_idx}",
+                        note_id=gr_id,
                         pitch=int(g.pitch),
                         onset_sec=float(g.onset_sec),
                         offset_sec=float(g.onset_sec),
@@ -5179,6 +5190,7 @@ def _apply_arpeggio_detection(
             title=score_result.title,
             composer=score_result.composer,
             metadata=score_result.metadata,
+            note_ottava_probs=score_result.note_ottava_probs,
         )
 
     updated = _wrap(cur_notes)
@@ -5282,6 +5294,7 @@ def build_musicxml_tree(
                 title=base_res.title,
                 composer=base_res.composer,
                 metadata=base_res.metadata,
+                note_ottava_probs=base_res.note_ottava_probs,
             ),
             reverted_keys,
         )
@@ -5345,6 +5358,7 @@ def build_musicxml_tree(
                             title=base_post.title,
                             composer=base_post.composer,
                             metadata=base_post.metadata,
+                            note_ottava_probs=base_post.note_ottava_probs,
                         )
                         cand_arp = new_arp or None
                         cand_gid = new_gid or None
@@ -5853,17 +5867,27 @@ def build_musicxml_tree(
                     )
                 )
 
+    eff_ottava_probs: Optional[Mapping[str, Tuple[float, float, float]]] = None
+    if isinstance(result.note_ottava_probs, Mapping) and result.note_ottava_probs:
+        eff_ottava_probs = result.note_ottava_probs
+    else:
+        meta_ott = meta.get("note_ottava_probs")
+        if isinstance(meta_ott, Mapping) and meta_ott:
+            eff_ottava_probs = meta_ott
+
     rec_qnotes = _build_reconciled_qnotes_for_layout(
         records_by_msv,
         grace_by_msv,
         layout,
         blocked_boundary_divs=visual_blocked_boundaries,
+        source_notes=result.notes if eff_ottava_probs is not None else None,
     )
     ottava_spans_out = estimate_ottava_spans(
         rec_qnotes,
         eff_clef_segs_for_ottava,
         layout,
         blocked_boundary_divs=visual_blocked_boundaries,
+        note_ottava_probs=eff_ottava_probs,
     )
 
     _assign_measure_accidentals(

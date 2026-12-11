@@ -32,6 +32,7 @@ from .vocab import (
     M2_PASS1_DIM,
     M2_PASS2_DIM,
     M2_WINDOW_NOTES,
+    NUM_OTTAVA_CLASSES,
 )
 
 RUNTIME_CONFIG_SCHEMA_VERSION = "1.0"
@@ -166,6 +167,17 @@ def build_ios_runtime_config(
             "mask_shape": [1, int(M2_WINDOW_NOTES)],
             "shared_encoder": bool(getattr(m2.config, "shared_encoder", False)),
             "full_window_voice_pointer": bool(getattr(m2.pass2.config, "full_window_voice_pointer", False)),
+            "enable_ottava_head": bool(getattr(m2.pass2.config, "enable_ottava_head", False)),
+            "use_v3_dur_features": bool(getattr(m2.pass2.config, "use_v3_dur_features", False)),
+            "use_voice_rel_bias": bool(getattr(m2.pass2.config, "use_voice_rel_bias", False)),
+            "ottava_logits_dim": (
+                int(NUM_OTTAVA_CLASSES) if bool(getattr(m2.pass2.config, "enable_ottava_head", False)) else 0
+            ),
+            "output_names": (
+                ["duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"]
+                if bool(getattr(m2.pass2.config, "enable_ottava_head", False))
+                else ["duration_log_q", "duration_logits", "spelling_logits", "voice_logits"]
+            ),
             "voice_logits_dim": (
                 int(m2.pass2.config.window_notes) + 2
                 if bool(getattr(m2.pass2.config, "full_window_voice_pointer", False))
@@ -343,19 +355,53 @@ def check_fp16_parity(
     return errs
 
 
+def _make_sample_pass2_inputs(
+    m2: TwoPassNoteRefinerNNX,
+    rng: np.random.Generator,
+    *,
+    batch_size: int = 1,
+) -> np.ndarray:
+    """Build valid representative inputs matching v2 or v3 Pass-2 kinematics for FP16 parity checks."""
+    p2_in_dim = int(m2.pass2.config.input_dim)
+    x2_p2 = rng.uniform(-1.0, 1.0, size=(batch_size, M2_WINDOW_NOTES, p2_in_dim)).astype(np.float32)
+    extra_dim = int(getattr(m2.pass2.config, "pass2_extra_dim", 20))
+    if p2_in_dim >= extra_dim:
+        ex_off = p2_in_dim - extra_dim
+        x2_p2[:, :, ex_off] = rng.integers(0, 2, size=(batch_size, M2_WINDOW_NOTES)).astype(np.float32)
+        if bool(getattr(m2.pass2.config, "use_v3_dur_features", False)) and extra_dim >= 33:
+            pitches = rng.integers(24, 105, size=(batch_size, M2_WINDOW_NOTES)).astype(np.float32)
+            on_steps = np.cumsum(
+                rng.choice([0.0, 0.25, 0.5, 1.0], size=(batch_size, M2_WINDOW_NOTES), p=[0.25, 0.35, 0.25, 0.15]),
+                axis=1,
+            ).astype(np.float32)
+            x2_p2[:, :, ex_off + 30] = (pitches - 60.0) / 32.0
+            x2_p2[:, :, ex_off + 31] = np.clip(on_steps / 128.0, 0.0, 8.0)
+            x2_p2[:, :, ex_off + 32] = np.mod(on_steps, 2.0) - 1.0
+    return x2_p2
+
+
 def run_phase20_smoke_check(
     save_mlir_dir: Path | None = None,
     *,
     full_window_voice_pointer: bool = False,
+    enable_ottava_head: bool = False,
+    use_v3_dur_features: bool = False,
+    use_voice_rel_bias: bool = False,
 ) -> dict:
     """Smoke-test all 4 NNX graphs: param counts, StableHLO export, op audit, FP16 parity, & 2-phase skip impulse."""
     rngs = nnx.Rngs(0)
     m1 = SymbolicBeatTrackerNNX(Model1Config(global_tokens=M1_GLOBAL_TOKENS, global_dim=M1_GLOBAL_DIM), rngs=rngs)
     bm = BeatMetreTransformerNNX(BeatMetreConfig(), rngs=rngs)
     m2 = TwoPassNoteRefinerNNX(
-        Model2Config(full_window_voice_pointer=full_window_voice_pointer),
+        Model2Config(
+            full_window_voice_pointer=full_window_voice_pointer,
+            enable_ottava_head=enable_ottava_head,
+            use_v3_dur_features=use_v3_dur_features,
+            use_voice_rel_bias=use_voice_rel_bias,
+        ),
         rngs=rngs,
     )
+    p2_in_dim = int(m2.pass2.config.input_dim)
 
     _, mlir1 = export_nnx_to_stablehlo(
         m1,
@@ -368,7 +414,7 @@ def run_phase20_smoke_check(
     )
     _, mlir_bm = export_nnx_to_stablehlo(bm, (1, BM_MAX_BEATS, BM_FEATURE_DIM), (1, BM_MAX_BEATS), dtype=jnp.float32, platform="cpu")
     _, mlir2_p1 = export_nnx_to_stablehlo(m2.pass1, (1, M2_WINDOW_NOTES, M2_PASS1_DIM), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
-    _, mlir2_p2 = export_nnx_to_stablehlo(m2.pass2, (1, M2_WINDOW_NOTES, M2_PASS2_DIM), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
+    _, mlir2_p2 = export_nnx_to_stablehlo(m2.pass2, (1, M2_WINDOW_NOTES, p2_in_dim), (1, M2_WINDOW_NOTES), dtype=jnp.float32, platform="cpu")
 
     audit1 = audit_stablehlo_mlir(mlir1)
     audit_bm = audit_stablehlo_mlir(mlir_bm)
@@ -390,7 +436,7 @@ def run_phase20_smoke_check(
     parity_bm = check_fp16_parity(bm, xbm, mbm)
 
     x2_p1 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, M2_PASS1_DIM)).astype(np.float32)
-    x2_p2 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, M2_PASS2_DIM)).astype(np.float32)
+    x2_p2 = _make_sample_pass2_inputs(m2, rng)
     mask2 = np.zeros((1, M2_WINDOW_NOTES), dtype=np.float32)
     mask2[:, :97] = 1.0
     parity2_p1 = check_fp16_parity(m2.pass1, x2_p1, mask2)
@@ -486,7 +532,7 @@ def export_trained_checkpoints(
         parity1 = check_fp16_parity(m1, x1, mask1)
 
     x2_p1 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, p1_in_dim)).astype(np.float32)
-    x2_p2 = rng.uniform(-1.0, 1.0, size=(1, M2_WINDOW_NOTES, p2_in_dim)).astype(np.float32)
+    x2_p2 = _make_sample_pass2_inputs(m2, rng)
     mask2 = np.zeros((1, M2_WINDOW_NOTES), dtype=np.float32)
     mask2[:, :97] = 1.0
     parity2_p1 = check_fp16_parity(m2.pass1, x2_p1, mask2)

@@ -193,6 +193,28 @@ M2_VOICE_LOGITS: int = M2_VOICE_LOOKBACK + 2  # 32 lookback + {new_voice, chord_
 M2_PASS1_DIM: int = 64
 M2_PASS2_EXTRA_DIM: int = 20  # per-staff + Pass-1-conditioned note features
 M2_PASS2_DIM: int = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM  # 84
+M2_PASS2_EXTRA_DIM_V3: int = 33  # base 20 + 13 v3 rhythmic/pedal/kinematic features
+M2_PASS2_DIM_V3: int = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM_V3  # 97
+
+# Ottava annotation classes (non-transposing grand staff):
+#   0 = loco (ottava_shift = 0)
+#   1 = 8va (ottava_shift = +1, written = sounding - 12, MusicXML type="down" size="8")
+#   2 = 8vb (ottava_shift = -1, written = sounding + 12, MusicXML type="up" size="8")
+OTTAVA_LOCO: int = 0
+OTTAVA_8VA: int = 1
+OTTAVA_8VB: int = 2
+NUM_OTTAVA_CLASSES: int = 3
+OTTAVA_CLASS_TO_SHIFT: Tuple[int, ...] = (0, 1, -1)
+
+
+def ottava_shift_to_class(ottava_shift: int) -> int:
+    """Map integer ottava shift `{0, +1, -1}` to `{OTTAVA_LOCO, OTTAVA_8VA, OTTAVA_8VB}`."""
+    shift = int(ottava_shift)
+    if shift > 0:
+        return OTTAVA_8VA
+    if shift < 0:
+        return OTTAVA_8VB
+    return OTTAVA_LOCO
 
 # Neural pitch spelling: predict diatonic step (C=0..B=6); accidental is uniquely determined by MIDI pitch
 DIATONIC_STEPS: Tuple[str, ...] = ("C", "D", "E", "F", "G", "A", "B")
@@ -268,6 +290,7 @@ DURATION_QUARTERS_VOCAB: Tuple[float, ...] = (
 )
 NUM_DURATION_CLASSES: int = len(DURATION_QUARTERS_VOCAB)
 DURATION_LOG2_ARR: np.ndarray = np.log2(np.asarray(DURATION_QUARTERS_VOCAB[:-1], dtype=np.float64))
+DOTTED_BINARY_DURATION_CLASSES: Tuple[int, ...] = (6, 9, 13, 14, 17, 18, 22)
 
 
 def nearest_duration_class(dur_quarter: float) -> int:

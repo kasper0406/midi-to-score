@@ -91,6 +91,8 @@ class ScoreNoteRef:
     alter: int  # -2..+2
     octave: int
     is_downbeat: bool = False
+    ottava_shift: int = 0
+    ottava_mask: bool = False
 
 
 @dataclass
@@ -294,3 +296,4 @@ class ScoreResult:
     title: str = ""
     composer: str = ""
     metadata: Dict[str, object] = field(default_factory=dict)
+    note_ottava_probs: Optional[Dict[str, Tuple[float, float, float]]] = None

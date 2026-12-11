@@ -51,6 +51,8 @@ class ScoreNote:
     pitch: int
     staff: int  # 1 or 2
     voice: int  # 1+
+    ottava_shift: int = 0
+    ottava_mask: bool = False
 
 
 @dataclass

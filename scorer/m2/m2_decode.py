@@ -1067,19 +1067,19 @@ def _unpack_voice_logits_to_lag_probs(
     n: int,
     *,
     full_window_pointer: Optional[bool] = None,
+    staff_ids: Optional[Sequence[int]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Convert raw `(N, 34)` or `(N, 514)` / `(N, W+2)` voice logits to `(lag_logp, spec_logp)`.
 
     Returns:
         `(lag_logp, spec_logp)` where `spec_logp` has shape `(N, 2)` (`[new_voice, chord_mate]`) and
         `lag_logp` has shape `(N, L)` with entry `(i, d - 1)` equal to `log P(pred = i - d | i)` for
-        lags `d = 1..L` (and `-1e9` where undefined).
+        lags `d = 1..L` (and `-1e9` where undefined or cross-staff when `staff_ids` is provided).
     """
-    v_lp = _log_softmax_np(np.asarray(voice_logits[:n], dtype=np.float64), axis=-1)
-    dim = int(v_lp.shape[1])
+    raw_v = np.array(voice_logits[:n], dtype=np.float64, copy=True)
+    dim = int(raw_v.shape[1])
     if dim < 3:
         raise ValueError(f"voice_logits last dim must be >= 3, got {dim}")
-    spec_logp = v_lp[:, -2:].astype(np.float32)
     n_pred = dim - 2
 
     if full_window_pointer is None:
@@ -1088,11 +1088,38 @@ def _unpack_voice_logits_to_lag_probs(
     else:
         is_full = bool(full_window_pointer)
 
+    if staff_ids is not None and n > 0:
+        st_arr = np.asarray(staff_ids[:n], dtype=np.int64)
+        if is_full:
+            m_valid = min(n, n_pred)
+            ii = np.arange(n, dtype=np.int32)[:, None]
+            jj = np.arange(m_valid, dtype=np.int32)[None, :]
+            same_st = st_arr[:n, None] == st_arr[None, :m_valid]
+            valid_p = (ii > jj) & same_st
+            raw_v[:, :m_valid] = np.where(valid_p, raw_v[:, :m_valid], -1e9)
+            if n_pred > m_valid:
+                raw_v[:, m_valid:n_pred] = -1e9
+        else:
+            for r in range(1, min(n_pred, n) + 1):
+                same_r = st_arr[r:] == st_arr[:-r]
+                raw_v[r:, r - 1] = np.where(same_r, raw_v[r:, r - 1], -1e9)
+                raw_v[:r, r - 1] = -1e9
+            if n_pred > n:
+                raw_v[:, n:n_pred] = -1e9
+
+    v_lp = _log_softmax_np(raw_v, axis=-1)
+    spec_logp = v_lp[:, -2:].astype(np.float32)
+
     if not is_full:
         lag_logp = v_lp[:, :n_pred].astype(np.float32)
         # Mask invalid lags d > i
         invalid = np.arange(n, dtype=np.int32)[:, None] < np.arange(1, n_pred + 1, dtype=np.int32)[None, :]
         lag_logp = np.where(invalid, np.float32(-1e9), lag_logp)
+        if staff_ids is not None and n > 1:
+            st_arr = np.asarray(staff_ids[:n], dtype=np.int64)
+            for r in range(1, min(n_pred, n) + 1):
+                same_r = st_arr[r:] == st_arr[:-r]
+                lag_logp[r:, r - 1] = np.where(same_r, lag_logp[r:, r - 1], np.float32(-1e9))
         return lag_logp, spec_logp
 
     # Full-window absolute predecessor indexing: col j < i maps to lag d = i - j (index d - 1)
@@ -1103,7 +1130,12 @@ def _unpack_voice_logits_to_lag_probs(
         li, lj = np.tril_indices(m_valid, k=-1)
         d_idx = li - lj - 1
         keep = d_idx < max_lb
-        lag_logp[li[keep], d_idx[keep]] = v_lp[li[keep], lj[keep]].astype(np.float32)
+        li_k, lj_k, di_k = li[keep], lj[keep], d_idx[keep]
+        if staff_ids is not None:
+            st_arr = np.asarray(staff_ids[:n], dtype=np.int64)
+            same_k = st_arr[li_k] == st_arr[lj_k]
+            li_k, lj_k, di_k = li_k[same_k], lj_k[same_k], di_k[same_k]
+        lag_logp[li_k, di_k] = v_lp[li_k, lj_k].astype(np.float32)
     return lag_logp, spec_logp
 
 
@@ -1169,9 +1201,16 @@ def assign_voices_structured(
     cm_margin_center = 4.2
     dur_sep_w = 0.45
 
+    pitches = [int(qn.pitch) for qn in qnotes]
+    on_qs = [float(qn.onset_quarter) for qn in qnotes]
+    dur_qs = [max(0.0625, float(qn.duration_quarter)) for qn in qnotes]
+    # Grace notes carry zero metrical occupancy so they never trigger spurious held-note lane splits
+    end_qs = [on_qs[i] if bool(qn.is_grace) else (on_qs[i] + dur_qs[i]) for i, qn in enumerate(qnotes)]
+    staves = [int(qn.staff) for qn in qnotes]
+
     if voice_logits is not None and voice_lookback_logp is None:
         voice_lookback_logp, spec_from_logits = _unpack_voice_logits_to_lag_probs(
-            voice_logits, n, full_window_pointer=full_window_pointer
+            voice_logits, n, full_window_pointer=full_window_pointer, staff_ids=staves
         )
         if acc_v_spec is None:
             acc_v_spec = spec_from_logits
@@ -1196,13 +1235,6 @@ def assign_voices_structured(
                 vc = v_arr[r0:r1]
                 valid_c = vc > -1e5
                 vp_arr[r0:r1] = np.where(valid_c, np.exp(np.minimum(0.0, vc)), np.float32(-1.0))
-
-    pitches = [int(qn.pitch) for qn in qnotes]
-    on_qs = [float(qn.onset_quarter) for qn in qnotes]
-    dur_qs = [max(0.0625, float(qn.duration_quarter)) for qn in qnotes]
-    # Grace notes carry zero metrical occupancy so they never trigger spurious held-note lane splits
-    end_qs = [on_qs[i] if bool(qn.is_grace) else (on_qs[i] + dur_qs[i]) for i, qn in enumerate(qnotes)]
-    staves = [int(qn.staff) for qn in qnotes]
 
     if acc_v_spec is not None:
         vspec_np = np.asarray(acc_v_spec, dtype=np.float64)
