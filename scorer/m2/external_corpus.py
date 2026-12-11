@@ -673,11 +673,57 @@ def _extract_grid_from_partitura(xml_path: Path, *, unfold: bool = True) -> Opti
     )
 
 
+def _attach_ottava_to_score_grid(grid: Optional[UnfoldedScoreGrid], xml_path: Path) -> Optional[UnfoldedScoreGrid]:
+    """Attach MusicXML ottava labels to `grid.score_notes` and `grid.fingerprint_notes` when available."""
+    if grid is None or not Path(xml_path).is_file():
+        return grid
+    try:
+        from scorer.m2.ottava_labels import (
+            attach_ottava_to_pdmx_notes,
+            extract_ottava_note_labels,
+            extract_partitura_id_ottava_map,
+            lookup_ottava_for_score_id,
+        )
+
+        info = extract_ottava_note_labels(xml_path, include_pdmx_keys=True)
+        if not info.get("ok"):
+            return grid
+        unif = info.get("uniform_label")
+        id_map = info.get("by_xml_id", {}) if unif is not None else extract_partitura_id_ottava_map(xml_path, info)
+        updated_refs: List[ScoreNoteRef] = []
+        for sn in grid.score_notes:
+            sh, mk = lookup_ottava_for_score_id(id_map, sn.score_id, uniform_label=unif)
+            updated_refs.append(
+                ScoreNoteRef(
+                    score_id=sn.score_id,
+                    pitch=sn.pitch,
+                    onset_beat=sn.onset_beat,
+                    duration_beat=sn.duration_beat,
+                    onset_quarter=sn.onset_quarter,
+                    duration_quarter=sn.duration_quarter,
+                    staff=sn.staff,
+                    voice=sn.voice,
+                    step=sn.step,
+                    alter=sn.alter,
+                    octave=sn.octave,
+                    is_downbeat=sn.is_downbeat,
+                    ottava_shift=int(sh),
+                    ottava_mask=bool(mk),
+                )
+            )
+        grid.score_notes = updated_refs
+        if grid.fingerprint_notes and info.get("by_pdmx_key"):
+            grid.fingerprint_notes = attach_ottava_to_pdmx_notes(grid.fingerprint_notes, info)
+    except Exception:
+        return grid
+    return grid
+
+
 def extract_unfolded_score_grid(xml_path: Path, *, unfold: bool = True) -> Optional[UnfoldedScoreGrid]:
     """Extract an `UnfoldedScoreGrid` from MusicXML/MXL (Partitura primary, `pdmx_filter` fallback)."""
     grid = _extract_grid_from_partitura(xml_path, unfold=unfold)
     if grid is not None:
-        return grid
+        return _attach_ottava_to_score_grid(grid, xml_path)
 
     parsed, err = parse_score_file(xml_path, enforce_sanity=False)
     if parsed is None or err is not None or not parsed.bars or len(parsed.notes) < 20:
@@ -738,7 +784,7 @@ def extract_unfolded_score_grid(xml_path: Path, *, unfold: bool = True) -> Optio
                 is_downbeat=False,
             )
         )
-    return UnfoldedScoreGrid(
+    grid_fb = UnfoldedScoreGrid(
         measures=measures,
         beat_qs=np.asarray(beat_qs, dtype=np.float64),
         beat_is_db=np.asarray(beat_is_db, dtype=bool),
@@ -749,6 +795,7 @@ def extract_unfolded_score_grid(xml_path: Path, *, unfold: bool = True) -> Optio
         fingerprint_notes=list(parsed.notes),
         repeat_jumps=[],
     )
+    return _attach_ottava_to_score_grid(grid_fb, xml_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1934,6 +1981,8 @@ def align_score_to_performance_jump_hmm(
                         alter=sn.alter,
                         octave=sn.octave,
                         is_downbeat=sn.is_downbeat,
+                        ottava_shift=int(getattr(sn, "ottava_shift", 0)),
+                        ottava_mask=bool(getattr(sn, "ottava_mask", False)),
                     )
                 )
 
@@ -2066,27 +2115,51 @@ def serialize_asap_piece(
     if qual is not None:
         rec["alignment_quality"] = asdict(qual)
     if include_score_alignment and piece.score_notes and piece.perf_to_score_id:
+        include_ottava = any(sn.ottava_mask or sn.ottava_shift != 0 for sn in piece.score_notes.values())
         rec["score_notes"] = {
-            sid: [
-                int(sn.pitch),
-                round(float(sn.onset_beat), 5),
-                round(float(sn.duration_beat), 5),
-                round(float(sn.onset_quarter), 5),
-                round(float(sn.duration_quarter), 5),
-                int(sn.staff),
-                int(sn.voice),
-                sn.step,
-                int(sn.alter),
-                int(sn.octave),
-                int(sn.is_downbeat),
-            ]
+            sid: (
+                [
+                    int(sn.pitch),
+                    round(float(sn.onset_beat), 5),
+                    round(float(sn.duration_beat), 5),
+                    round(float(sn.onset_quarter), 5),
+                    round(float(sn.duration_quarter), 5),
+                    int(sn.staff),
+                    int(sn.voice),
+                    sn.step,
+                    int(sn.alter),
+                    int(sn.octave),
+                    int(sn.is_downbeat),
+                    int(sn.ottava_shift),
+                    int(sn.ottava_mask),
+                ]
+                if include_ottava
+                else [
+                    int(sn.pitch),
+                    round(float(sn.onset_beat), 5),
+                    round(float(sn.duration_beat), 5),
+                    round(float(sn.onset_quarter), 5),
+                    round(float(sn.duration_quarter), 5),
+                    int(sn.staff),
+                    int(sn.voice),
+                    sn.step,
+                    int(sn.alter),
+                    int(sn.octave),
+                    int(sn.is_downbeat),
+                ]
+            )
             for sid, sn in piece.score_notes.items()
         }
         rec["perf_to_score_id"] = dict(piece.perf_to_score_id)
     return rec
 
 
-def deserialize_asap_piece(rec: Dict[str, Any], *, load_score_alignment: bool = True) -> AsapPiece:
+def deserialize_asap_piece(
+    rec: Dict[str, Any],
+    *,
+    load_score_alignment: bool = True,
+    ottava_sidecar: Optional[Any] = None,
+) -> AsapPiece:
     """Reconstruct an `AsapPiece` from a compiled external corpus record."""
     notes = [
         NoteEvent(float(n[0]), float(n[1]), int(n[2]), int(n[3]), str(n[4]))
@@ -2109,9 +2182,30 @@ def deserialize_asap_piece(rec: Dict[str, Any], *, load_score_alignment: bool = 
     p2s: Dict[str, str] = {}
     s2p: Dict[str, str] = {}
     if load_score_alignment and "score_notes" in rec and "perf_to_score_id" in rec:
+        sidecar_entry: Optional[Dict[str, Any]] = None
+        if ottava_sidecar is not None:
+            cs = str(rec.get("corpus_source", ""))
+            wid = str(rec.get("canonical_work_id", ""))
+            sidecar_entry = ottava_sidecar.lookup(key=f"{cs}::{wid}")
+        sidecar_id_map: Dict[str, Tuple[int, bool]] = sidecar_entry.get("by_id", {}) if sidecar_entry else {}
+        sidecar_unif: Optional[Tuple[int, bool]] = sidecar_entry.get("uniform_label") if sidecar_entry else None
+        lookup_fn = None
+        if sidecar_entry is not None:
+            from scorer.m2.ottava_labels import lookup_ottava_for_score_id
+
+            lookup_fn = lookup_ottava_for_score_id
+
         for sid, arr in rec["score_notes"].items():
-            score_notes[str(sid)] = ScoreNoteRef(
-                score_id=str(sid),
+            sid_s = str(sid)
+            if len(arr) >= 13:
+                ott_sh = int(arr[11])
+                ott_mk = bool(arr[12])
+            elif lookup_fn is not None:
+                ott_sh, ott_mk = lookup_fn(sidecar_id_map, sid_s, uniform_label=sidecar_unif)
+            else:
+                ott_sh, ott_mk = 0, False
+            score_notes[sid_s] = ScoreNoteRef(
+                score_id=sid_s,
                 pitch=int(arr[0]),
                 onset_beat=float(arr[1]),
                 duration_beat=float(arr[2]),
@@ -2123,6 +2217,8 @@ def deserialize_asap_piece(rec: Dict[str, Any], *, load_score_alignment: bool = 
                 alter=int(arr[8]),
                 octave=int(arr[9]),
                 is_downbeat=bool(arr[10]),
+                ottava_shift=ott_sh,
+                ottava_mask=ott_mk,
             )
         p2s = {str(k): str(v) for k, v in rec["perf_to_score_id"].items()}
         s2p = {v: k for k, v in p2s.items()}
@@ -2229,6 +2325,7 @@ def iter_external_asap_pieces(
     min_reliable_frac: float = 0.60,
     load_score_alignment: bool = False,
     verify_sha256: bool = False,
+    ottava_sidecar: Optional[Any] = None,
 ) -> Iterator[AsapPiece]:
     """Stream manifest-verified external pieces one by one (low peak RAM)."""
     shard_paths = resolve_verified_external_shards(
@@ -2254,7 +2351,11 @@ def iter_external_asap_pieces(
                 wid = str(rec.get("canonical_work_id", rec.get("piece_id", "")))
                 if max_perfs_per_work is not None and per_work_counts[wid] >= max_perfs_per_work:
                     continue
-                piece = deserialize_asap_piece(rec, load_score_alignment=load_score_alignment)
+                piece = deserialize_asap_piece(
+                    rec,
+                    load_score_alignment=load_score_alignment,
+                    ottava_sidecar=ottava_sidecar,
+                )
                 if len(piece.beats_sec) < 8 or len(piece.notes) < 20:
                     continue
                 yield piece
@@ -2275,6 +2376,7 @@ def load_external_asap_pieces(
     min_reliable_frac: float = 0.60,
     load_score_alignment: bool = False,
     verify_sha256: bool = False,
+    ottava_sidecar: Optional[Any] = None,
 ) -> List[AsapPiece]:
     """Load manifest-verified external pieces as `AsapPiece` objects."""
     return list(
@@ -2288,6 +2390,7 @@ def load_external_asap_pieces(
             min_reliable_frac=min_reliable_frac,
             load_score_alignment=load_score_alignment,
             verify_sha256=verify_sha256,
+            ottava_sidecar=ottava_sidecar,
         )
     )
 

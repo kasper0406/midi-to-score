@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+import math
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -76,6 +77,8 @@ class _StaffNote:
     end_d: int
     pitch: int
     diatonic: int
+    llr_8va: float = 0.0
+    llr_8vb: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -83,6 +86,8 @@ class _StaffGrace:
     on_d: int
     pitch: int
     diatonic: int
+    llr_8va: float = 0.0
+    llr_8vb: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -266,6 +271,8 @@ def estimate_ottava_spans(
     bass_low_median: int = 31,
     bass_low_trough: int = 31,
     switch_cost: float = 4.0,
+    note_ottava_probs: Optional[Mapping[str, Tuple[float, float, float]]] = None,
+    neural_weight: float = 1.0,
 ) -> List[OttavaSpan]:
     """Estimate deterministic `8va` (`down` on treble) and `8vb` (`up` on bass) spans.
 
@@ -284,6 +291,26 @@ def estimate_ottava_spans(
         return []
 
     blocked = {int(b) for b in (blocked_boundary_divs or ()) if total_start < int(b) < total_divs}
+    eff_neural_w = float(neural_weight)
+    use_neural = bool(note_ottava_probs) and eff_neural_w != 0.0
+
+    def _note_llrs(nt_id: str) -> Tuple[float, float]:
+        if not use_neural or note_ottava_probs is None:
+            return 0.0, 0.0
+        probs = note_ottava_probs.get(nt_id)
+        if probs is None or len(probs) < 3:
+            return 0.0, 0.0
+        p0, p1, p2 = float(probs[0]), float(probs[1]), float(probs[2])
+        p_sum = p0 + p1 + p2
+        if not (p_sum > 0.0):
+            return 0.0, 0.0
+        q0 = max(1e-4, min(1.0, p0 / p_sum))
+        q1 = max(1e-4, min(1.0, p1 / p_sum))
+        q2 = max(1e-4, min(1.0, p2 / p_sum))
+        log_q0 = math.log(q0)
+        llr_a = max(-4.0, min(4.0, math.log(q1) - log_q0))
+        llr_b = max(-4.0, min(4.0, math.log(q2) - log_q0))
+        return llr_a, llr_b
 
     non_grace_by_staff: Dict[int, List[_StaffNote]] = {1: [], 2: []}
     grace_by_staff: Dict[int, List[_StaffGrace]] = {1: [], 2: []}
@@ -294,16 +321,21 @@ def estimate_ottava_spans(
             continue
         diat = _resolve_diatonic(nt)
         pitch = int(nt.pitch)
+        llr_a, llr_b = _note_llrs(str(nt.note_id))
         if getattr(nt, "is_grace", False):
             on_d = max(total_start, min(total_divs - 1, int(round(float(nt.onset_quarter) * DIVISIONS_PER_QUARTER))))
-            grace_by_staff[staff].append(_StaffGrace(on_d=on_d, pitch=pitch, diatonic=diat))
+            grace_by_staff[staff].append(
+                _StaffGrace(on_d=on_d, pitch=pitch, diatonic=diat, llr_8va=llr_a, llr_8vb=llr_b)
+            )
         else:
             on_d = max(total_start, min(total_divs - 1, int(round(float(nt.onset_quarter) * DIVISIONS_PER_QUARTER))))
             dur_d = max(1, int(round(float(nt.duration_quarter) * DIVISIONS_PER_QUARTER)))
             end_d = min(total_divs, on_d + dur_d)
             if end_d <= on_d:
                 end_d = min(total_divs, on_d + 1)
-            non_grace_by_staff[staff].append(_StaffNote(on_d=on_d, end_d=end_d, pitch=pitch, diatonic=diat))
+            non_grace_by_staff[staff].append(
+                _StaffNote(on_d=on_d, end_d=end_d, pitch=pitch, diatonic=diat, llr_8va=llr_a, llr_8vb=llr_b)
+            )
 
     out_spans: List[OttavaSpan] = []
 
@@ -391,6 +423,11 @@ def estimate_ottava_spans(
                     else:
                         g_ok = max(g.pitch for g in g_in) <= bass_max_pitch
                 cost_ott = (0.08 * dur_beats) if (g_ok and dur_beats <= 2.0) else 1e12
+                if use_neural and g_in and cost_ott < 1e11:
+                    g_llr = (
+                        sum(g.llr_8va for g in g_in) if clef_k == "treble" else sum(g.llr_8vb for g in g_in)
+                    ) / float(len(g_in))
+                    cost_ott -= eff_neural_w * dur_beats * g_llr
                 cells.append(
                     _IntervalCell(
                         a=a,
@@ -418,6 +455,13 @@ def estimate_ottava_spans(
 
             norm_sc = 0.70 * float(max(ll_norm)) + 0.30 * float(np.mean(ll_norm))
             ott_sc = 0.70 * float(max(ll_ott)) + 0.30 * float(np.mean(ll_ott)) + 1.15
+            if use_neural and feasible:
+                n_cell = float(len(active) + len(g_in))
+                if clef_k == "treble":
+                    cell_llr = (sum(n.llr_8va for n in active) + sum(g.llr_8va for g in g_in)) / n_cell
+                else:
+                    cell_llr = (sum(n.llr_8vb for n in active) + sum(g.llr_8vb for g in g_in)) / n_cell
+                ott_sc -= eff_neural_w * cell_llr
             cells.append(
                 _IntervalCell(
                     a=a,

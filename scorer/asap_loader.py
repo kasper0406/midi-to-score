@@ -311,7 +311,23 @@ def _load_score_notes_and_alignment(
             perf_to_score[pid] = sid
             score_to_perf[sid] = pid
 
+    score_notes = _attach_xml_ottava_labels(score_notes, xml_path)
     return score_notes, perf_to_score, score_to_perf
+
+
+def _attach_xml_ottava_labels(
+    score_notes: Dict[str, ScoreNoteRef],
+    xml_path: Path,
+) -> Dict[str, ScoreNoteRef]:
+    """Attach verified XML ottava labels (`ottava_shift`, `ottava_mask`), falling back to masked 0."""
+    if not score_notes or not xml_path.is_file():
+        return score_notes
+    try:
+        from scorer.m2.ottava_labels import attach_ottava_to_asap_score_notes
+
+        return attach_ottava_to_asap_score_notes(score_notes, xml_path)
+    except Exception:
+        return score_notes
 
 
 # Simple process-local cache of unfolded MusicXML score_notes keyed by xml_path
@@ -354,6 +370,7 @@ def _load_score_notes_cached(xml_path: Path) -> Dict[str, ScoreNoteRef]:
             octave=int(row["octave"]),
             is_downbeat=bool(int(row["is_downbeat"])),
         )
+    score_notes = _attach_xml_ottava_labels(score_notes, xml_path)
     _SCORE_CACHE[xml_path] = score_notes
     return score_notes
 
