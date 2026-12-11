@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -588,12 +588,33 @@ def synthesize_expressive_performance(
     corrupt_transcription: Optional[bool] = None,
     target_window_sec: Optional[float] = None,
     target_window_notes: Optional[int] = None,
+    rubato_aug_config: Optional[Any] = None,
+    corruption_config: Optional[Any] = None,
 ) -> SynthPerformance:
     """Generate one expressive performance view from a clean rational score.
 
     When `target_window_sec` or `target_window_notes` is set, slices a random contiguous
     window in score space BEFORE note/pedal synthesis (10-16x faster for long PDMX scores!).
+    Optional Wave 1C `rubato_aug_config` / `corruption_config` hooks are strictly opt-in
+    so default calls remain 100% backward-compatible.
     """
+    if rubato_aug_config is not None:
+        from .rubato_aug import synthesize_expressive_with_rubato_aug
+
+        return synthesize_expressive_with_rubato_aug(
+            bars,
+            score_notes,
+            rng,
+            rubato_aug_config=rubato_aug_config,
+            corruption_config=corruption_config,
+            rubato_regime=rubato_regime,
+            rubato_bank=rubato_bank,
+            simulate_v040_acoustics=simulate_v040_acoustics,
+            corrupt_transcription=corrupt_transcription,
+            target_window_sec=target_window_sec,
+            target_window_notes=target_window_notes,
+        )
+
     beat_qs, is_db, ts_changes = _build_score_beat_grid(bars)
     primary_ts = ts_changes[0][1] if ts_changes else TimeSignature(4, 4)
     # Compute distinct score onset density (onsets per beat) for TS+density-conditioned tempo sampling
@@ -677,7 +698,11 @@ def synthesize_expressive_performance(
     use_pedal = bool(rng.random() < 0.58)
     if simulate_v040_acoustics is None:
         simulate_v040_acoustics = bool(rng.random() < 0.35)
-    if corrupt_transcription is None:
+    use_custom_corruption = False
+    if corruption_config is not None:
+        use_custom_corruption = corrupt_transcription is not False
+        corrupt_transcription = False
+    elif corrupt_transcription is None:
         corrupt_transcription = (
             bool(rng.random() < 0.80) if simulate_v040_acoustics else bool(rng.random() < 0.55)
         )
@@ -890,7 +915,7 @@ def synthesize_expressive_performance(
     beat_types = ["db" if d else "b" for d in is_db]
     time_sigs = [(float(beats_sec[bi]), ts, bpb) for bi, ts, bpb in ts_changes if bi < len(beats_sec)]
 
-    return SynthPerformance(
+    perf_out = SynthPerformance(
         notes=perf_notes,
         pedals=pedals,
         beats_sec=[float(x) for x in beats_sec],
@@ -900,3 +925,8 @@ def synthesize_expressive_performance(
         offset_semantics=1.0 if simulate_v040_acoustics else 0.0,
         perf_to_score_idx=perf_to_score,
     )
+    if use_custom_corruption and corruption_config is not None:
+        from .rubato_aug import corrupt_performance
+
+        return corrupt_performance(perf_out, rng, config=corruption_config, score_notes=score_notes)
+    return perf_out
