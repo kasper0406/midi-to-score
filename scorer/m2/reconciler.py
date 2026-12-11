@@ -43,6 +43,8 @@ from .vocab import (
     PULSE_GROUPING_BEATS_PER_BAR,
     PULSE_GROUPING_IS_COMPOUND,
     PULSE_GROUPING_NAMES,
+    PULSE_GROUPING_TO_ID,
+    WRITTEN_TS_DEFAULT_GROUPING,
     WRITTEN_TS_NAMES,
     compatible_written_ts_ids,
     ibi_sec_to_bin,
@@ -481,9 +483,20 @@ def _resolve_written_ts_per_segment(
     return segments
 
 
+def _extract_n_wts_classes(emissions: Dict[str, np.ndarray]) -> int:
+    wts_raw = emissions.get("written_ts_logits")
+    if wts_raw is not None:
+        arr = np.asarray(wts_raw)
+        if arr.ndim == 2 and arr.shape[-1] > 0:
+            return int(arr.shape[-1])
+    return len(WRITTEN_TS_NAMES)
+
+
 def _parse_user_locks(
     locks: Sequence[UserOverrideLock],
     n_frames: int,
+    *,
+    n_wts_classes: Optional[int] = None,
 ) -> Tuple[
     Dict[int, float],
     Dict[int, float],
@@ -493,7 +506,13 @@ def _parse_user_locks(
     locked_db_frames: Dict[int, float] = {}
     locked_beat_frames: Dict[int, float] = {}
     grouping_locks: List[Tuple[int, int, int]] = []
+    implied_grouping_locks: List[Tuple[int, int, int]] = []
     tempo_scale_locks: List[Tuple[int, int, float]] = []
+    wts_vocab_limit = (
+        len(WRITTEN_TS_NAMES)
+        if n_wts_classes is None
+        else min(len(WRITTEN_TS_NAMES), max(0, int(n_wts_classes)))
+    )
 
     for lk in locks:
         f_exact = lk.time_sec * FRAME_RATE_HZ
@@ -509,9 +528,17 @@ def _parse_user_locks(
             locked_beat_frames[f_idx] = lk.time_sec
         elif lk.kind == "grouping" and lk.value is not None:
             grouping_locks.append((f_idx, f_end, int(lk.value)))
+        elif lk.kind == "written_ts" and lk.value is not None:
+            w_id = int(lk.value)
+            if 0 <= w_id < wts_vocab_limit:
+                w_name = WRITTEN_TS_NAMES[w_id]
+                default_g_name = WRITTEN_TS_DEFAULT_GROUPING.get(w_name)
+                if w_name != "other" and default_g_name is not None and default_g_name in PULSE_GROUPING_TO_ID:
+                    implied_grouping_locks.append((f_idx, f_end, int(PULSE_GROUPING_TO_ID[default_g_name])))
         elif lk.kind == "tempo_scale" and lk.value is not None:
             tempo_scale_locks.append((f_idx, f_end, float(lk.value)))
 
+    grouping_locks.extend(implied_grouping_locks)
     return locked_db_frames, locked_beat_frames, grouping_locks, tempo_scale_locks
 
 
@@ -576,6 +603,106 @@ def reconcile_beats_semi_markov(
         locks: Optional user override locks (`downbeat`, `beat`, `grouping`, `tempo_scale`, `written_ts`).
         use_rust: Dispatch DP decoding to the compiled `scorer_reconciler` Rust extension when available.
     """
+    grid = _reconcile_beats_semi_markov_core(
+        emissions,
+        locks=locks,
+        config=config,
+        ibi_prior=ibi_prior,
+        use_rust=use_rust,
+    )
+    if not locks or len(grid.beats_sec) < 2 or not grid.downbeat_indices:
+        return grid
+
+    n_wts_classes = _extract_n_wts_classes(emissions)
+    wts_vocab_limit = min(len(WRITTEN_TS_NAMES), n_wts_classes)
+    wts_locks = [
+        lk
+        for lk in locks
+        if lk.kind == "written_ts"
+        and lk.value is not None
+        and 0 <= int(lk.value) < wts_vocab_limit
+    ]
+    if not wts_locks:
+        return grid
+
+    explicit_grp_ranges = [
+        (float(lk.time_sec), float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9)
+        for lk in locks
+        if lk.kind == "grouping" and lk.value is not None
+    ]
+    extra_bar_locks: List[UserOverrideLock] = []
+    seen_ranges: set[Tuple[float, float, int]] = set()
+    offending_runs: List[Tuple[int, float, float]] = []  # (g_id, run_lo_sec, run_hi_sec)
+    num_bars = len(grid.downbeat_indices)
+    beats = grid.beats_sec
+    for b_idx in range(num_bars):
+        tb_s = float(beats[grid.downbeat_indices[b_idx]])
+        tb_e = (
+            float(beats[grid.downbeat_indices[b_idx + 1]])
+            if b_idx + 1 < num_bars
+            else (float(beats[-1]) + 0.5)
+        )
+        matched_g: Optional[int] = None
+        for lk in wts_locks:
+            t_s = float(lk.time_sec)
+            t_e = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
+            if not (tb_e > t_s + 1e-6 and tb_s < t_e - 1e-6):
+                continue
+            w_id = int(lk.value)
+            if grid.segment_at_beat(grid.downbeat_indices[b_idx]).written_ts_id == w_id:
+                continue
+            if any(lo <= tb_s + 1e-6 < hi for lo, hi in explicit_grp_ranges):
+                continue
+            default_g_name = WRITTEN_TS_DEFAULT_GROUPING.get(WRITTEN_TS_NAMES[w_id])
+            if default_g_name is None or default_g_name not in PULSE_GROUPING_TO_ID:
+                continue
+            matched_g = int(PULSE_GROUPING_TO_ID[default_g_name])
+            break
+        if matched_g is not None:
+            if offending_runs and offending_runs[-1][0] == matched_g and abs(offending_runs[-1][2] - tb_s) <= 0.05:
+                prev_g, prev_lo, _ = offending_runs[-1]
+                offending_runs[-1] = (prev_g, prev_lo, tb_e)
+            else:
+                offending_runs.append((matched_g, tb_s, tb_e))
+
+    existing_db_times = [float(lk.time_sec) for lk in locks if lk.kind == "downbeat"]
+    for g_id, run_tb_s, run_tb_e in offending_runs:
+        lo_b = max(0.0, run_tb_s - 0.03)
+        hi_b = max(lo_b + 0.05, run_tb_e - 0.03)
+        key = (round(lo_b, 4), round(hi_b, 4), g_id)
+        if key not in seen_ranges:
+            seen_ranges.add(key)
+            if not any(abs(t_db - run_tb_s) <= 0.04 for t_db in existing_db_times):
+                extra_bar_locks.append(UserOverrideLock(kind="downbeat", time_sec=run_tb_s))
+            extra_bar_locks.append(
+                UserOverrideLock(kind="grouping", time_sec=lo_b, end_time_sec=hi_b, value=g_id)
+            )
+
+    if not extra_bar_locks:
+        return grid
+
+    explicit_grps = [lk for lk in locks if lk.kind == "grouping"]
+    other_locks = [lk for lk in locks if lk.kind != "grouping"]
+    retried = _reconcile_beats_semi_markov_core(
+        emissions,
+        locks=explicit_grps + extra_bar_locks + other_locks,
+        config=config,
+        ibi_prior=ibi_prior,
+        use_rust=use_rust,
+    )
+    retried.locks = list(locks)
+    return retried
+
+
+def _reconcile_beats_semi_markov_core(
+    emissions: Dict[str, np.ndarray],
+    *,
+    locks: Sequence[UserOverrideLock] = (),
+    config: ReconcilerConfig = ReconcilerConfig(),
+    ibi_prior: Optional[np.ndarray] = None,
+    use_rust: bool = True,
+) -> BeatGridV2:
+    """Single-pass semi-Markov DP beat, downbeat, and multi-metre decoder."""
     n_frames = len(emissions["event_probs"])
     if n_frames < 20:
         return BeatGridV2([], [], [MetreSegment(0, 1, 2, 0, 1.0)])
@@ -585,8 +712,9 @@ def reconcile_beats_semi_markov(
     if tb_min > tb_max:
         raise ValueError("tempo_band_min_bin must be <= tempo_band_max_bin")
 
+    n_wts_classes = _extract_n_wts_classes(emissions)
     locked_db_frames, locked_beat_frames, grouping_locks, tempo_scale_locks = _parse_user_locks(
-        locks, n_frames
+        locks, n_frames, n_wts_classes=n_wts_classes
     )
 
     phase_raw = emissions.get("phase_sc")
@@ -1663,11 +1791,25 @@ def _respects_user_locks(grid: BeatGridV2, locks: Sequence[UserOverrideLock]) ->
                     if grid.segment_at_beat(bi).pulse_grouping_id != int(lk.value):
                         return False
         elif lk.kind == "written_ts" and lk.value is not None and beats.size > 0:
-            t_end = float(lk.end_time_sec) if lk.end_time_sec is not None else float(beats[-1]) + 1.0
-            for bi, bt in enumerate(grid.beats_sec):
-                if t - 0.03 <= bt < t_end - 0.03:
-                    if grid.segment_at_beat(bi).written_ts_id != int(lk.value):
-                        return False
+            t_end = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
+            num_bars = len(grid.downbeat_indices)
+            if num_bars > 0:
+                for b_idx in range(num_bars):
+                    tb_s = float(beats[grid.downbeat_indices[b_idx]])
+                    tb_e = (
+                        float(beats[grid.downbeat_indices[b_idx + 1]])
+                        if b_idx + 1 < num_bars
+                        else (float(beats[-1]) + 0.5)
+                    )
+                    if tb_e > t + 1e-6 and tb_s < t_end - 1e-6:
+                        if grid.segment_at_beat(grid.downbeat_indices[b_idx]).written_ts_id != int(lk.value):
+                            return False
+            else:
+                t_beat_end = float(lk.end_time_sec) if lk.end_time_sec is not None else float(beats[-1]) + 1.0
+                for bi, bt in enumerate(grid.beats_sec):
+                    if t - 0.03 <= bt < t_beat_end - 0.03:
+                        if grid.segment_at_beat(bi).written_ts_id != int(lk.value):
+                            return False
     return True
 
 
@@ -1879,6 +2021,101 @@ def _build_opening_phase_half_shift_candidate(
     return None
 
 
+def _attach_comparable_dp_score(
+    grid: BeatGridV2,
+    emissions: Dict[str, np.ndarray],
+    config: ReconcilerConfig,
+    ibi_prior: Optional[np.ndarray],
+) -> BeatGridV2:
+    comp_tot, comp_pb = score_beatgrid_under_emissions(grid, emissions, config, ibi_prior=ibi_prior)
+    grid.debug["comparable_dp_score"] = comp_tot
+    grid.debug["comparable_dp_score_per_beat"] = comp_pb
+    return grid
+
+
+def _run_reconcile_candidate(
+    emissions: Dict[str, np.ndarray],
+    locks: Sequence[UserOverrideLock],
+    cand_locks: Sequence[UserOverrideLock],
+    cand_cfg: ReconcilerConfig,
+    kind: str,
+    ibi_prior: Optional[np.ndarray],
+    use_rust: bool,
+) -> Optional[BeatGridV2]:
+    try:
+        g = reconcile_beats_semi_markov(
+            emissions,
+            locks=cand_locks,
+            config=cand_cfg,
+            ibi_prior=ibi_prior,
+            use_rust=use_rust,
+        )
+    except ValueError:
+        return None
+    if len(g.beats_sec) < 2:
+        return None
+    # Keep only actual user locks on the returned BeatGridV2 and verify every lock holds
+    g.locks = list(locks)
+    if locks and not _respects_user_locks(g, locks):
+        return None
+    g.debug["hypothesis_kind"] = kind  # type: ignore[assignment]
+    return _attach_comparable_dp_score(g, emissions, cand_cfg, ibi_prior)
+
+
+def reconcile_beats_with_opening_parity(
+    emissions: Dict[str, np.ndarray],
+    notes: Optional[Sequence[object]] = None,
+    *,
+    locks: Sequence[UserOverrideLock] = (),
+    config: ReconcilerConfig = ReconcilerConfig(),
+    ibi_prior: Optional[np.ndarray] = None,
+    use_rust: bool = True,
+) -> List[BeatGridV2]:
+    """Run primary DP and conditionally add only the opening-phase opposite-parity candidate.
+
+    Returns `[primary]` with zero extra DP calls when opening phase evidence is unambiguous
+    or constrained by opening beat/downbeat locks, and `[primary, opening_phase_half_shift]`
+    when sparse/ambiguous opening parity triggers without running octave/grouping DP searches.
+    """
+    primary = reconcile_beats_semi_markov(
+        emissions,
+        locks=locks,
+        config=config,
+        ibi_prior=ibi_prior,
+        use_rust=use_rust,
+    )
+    primary.debug["hypothesis_kind"] = "primary"  # type: ignore[assignment]
+    _attach_comparable_dp_score(primary, emissions, config, ibi_prior)
+    if len(primary.beats_sec) < 2:
+        return [primary]
+
+    phase_ctx = _analyze_opening_phase_context(primary, emissions, notes, locks)
+    if phase_ctx is None:
+        return [primary]
+
+    open_ref, ibi0, _m_lo, _m_pon, _m_cos, _skipped = phase_ctx
+
+    def _run_cand(
+        cand_locks: Sequence[UserOverrideLock],
+        cand_cfg: ReconcilerConfig,
+        kind: str,
+    ) -> Optional[BeatGridV2]:
+        return _run_reconcile_candidate(emissions, locks, cand_locks, cand_cfg, kind, ibi_prior, use_rust)
+
+    p_grid = _build_opening_phase_half_shift_candidate(
+        primary,
+        open_ref,
+        ibi0,
+        emissions,
+        locks,
+        config,
+        _run_cand,
+    )
+    if p_grid is not None:
+        return [primary, p_grid]
+    return [primary]
+
+
 def reconcile_beats_topk(
     emissions: Dict[str, np.ndarray],
     notes: Optional[Sequence[object]] = None,
@@ -1901,10 +2138,7 @@ def reconcile_beats_topk(
          grouping has a runner-up written TS with non-trivial posterior mass.
     """
     def _attach_comparable_score(g: BeatGridV2) -> BeatGridV2:
-        comp_tot, comp_pb = score_beatgrid_under_emissions(g, emissions, config, ibi_prior=ibi_prior)
-        g.debug["comparable_dp_score"] = comp_tot
-        g.debug["comparable_dp_score_per_beat"] = comp_pb
-        return g
+        return _attach_comparable_dp_score(g, emissions, config, ibi_prior)
 
     primary = reconcile_beats_semi_markov(
         emissions,
@@ -1948,22 +2182,7 @@ def reconcile_beats_topk(
         cand_cfg: ReconcilerConfig,
         kind: str,
     ) -> Optional[BeatGridV2]:
-        try:
-            g = reconcile_beats_semi_markov(
-                emissions,
-                locks=cand_locks,
-                config=cand_cfg,
-                ibi_prior=ibi_prior,
-                use_rust=use_rust,
-            )
-        except ValueError:
-            return None
-        if len(g.beats_sec) < 2:
-            return None
-        # Keep only actual user locks on the returned BeatGridV2
-        g.locks = list(locks)
-        g.debug["hypothesis_kind"] = kind  # type: ignore[assignment]
-        return _attach_comparable_score(g)
+        return _run_reconcile_candidate(emissions, locks, cand_locks, cand_cfg, kind, ibi_prior, use_rust)
 
     # 2. Alternative tempo-octave hypotheses (2x slower IBI & 0.5x faster IBI)
     octave_cands: List[BeatGridV2] = []
@@ -2022,8 +2241,18 @@ def reconcile_beats_topk(
             if g not in ordered_alt_grps:
                 ordered_alt_grps.append(g)
 
-        # Evaluate up to 2 top competing groupings (keeps total latency low!)
-        for alt_g in ordered_alt_grps[: max(2, k - 2)]:
+        wts_lock_vals = {
+            int(lk.value)
+            for lk in locks
+            if lk.kind == "written_ts" and lk.value is not None
+        }
+        # Evaluate up to 2 top competing groupings that can satisfy active written_ts locks
+        compatible_alt_grps = [
+            alt_g
+            for alt_g in ordered_alt_grps
+            if all(w in compatible_written_ts_ids(alt_g) for w in wts_lock_vals)
+        ]
+        for alt_g in compatible_alt_grps[: max(2, k - 2)]:
             cand_locks = list(locks) + [UserOverrideLock(kind="grouping", time_sec=0.0, value=alt_g)]
             g = _run_candidate(cand_locks, config, f"grouping_{PULSE_GROUPING_NAMES[alt_g]}")
             if g is not None and _is_distinct_grid(g, [primary] + octave_cands + grouping_cands):

@@ -15,12 +15,16 @@ from scorer.m2.reconciler import (
     ReconcilerConfig,
     _build_opening_phase_half_shift_candidate,
     _is_distinct_grid,
+    _respects_user_locks,
     prepend_opening_beats_for_notes,
+    reconcile_beats_semi_markov,
     reconcile_beats_topk,
+    reconcile_beats_with_opening_parity,
 )
 from scorer.m2.rerank import (
     RerankConfig,
     rerank_beatgrids_with_model2,
+    select_best_written_scale_sibling,
     select_disputed_note_windows,
     select_representative_note_windows,
 )
@@ -28,6 +32,7 @@ from scorer.m2.vocab import (
     NUM_IBI_BINS,
     NUM_PULSE_GROUPINGS,
     NUM_WRITTEN_TS,
+    PULSE_GROUPING_TO_ID,
     WRITTEN_TS_TO_ID,
     ibi_sec_to_bin,
 )
@@ -606,3 +611,260 @@ def test_disputed_window_handles_empty_leading_rest_and_candidate_order() -> Non
     w_b, wt_b = select_disputed_note_windows(full_notes, [], [g_oct, g_o0, g_p0])
     assert wt_a == wt_b == [0.35, 0.65]
     assert [len(x[0]) for x in w_a] == [len(x[0]) for x in w_b]
+
+
+def test_written_scale_sibling_skips_heterogeneous_and_preserves_provenance() -> None:
+    notes = [NoteEvent(0.5 * i, 0.5 * i + 0.2, 60 + (i % 5), 64, f"ws_{i}") for i in range(64)]
+    beats = [0.5 * i for i in range(64)]
+    dbs = list(range(0, 64, 2))  # 32 bars, 2 beats/bar
+
+    # 1. Heterogeneous multi-TS grid (2/4 -> 2/2) MUST be skipped untouched
+    hetero = BeatGridV2(
+        beats_sec=beats,
+        downbeat_indices=dbs,
+        metre_segments=[
+            MetreSegment(0, 16, 0, WRITTEN_TS_TO_ID["2/4"], 1.0),
+            MetreSegment(16, 32, 0, WRITTEN_TS_TO_ID["2/2"], 2.0),
+        ],
+        tempo_bpm_median=120.0,
+    )
+
+    def _never_called(*_args, **_kwargs):
+        raise AssertionError("heterogeneous multi-TS grid should skip written-scale sibling eval")
+
+    chosen_h, diags_h = select_best_written_scale_sibling(notes, [], hetero, _never_called)
+    assert chosen_h is hetero
+    assert diags_h == []
+
+    # 2. Homogeneous 2/4 grid switches to 2/2 when scale evidence strongly favors 2/2,
+    #    while preserving locks and original hypothesis_kind provenance.
+    lock = UserOverrideLock(kind="downbeat", time_sec=0.0)
+    homo = BeatGridV2(
+        beats_sec=beats,
+        downbeat_indices=dbs,
+        metre_segments=[MetreSegment(0, 32, 0, WRITTEN_TS_TO_ID["2/4"], 1.0)],
+        tempo_bpm_median=120.0,
+        locks=[lock],
+        debug={"hypothesis_kind": "opening_phase_half_shift"},
+    )
+
+    def _favor_2_2(_w_notes, _w_pedals, cand_grid):
+        if cand_grid.time_signature.label == "2/2":
+            return (0.20, 0.01, 0.02, (0.02, 0.96, 0.02))
+        return (1.20, 0.08, 0.15, (0.05, 0.10, 0.85))
+
+    chosen, diags = select_best_written_scale_sibling(notes, [], homo, _favor_2_2)
+    assert chosen.time_signature.label == "2/2"
+    assert chosen.locks == [lock]
+    assert chosen.debug.get("hypothesis_kind") == "opening_phase_half_shift"
+    assert chosen.debug.get("written_scale_decision", {}).get("from") == "2/4"
+    assert chosen.debug.get("written_scale_decision", {}).get("to") == "2/2"
+    assert diags[0].time_signature == "2/2"
+
+    # 3. Non-finite Pass-1 scale evidence cleanly refuses to switch
+    def _nan_scale(_w_notes, _w_pedals, _cand_grid):
+        return (0.20, 0.01, 0.02, (float("nan"), 0.5, 0.5))
+
+    chosen_nan, diags_nan = select_best_written_scale_sibling(notes, [], homo, _nan_scale)
+    assert chosen_nan is homo
+    assert diags_nan == []
+
+
+def test_reconcile_beats_with_opening_parity_avoids_extraneous_dp_searches(monkeypatch: pytest.MonkeyPatch) -> None:
+    import scorer.m2.reconciler as rec_mod
+
+    orig_semi = rec_mod.reconcile_beats_semi_markov
+    call_count = 0
+
+    def _counting_semi(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_semi(*args, **kwargs)
+
+    monkeypatch.setattr(rec_mod, "reconcile_beats_semi_markov", _counting_semi)
+
+    em_clear = _build_synthetic_emissions(duration_sec=20.0, ibi_sec=1.0, clear_phase=True)
+    cands_clear = reconcile_beats_with_opening_parity(em_clear)
+    assert len(cands_clear) == 1
+    assert cands_clear[0].debug.get("hypothesis_kind") == "primary"
+    assert call_count == 1
+
+    call_count = 0
+    em_ambig = _build_synthetic_emissions(duration_sec=20.0, ibi_sec=1.0, n_ambiguous_beats=6, clear_phase=False)
+    cands_ambig = reconcile_beats_with_opening_parity(em_ambig)
+    assert len(cands_ambig) == 2
+    assert [c.debug.get("hypothesis_kind") for c in cands_ambig] == ["primary", "opening_phase_half_shift"]
+    assert call_count >= 2
+
+
+def test_standalone_written_ts_lock_overrides_incompatible_grouping() -> None:
+    # Emissions strongly favor 2-sim (2/2) with clear 2-beat downbeat spacing.
+    em = _build_synthetic_emissions(duration_sec=24.0, ibi_sec=0.5, clear_phase=True)
+    em["grouping_logits"][:, :] = -6.0
+    em["grouping_logits"][:, PULSE_GROUPING_TO_ID["2-sim"]] = 6.0
+    em["written_ts_logits"][:, :] = -6.0
+    em["written_ts_logits"][:, WRITTEN_TS_TO_ID["2/2"]] = 6.0
+
+    # Without locks, primary DP selects 2-sim / 2/2.
+    g_unlocked = reconcile_beats_semi_markov(em)
+    assert g_unlocked.metre_segments[0].written_ts_id == WRITTEN_TS_TO_ID["2/2"]
+
+    # Standalone written_ts=4/4 lock must force compatible 4-sim grouping and 4/4 segment.
+    locks = [UserOverrideLock(kind="written_ts", time_sec=0.0, value=WRITTEN_TS_TO_ID["4/4"])]
+    g_semi = reconcile_beats_semi_markov(em, locks=locks)
+    assert g_semi.metre_segments
+    assert all(
+        seg.written_ts_id == WRITTEN_TS_TO_ID["4/4"]
+        and seg.pulse_grouping_id == PULSE_GROUPING_TO_ID["4-sim"]
+        for seg in g_semi.metre_segments
+    )
+    assert _respects_user_locks(g_semi, locks)
+
+    cands = reconcile_beats_with_opening_parity(em, locks=locks)
+    assert cands
+    for c in cands:
+        assert all(
+            seg.written_ts_id == WRITTEN_TS_TO_ID["4/4"]
+            and seg.pulse_grouping_id == PULSE_GROUPING_TO_ID["4-sim"]
+            for seg in c.metre_segments
+        )
+        assert _respects_user_locks(c, locks)
+
+    # Top-K rerank candidate generation must NEVER emit incompatible grouping_* alternatives.
+    cands_topk = reconcile_beats_topk(em, k=4, locks=locks)
+    assert cands_topk
+    for c in cands_topk:
+        assert all(
+            seg.written_ts_id == WRITTEN_TS_TO_ID["4/4"]
+            and seg.pulse_grouping_id == PULSE_GROUPING_TO_ID["4-sim"]
+            for seg in c.metre_segments
+        )
+        assert _respects_user_locks(c, locks)
+
+
+def test_explicit_grouping_lock_takes_precedence_over_written_ts_default() -> None:
+    em = _build_synthetic_emissions(duration_sec=20.0, ibi_sec=0.5, clear_phase=True)
+    # 3/8 defaults to 3-sim, but is also compatible with explicit 1-sim grouping lock.
+    locks = [
+        UserOverrideLock(kind="grouping", time_sec=0.0, value=PULSE_GROUPING_TO_ID["1-sim"]),
+        UserOverrideLock(kind="written_ts", time_sec=0.0, value=WRITTEN_TS_TO_ID["3/8"]),
+    ]
+    g = reconcile_beats_semi_markov(em, locks=locks)
+    assert g.metre_segments
+    assert all(
+        seg.pulse_grouping_id == PULSE_GROUPING_TO_ID["1-sim"]
+        and seg.written_ts_id == WRITTEN_TS_TO_ID["3/8"]
+        for seg in g.metre_segments
+    )
+    assert _respects_user_locks(g, locks)
+
+
+def test_written_scale_sibling_rejects_partial_invalid_scale_and_preserves_vocab_shape() -> None:
+    from scorer.m2.rerank import _aggregate_candidate_window_metrics, BatchedModel2GridScorer
+
+    # 1. One invalid/None window + one valid window must NOT produce aggregate scale probs.
+    agg = _aggregate_candidate_window_metrics(
+        [(0.2, 0.01, 0.02, None), (0.2, 0.01, 0.02, (0.01, 0.98, 0.01))],
+        [100.0, 100.0],
+        [0.5, 0.5],
+    )
+    assert agg[3] is None
+
+    # 2. If only 1 of 2 windows has non-finite scale_logits, sibling switch is blocked.
+    notes = [NoteEvent(0.25 * i, 0.25 * i + 0.15, 60 + (i % 7), 64, f"n_{i}") for i in range(900)]
+    beats = [0.5 * i for i in range(250)]
+    dbs = list(range(0, 250, 4))
+    grid = BeatGridV2(
+        beats_sec=beats,
+        downbeat_indices=dbs,
+        metre_segments=[MetreSegment(0, len(dbs), PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        tempo_bpm_median=120.0,
+    )
+
+    class _PartialNanScaleScorer:
+        def __call__(self, w_notes, _w_pedals, _cand_grid):
+            # First window yields NaN-equivalent None; second yields valid extreme 0.5x scale probs
+            if len(w_notes) > 0 and w_notes[0].onset_sec < 1.0:
+                return (0.2, 0.01, 0.02, None)
+            return (0.2, 0.01, 0.02, (0.98, 0.01, 0.01))
+
+    chosen_partial, diags_partial = select_best_written_scale_sibling(notes, [], grid, _PartialNanScaleScorer())
+    assert chosen_partial is grid
+    assert diags_partial == []
+
+    # 3. Non-finite 14-class written_ts_logits must preserve n_wts_classes=14 (never admit 4/8 or 4/2).
+    def _favor_4_2_if_offered(_w_notes, _w_pedals, cand_grid):
+        if cand_grid.time_signature.label != "4/4":
+            return (0.1, 0.01, 0.02, (0.01, 0.01, 0.98))
+        return (1.0, 0.05, 0.10, (0.01, 0.98, 0.01))
+
+    nan_wts_14 = {"written_ts_logits": np.full((10, 14), np.nan, dtype=np.float32)}
+    chosen_14, diags_14 = select_best_written_scale_sibling(notes[:64], [], grid, _favor_4_2_if_offered, emissions=nan_wts_14)
+    assert chosen_14 is grid
+    assert diags_14 == []
+
+
+def test_rerank_invalid_scale_cannot_benefit_and_midbar_or_oob_written_ts_locks() -> None:
+    # 1. Invalid/NaN scale evidence on candidate 1 must NOT beat valid candidate 0 via zero penalty.
+    notes = [NoteEvent(0.5 * i, 0.5 * i + 0.25, 60 + (i % 5), 64, f"s_{i}") for i in range(64)]
+    beats = [0.5 * i for i in range(48)]
+    dbs = list(range(0, 48, 4))
+    g_valid = BeatGridV2(
+        beats_sec=beats,
+        downbeat_indices=dbs,
+        metre_segments=[MetreSegment(0, len(dbs), PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        tempo_bpm_median=120.0,
+        debug={"hypothesis_kind": "primary", "comparable_dp_score": 10.0},
+    )
+    g_invalid_scale = BeatGridV2(
+        beats_sec=beats,
+        downbeat_indices=dbs,
+        metre_segments=[MetreSegment(0, len(dbs), PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["2/2"], 2.0)],
+        tempo_bpm_median=120.0,
+        debug={"hypothesis_kind": "written_ts_2/2", "comparable_dp_score": 10.0},
+    )
+
+    def _scorer_one_invalid(_w_notes, _w_pedals, cand_grid):
+        if cand_grid is g_invalid_scale:
+            # Slightly higher NLL (should lose!) and missing/NaN scale probs (previously gave 0 penalty)
+            return (0.25, 0.0, 0.0, None)
+        # Better NLL, but realistic non-1.0 scale penalty (-log(0.75) * 3.0 would flip if scale_pen applied asymmetrically)
+        return (0.20, 0.0, 0.0, (0.15, 0.75, 0.10))
+
+    best, diags = rerank_beatgrids_with_model2(
+        notes,
+        [],
+        [g_valid, g_invalid_scale],
+        _scorer_one_invalid,
+        config=RerankConfig(scale_mismatch_weight=3.0),
+    )
+    assert best is g_valid
+    assert diags[0].scale_mismatch_penalty == 0.0 and diags[1].scale_mismatch_penalty == 0.0
+
+    # 2. Mid-bar written_ts lock starting strictly between downbeats resolves bar grouping & passes lock check.
+    em = _build_synthetic_emissions(duration_sec=24.0, ibi_sec=0.5, clear_phase=True)
+    em["grouping_logits"][:, :] = -6.0
+    em["grouping_logits"][:, PULSE_GROUPING_TO_ID["2-sim"]] = 6.0
+    em["written_ts_logits"][:, :] = -6.0
+    em["written_ts_logits"][:, WRITTEN_TS_TO_ID["2/4"]] = 6.0
+
+    g_base = reconcile_beats_semi_markov(em)
+    assert len(g_base.downbeats_sec) >= 4
+    db2_t = float(g_base.downbeats_sec[2])
+    mid_bar_locks = [
+        UserOverrideLock(
+            kind="written_ts",
+            time_sec=db2_t + 0.18,
+            end_time_sec=db2_t + 0.35,
+            value=WRITTEN_TS_TO_ID["4/4"],
+        )
+    ]
+    g_mid = reconcile_beats_semi_markov(em, locks=mid_bar_locks)
+    assert _respects_user_locks(g_mid, mid_bar_locks)
+
+    # 3. Out-of-vocabulary written_ts lock (>= n_wts_classes) must NOT distort pulse grouping on 14-class emissions.
+    em_14 = dict(em)
+    em_14["written_ts_logits"] = em["written_ts_logits"][:, :14].copy()
+    oob_locks = [UserOverrideLock(kind="written_ts", time_sec=0.0, value=WRITTEN_TS_TO_ID["4/2"])]
+    g_oob = reconcile_beats_semi_markov(em_14, locks=oob_locks)
+    assert all(seg.pulse_grouping_id == PULSE_GROUPING_TO_ID["2-sim"] for seg in g_oob.metre_segments)

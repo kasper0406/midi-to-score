@@ -418,19 +418,21 @@ def _parse_scale_probs(scale_probs: ScaleProbsType) -> Optional[Tuple[float, flo
     if scale_probs is None:
         return None
     if isinstance(scale_probs, dict):
-        p_half = float(scale_probs.get("0.5x", scale_probs.get(0.5, 0.0)))
-        p_one = float(scale_probs.get("1x", scale_probs.get(1.0, 0.0)))
-        p_two = float(scale_probs.get("2x", scale_probs.get(2.0, 0.0)))
+        p_half = float(scale_probs.get("0.5x", scale_probs.get(0.5, float("nan"))))
+        p_one = float(scale_probs.get("1x", scale_probs.get(1.0, float("nan"))))
+        p_two = float(scale_probs.get("2x", scale_probs.get(2.0, float("nan"))))
         arr = np.array([p_half, p_one, p_two], dtype=np.float64)
     else:
         arr = np.asarray(scale_probs, dtype=np.float64).reshape(-1)
         if arr.size < 3:
             return None
         arr = arr[:3]
-    arr = np.clip(np.where(np.isfinite(arr), arr, 0.0), 1e-6, 1.0)
+    if not np.all(np.isfinite(arr)):
+        return None
+    if float(np.sum(np.maximum(arr, 0.0))) <= 0.0:
+        return None
+    arr = np.clip(arr, 1e-6, 1.0)
     total = float(np.sum(arr))
-    if total <= 0.0:
-        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
     arr = arr / total
     return (float(arr[0]), float(arr[1]), float(arr[2]))
 
@@ -500,9 +502,13 @@ def compute_model2_grid_metrics_from_logits(
             s_arr = np.mean(s_arr[mask], axis=0)
         if s_arr.size >= 3:
             s_arr = s_arr[:3]
-            s_shift = s_arr - np.max(s_arr)
-            sp = np.exp(s_shift) / np.sum(np.exp(s_shift))
-            scale_probs = (float(sp[0]), float(sp[1]), float(sp[2]))
+            if np.all(np.isfinite(s_arr)):
+                s_shift = s_arr - np.max(s_arr)
+                sp_raw = np.exp(s_shift)
+                sp_sum = float(np.sum(sp_raw))
+                if math.isfinite(sp_sum) and sp_sum > 0.0:
+                    sp = sp_raw / sp_sum
+                    scale_probs = (float(sp[0]), float(sp[1]), float(sp[2]))
 
     return mean_onset_nll, fallback_rate, extreme_subdiv_rate, scale_probs
 
@@ -554,6 +560,7 @@ def _aggregate_candidate_window_metrics(
     w_ext = 0.0
     w_scale = np.zeros((3,), dtype=np.float64)
     scale_weight_sum = 0.0
+    all_scale_valid = len(win_tuples) > 0
     weight_sum = 0.0
     for wi, (nll, fb, ext, sp_raw) in enumerate(win_tuples):
         w_cnt = float(note_counts[wi])
@@ -562,7 +569,9 @@ def _aggregate_candidate_window_metrics(
         w_nll += m_w * float(nll)
         w_fb += m_w * float(fb)
         w_ext += m_w * float(ext)
-        if sp is not None:
+        if sp is None:
+            all_scale_valid = False
+        else:
             w_scale += w_cnt * np.asarray(sp, dtype=np.float64)
             scale_weight_sum += w_cnt
         weight_sum += m_w
@@ -573,7 +582,7 @@ def _aggregate_candidate_window_metrics(
             float(w_scale[1] / scale_weight_sum),
             float(w_scale[2] / scale_weight_sum),
         )
-        if scale_weight_sum > 0.0
+        if (all_scale_valid and scale_weight_sum > 0.0)
         else None
     )
     return (w_nll * inv_w, w_fb * inv_w, w_ext * inv_w, sp_agg)
@@ -786,6 +795,27 @@ def _resolve_comparable_dp_norms(
     return out
 
 
+def _has_finite_scale_evidence(scale_probs: ScaleProbsType) -> bool:
+    """Return True iff raw Pass-1 scale probabilities contain finite positive mass."""
+    if scale_probs is None:
+        return False
+    if isinstance(scale_probs, dict):
+        vals = [
+            scale_probs.get("0.5x", scale_probs.get(0.5, float("nan"))),
+            scale_probs.get("1x", scale_probs.get(1.0, float("nan"))),
+            scale_probs.get("2x", scale_probs.get(2.0, float("nan"))),
+        ]
+        arr = np.asarray(vals, dtype=np.float64)
+    else:
+        arr = np.asarray(scale_probs, dtype=np.float64).reshape(-1)
+        if arr.size < 3:
+            return False
+        arr = arr[:3]
+    if not np.all(np.isfinite(arr)):
+        return False
+    return float(np.sum(np.maximum(arr, 0.0))) > 0.0
+
+
 def select_best_written_scale_sibling(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
@@ -799,9 +829,9 @@ def select_best_written_scale_sibling(
     """Select the best compatible same-beat written-scale sibling (`2/2` vs `2/4`, `3/8` vs `3/4`, `12/16` vs `12/8`).
 
     Runs zero extra DP calls (`K=1` friendly!) and evaluates all compatible written-TS denominators
-    in ONE batched Model 2 Pass-1 forward call (`<5 ms`), keeping `beats_sec` and `downbeat_indices`
-    strictly identical while using Model 2's `scale_logits` (`0.5x/1x/2x`), duration parsimony, and
-    optional Model 1 `written_ts_logits` prior to resolve written-scale errors.
+    in ONE batched Model 2 Pass-1 forward call (`<5 ms`), keeping `beats_sec`, `downbeat_indices`,
+    `locks`, and `debug["hypothesis_kind"]` intact while using Model 2's `scale_logits` (`0.5x/1x/2x`),
+    duration parsimony, and optional Model 1 `written_ts_logits` prior. Skips heterogeneous multi-TS grids.
     """
     if (
         not grid.beats_sec
@@ -810,19 +840,27 @@ def select_best_written_scale_sibling(
     ):
         return grid, []
 
+    # Skip heterogeneous multi-TS grids until segment-local scoring is supported so
+    # genuine denominator or grouping transitions (e.g. 2/4 -> 2/2) are never overwritten.
+    seg_keys = {(int(s.pulse_grouping_id), int(s.written_ts_id)) for s in grid.metre_segments}
+    if len(seg_keys) != 1:
+        return grid, []
+
     dom_seg = max(grid.metre_segments, key=lambda s: max(1, s.end_bar - s.start_bar))
     primary_grp = int(dom_seg.pulse_grouping_id)
     primary_wts = int(dom_seg.written_ts_id)
+    orig_hyp_kind = str(grid.debug.get("hypothesis_kind", "primary"))
 
     mean_wts_lp: Optional[np.ndarray] = None
     n_wts_classes = len(WRITTEN_TS_NAMES)
     if emissions is not None and emissions.get("written_ts_logits") is not None:
         wts = np.asarray(emissions["written_ts_logits"], dtype=np.float64)
-        if wts.ndim == 2 and len(wts) > 0:
-            wts_shift = wts - np.max(wts, axis=-1, keepdims=True)
-            wts_lp = wts_shift - np.log(np.sum(np.exp(wts_shift), axis=-1, keepdims=True))
-            mean_wts_lp = np.mean(wts_lp, axis=0)
-            n_wts_classes = int(mean_wts_lp.shape[-1])
+        if wts.ndim == 2 and wts.shape[-1] > 0:
+            n_wts_classes = int(wts.shape[-1])
+            if len(wts) > 0 and np.all(np.isfinite(wts)):
+                wts_shift = wts - np.max(wts, axis=-1, keepdims=True)
+                wts_lp = wts_shift - np.log(np.sum(np.exp(wts_shift), axis=-1, keepdims=True))
+                mean_wts_lp = np.mean(wts_lp, axis=0)
 
     compat = tuple(w for w in compatible_written_ts_ids(primary_grp) if w < n_wts_classes)
     alt_wts = [w for w in compat if w != primary_wts]
@@ -836,7 +874,9 @@ def select_best_written_scale_sibling(
         for seg in grid.metre_segments:
             if seg.pulse_grouping_id == primary_grp and seg.written_ts_id != alt_w:
                 sib = sib.rescale_segment_denominator(seg.start_bar, seg.end_bar, alt_w)
-        sib.debug["hypothesis_kind"] = f"written_ts_{WRITTEN_TS_NAMES[alt_w]}"  # type: ignore[assignment]
+        # Keep the upstream hypothesis provenance intact (`rescale_segment_denominator` already copies `locks` & `debug`)
+        sib.debug["hypothesis_kind"] = orig_hyp_kind  # type: ignore[assignment]
+        sib.debug["written_scale_candidate"] = WRITTEN_TS_NAMES[alt_w]  # type: ignore[assignment]
         siblings.append(sib)
         sib_wts_ids.append(alt_w)
 
@@ -847,6 +887,14 @@ def select_best_written_scale_sibling(
         max_windows=config.max_windows,
     )
     m2_scores = _evaluate_model2_candidates(windows, siblings, model2_scorer_fn)
+
+    # Validate finite Pass-1 metrics & scale evidence before applying any written-scale switch
+    primary_metrics = m2_scores[0]
+    if (
+        not all(math.isfinite(float(x)) for x in primary_metrics[:3])
+        or not _has_finite_scale_evidence(primary_metrics[3])
+    ):
+        return grid, []
 
     grp_label = (
         PULSE_GROUPING_NAMES[primary_grp]
@@ -860,11 +908,16 @@ def select_best_written_scale_sibling(
     primary_total = 0.0
     for ci, (sib, w_id) in enumerate(zip(siblings, sib_wts_ids)):
         mean_nll, fb_rate, ext_rate, sp_raw = m2_scores[ci]
+        if (
+            not (math.isfinite(float(mean_nll)) and math.isfinite(float(fb_rate)) and math.isfinite(float(ext_rate)))
+            or not _has_finite_scale_evidence(sp_raw)
+        ):
+            continue
         sp = _parse_scale_probs(sp_raw)
         scale_pen = _scale_mismatch_penalty(sp)
         wts_prior = (
             float(mean_wts_lp[w_id])
-            if (mean_wts_lp is not None and 0 <= w_id < len(mean_wts_lp))
+            if (mean_wts_lp is not None and 0 <= w_id < len(mean_wts_lp) and math.isfinite(float(mean_wts_lp[w_id])))
             else 0.0
         )
         parsimony_pen = (
@@ -881,7 +934,7 @@ def select_best_written_scale_sibling(
             primary_total = total_sc
 
         hyp_kind = (
-            str(sib.debug.get("hypothesis_kind", "primary"))
+            orig_hyp_kind
             if ci == 0
             else f"written_ts_{WRITTEN_TS_NAMES[w_id]}"
         )
@@ -905,6 +958,9 @@ def select_best_written_scale_sibling(
             total_score=total_sc,
         )
         scored.append((total_sc, ci, diag))
+
+    if not scored:
+        return grid, []
 
     scored.sort(key=lambda item: (-item[0], item[1]))
     ranked_diags: List[CandidateRerankDiagnostic] = []
@@ -932,9 +988,17 @@ def select_best_written_scale_sibling(
         )
 
     best_idx = ranked_diags[0].candidate_index
-    if best_idx != 0 and (ranked_diags[0].total_score - primary_total) <= float(min_margin):
-        return grid, ranked_diags
-    return siblings[best_idx], ranked_diags
+    margin = float(ranked_diags[0].total_score - primary_total)
+    if best_idx != 0 and margin > float(min_margin):
+        chosen = siblings[best_idx]
+        chosen.debug["written_scale_decision"] = {  # type: ignore[assignment]
+            "from": WRITTEN_TS_NAMES[primary_wts],
+            "to": WRITTEN_TS_NAMES[sib_wts_ids[best_idx]],
+            "margin": margin,
+            "original_hypothesis_kind": orig_hyp_kind,
+        }
+        return chosen, ranked_diags
+    return grid, ranked_diags
 
 
 def rerank_beatgrids_with_model2(
@@ -1017,6 +1081,9 @@ def rerank_beatgrids_with_model2(
         normalize_dp_scores=config.normalize_dp_scores,
     )
 
+    parsed_scales = [_parse_scale_probs(m[3]) for m in m2_scores]
+    use_scale_penalty = all(sp is not None for sp in parsed_scales)
+
     scored: List[Tuple[float, int, CandidateRerankDiagnostic]] = []
     for ci, grid in enumerate(candidate_grids):
         n_beats = len(grid.beats_sec)
@@ -1030,9 +1097,9 @@ def rerank_beatgrids_with_model2(
         else:
             bm_sc = 0.0
 
-        mean_nll, fb_rate, ext_rate, sp_raw = m2_scores[ci]
-        sp = _parse_scale_probs(sp_raw)
-        scale_pen = _scale_mismatch_penalty(sp)
+        mean_nll, fb_rate, ext_rate, _sp_raw = m2_scores[ci]
+        sp = parsed_scales[ci]
+        scale_pen = _scale_mismatch_penalty(sp) if use_scale_penalty else 0.0
         parsimony_pen = (
             config.fallback_weight * float(fb_rate)
             + config.extreme_subdiv_weight * float(ext_rate)
