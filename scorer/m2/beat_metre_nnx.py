@@ -1993,14 +1993,33 @@ def load_beat_metre_checkpoint(path: Path) -> Tuple[BeatMetreTransformerNNX, dic
     return model, payload.get("extra", {})
 
 
+def _symmetric_js_divergence(
+    logits_a: jax.Array,
+    logits_b: jax.Array,
+    mask: jax.Array,
+) -> jax.Array:
+    """Compute masked symmetric Jensen-Shannon divergence between two logit tensors `[B, N, C]`."""
+    log_pa = jax.nn.log_softmax(logits_a.astype(jnp.float32), axis=-1)
+    log_pb = jax.nn.log_softmax(logits_b.astype(jnp.float32), axis=-1)
+    pa = jnp.exp(log_pa)
+    pb = jnp.exp(log_pb)
+    m = jnp.maximum(1e-7, 0.5 * (pa + pb))
+    log_m = jnp.log(m)
+    kl_am = jnp.sum(pa * (log_pa - log_m), axis=-1)
+    kl_bm = jnp.sum(pb * (log_pb - log_m), axis=-1)
+    js = 0.5 * (kl_am + kl_bm)
+    return jnp.sum(js * mask) / jnp.maximum(1.0, jnp.sum(mask))
+
+
 def compute_beat_metre_loss(
     model: BeatMetreTransformerNNX,
     batch: Dict[str, jax.Array],
     *,
     deterministic: bool = False,
     rngs: Optional[nnx.Rngs] = None,
+    jitter_consistency_weight: float = 0.0,
 ) -> Tuple[jax.Array, Dict[str, jax.Array]]:
-    """Multi-task loss for BeatMetreTransformerNNX (downbeat + grouping + written_ts + octave)."""
+    """Multi-task loss for BeatMetreTransformerNNX (downbeat + grouping + written_ts + octave + jitter JS)."""
     cdtype = model.compute_dtype if model.compute_dtype is not None else jnp.float32
     x = batch["x_beats"].astype(cdtype)
     v_mask = batch["valid_mask"].astype(jnp.float32)
@@ -2033,18 +2052,33 @@ def compute_beat_metre_loss(
     oct_ce = optax.softmax_cross_entropy(out["octave_logits"].astype(jnp.float32), oct_sm)
     loss_oct = jnp.sum(oct_ce * o_mask) / jnp.maximum(1.0, jnp.sum(o_mask))
 
-    total = 1.00 * loss_db + 0.70 * loss_grp + 0.50 * loss_wts + 0.65 * loss_oct
+    # 5. Optional paired audio-jitter consistency regularization on grouping & written_ts logits
+    loss_jit = jnp.asarray(0.0, dtype=jnp.float32)
+    j_weight = float(jitter_consistency_weight)
+    if j_weight > 0.0 and "x_beats_jitter" in batch:
+        x_j = batch["x_beats_jitter"].astype(cdtype)
+        out_j = model(x_j, v_mask, deterministic=deterministic, rngs=rngs)
+        js_grp = _symmetric_js_divergence(out["grouping_logits"], out_j["grouping_logits"], m_mask)
+        js_wts = _symmetric_js_divergence(out["written_ts_logits"], out_j["written_ts_logits"], m_mask)
+        loss_jit = 0.5 * (js_grp + js_wts)
+
+    total = 1.00 * loss_db + 0.70 * loss_grp + 0.50 * loss_wts + 0.65 * loss_oct + j_weight * loss_jit
     return total, {
         "total": total,
         "downbeat": loss_db,
         "grouping": loss_grp,
         "written_ts": loss_wts,
         "octave": loss_oct,
+        "jitter_consistency": loss_jit,
     }
 
 
 # ---------------------------------------------------------------------------
 # Training Data Builder & Self-Contained Fast GPU Training CLI
+ALIGNMENT_VERSION = "v2_direct_transition_proj"
+DEFAULT_OFFSET_SEMANTICS = "est_beat_sec_direct_v2"
+
+
 # ---------------------------------------------------------------------------
 def _align_beat_targets(
     beats_sec: Sequence[float],
@@ -2075,6 +2109,168 @@ def _align_beat_targets(
     return db_flags, grp_ids, wts_ids
 
 
+def _compute_ref_beat_phases(
+    ref_arr: np.ndarray,
+    ref_db: np.ndarray,
+    time_signatures: Sequence[Tuple[float, TimeSignature, int]],
+) -> np.ndarray:
+    """Compute normalized `[0, 1)` within-bar beat phase for each reference beat."""
+    n_r = len(ref_arr)
+    phases = np.zeros((n_r,), dtype=np.float32)
+    if n_r == 0:
+        return phases
+    bpb_arr = np.full((n_r,), 4, dtype=np.int32)
+    if time_signatures:
+        sorted_ts = sorted(time_signatures, key=lambda x: x[0])
+        for si, (t_s, ts_obj, ann_bpb) in enumerate(sorted_ts):
+            t_e = sorted_ts[si + 1][0] if (si + 1 < len(sorted_ts)) else 1e18
+            lo = -1e18 if si == 0 else t_s - 0.02
+            sel = (ref_arr >= lo) & (ref_arr < t_e - 0.02)
+            bpb_val = int(ann_bpb) if int(ann_bpb) > 0 else max(1, int(ts_obj.numerator))
+            bpb_arr[sel] = bpb_val
+
+    db_indices = np.flatnonzero(ref_db > 0.5)
+    if len(db_indices) == 0:
+        for k in range(n_r):
+            bpb = max(1, int(bpb_arr[k]))
+            phases[k] = float(k % bpb) / float(bpb)
+        return phases
+
+    last_db = int(db_indices[0])
+    for k in range(n_r):
+        if ref_db[k] > 0.5:
+            last_db = k
+        bpb = max(1, int(bpb_arr[k]))
+        phases[k] = float((k - last_db) % bpb) / float(bpb)
+    return phases
+
+
+def project_ts_transitions(
+    est_arr: np.ndarray,
+    ref_arr: np.ndarray,
+    ref_grp: np.ndarray,
+    ref_wts: np.ndarray,
+    *,
+    ref_beat_types: Optional[Sequence[str]] = None,
+    tol_ibi_frac: float = 0.65,
+    window_beats: int = 4,
+    max_cands_per_transition: int = 12,
+) -> Tuple[list[Tuple[int, int]], np.ndarray, list[int]]:
+    """Project ground-truth TS/grouping change beats directly onto estimated beats.
+
+    Uses `±tol_ibi_frac * local_ref_ibi` tolerance and exact monotonic DP per overlapping
+    transition component so distinct transitions only collapse onto the same estimated beat
+    when physically impossible within `<1` estimated beat or `>1.5x` octave mismatch.
+
+    Returns:
+        `(projected, ts_chg_win, eligible_transitions)` where `projected` is a list of
+        `(r_chg, e_chg)` tuples, `ts_chg_win` marks `±window_beats` around each `e_chg`,
+        and `eligible_transitions` lists all non-`bR` transition beat indices in `ref_arr`.
+    """
+    n_e, n_r = len(est_arr), len(ref_arr)
+    ts_chg_win = np.zeros((n_e,), dtype=np.float32)
+    if n_e < 2 or n_r < 2:
+        return [], ts_chg_win, []
+
+    ref_raw = np.maximum(0.05, np.diff(ref_arr))
+    r_chgs = [
+        r for r in range(1, n_r)
+        if (ref_grp[r] != ref_grp[r - 1] or ref_wts[r] != ref_wts[r - 1])
+    ]
+    if ref_beat_types is not None:
+        r_chgs = [
+            r for r in r_chgs
+            if not (
+                (r < len(ref_beat_types) and ref_beat_types[r] == "bR")
+                or (r - 1 < len(ref_beat_types) and ref_beat_types[r - 1] == "bR")
+            )
+        ]
+    if not r_chgs:
+        return [], ts_chg_win, []
+
+    cand_entries: list[Tuple[int, list[Tuple[int, float]], int, int]] = []
+    for r in r_chgs:
+        t_r = float(ref_arr[r])
+        loc_ibi = float(np.median(ref_raw[max(0, r - 1) : min(n_r - 1, r + 1)]))
+        tol = float(tol_ibi_frac) * max(0.05, loc_ibi)
+        lo_e = int(np.searchsorted(est_arr, t_r - tol, side="left"))
+        hi_e = int(np.searchsorted(est_arr, t_r + tol, side="right"))
+        cands = [(e, abs(float(est_arr[e]) - t_r)) for e in range(lo_e, hi_e)]
+        if not cands:
+            continue
+        cands.sort(key=lambda x: (x[1], x[0]))
+        if len(cands) > max_cands_per_transition:
+            cands = cands[:max_cands_per_transition]
+        cands.sort(key=lambda x: x[0])
+        cand_entries.append((r, cands, cands[0][0], cands[-1][0]))
+
+    if not cand_entries:
+        return [], ts_chg_win, r_chgs
+
+    # Partition consecutive non-empty entries whose estimated-beat candidate spans overlap
+    components: list[list[Tuple[int, list[Tuple[int, float]]]]] = []
+    cur_comp: list[Tuple[int, list[Tuple[int, float]]]] = [(cand_entries[0][0], cand_entries[0][1])]
+    cur_max_e = cand_entries[0][3]
+    for r, cands, c_min_e, c_max_e in cand_entries[1:]:
+        if c_min_e <= cur_max_e:
+            cur_comp.append((r, cands))
+            cur_max_e = max(cur_max_e, c_max_e)
+        else:
+            components.append(cur_comp)
+            cur_comp = [(r, cands)]
+            cur_max_e = c_max_e
+    components.append(cur_comp)
+
+    projected: list[Tuple[int, int]] = []
+    for comp in components:
+        if len(comp) == 1:
+            r0, cands0 = comp[0]
+            e_best = min(cands0, key=lambda x: (x[1], x[0]))[0]
+            projected.append((r0, e_best))
+            continue
+
+        # Exact DP over component maximizing (strict_monotonic_steps, -collapse_cnt, -skip_cnt, -sum_dist)
+        # Strictly forbids backwards steps (cur_e < prev_e).
+        dp: dict[int, Tuple[Tuple[int, int, int, float], list[Tuple[int, int]]]] = {}
+        r0, cands0 = comp[0]
+        for e, dist in cands0:
+            dp[e] = ((0, 0, 0, -dist), [(r0, e)])
+
+        for r_t, cands_t in comp[1:]:
+            nxt_dp: dict[int, Tuple[Tuple[int, int, int, float], list[Tuple[int, int]]]] = {}
+            for cur_e, cur_dist in cands_t:
+                best_state = None
+                for prev_e, (prev_score, prev_path) in dp.items():
+                    if cur_e < prev_e:
+                        continue
+                    s_cnt, c_neg, sk_neg, d_neg = prev_score
+                    if cur_e > prev_e:
+                        cand_score = (s_cnt + 1, c_neg, sk_neg, d_neg - cur_dist)
+                    else:
+                        cand_score = (s_cnt, c_neg - 1, sk_neg, d_neg - cur_dist)
+                    if best_state is None or cand_score > best_state[0]:
+                        best_state = (cand_score, prev_path + [(r_t, cur_e)])
+                if best_state is not None:
+                    nxt_dp[cur_e] = best_state
+            if not nxt_dp:
+                # Non-decreasing carry-over skip if every prev_e strictly exceeded max(cands_t)
+                for prev_e, (prev_score, prev_path) in dp.items():
+                    s_cnt, c_neg, sk_neg, d_neg = prev_score
+                    nxt_dp[prev_e] = ((s_cnt, c_neg, sk_neg - 1, d_neg), list(prev_path))
+            dp = nxt_dp
+
+        best_end = max(dp.values(), key=lambda v: v[0])[1]
+        for pair_re in best_end:
+            projected.append(pair_re)
+
+    wb = max(0, int(window_beats))
+    for _r, e_chg in projected:
+        lo = max(0, e_chg - wb)
+        hi = min(n_e, e_chg + wb + 1)
+        ts_chg_win[lo:hi] = 1.0
+    return projected, ts_chg_win, r_chgs
+
+
 def _align_predicted_grid_targets(
     est_beats: Sequence[float],
     ref_beats: Sequence[float],
@@ -2083,13 +2279,21 @@ def _align_predicted_grid_targets(
     *,
     ref_beat_types: Optional[Sequence[str]] = None,
     tol_sec: float = 0.070,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Align predicted beats to reference beats within `±tol_sec` and assign local `0.5x/1x/2x` octave labels.
+    return_details: bool = False,
+):
+    """Directly match predicted beats to reference beats and project TS transitions.
+
+    Replaces midpoint-interval anchoring and duplicated end-IBI estimation with direct
+    beat-timestamp nearest matching, symmetric incoming/outgoing local IBIs, local-IBI
+    scaled tolerances, one-sided verified-`1x` tempo-jump rescue, and dedicated
+    `project_ts_transitions` alignment.
 
     Returns:
-        `(db_tgt, grp_tgt, wts_tgt, metre_mask, oct_tgt, oct_mask)` where `metre_mask` is `1.0`
-        strictly on `1x` beats matched to a reference beat within `±tol_sec` (masked `0.0` on
-        `0.5x`/`2x` or unaligned beats!).
+        `(db_tgt, grp_tgt, wts_tgt, metre_mask, oct_tgt, oct_mask)` when
+        `return_details=False` (default), or adds a 7th `details` dict when
+        `return_details=True` with `"beat_phase"`, `"octave_ratio"`, `"ts_change"`,
+        `"projected_transitions"`, `"eligible_transitions"`, `"matched_ref_indices"`,
+        and `"alignment_version"`.
     """
     n_e = len(est_beats)
     db_tgt = np.zeros((n_e,), dtype=np.float32)
@@ -2098,96 +2302,191 @@ def _align_predicted_grid_targets(
     metre_mask = np.zeros((n_e,), dtype=np.float32)
     oct_tgt = np.full((n_e,), OCTAVE_ONE, dtype=np.int32)
     oct_mask = np.zeros((n_e,), dtype=np.float32)
+    beat_phase = np.zeros((n_e,), dtype=np.float32)
+    oct_ratio = np.ones((n_e,), dtype=np.float32)
+    ts_chg_win = np.zeros((n_e,), dtype=np.float32)
+    k_match = np.full((n_e,), -1, dtype=np.int32)
+
     if n_e < 2 or len(ref_beats) < 2:
+        if return_details:
+            return db_tgt, grp_tgt, wts_tgt, metre_mask, oct_tgt, oct_mask, {
+                "beat_phase": beat_phase,
+                "octave_ratio": oct_ratio,
+                "ts_change": ts_chg_win,
+                "projected_transitions": [],
+                "eligible_transitions": [],
+                "matched_ref_indices": k_match,
+                "alignment_version": ALIGNMENT_VERSION,
+            }
         return db_tgt, grp_tgt, wts_tgt, metre_mask, oct_tgt, oct_mask
 
     est_arr = np.asarray(est_beats, dtype=np.float64)
     ref_arr = np.asarray(ref_beats, dtype=np.float64)
+    n_r = len(ref_arr)
     ref_db, ref_grp, ref_wts = _align_beat_targets(ref_arr, ref_downbeats, ref_time_signatures)
+    ref_phases = _compute_ref_beat_phases(ref_arr, ref_db, ref_time_signatures)
 
-    est_raw_ibis = np.maximum(0.05, np.diff(est_arr))
-    est_ibis = np.concatenate((est_raw_ibis, [est_raw_ibis[-1]]))
-    ref_ibis = np.maximum(0.05, np.diff(ref_arr))
-    ref_mids = 0.5 * (ref_arr[:-1] + ref_arr[1:])
+    est_raw = np.maximum(0.05, np.diff(est_arr))
+    ref_raw = np.maximum(0.05, np.diff(ref_arr))
 
-    n_ref_i = len(ref_ibis)
-    n_ref = len(ref_arr)
-    span_lo = float(ref_arr[0]) - 0.5
-    span_hi = float(ref_arr[-1]) + 0.5
+    # Symmetric incoming/outgoing IBIs with exact boundary handling (no duplicated end IBI)
+    est_in = np.empty((n_e,), dtype=np.float64)
+    est_in[0] = est_raw[0]
+    est_in[1:] = est_raw
+    est_out = np.empty((n_e,), dtype=np.float64)
+    est_out[:-1] = est_raw
+    est_out[-1] = est_raw[-1]
+    est_loc = np.array(
+        [float(np.median(est_raw[max(0, i - 1) : min(n_e - 1, i + 1)])) for i in range(n_e)],
+        dtype=np.float64,
+    )
 
-    # Nearest ref interval & nearest ref beat via searchsorted
-    mid_ins = np.searchsorted(ref_mids, est_arr)
+    ref_in = np.empty((n_r,), dtype=np.float64)
+    ref_in[0] = ref_raw[0]
+    ref_in[1:] = ref_raw
+    ref_out = np.empty((n_r,), dtype=np.float64)
+    ref_out[:-1] = ref_raw
+    ref_out[-1] = ref_raw[-1]
+    ref_loc = np.array(
+        [float(np.median(ref_raw[max(0, k - 1) : min(n_r - 1, k + 1)])) for k in range(n_r)],
+        dtype=np.float64,
+    )
+
+    span_lo = float(ref_arr[0]) - max(0.5, 0.65 * float(ref_raw[0]))
+    span_hi = float(ref_arr[-1]) + max(0.5, 0.65 * float(ref_raw[-1]))
     ref_ins = np.searchsorted(ref_arr, est_arr)
+
+    def _is_br_at(k_idx: int) -> bool:
+        if ref_beat_types is None:
+            return False
+        n_bt = len(ref_beat_types)
+        if 0 <= k_idx < n_bt and ref_beat_types[k_idx] == "bR":
+            return True
+        b_lo = max(0, k_idx - 1)
+        b_hi = min(n_bt, k_idx + 2)
+        return any(ref_beat_types[bi] == "bR" for bi in range(b_lo, b_hi))
+
+    projected, ts_chg_win, eligible_chgs = project_ts_transitions(
+        est_arr,
+        ref_arr,
+        ref_grp,
+        ref_wts,
+        ref_beat_types=ref_beat_types,
+    )
+
+    is_1x = np.zeros((n_e,), dtype=bool)
+    side_in_1x = np.zeros((n_e,), dtype=bool)
+    side_out_1x = np.zeros((n_e,), dtype=bool)
 
     for i in range(n_e):
         t_i = float(est_arr[i])
         if t_i < span_lo or t_i > span_hi:
             continue
-
-        # Local 3-beat rolling median IBI ratio = est_ibi / ref_ibi
-        e_lo = max(0, i - 1)
-        e_hi = min(n_e, i + 2)
-        est_ibi_med = float(np.median(est_ibis[e_lo:e_hi]))
-
-        mi = int(mid_ins[i])
-        if mi <= 0:
-            j = 0
-        elif mi >= n_ref_i:
-            j = n_ref_i - 1
-        else:
-            j = mi if abs(ref_mids[mi] - t_i) < abs(ref_mids[mi - 1] - t_i) else (mi - 1)
-        r_lo = max(0, j - 1)
-        r_hi = min(n_ref_i, j + 2)
-        # Mask out ALL heads (including 0.5x/2x octave) whenever the supporting reference interval
-        # or nearest reference beat is marked unreliable ("bR").
-        if ref_beat_types is not None:
-            ri_chk = int(ref_ins[i])
-            if ri_chk <= 0:
-                k_chk = 0
-            elif ri_chk >= n_ref:
-                k_chk = n_ref - 1
-            else:
-                k_chk = ri_chk if abs(ref_arr[ri_chk] - t_i) < abs(ref_arr[ri_chk - 1] - t_i) else (ri_chk - 1)
-            if k_chk < len(ref_beat_types) and ref_beat_types[k_chk] == "bR":
-                continue
-            b_lo = max(0, r_lo)
-            b_hi = min(len(ref_beat_types), r_hi + 1)
-            if any(ref_beat_types[bi] == "bR" for bi in range(b_lo, b_hi)):
-                continue
-        ref_ibi_med = float(np.median(ref_ibis[r_lo:r_hi]))
-        ratio = est_ibi_med / max(1e-4, ref_ibi_med)
-
-        if 0.78 <= ratio <= 1.28:
-            oct_tgt[i] = OCTAVE_ONE
-            oct_mask[i] = 1.0
-        elif 1.65 <= ratio <= 2.40:
-            # est_ibi is ~2x ref_ibi -> predicted grid is 0.5x too slow!
-            oct_tgt[i] = OCTAVE_HALF
-            oct_mask[i] = 1.0
-            continue
-        elif 0.40 <= ratio <= 0.62:
-            # est_ibi is ~0.5x ref_ibi -> predicted grid is 2.0x too fast!
-            oct_tgt[i] = OCTAVE_DOUBLE
-            oct_mask[i] = 1.0
-            continue
-        else:
-            # Ambiguous non-octave ratio (e.g., 3x / 2/3x / severe drift): mask out all heads
-            continue
-
-        # On verified 1x beats, align to nearest reference beat within ±tol_sec
         ri = int(ref_ins[i])
         if ri <= 0:
             k = 0
-        elif ri >= n_ref:
-            k = n_ref - 1
+        elif ri >= n_r:
+            k = n_r - 1
         else:
             k = ri if abs(ref_arr[ri] - t_i) < abs(ref_arr[ri - 1] - t_i) else (ri - 1)
-        if abs(float(ref_arr[k]) - t_i) <= tol_sec:
+        if _is_br_at(k):
+            continue
+        k_match[i] = k
+
+        r_sym = float(est_loc[i] / max(1e-4, ref_loc[k]))
+        oct_ratio[i] = np.float32(r_sym)
+        r_in = float(est_in[i] / max(1e-4, ref_in[k])) if (i > 0 and k > 0) else r_sym
+        r_out = float(est_out[i] / max(1e-4, ref_out[k])) if (i + 1 < n_e and k + 1 < n_r) else r_sym
+        side_in_1x[i] = 0.75 <= r_in <= 1.33
+        side_out_1x[i] = 0.75 <= r_out <= 1.33
+
+        if 0.74 <= r_sym <= 1.35:
+            oct_tgt[i] = OCTAVE_ONE
+            oct_mask[i] = 1.0
+            is_1x[i] = True
+        elif 1.65 <= r_sym <= 2.40:
+            # est_ibi is ~2x ref_ibi -> predicted grid is 0.5x too slow
+            oct_tgt[i] = OCTAVE_HALF
+            oct_mask[i] = 1.0
+        elif 0.40 <= r_sym <= 0.62:
+            # est_ibi is ~0.5x ref_ibi -> predicted grid is 2.0x too fast
+            oct_tgt[i] = OCTAVE_DOUBLE
+            oct_mask[i] = 1.0
+
+    # Tempo-jump / single-fermata rescue on verified 1x side continuation
+    # (never rescues already-classified 0.5x/2x octave beats)
+    tol_base = max(0.0, float(tol_sec))
+    for i in range(n_e):
+        k = int(k_match[i])
+        if k < 0 or oct_mask[i] > 0.5:
+            continue
+        r_m = float(ref_loc[k])
+        tol_tight = min(0.35 * r_m, max(tol_base, (tol_base / 0.28) * r_m))
+        if abs(float(ref_arr[k]) - float(est_arr[i])) <= tol_tight:
+            in_cont = side_in_1x[i] and (i > 0 and is_1x[i - 1])
+            out_cont = side_out_1x[i] and (i + 1 < n_e and is_1x[i + 1])
+            if in_cont or out_cont:
+                oct_tgt[i] = OCTAVE_ONE
+                oct_mask[i] = 1.0
+                is_1x[i] = True
+
+    from bisect import bisect_right
+
+    proj_es = [e_chg for _r_chg, e_chg in projected]
+    proj_rs = [r_chg for r_chg, _e_chg in projected]
+
+    def _seg_ref_label_index(est_i: int, k_ref: int) -> int:
+        if not proj_es:
+            return k_ref
+        seg = bisect_right(proj_es, est_i)
+        r_seg_lo = proj_rs[seg - 1] if seg > 0 else 0
+        r_seg_hi = proj_rs[seg] if seg < len(proj_rs) else n_r
+        if r_seg_lo >= r_seg_hi:
+            return min(max(k_ref, 0), n_r - 1)
+        return min(max(k_ref, r_seg_lo), r_seg_hi - 1)
+
+    for i in range(n_e):
+        if not is_1x[i]:
+            continue
+        k = int(k_match[i])
+        if k < 0:
+            continue
+        t_i = float(est_arr[i])
+        r_m = float(ref_loc[k])
+        tol = min(0.45 * r_m, max(tol_base, (tol_base / 0.20) * r_m))
+        if abs(float(ref_arr[k]) - t_i) <= tol:
+            k_lbl = _seg_ref_label_index(i, k)
             db_tgt[i] = ref_db[k]
-            grp_tgt[i] = ref_grp[k]
-            wts_tgt[i] = ref_wts[k]
+            grp_tgt[i] = ref_grp[k_lbl]
+            wts_tgt[i] = ref_wts[k_lbl]
+            beat_phase[i] = ref_phases[k]
             metre_mask[i] = 1.0
 
+    # Segment-consistent labels near projected TS transitions on verified 1x beats
+    if projected and tol_base > 0.0:
+        proj_tol_scale = min(0.55, 0.55 * (tol_base / 0.070)) if tol_base < 0.070 else 0.55
+        for _r_chg, e_chg in projected:
+            for i in range(max(0, e_chg - 4), min(n_e, e_chg + 5)):
+                if is_1x[i] and metre_mask[i] == 0.0:
+                    k = int(k_match[i])
+                    if k >= 0 and abs(float(ref_arr[k]) - float(est_arr[i])) <= proj_tol_scale * ref_loc[k]:
+                        k_lbl = _seg_ref_label_index(i, k)
+                        db_tgt[i] = ref_db[k]
+                        grp_tgt[i] = ref_grp[k_lbl]
+                        wts_tgt[i] = ref_wts[k_lbl]
+                        beat_phase[i] = ref_phases[k]
+                        metre_mask[i] = 1.0
+
+    if return_details:
+        return db_tgt, grp_tgt, wts_tgt, metre_mask, oct_tgt, oct_mask, {
+            "beat_phase": beat_phase,
+            "octave_ratio": oct_ratio,
+            "ts_change": ts_chg_win,
+            "projected_transitions": projected,
+            "eligible_transitions": eligible_chgs,
+            "matched_ref_indices": k_match,
+            "alignment_version": ALIGNMENT_VERSION,
+        }
     return db_tgt, grp_tgt, wts_tgt, metre_mask, oct_tgt, oct_mask
 
 
@@ -2204,6 +2503,71 @@ def _empty_bm_example(max_beats: int = BM_MAX_BEATS, feature_dim: int = BM_FEATU
     }
 
 
+def jitter_performance_for_consistency(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    rng: np.random.Generator,
+    *,
+    onset_jitter_ms: float = 11.0,
+    vel_jitter_std: float = 0.05,
+    dur_jitter_std: float = 0.04,
+) -> Tuple[List[NoteEvent], List[PedalInterval]]:
+    """Apply realism-calibrated audio timing/velocity/duration jitter with ZERO note drops or inserts."""
+    sigma_on = max(0.0, float(onset_jitter_ms) * 1e-3)
+    sigma_vel = max(0.0, float(vel_jitter_std))
+    sigma_dur = max(0.0, float(dur_jitter_std))
+    jit_notes: List[NoteEvent] = []
+    for n in notes:
+        dt = float(rng.normal(0.0, sigma_on)) if sigma_on > 0.0 else 0.0
+        on_j = max(0.0, float(n.onset_sec) + dt)
+        dur = max(0.02, float(n.offset_sec) - float(n.onset_sec))
+        dur_j = max(0.02, dur * (math.exp(float(rng.normal(0.0, sigma_dur))) if sigma_dur > 0.0 else 1.0))
+        vel_scale = math.exp(float(rng.normal(0.0, sigma_vel))) if sigma_vel > 0.0 else 1.0
+        vel_j = max(1, min(127, int(round(float(n.velocity) * vel_scale))))
+        jit_notes.append(NoteEvent(on_j, on_j + dur_j, int(n.pitch), vel_j, n.note_id))
+
+    sigma_ped = 0.7 * sigma_on
+    jit_peds: List[PedalInterval] = []
+    for p in pedals:
+        dp0 = float(rng.normal(0.0, sigma_ped)) if sigma_ped > 0.0 else 0.0
+        dp1 = float(rng.normal(0.0, sigma_ped)) if sigma_ped > 0.0 else 0.0
+        ps = max(0.0, float(p.onset_sec) + dp0)
+        pe = max(ps + 0.02, float(p.offset_sec) + dp1)
+        jit_peds.append(PedalInterval(ps, pe, int(p.value)))
+    return jit_notes, jit_peds
+
+
+def _select_boundary_centered_beat_crop(
+    n_tot: int,
+    max_beats: int,
+    transition_indices: Sequence[int],
+    rng: np.random.Generator,
+    *,
+    boundary_crop_prob: float = 0.0,
+    augment: bool = True,
+) -> Tuple[int, int]:
+    """Select `[s_i, e_i)` beat crop, centering around TS boundaries with offset jitter when selected."""
+    if n_tot > max_beats:
+        win_len = max_beats
+    elif augment and n_tot > 48 and rng.random() < 0.25:
+        win_len = int(rng.integers(32, n_tot + 1))
+    else:
+        return 0, n_tot
+
+    if transition_indices and boundary_crop_prob > 0.0 and rng.random() < float(boundary_crop_prob):
+        c = int(transition_indices[int(rng.integers(0, len(transition_indices)))])
+        margin = min(win_len // 4, max(8, win_len // 6))
+        raw_lo = c - win_len + margin + 1
+        raw_hi = c - margin
+        s_lo = max(0, min(n_tot - win_len, raw_lo))
+        s_hi = max(s_lo, min(n_tot - win_len, raw_hi))
+        s_i = int(rng.integers(s_lo, s_hi + 1))
+        return s_i, s_i + win_len
+
+    s_i = int(rng.integers(0, n_tot - win_len + 1)) if augment else 0
+    return s_i, s_i + win_len
+
+
 def _build_augmented_bm_example(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
@@ -2218,11 +2582,27 @@ def _build_augmented_bm_example(
     max_beats: int = BM_MAX_BEATS,
     feature_dim: int = BM_FEATURE_DIM,
     augment: bool = True,
+    boundary_crop_prob: float = 0.0,
+    rubato_aug_prob: float = 0.0,
+    emit_jitter_pair: bool = False,
+    jitter_onset_ms: float = 11.0,
 ) -> Dict[str, np.ndarray]:
     """Build one padded `[max_beats, feature_dim]` BeatMetre training/eval example with whole/local 0.5x/2x augs & `bR` masking."""
+    m1_preds_use = m1_preds
+    if augment and rubato_aug_prob > 0.0 and len(beats_sec) >= 6 and rng.random() < float(rubato_aug_prob):
+        from .train_model1 import warp_performance_with_rubato_curve
+
+        notes, pedals, beats_sec, downbeats_sec, time_signatures = warp_performance_with_rubato_curve(
+            notes, pedals, beats_sec, downbeats_sec, time_signatures, rng
+        )
+        m1_preds_use = None
+
     b_arr = np.asarray(beats_sec, dtype=np.float64)
     if len(b_arr) < 4:
-        return _empty_bm_example(max_beats, feature_dim)
+        ex_empty = _empty_bm_example(max_beats, feature_dim)
+        if emit_jitter_pair:
+            ex_empty["x_beats_jitter"] = ex_empty["x_beats"].copy()
+        return ex_empty
 
     db_true, grp_true, wts_true = _align_beat_targets(b_arr, downbeats_sec, time_signatures)
     if beat_types is not None and len(beat_types) == len(b_arr):
@@ -2313,17 +2693,21 @@ def _build_augmented_bm_example(
         db_use, grp_use, wts_use = db_true, grp_true, wts_true
         m_valid = True
 
-    # Random contiguous crop if sequence exceeds max_beats (or random subsequence crop on 25% of training examples)
+    # Boundary-centered or random contiguous crop
     n_tot = len(b_use)
-    if n_tot > max_beats:
-        s_i = int(rng.integers(0, n_tot - max_beats + 1)) if augment else 0
-        e_i = s_i + max_beats
-    elif augment and n_tot > 48 and rng.random() < 0.25:
-        sub_len = int(rng.integers(32, n_tot + 1))
-        s_i = int(rng.integers(0, n_tot - sub_len + 1))
-        e_i = s_i + sub_len
-    else:
-        s_i, e_i = 0, n_tot
+    trans_indices = [
+        i for i in range(1, n_tot)
+        if (m_valid and (m_mask_arr is None or (m_mask_arr[i] > 0.5 and m_mask_arr[i - 1] > 0.5))
+            and (grp_use[i] != grp_use[i - 1] or wts_use[i] != wts_use[i - 1]))
+    ]
+    s_i, e_i = _select_boundary_centered_beat_crop(
+        n_tot,
+        max_beats,
+        trans_indices,
+        rng,
+        boundary_crop_prob=float(boundary_crop_prob),
+        augment=augment,
+    )
 
     b_use = b_use[s_i:e_i].copy()
     rel_use = rel_use[s_i:e_i]
@@ -2370,12 +2754,20 @@ def _build_augmented_bm_example(
     feats = extract_beat_sync_features(
         aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
     )
+    feats_jit: Optional[np.ndarray] = None
+    if emit_jitter_pair:
+        jit_notes, jit_peds = jitter_performance_for_consistency(
+            aug_notes, aug_peds, rng, onset_jitter_ms=float(jitter_onset_ms)
+        )
+        feats_jit = extract_beat_sync_features(
+            jit_notes, jit_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
+        )
 
-    if m1_preds is not None:
+    if m1_preds_use is not None:
         # Use REAL Model 1 emissions indexed at aligned pre-stretch timestamps `b_use`
         # (with `m1_dropout` during training so standalone symbolic inference stays sharp!)
         if (not augment) or (rng.random() >= m1_dropout):
-            _fill_m1_summary_features(feats, b_use, m1_preds)
+            _fill_m1_summary_features(feats, b_use, m1_preds_use)
     elif augment and rng.random() < 0.40:
         # On 40% of synthetic/standalone samples (across ALL octave classes 0.5x/1x/2x so channel 32
         # never leaks the 1x label!), synthesize realistic noisy Model 1 summary channels (32..47).
@@ -2400,6 +2792,9 @@ def _build_augmented_bm_example(
         for b_i, bucket in enumerate(_WTS_DENOM_BUCKETS):
             feats[:, 45 + b_i] = np.sum(w_noisy[:, list(bucket)], axis=-1).astype(np.float32)
 
+    if feats_jit is not None:
+        feats_jit[:, 32:48] = feats[:, 32:48]
+
     ln = len(b_jit)
     x_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
     v_pad = np.zeros((max_beats,), dtype=np.float32)
@@ -2419,7 +2814,7 @@ def _build_augmented_bm_example(
         grp_pad[:ln] = grp_use
         wts_pad[:ln] = wts_use
     oct_pad[:ln] = oct_arr if oct_arr is not None else oct_cls
-    return {
+    out_ex: Dict[str, np.ndarray] = {
         "x_beats": x_pad,
         "valid_mask": v_pad,
         "metre_mask": m_pad,
@@ -2429,6 +2824,11 @@ def _build_augmented_bm_example(
         "written_ts": wts_pad,
         "octave": oct_pad,
     }
+    if feats_jit is not None:
+        xj_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
+        xj_pad[:ln] = feats_jit
+        out_ex["x_beats_jitter"] = xj_pad
+    return out_ex
 
 
 def _build_real_grid_bm_example(
@@ -2439,6 +2839,9 @@ def _build_real_grid_bm_example(
     feature_dim: int = BM_FEATURE_DIM,
     m1_dropout: float = 0.15,
     tol_sec: float = 0.070,
+    boundary_crop_prob: float = 0.0,
+    emit_jitter_pair: bool = False,
+    jitter_onset_ms: float = 11.0,
 ) -> Dict[str, np.ndarray]:
     """Build one padded training example from a REAL Model 1 + Rust predicted grid + real Model 1 emissions."""
     pred_grid: Optional[BeatGridV2] = item.get("pred_grid")
@@ -2457,6 +2860,9 @@ def _build_real_grid_bm_example(
             max_beats=max_beats,
             feature_dim=feature_dim,
             augment=True,
+            boundary_crop_prob=boundary_crop_prob,
+            emit_jitter_pair=emit_jitter_pair,
+            jitter_onset_ms=jitter_onset_ms,
         )
 
     b_arr = np.asarray(pred_grid.beats_sec, dtype=np.float64)
@@ -2473,25 +2879,31 @@ def _build_real_grid_bm_example(
     else:
         b_use = b_arr.copy()
 
-    db_use, grp_use, wts_use, m_use, oct_use, o_use = _align_predicted_grid_targets(
+    db_use, grp_use, wts_use, m_use, oct_use, o_use, align_details = _align_predicted_grid_targets(
         b_use,
         item["beats_sec"],
         item["downbeats_sec"],
         item["time_signatures"],
         ref_beat_types=item.get("beat_types"),
         tol_sec=tol_sec,
+        return_details=True,
     )
 
     n_tot = len(b_use)
-    if n_tot > max_beats:
-        s_i = int(rng.integers(0, n_tot - max_beats + 1))
-        e_i = s_i + max_beats
-    elif n_tot > 48 and rng.random() < 0.25:
-        sub_len = int(rng.integers(32, n_tot + 1))
-        s_i = int(rng.integers(0, n_tot - sub_len + 1))
-        e_i = s_i + sub_len
-    else:
-        s_i, e_i = 0, n_tot
+    trans_indices = [e_chg for _r_chg, e_chg in align_details.get("projected_transitions", [])]
+    if not trans_indices:
+        trans_indices = [
+            i for i in range(1, n_tot)
+            if m_use[i] > 0.5 and m_use[i - 1] > 0.5 and (grp_use[i] != grp_use[i - 1] or wts_use[i] != wts_use[i - 1])
+        ]
+    s_i, e_i = _select_boundary_centered_beat_crop(
+        n_tot,
+        max_beats,
+        trans_indices,
+        rng,
+        boundary_crop_prob=float(boundary_crop_prob),
+        augment=True,
+    )
 
     b_use = b_use[s_i:e_i].copy()
     db_use = db_use[s_i:e_i]
@@ -2530,8 +2942,18 @@ def _build_real_grid_bm_example(
     feats = extract_beat_sync_features(
         aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
     )
+    feats_jit: Optional[np.ndarray] = None
+    if emit_jitter_pair:
+        jit_notes, jit_peds = jitter_performance_for_consistency(
+            aug_notes, aug_peds, rng, onset_jitter_ms=float(jitter_onset_ms)
+        )
+        feats_jit = extract_beat_sync_features(
+            jit_notes, jit_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
+        )
     if m1_preds is not None and rng.random() >= m1_dropout:
         _fill_m1_summary_features(feats, b_use, m1_preds)
+    if feats_jit is not None:
+        feats_jit[:, 32:48] = feats[:, 32:48]
 
     ln = len(b_jit)
     x_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
@@ -2551,7 +2973,7 @@ def _build_real_grid_bm_example(
     grp_pad[:ln] = grp_use
     wts_pad[:ln] = wts_use
     oct_pad[:ln] = oct_use
-    return {
+    out_ex: Dict[str, np.ndarray] = {
         "x_beats": x_pad,
         "valid_mask": v_pad,
         "metre_mask": m_pad,
@@ -2561,6 +2983,11 @@ def _build_real_grid_bm_example(
         "written_ts": wts_pad,
         "octave": oct_pad,
     }
+    if feats_jit is not None:
+        xj_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
+        xj_pad[:ln] = feats_jit
+        out_ex["x_beats_jitter"] = xj_pad
+    return out_ex
 
 
 def _precompute_m1_subprocess(model1_ckpt_str: str, in_path_str: str, out_path_str: str) -> None:
@@ -2739,6 +3166,10 @@ def _sample_bm_batch(
     pdmx_rare_indices: Optional[Sequence[int]] = None,
     pdmx_common_indices: Optional[Sequence[int]] = None,
     rare_metre_prob: float = 0.48,
+    boundary_crop_prob: float = 0.0,
+    rubato_aug_prob: float = 0.0,
+    jitter_consistency_weight: float = 0.0,
+    jitter_onset_ms: float = 11.0,
 ) -> Dict[str, np.ndarray]:
     """Sample one work-balanced `[B, 1024, feature_dim]` batch mixing real predicted grids, ASAP oracle+M1, and PDMX."""
     from .synth import synthesize_expressive_performance
@@ -2758,6 +3189,7 @@ def _sample_bm_batch(
         raise RuntimeError("No training sources available for BeatMetre batch sampling.")
     names = [n for n, _ in avail]
     probs = [w / tot_w for _, w in avail]
+    emit_jitter = bool(float(jitter_consistency_weight) > 0.0)
 
     exs: List[Dict[str, np.ndarray]] = []
     for _ in range(batch_size):
@@ -2765,7 +3197,15 @@ def _sample_bm_batch(
         if src == "real_grid":
             bkt = real_grid_work_buckets[int(rng.integers(0, len(real_grid_work_buckets)))]
             it = bkt[int(rng.integers(0, len(bkt)))]
-            ex = _build_real_grid_bm_example(it, rng, feature_dim=feature_dim, m1_dropout=0.15)
+            ex = _build_real_grid_bm_example(
+                it,
+                rng,
+                feature_dim=feature_dim,
+                m1_dropout=0.15,
+                boundary_crop_prob=boundary_crop_prob,
+                emit_jitter_pair=emit_jitter,
+                jitter_onset_ms=jitter_onset_ms,
+            )
         elif src == "pdmx":
             if pdmx_rare_indices and pdmx_common_indices:
                 if rng.random() < float(rare_metre_prob):
@@ -2777,9 +3217,32 @@ def _sample_bm_batch(
             else:
                 p_idx = int(rng.integers(0, len(pdmx_scores)))
             bars, snotes, _ = pdmx_scores[p_idx]
-            perf = synthesize_expressive_performance(
-                bars, snotes, rng, rubato_bank=rubato_bank, target_window_sec=pdmx_window_sec
-            )
+            eff_pdmx_win: Optional[float] = pdmx_window_sec
+            if boundary_crop_prob > 0.0 and rng.random() < float(boundary_crop_prob):
+                from .train_model1 import get_pdmx_eligible_transition_quarters, slice_score_window_centered
+
+                if get_pdmx_eligible_transition_quarters(bars):
+                    bars, snotes = slice_score_window_centered(
+                        bars, snotes, rng, target_window_sec=max(40.0, float(pdmx_window_sec))
+                    )
+                    eff_pdmx_win = None
+            if rubato_aug_prob > 0.0 and rng.random() < float(rubato_aug_prob):
+                from .rubato_aug import RubatoTrajectoryConfig
+
+                perf = synthesize_expressive_performance(
+                    bars,
+                    snotes,
+                    rng,
+                    rubato_bank=rubato_bank,
+                    target_window_sec=eff_pdmx_win,
+                    rubato_aug_config=RubatoTrajectoryConfig(mode="mixed"),
+                    corrupt_transcription=False,
+                    corruption_config=None,
+                )
+            else:
+                perf = synthesize_expressive_performance(
+                    bars, snotes, rng, rubato_bank=rubato_bank, target_window_sec=eff_pdmx_win
+                )
             ex = _build_augmented_bm_example(
                 perf.notes,
                 perf.pedals,
@@ -2790,6 +3253,10 @@ def _sample_bm_batch(
                 m1_preds=None,
                 feature_dim=feature_dim,
                 augment=True,
+                boundary_crop_prob=boundary_crop_prob,
+                rubato_aug_prob=0.0,
+                emit_jitter_pair=emit_jitter,
+                jitter_onset_ms=jitter_onset_ms,
             )
         else:
             bkt = oracle_work_buckets[int(rng.integers(0, len(oracle_work_buckets)))]
@@ -2806,6 +3273,10 @@ def _sample_bm_batch(
                 m1_dropout=0.30,
                 feature_dim=feature_dim,
                 augment=True,
+                boundary_crop_prob=boundary_crop_prob,
+                rubato_aug_prob=rubato_aug_prob,
+                emit_jitter_pair=emit_jitter,
+                jitter_onset_ms=jitter_onset_ms,
             )
         exs.append(ex)
     return {k: np.stack([e[k] for e in exs], axis=0) for k in exs[0]}
@@ -2826,7 +3297,666 @@ def _bm_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float],
         feature_dim=feature_dim,
         pdmx_rare_indices=_BM_FORK_CTX.get("pdmx_rare_indices"),  # type: ignore[arg-type]
         pdmx_common_indices=_BM_FORK_CTX.get("pdmx_common_indices"),  # type: ignore[arg-type]
+        boundary_crop_prob=float(_BM_FORK_CTX.get("boundary_crop_prob", 0.0)),  # type: ignore[arg-type]
+        rubato_aug_prob=float(_BM_FORK_CTX.get("rubato_aug_prob", 0.0)),  # type: ignore[arg-type]
+        jitter_consistency_weight=float(_BM_FORK_CTX.get("jitter_consistency_weight", 0.0)),  # type: ignore[arg-type]
+        jitter_onset_ms=float(_BM_FORK_CTX.get("jitter_onset_ms", 11.0)),  # type: ignore[arg-type]
     )
+
+
+REQUIRED_OOF_PROVENANCE_KEYS = (
+    "split_manifest_sha256",
+    "fold_id",
+    "m1_ckpt_hash",
+    "bm_ckpt_hash",
+    "reconciler_config_hash",
+    "alignment_version",
+    "offset_semantics",
+)
+FORBIDDEN_OOF_SPLITS = ("heldout_eval", "excluded_overlap")
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while True:
+            blk = f.read(1 << 20)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest()
+
+
+def compute_reconciler_config_hash(reconciler_config: object) -> str:
+    """Compute canonical SHA256 digest of a ReconcilerConfig dataclass or dict."""
+    import dataclasses
+    import hashlib
+
+    if dataclasses.is_dataclass(reconciler_config):
+        cfg_dict = dataclasses.asdict(reconciler_config)
+    elif isinstance(reconciler_config, dict):
+        cfg_dict = dict(reconciler_config)
+    else:
+        cfg_dict = {"value": repr(reconciler_config)}
+    canonical = json.dumps(cfg_dict, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _load_manifest_anti_leakage_index(manifest_path: Path) -> Tuple[str, Dict[str, dict], set[str], set[str]]:
+    import hashlib
+
+    raw_bytes = Path(manifest_path).read_bytes()
+    manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    manifest = json.loads(raw_bytes.decode("utf-8"))
+    rows = manifest.get("rows", [])
+    rows_by_id: Dict[str, dict] = {}
+    forbidden_pieces: set[str] = set()
+    forbidden_works: set[str] = set()
+    for row in rows:
+        pid = str(row.get("piece_id", ""))
+        wid = str(row.get("canonical_work_id", ""))
+        spl = str(row.get("split", ""))
+        if pid:
+            rows_by_id[pid] = row
+        if spl in FORBIDDEN_OOF_SPLITS:
+            if pid:
+                forbidden_pieces.add(pid)
+            if wid:
+                forbidden_works.add(wid)
+    return manifest_sha256, rows_by_id, forbidden_pieces, forbidden_works
+
+
+def validate_oof_production_grid_cache(
+    cache_or_path: object,
+    *,
+    manifest_path: Path,
+    expected_m1_ckpt_hash: Optional[str] = None,
+    expected_bm_ckpt_hash: Optional[str] = None,
+    expected_reconciler_config_hash: Optional[str] = None,
+    expected_fold_id: Optional[str] = None,
+    expected_alignment_version: str = ALIGNMENT_VERSION,
+    expected_offset_semantics: str = DEFAULT_OFFSET_SEMANTICS,
+    allowed_splits: Tuple[str, ...] = ("train", "internal_dev"),
+) -> dict:
+    """Validate OOF production grid cache provenance hashes and anti-leakage boundaries."""
+    if any(s in FORBIDDEN_OOF_SPLITS for s in allowed_splits):
+        raise ValueError(f"allowed_splits must never include {FORBIDDEN_OOF_SPLITS}; got {allowed_splits}")
+
+    if isinstance(cache_or_path, (str, Path)):
+        payload = pickle.loads(Path(cache_or_path).read_bytes())
+    elif isinstance(cache_or_path, dict):
+        payload = cache_or_path
+    else:
+        raise TypeError(f"Expected Path or dict payload, got {type(cache_or_path).__name__}")
+
+    prov = payload.get("provenance")
+    if not isinstance(prov, dict):
+        raise ValueError("OOF grid cache missing provenance metadata dict.")
+    for req_k in REQUIRED_OOF_PROVENANCE_KEYS:
+        val = prov.get(req_k)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"OOF grid cache provenance missing or empty required field '{req_k}'.")
+
+    manifest_sha256, rows_by_id, forbidden_pieces, forbidden_works = _load_manifest_anti_leakage_index(Path(manifest_path))
+    if prov["split_manifest_sha256"] != manifest_sha256:
+        raise ValueError(
+            f"OOF split_manifest_sha256 mismatch: cache has {prov['split_manifest_sha256']}, "
+            f"manifest {manifest_path} has {manifest_sha256}."
+        )
+    if prov["alignment_version"] != expected_alignment_version:
+        raise ValueError(
+            f"OOF alignment_version mismatch: expected {expected_alignment_version!r}, got {prov['alignment_version']!r}."
+        )
+    if prov["offset_semantics"] != expected_offset_semantics:
+        raise ValueError(
+            f"OOF offset_semantics mismatch: expected {expected_offset_semantics!r}, got {prov['offset_semantics']!r}."
+        )
+    if expected_fold_id is not None and prov["fold_id"] != str(expected_fold_id):
+        raise ValueError(f"OOF fold_id mismatch: expected {expected_fold_id!r}, got {prov['fold_id']!r}.")
+    if expected_m1_ckpt_hash is not None and prov["m1_ckpt_hash"] != str(expected_m1_ckpt_hash):
+        raise ValueError(
+            f"OOF m1_ckpt_hash mismatch: expected {expected_m1_ckpt_hash!r}, got {prov['m1_ckpt_hash']!r}."
+        )
+    if expected_bm_ckpt_hash is not None and prov["bm_ckpt_hash"] != str(expected_bm_ckpt_hash):
+        raise ValueError(
+            f"OOF bm_ckpt_hash mismatch: expected {expected_bm_ckpt_hash!r}, got {prov['bm_ckpt_hash']!r}."
+        )
+    if expected_reconciler_config_hash is not None and prov["reconciler_config_hash"] != str(expected_reconciler_config_hash):
+        raise ValueError(
+            f"OOF reconciler_config_hash mismatch: expected {expected_reconciler_config_hash!r}, "
+            f"got {prov['reconciler_config_hash']!r}."
+        )
+
+    for pid in prov.get("piece_ids", []):
+        pid_s = str(pid)
+        if pid_s in forbidden_pieces:
+            raise ValueError(f"OOF cache leakage violation: forbidden heldout/excluded piece_id {pid_s!r} in provenance.")
+    for wid in prov.get("work_ids", []):
+        wid_s = str(wid)
+        if wid_s in forbidden_works:
+            raise ValueError(f"OOF cache leakage violation: forbidden heldout/excluded work_id {wid_s!r} in provenance.")
+
+    items = payload.get("items", [])
+    seen_item_keys: set[Tuple[str, str]] = set()
+    prov_fold_pieces = {str(p) for p in prov.get("fold_piece_ids", [])} if prov.get("fold_piece_ids") else None
+    prov_fold_works = {str(w) for w in prov.get("fold_work_ids", [])} if prov.get("fold_work_ids") else None
+    has_train_items = False
+
+    for idx, it in enumerate(items):
+        pid = str(it.get("piece_id", ""))
+        wid = str(it.get("work_id", ""))
+        spl = str(it.get("split", ""))
+        skind = str(it.get("source_kind", "")).strip()
+        if not skind:
+            raise ValueError(f"OOF cache item {idx} missing non-empty source_kind.")
+        ikey = (pid, skind)
+        if ikey in seen_item_keys:
+            raise ValueError(f"OOF cache duplicate item key (piece_id, source_kind)={ikey!r} at index {idx}.")
+        seen_item_keys.add(ikey)
+
+        if pid in forbidden_pieces or wid in forbidden_works or spl in FORBIDDEN_OOF_SPLITS:
+            raise ValueError(
+                f"OOF cache anti-leakage violation at item {idx}: piece_id={pid!r}, work_id={wid!r}, split={spl!r}."
+            )
+        row = rows_by_id.get(pid)
+        if row is None:
+            raise ValueError(f"OOF cache item {idx} has unknown piece_id={pid!r} not in manifest {manifest_path}.")
+        row_split = str(row.get("split", ""))
+        manifest_wid = str(row.get("canonical_work_id", ""))
+        if wid and manifest_wid and wid != manifest_wid:
+            raise ValueError(
+                f"OOF cache item {idx} work_id mismatch for {pid!r}: item has {wid!r}, manifest has {manifest_wid!r}."
+            )
+        eff_wid = manifest_wid or wid
+        if eff_wid in forbidden_works:
+            raise ValueError(
+                f"OOF cache anti-leakage violation at item {idx}: piece_id={pid!r}, canonical_work_id={eff_wid!r}."
+            )
+        if spl != row_split:
+            raise ValueError(
+                f"OOF cache item {idx} split spoofing/mismatch for {pid!r}: item has {spl!r}, manifest has {row_split!r}."
+            )
+        if row_split not in allowed_splits:
+            raise ValueError(
+                f"OOF cache item {idx} piece_id={pid!r} belongs to split {row_split!r} outside allowed_splits={allowed_splits}."
+            )
+        if row_split == "train":
+            has_train_items = True
+        if prov_fold_pieces is not None and pid not in prov_fold_pieces:
+            raise ValueError(f"OOF item {idx} piece_id={pid!r} not in declared fold_piece_ids.")
+        if prov_fold_works is not None and eff_wid not in prov_fold_works:
+            raise ValueError(f"OOF item {idx} work_id={eff_wid!r} not in declared fold_work_ids.")
+        if str(it.get("alignment_version", prov["alignment_version"])) != prov["alignment_version"]:
+            raise ValueError(f"OOF item {idx} alignment_version mismatch.")
+        if str(it.get("offset_semantics", prov["offset_semantics"])) != prov["offset_semantics"]:
+            raise ValueError(f"OOF item {idx} offset_semantics mismatch.")
+        if str(it.get("fold_id", prov["fold_id"])) != prov["fold_id"]:
+            raise ValueError(f"OOF item {idx} fold_id mismatch.")
+
+    if has_train_items and not bool(prov.get("oof_membership_verified", False)):
+        raise ValueError("OOF cache contains 'train' split items without verified out-of-fold fold membership.")
+
+    return prov
+
+
+def _resolve_fold_membership(
+    fold_id: str,
+    fold_piece_ids: Optional[Sequence[str]],
+    fold_work_ids: Optional[Sequence[str]],
+    fold_spec_path: Optional[Path],
+    m1_extra: dict,
+    bm_extra: dict,
+) -> Tuple[Optional[set[str]], Optional[set[str]], set[str], set[str]]:
+    """Resolve and intersect fold OOF targets and checkpoint training-exclusion sets."""
+    explicit_pieces: Optional[set[str]] = {str(p) for p in fold_piece_ids} if fold_piece_ids is not None else None
+    explicit_works: Optional[set[str]] = {str(w) for w in fold_work_ids} if fold_work_ids is not None else None
+
+    if fold_spec_path is not None:
+        spec = json.loads(Path(fold_spec_path).read_text(encoding="utf-8"))
+        if isinstance(spec, dict) and str(fold_id) in spec and isinstance(spec[str(fold_id)], (dict, list)):
+            entry = spec[str(fold_id)]
+        else:
+            entry = spec
+        if isinstance(entry, dict):
+            if entry.get("piece_ids") is not None:
+                spec_p = {str(x) for x in entry["piece_ids"]}
+                explicit_pieces = spec_p if explicit_pieces is None else (explicit_pieces & spec_p)
+            if entry.get("work_ids") is not None:
+                spec_w = {str(x) for x in entry["work_ids"]}
+                explicit_works = spec_w if explicit_works is None else (explicit_works & spec_w)
+        elif isinstance(entry, list):
+            spec_p = {str(x) for x in entry}
+            explicit_pieces = spec_p if explicit_pieces is None else (explicit_pieces & spec_p)
+
+    ckpt_train_pieces: set[str] = set()
+    ckpt_train_works: set[str] = set()
+    ckpt_oof_pieces: Optional[set[str]] = None
+    ckpt_oof_works: Optional[set[str]] = None
+
+    for extra in (m1_extra, bm_extra):
+        if not isinstance(extra, dict):
+            continue
+        for k in ("train_piece_ids", "seen_piece_ids"):
+            if isinstance(extra.get(k), (list, tuple, set)):
+                ckpt_train_pieces.update(str(x) for x in extra[k])
+        for k in ("train_work_ids", "seen_work_ids"):
+            if isinstance(extra.get(k), (list, tuple, set)):
+                ckpt_train_works.update(str(x) for x in extra[k])
+        if isinstance(extra.get("oof_piece_ids"), (list, tuple, set)):
+            cur_p = {str(x) for x in extra["oof_piece_ids"]}
+            ckpt_oof_pieces = cur_p if ckpt_oof_pieces is None else (ckpt_oof_pieces & cur_p)
+        if isinstance(extra.get("oof_work_ids"), (list, tuple, set)):
+            cur_w = {str(x) for x in extra["oof_work_ids"]}
+            ckpt_oof_works = cur_w if ckpt_oof_works is None else (ckpt_oof_works & cur_w)
+
+    if explicit_pieces is not None and ckpt_oof_pieces is not None:
+        outside_p = explicit_pieces - ckpt_oof_pieces
+        if outside_p:
+            raise ValueError(
+                f"Explicit fold_piece_ids include pieces outside checkpoint oof_piece_ids intersection: {sorted(outside_p)[:5]}"
+            )
+    if explicit_works is not None and ckpt_oof_works is not None:
+        outside_w = explicit_works - ckpt_oof_works
+        if outside_w:
+            raise ValueError(
+                f"Explicit fold_work_ids include works outside checkpoint oof_work_ids intersection: {sorted(outside_w)[:5]}"
+            )
+
+    if explicit_pieces is not None and ckpt_oof_pieces is not None:
+        fold_pieces: Optional[set[str]] = explicit_pieces & ckpt_oof_pieces
+    else:
+        fold_pieces = explicit_pieces if explicit_pieces is not None else ckpt_oof_pieces
+
+    if explicit_works is not None and ckpt_oof_works is not None:
+        fold_works: Optional[set[str]] = explicit_works & ckpt_oof_works
+    else:
+        fold_works = explicit_works if explicit_works is not None else ckpt_oof_works
+
+    return fold_pieces, fold_works, ckpt_train_pieces, ckpt_train_works
+
+
+def build_oof_production_grid_cache(
+    *,
+    manifest_path: Path,
+    output_path: Path,
+    fold_id: str = "fold_0",
+    asap_dir: Optional[Path] = None,
+    maestro_dir: Optional[Path] = None,
+    model1_ckpt: Optional[Path] = None,
+    bm_ckpt: Optional[Path] = None,
+    v050_cache_dir: Optional[Path] = None,
+    v050_checkpoint_dir: Optional[Path] = None,
+    v040_cache_dir: Optional[Path] = None,
+    checkpoint_dir: Optional[Path] = None,
+    items: Optional[Sequence[dict]] = None,
+    reconciler_config: Optional[object] = None,
+    m1_ckpt_hash: Optional[str] = None,
+    bm_ckpt_hash: Optional[str] = None,
+    allowed_splits: Tuple[str, ...] = ("train", "internal_dev"),
+    fold_piece_ids: Optional[Sequence[str]] = None,
+    fold_work_ids: Optional[Sequence[str]] = None,
+    fold_spec_path: Optional[Path] = None,
+    offset_semantics: str = DEFAULT_OFFSET_SEMANTICS,
+    max_items: Optional[int] = None,
+) -> Path:
+    """Build and validate a manifest-provenance OOF production beat-grid cache."""
+    import dataclasses
+
+    from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
+
+    if any(s in FORBIDDEN_OOF_SPLITS for s in allowed_splits):
+        raise ValueError(f"allowed_splits cannot include {FORBIDDEN_OOF_SPLITS}; got {allowed_splits}")
+
+    manifest_path = Path(manifest_path)
+    output_path = Path(output_path)
+    manifest_sha256, rows_by_id, forbidden_pieces, forbidden_works = _load_manifest_anti_leakage_index(manifest_path)
+
+    m1_model = None
+    m1_extra: dict = {}
+    if model1_ckpt is not None:
+        m1_path = Path(model1_ckpt)
+        if not m1_path.is_file():
+            raise FileNotFoundError(f"Model 1 checkpoint not found: {m1_path}")
+        resolved_m1_hash = str(m1_ckpt_hash) if m1_ckpt_hash else _sha256_file(m1_path)
+        if items is None:
+            from .train_model1 import load_model1_checkpoint
+
+            m1_model, m1_extra = load_model1_checkpoint(m1_path)
+        else:
+            with m1_path.open("rb") as f:
+                m1_extra = pickle.load(f).get("extra", {})
+    else:
+        resolved_m1_hash = str(m1_ckpt_hash or "none")
+
+    bm_model = None
+    bm_extra: dict = {}
+    if bm_ckpt is not None:
+        bm_path = Path(bm_ckpt)
+        if not bm_path.is_file():
+            raise FileNotFoundError(f"BeatMetre checkpoint not found: {bm_path}")
+        resolved_bm_hash = str(bm_ckpt_hash) if bm_ckpt_hash else _sha256_file(bm_path)
+        bm_model, bm_extra = load_beat_metre_checkpoint(bm_path)
+    else:
+        resolved_bm_hash = str(bm_ckpt_hash or "none")
+
+    fold_pieces, fold_works, ckpt_train_pieces, ckpt_train_works = _resolve_fold_membership(
+        str(fold_id),
+        fold_piece_ids,
+        fold_work_ids,
+        fold_spec_path,
+        m1_extra,
+        bm_extra,
+    )
+
+    if "train" in allowed_splits:
+        if fold_pieces is None and fold_works is None and not ckpt_train_pieces and not ckpt_train_works:
+            raise ValueError(
+                "Building an OOF cache over 'train' split requires explicit fold membership "
+                "(fold_piece_ids, fold_work_ids, or --oof-fold-spec) or checkpoint training-exclusion metadata."
+            )
+
+    if isinstance(reconciler_config, ReconcilerConfig):
+        rec_cfg = reconciler_config
+    elif isinstance(reconciler_config, dict):
+        valid_fields = set(ReconcilerConfig.__dataclass_fields__.keys())
+        rec_cfg = ReconcilerConfig(**{k: v for k, v in reconciler_config.items() if k in valid_fields})
+    else:
+        cal = m1_extra.get("calibration", {}) if isinstance(m1_extra, dict) else {}
+        rc_dict = cal.get("reconciler_config") if isinstance(cal, dict) else None
+        if isinstance(rc_dict, dict):
+            valid_fields = set(ReconcilerConfig.__dataclass_fields__.keys())
+            rec_cfg = ReconcilerConfig(**{k: v for k, v in rc_dict.items() if k in valid_fields})
+        else:
+            rec_cfg = ReconcilerConfig()
+    rec_hash = compute_reconciler_config_hash(dataclasses.asdict(rec_cfg))
+
+    cal_info = m1_extra.get("calibration", {}) if isinstance(m1_extra, dict) else {}
+    ev_temp = float(cal_info.get("event_temp", 1.0)) if isinstance(cal_info, dict) else 1.0
+    ev_bias_raw = cal_info.get("event_bias", None) if isinstance(cal_info, dict) else None
+    ev_bias = np.asarray(ev_bias_raw, dtype=np.float32) if ev_bias_raw is not None else None
+
+    raw_items: List[dict] = []
+    if items is not None:
+        raw_items = [dict(it) for it in items]
+    else:
+        if asap_dir is None or maestro_dir is None or m1_model is None:
+            raise ValueError("asap_dir, maestro_dir, and model1_ckpt are required when items=None.")
+        from ..asap_loader import list_asap_entries, load_annotations_json, load_asap_piece
+        from ..transcribe import AudioTranscriber, load_cached_transcription
+        from .features import encode_piece_frames
+        from .train_model1 import predict_piece_model1
+
+        anns = load_annotations_json(Path(asap_dir))
+        v050_probe = (
+            AudioTranscriber(
+                Path(v050_checkpoint_dir),
+                cache_dir=Path(v050_cache_dir),
+                pedal_extend_threshold=None,
+                decoder="rust",
+                finger_release=True,
+            )
+            if (v050_cache_dir is not None and Path(v050_cache_dir).is_dir() and v050_checkpoint_dir is not None)
+            else None
+        )
+        v040_probe = (
+            AudioTranscriber(
+                Path(checkpoint_dir),
+                cache_dir=Path(v040_cache_dir),
+                pedal_extend_threshold=None,
+                decoder="rust",
+            )
+            if (v040_cache_dir is not None and Path(v040_cache_dir).is_dir() and checkpoint_dir is not None)
+            else None
+        )
+
+        in_dim = int(m1_model.config.input_dim)
+        include_cp = in_dim >= 284
+        for e in list_asap_entries(Path(asap_dir), Path(maestro_dir), annotations=anns):
+            if e.piece_id in forbidden_pieces:
+                continue
+            row = rows_by_id.get(e.piece_id)
+            if row is None or str(row.get("split", "")) not in allowed_splits:
+                continue
+            wid_e = str(row.get("canonical_work_id", ""))
+            if wid_e in forbidden_works:
+                continue
+            if fold_pieces is not None and e.piece_id not in fold_pieces:
+                continue
+            if fold_works is not None and wid_e not in fold_works:
+                continue
+            if e.piece_id in ckpt_train_pieces or wid_e in ckpt_train_works:
+                raise ValueError(
+                    f"In-sample checkpoint leakage: piece_id={e.piece_id!r} (work_id={wid_e!r}) "
+                    "was in checkpoint training membership."
+                )
+
+            piece = load_asap_piece(e, Path(asap_dir), Path(maestro_dir), annotations=anns, load_score_alignment=False)
+            if len(piece.beats_sec) < 8:
+                continue
+
+            source_views: List[Tuple[str, float, List[NoteEvent], List[PedalInterval]]] = [
+                ("asap_clean", 0.0, piece.notes, piece.pedals),
+            ]
+            if v050_probe is not None:
+                cpath5 = v050_probe.cache_path_for(e.piece_id)
+                if cpath5 is not None and cpath5.is_file():
+                    tx5_notes, tx5_peds, _ = load_cached_transcription(cpath5)
+                    if tx5_notes:
+                        source_views.append(("asap_v050_fr", 0.0, tx5_notes, tx5_peds))
+            if v040_probe is not None:
+                cpath4 = v040_probe.cache_path_for(e.piece_id)
+                if cpath4 is not None and cpath4.is_file():
+                    tx4_notes, tx4_peds, _ = load_cached_transcription(cpath4)
+                    if tx4_notes:
+                        source_views.append(("asap_v040", 1.0, tx4_notes, tx4_peds))
+
+            for skind, off_sem, use_notes, use_pedals in source_views:
+                x_full = encode_piece_frames(
+                    use_notes,
+                    use_pedals,
+                    total_duration_sec=piece.duration_sec,
+                    offset_semantics=off_sem,
+                    include_cluster_periodicity=include_cp,
+                )
+                m1_preds = predict_piece_model1(
+                    m1_model,
+                    x_full,
+                    batch_size=8,
+                    event_temp=ev_temp,
+                    event_bias=ev_bias,
+                )
+                pg = reconcile_beats_semi_markov(m1_preds, config=rec_cfg, use_rust=True)
+                raw_items.append(
+                    {
+                        "piece_id": piece.piece_id,
+                        "work_id": wid_e,
+                        "split": str(row["split"]),
+                        "source_kind": skind,
+                        "source_offset_semantics": float(off_sem),
+                        "notes": use_notes,
+                        "pedals": use_pedals,
+                        "beats_sec": piece.beats_sec,
+                        "downbeats_sec": piece.downbeats_sec,
+                        "beat_types": piece.beat_types,
+                        "time_signatures": piece.time_signatures,
+                        "m1_preds": m1_preds,
+                        "pred_grid": pg,
+                    }
+                )
+                if max_items is not None and len(raw_items) >= int(max_items):
+                    break
+            if max_items is not None and len(raw_items) >= int(max_items):
+                break
+
+    records: List[dict] = []
+    seen_keys: set[Tuple[str, str]] = set()
+    for it in raw_items:
+        pid = str(it.get("piece_id", ""))
+        row = rows_by_id.get(pid)
+        if pid in forbidden_pieces or row is None:
+            raise ValueError(f"Rejected piece_id={pid!r}: forbidden or absent from manifest {manifest_path}.")
+        row_split = str(row.get("split", ""))
+        manifest_wid = str(row.get("canonical_work_id", ""))
+        supplied_wid = str(it.get("work_id") or "")
+        if supplied_wid and manifest_wid and supplied_wid != manifest_wid:
+            raise ValueError(
+                f"Rejected piece_id={pid!r}: work_id={supplied_wid!r} mismatches manifest canonical_work_id={manifest_wid!r}."
+            )
+        wid = manifest_wid or supplied_wid
+        spl = str(it.get("split") or row_split)
+        skind = str(it.get("source_kind", "asap_clean")).strip() or "asap_clean"
+        if row_split in FORBIDDEN_OOF_SPLITS or spl in FORBIDDEN_OOF_SPLITS or wid in forbidden_works:
+            raise ValueError(f"Rejected piece_id={pid!r} (work_id={wid!r}, split={spl!r}): heldout/excluded overlap.")
+        if spl != row_split or row_split not in allowed_splits:
+            raise ValueError(f"Rejected piece_id={pid!r}: split={spl!r} mismatches manifest={row_split!r} or not allowed.")
+        if pid in ckpt_train_pieces or wid in ckpt_train_works:
+            raise ValueError(
+                f"In-sample checkpoint leakage: piece_id={pid!r} (work_id={wid!r}) belongs to checkpoint training membership."
+            )
+        if fold_pieces is not None and pid not in fold_pieces:
+            continue
+        if fold_works is not None and wid not in fold_works:
+            continue
+        if (pid, skind) in seen_keys:
+            raise ValueError(f"Duplicate OOF item for (piece_id, source_kind)={(pid, skind)!r}.")
+        seen_keys.add((pid, skind))
+
+        pg = it.get("pred_grid")
+        m1_p = it.get("m1_preds")
+        if pg is None:
+            if m1_p is None:
+                raise ValueError(f"Item {pid!r} must include either 'pred_grid' or 'm1_preds'.")
+            pg = reconcile_beats_semi_markov(m1_p, config=rec_cfg, use_rust=True)
+        if bm_model is not None and pg is not None and len(pg.beats_sec) >= 4:
+            f_pg = extract_beat_sync_features(
+                it.get("notes", ()),
+                it.get("pedals", ()),
+                pg.beats_sec,
+                m1_preds=m1_p,
+                feature_dim=int(bm_model.config.feature_dim),
+            )
+            bm_p = _predict_beat_metre_from_feats(bm_model, f_pg, batch_size=4)
+            pg = refine_grid_with_beat_metre(pg, bm_p, m1_preds=m1_p, notes=it.get("notes"))
+
+        db_t, grp_t, wts_t, m_t, oct_t, o_t, details = _align_predicted_grid_targets(
+            pg.beats_sec,
+            it["beats_sec"],
+            it["downbeats_sec"],
+            it["time_signatures"],
+            ref_beat_types=it.get("beat_types"),
+            return_details=True,
+        )
+        rec = dict(it)
+        rec.update(
+            {
+                "piece_id": pid,
+                "work_id": wid,
+                "split": row_split,
+                "source_kind": skind,
+                "fold_id": str(fold_id),
+                "pred_grid": pg,
+                "aligned_targets": {
+                    "downbeat": db_t,
+                    "grouping": grp_t,
+                    "written_ts": wts_t,
+                    "metre_mask": m_t,
+                    "octave": oct_t,
+                    "octave_mask": o_t,
+                    **details,
+                },
+                "alignment_version": ALIGNMENT_VERSION,
+                "offset_semantics": str(offset_semantics),
+            }
+        )
+        records.append(rec)
+        if max_items is not None and len(records) >= int(max_items):
+            break
+
+    oof_verified = bool(
+        (fold_pieces is not None or fold_works is not None or ckpt_train_pieces or ckpt_train_works)
+        or (not any(r["split"] == "train" for r in records))
+    )
+    payload = {
+        "provenance": {
+            "split_manifest_sha256": manifest_sha256,
+            "fold_id": str(fold_id),
+            "m1_ckpt_hash": resolved_m1_hash,
+            "bm_ckpt_hash": resolved_bm_hash,
+            "reconciler_config_hash": rec_hash,
+            "alignment_version": ALIGNMENT_VERSION,
+            "offset_semantics": str(offset_semantics),
+            "allowed_splits": list(allowed_splits),
+            "num_items": len(records),
+            "piece_ids": [r["piece_id"] for r in records],
+            "work_ids": sorted({r["work_id"] for r in records if r["work_id"]}),
+            "source_kinds": sorted({r["source_kind"] for r in records}),
+            "fold_piece_ids": sorted(fold_pieces) if fold_pieces is not None else sorted({r["piece_id"] for r in records}),
+            "fold_work_ids": sorted(fold_works) if fold_works is not None else sorted({r["work_id"] for r in records if r["work_id"]}),
+            "oof_membership_verified": oof_verified,
+        },
+        "items": records,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("wb") as f:
+        pickle.dump(payload, f)
+    validate_oof_production_grid_cache(
+        output_path,
+        manifest_path=manifest_path,
+        expected_m1_ckpt_hash=resolved_m1_hash,
+        expected_bm_ckpt_hash=resolved_bm_hash,
+        expected_reconciler_config_hash=rec_hash,
+        expected_fold_id=str(fold_id),
+        expected_offset_semantics=str(offset_semantics),
+        allowed_splits=allowed_splits,
+    )
+    return output_path
+
+
+def _apply_oof_cache_to_items(
+    oof_grid_cache: Path,
+    manifest_path: Path,
+    train_items: Sequence[dict],
+    dev_items: Sequence[dict],
+) -> dict:
+    """Validate OOF grid cache, scrub non-OOF train predictions, and apply cached grids/emissions to train & dev."""
+    oof_prov = validate_oof_production_grid_cache(
+        oof_grid_cache,
+        manifest_path=manifest_path,
+        allowed_splits=("train", "internal_dev"),
+    )
+    oof_payload = pickle.loads(Path(oof_grid_cache).read_bytes())
+    oof_by_key = {
+        (str(r["piece_id"]), str(r.get("source_kind", "asap_clean"))): r
+        for r in oof_payload.get("items", [])
+    }
+    matched_train = 0
+    for it in train_items:
+        # Strictly strip any precomputed non-OOF checkpoint predictions so partial OOF caches never leak in-sample grids
+        it.pop("m1_preds", None)
+        it.pop("pred_grid", None)
+        o_rec = oof_by_key.get((str(it["piece_id"]), str(it["source_kind"])))
+        if o_rec is not None and str(o_rec.get("split", "")) == "train":
+            it["m1_preds"] = o_rec.get("m1_preds")
+            it["pred_grid"] = o_rec.get("pred_grid")
+            matched_train += 1
+
+    matched_dev = 0
+    for it in dev_items:
+        o_rec = oof_by_key.get((str(it["piece_id"]), str(it["source_kind"])))
+        if o_rec is not None and str(o_rec.get("split", "")) == "internal_dev":
+            if o_rec.get("m1_preds") is not None:
+                it["m1_preds"] = o_rec["m1_preds"]
+            if o_rec.get("pred_grid") is not None:
+                it["pred_grid"] = o_rec["pred_grid"]
+            matched_dev += 1
+
+    return {
+        "provenance": oof_prov,
+        "matched_train": matched_train,
+        "matched_dev": matched_dev,
+    }
 
 
 def _work_macro_mean(by_work: Dict[str, List[float]]) -> float:
@@ -2861,6 +3991,13 @@ def train_beat_metre(
     max_pdmx_scores: int = 12000,
     pdmx_window_sec: float = 240.0,
     feature_dim: int = BM_FEATURE_DIM,
+    boundary_crop_prob: float = 0.0,
+    rubato_aug_prob: float = 0.0,
+    jitter_consistency_weight: float = 0.0,
+    jitter_onset_ms: float = 11.0,
+    filter_pdmx_multi_ts: bool = False,
+    min_segment_bars: int = 2,
+    oof_grid_cache: Optional[Path] = None,
     seed: int = 42,
 ) -> Path:
     """Fast GPU training for `BeatMetreTransformerNNX` on real Model 1 grids + `(n)ASAP` + PDMX.
@@ -2886,7 +4023,7 @@ def train_beat_metre(
     from ..transcribe import AudioTranscriber, load_cached_transcription
     from .diagnostics import compute_metre_diagnostics
     from .synth import extract_rubato_bank
-    from .train_model1 import load_pdmx_scores
+    from .train_model1 import load_pdmx_multi_ts_scores, load_pdmx_scores
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3028,17 +4165,34 @@ def train_beat_metre(
     dev_primary_tag = "v050" if dev_v050_items else ("v040" if dev_v040_items else "clean")
 
     # 2. If Model 1 checkpoint is provided, precompute real M1 emissions + Rust grids in a spawn subprocess!
+    # When oof_grid_cache is active, restrict checkpoint precompute to dev items so train never sees in-sample M1 grids.
     if model1_ckpt is not None:
         if not Path(model1_ckpt).is_file():
             raise FileNotFoundError(f"Model 1 checkpoint not found: {model1_ckpt}")
-        all_for_m1 = list(train_items) + list(dev_primary_items)
+        all_for_m1 = list(dev_primary_items) if oof_grid_cache is not None else (list(train_items) + list(dev_primary_items))
         m1_cache_path = output_dir / "m1_precompute_cache.pkl"
-        m1_map = _precompute_or_load_m1_cache(Path(model1_ckpt), all_for_m1, m1_cache_path)
-        for it in all_for_m1:
-            rec = m1_map.get((str(it["piece_id"]), str(it["source_kind"])))
-            if rec is not None:
-                it["m1_preds"] = rec["m1_preds"]
-                it["pred_grid"] = rec["pred_grid"]
+        if all_for_m1:
+            m1_map = _precompute_or_load_m1_cache(Path(model1_ckpt), all_for_m1, m1_cache_path)
+            for it in all_for_m1:
+                rec = m1_map.get((str(it["piece_id"]), str(it["source_kind"])))
+                if rec is not None:
+                    it["m1_preds"] = rec["m1_preds"]
+                    it["pred_grid"] = rec["pred_grid"]
+
+    if oof_grid_cache is not None:
+        oof_res = _apply_oof_cache_to_items(
+            oof_grid_cache,
+            manifest_path,
+            train_items,
+            list(dev_clean_items) + list(dev_v050_items) + list(dev_v040_items),
+        )
+        oof_prov = oof_res["provenance"]
+        print(
+            f"Validated OOF grid cache ({oof_grid_cache}): fold={oof_prov['fold_id']}, "
+            f"align={oof_prov['alignment_version']}, matched_train={oof_res['matched_train']}, "
+            f"matched_dev={oof_res['matched_dev']} / {oof_prov['num_items']}",
+            flush=True,
+        )
 
     oracle_by_work: Dict[str, List[dict]] = {}
     real_grid_by_work: Dict[str, List[dict]] = {}
@@ -3050,11 +4204,20 @@ def train_beat_metre(
     oracle_work_buckets = list(oracle_by_work.values())
     real_grid_work_buckets = list(real_grid_by_work.values())
     rubato_bank = extract_rubato_bank(rubato_beats)
-    pdmx_scores = (
-        load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path, max_scores=max_pdmx_scores)
-        if (pdmx_clean_dir is not None and Path(pdmx_clean_dir).is_dir())
-        else []
-    )
+    if pdmx_clean_dir is not None and Path(pdmx_clean_dir).is_dir():
+        if filter_pdmx_multi_ts:
+            pdmx_scores = load_pdmx_multi_ts_scores(
+                pdmx_clean_dir,
+                manifest_path=manifest_path,
+                max_scores=max_pdmx_scores,
+                min_segment_bars=int(min_segment_bars),
+                dedup=True,
+                multi_ts_only=False,
+            )
+        else:
+            pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path, max_scores=max_pdmx_scores)
+    else:
+        pdmx_scores = []
     pdmx_rare_indices = [i for i, (_, _, is_rare) in enumerate(pdmx_scores) if is_rare]
     pdmx_common_indices = [i for i, (_, _, is_rare) in enumerate(pdmx_scores) if not is_rare]
 
@@ -3225,6 +4388,10 @@ def train_beat_metre(
     _BM_FORK_CTX["pdmx_rare_indices"] = pdmx_rare_indices
     _BM_FORK_CTX["pdmx_common_indices"] = pdmx_common_indices
     _BM_FORK_CTX["rubato_bank"] = rubato_bank
+    _BM_FORK_CTX["boundary_crop_prob"] = float(boundary_crop_prob)
+    _BM_FORK_CTX["rubato_aug_prob"] = float(rubato_aug_prob)
+    _BM_FORK_CTX["jitter_consistency_weight"] = float(jitter_consistency_weight)
+    _BM_FORK_CTX["jitter_onset_ms"] = float(jitter_onset_ms)
 
     num_workers = max(0, int(num_workers))
     proc_pool = mp.get_context("fork").Pool(processes=num_workers) if num_workers > 0 else None
@@ -3267,7 +4434,13 @@ def train_beat_metre(
         def _micro_grad(ps, mb, mkey):
             def loss_fn(p):
                 m = nnx.merge(graphdef, p, rest_state)
-                return compute_beat_metre_loss(m, mb, deterministic=False, rngs=nnx.Rngs(mkey))
+                return compute_beat_metre_loss(
+                    m,
+                    mb,
+                    deterministic=False,
+                    rngs=nnx.Rngs(mkey),
+                    jitter_consistency_weight=float(jitter_consistency_weight),
+                )
 
             (_loss, met), g = jax.value_and_grad(loss_fn, has_aux=True)(ps)
             return g, met
@@ -3446,6 +4619,10 @@ def train_beat_metre(
                     feature_dim=int(feature_dim),
                     pdmx_rare_indices=pdmx_rare_indices,
                     pdmx_common_indices=pdmx_common_indices,
+                    boundary_crop_prob=float(boundary_crop_prob),
+                    rubato_aug_prob=float(rubato_aug_prob),
+                    jitter_consistency_weight=float(jitter_consistency_weight),
+                    jitter_onset_ms=float(jitter_onset_ms),
                 )
 
             step_key = jax.random.fold_in(base_key, step)
@@ -3545,10 +4722,44 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         choices=(BM_FEATURE_DIM, BM_FEATURE_DIM_V4),
         help="Beat-synchronous feature dimension (48=v3 legacy, 96=v4 with lag contour/rhythm/V->I/entropy).",
     )
+    p.add_argument("--boundary-crop-prob", type=float, default=0.0, help="Probability of centering crops around TS transitions.")
+    p.add_argument("--rubato-aug-prob", type=float, default=0.0, help="Probability of applying 1C expressive tempo-curve warping.")
+    p.add_argument("--jitter-consistency-weight", type=float, default=0.0, help="Weight on paired audio-jitter symmetric JS consistency loss.")
+    p.add_argument("--jitter-onset-ms", type=float, default=11.0, help="Gaussian onset jitter sigma in ms for paired consistency loss.")
+    p.add_argument("--filter-pdmx-multi-ts", action="store_true", help="Filter PDMX multi-TS scores to >=min-segment-bars contiguous segments and deduplicate.")
+    p.add_argument("--min-segment-bars", type=int, default=2, help="Minimum contiguous bars per TS segment for multi-TS eligibility.")
+    p.add_argument("--oof-grid-cache", type=Path, default=None, help="Optional provenance-validated OOF production grid cache pickle.")
+    p.add_argument("--build-oof-grid-cache", action="store_true", help="Build and validate an OOF production grid cache with provenance metadata.")
+    p.add_argument("--oof-grid-cache-out", type=Path, default=Path("scorer/results/m2/oof_prod_grid_cache.pkl"), help="Output path when using --build-oof-grid-cache.")
+    p.add_argument("--oof-fold-id", type=str, default="fold_0", help="Fold identifier recorded in OOF grid cache provenance.")
+    p.add_argument("--oof-bm-ckpt", type=Path, default=None, help="Optional pass-1 BeatMetre checkpoint for OOF cache building.")
+    p.add_argument("--oof-splits", nargs="+", default=["train"], choices=["train", "internal_dev"], help="Allowed non-heldout splits for OOF grid cache building.")
+    p.add_argument("--oof-fold-spec", type=Path, default=None, help="Optional JSON mapping fold_id -> {piece_ids, work_ids} for strict OOF isolation.")
+    p.add_argument("--oof-fold-pieces", nargs="+", default=None, help="Explicit piece_ids belonging to this OOF fold.")
+    p.add_argument("--oof-fold-works", nargs="+", default=None, help="Explicit canonical_work_ids belonging to this OOF fold.")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
-    if args.train:
+    if args.build_oof_grid_cache:
+        cache_path = build_oof_production_grid_cache(
+            manifest_path=args.manifest,
+            output_path=args.oof_grid_cache_out,
+            fold_id=args.oof_fold_id,
+            asap_dir=args.asap_dir,
+            maestro_dir=args.maestro_dir,
+            model1_ckpt=args.model1_ckpt,
+            bm_ckpt=args.oof_bm_ckpt,
+            v050_cache_dir=args.v050_cache,
+            v050_checkpoint_dir=args.v050_checkpoint,
+            v040_cache_dir=args.v040_cache,
+            checkpoint_dir=args.checkpoint,
+            allowed_splits=tuple(args.oof_splits),
+            fold_piece_ids=args.oof_fold_pieces,
+            fold_work_ids=args.oof_fold_works,
+            fold_spec_path=args.oof_fold_spec,
+        )
+        print(f"Built and validated OOF production grid cache at {cache_path}", flush=True)
+    elif args.train:
         ckpt = train_beat_metre(
             manifest_path=args.manifest,
             asap_dir=args.asap_dir,
@@ -3574,6 +4785,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             max_pdmx_scores=args.max_pdmx_scores,
             pdmx_window_sec=args.pdmx_window_sec,
             feature_dim=int(args.feature_dim),
+            boundary_crop_prob=float(args.boundary_crop_prob),
+            rubato_aug_prob=float(args.rubato_aug_prob),
+            jitter_consistency_weight=float(args.jitter_consistency_weight),
+            jitter_onset_ms=float(args.jitter_onset_ms),
+            filter_pdmx_multi_ts=bool(args.filter_pdmx_multi_ts),
+            min_segment_bars=int(args.min_segment_bars),
+            oof_grid_cache=args.oof_grid_cache,
             seed=args.seed,
         )
         print(f"Saved best BeatMetreTransformerNNX checkpoint to {ckpt}", flush=True)
