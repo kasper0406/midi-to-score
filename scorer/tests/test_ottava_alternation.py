@@ -553,3 +553,58 @@ def test_grace_notes_at_alternation_cuts_sit_on_the_side_of_their_group() -> Non
         ("2", 24, "ottava", "down"), ("2", 24, "grace", "D7"), ("2", 96, "ottava", "stop"),
         ("3", 0, "grace", "D5"), ("3", 24, "ottava", "down"), ("3", 96, "ottava", "stop"),
     ]
+
+
+_D7 = [98]
+# Five D7 eighths and an E5 quarter, a quarter rest, then the same figure again (ending on the last beat).
+_FIGURE_THEN_REST = (
+    [(0.5 * e, 0.5, _D7, 1) for e in range(5)] + [(2.5, 1.0, _LOW8, 1)]
+    + [(4.5 + 0.5 * e, 0.5, _D7, 1) for e in range(5)] + [(7.0, 1.0, _LOW8, 1)]
+)
+# Four D7 eighths and an E5 half; then four D7 eighths and an E5 sixteenth followed by rests.
+_HALF_THEN_SIXTEENTH = (
+    [(0.5 * e, 0.5, _D7, 1) for e in range(4)] + [(2.0, 2.0, _LOW8, 1)]
+    + [(4.0 + 0.5 * e, 0.5, _D7, 1) for e in range(4)] + [(6.0, 0.25, _LOW8, 1)]
+)
+
+
+def _e5_displayed(root: ET.Element) -> List[int]:
+    return [pairs[0][1] for _on, pairs, _m in _attacks_by_onset(root, 1) if pairs[0][0] == 76]
+
+
+@pytest.mark.parametrize("bars", [2, 3])
+def test_a_repeat_ending_on_the_final_barline_is_still_a_repeat(bars: int) -> None:
+    # The end of the score is not an onset: the second figure ends a beat before the first one's slot
+    # would, yet it sounds the same, so both E5s are written alike (with or without a bass-only bar after).
+    root = _four_four(_FIGURE_THEN_REST, bars)
+    assert _e5_displayed(root) == [76, 76]
+    assert [s.get("type") for s in root.findall(".//octave-shift")] == ["down", "stop", "down", "stop"]
+
+
+@pytest.mark.parametrize("bars", [2, 3])
+def test_the_final_barline_does_not_make_a_different_figure_a_repeat(bars: int) -> None:
+    # An E5 half and an E5 sixteenth are not the same group even though the score ends where the
+    # half would: the sustained 8va over bars 1-2 stays one bracket, as without the rule.
+    root = _four_four(_HALF_THEN_SIXTEENTH, bars)
+    assert [s.get("type") for s in root.findall(".//octave-shift")] == ["down", "stop"]
+    attacks = _attacks_by_onset(root, 1)
+    assert all(d == s - 12 for on, pairs, _m in attacks if on < 144 for s, d in pairs)
+
+
+@pytest.mark.parametrize("stretch_end", ["blocked", "clef"])
+def test_stretch_ends_inside_the_score_are_not_onsets(stretch_end: str) -> None:
+    # The same two figures followed (after a repeat barline, or a change to the bass clef) by a third
+    # bar of staff-1 notes: the matches are exactly those at the end of the score.
+    for rows, expected in (
+        (_FIGURE_THEN_REST, [(1, 0, 1, 60), (2, 12, 2, 72)]),
+        (_HALF_THEN_SIXTEENTH, [(1, 0, 2, 48)]),
+    ):
+        bar3 = [(8.0, 0.5, [52], 1), (8.5, 0.5, [55], 1), (9.0, 3.0, [48], 1)]
+        notes = _notes_from(list(rows) + bar3 + [(4.0 * b, 4.0, [48], 2) for b in range(3)])
+        lay = _build_measure_layout(ScoreResult(_simple_grid(3), 0, "major", notes, []))
+        if stretch_end == "blocked":
+            spans = estimate_ottava_spans(notes, {1: [(0, 3, "treble")], 2: [(0, 3, "bass")]}, lay,
+                                          blocked_boundary_divs=[192])
+        else:
+            spans = estimate_ottava_spans(notes, {1: [(0, 2, "treble"), (2, 3, "bass")], 2: [(0, 3, "bass")]}, lay)
+        assert [(sp.start_measure, sp.start_div, sp.end_measure, sp.end_div) for sp in spans] == expected
