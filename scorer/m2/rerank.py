@@ -21,6 +21,7 @@ Also provides:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 from dataclasses import asdict, dataclass
@@ -33,6 +34,8 @@ from .beatgrid_v2 import BeatGridV2
 from .features import encode_note_window_features
 from .vocab import (
     DURATION_QUARTERS_VOCAB,
+    FRAME_RATE_HZ,
+    M1_STRIDE,
     M2_WINDOW_NOTES,
     ONSET_CLASS_FALLBACK,
     ONSET_OFFSET_BEATS,
@@ -101,6 +104,7 @@ class CandidateRerankDiagnostic:
     scale_mismatch_penalty: float
     parsimony_penalty: float
     total_score: float
+    written_ts_prior: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -125,6 +129,8 @@ def beat_sequence_key(beats_sec: Sequence[float]) -> bytes:
 def compute_beat_metre_candidate_score(
     grid: BeatGridV2,
     bm_preds: Optional[Dict[str, np.ndarray]],
+    *,
+    written_ts_weight: float = 0.35,
 ) -> float:
     """Score a candidate `BeatGridV2`'s ACTUAL grouping, written TS, and 1x-octave fit under BeatMetre.
 
@@ -144,31 +150,40 @@ def compute_beat_metre_candidate_score(
             p1x = np.clip(oct_arr[:, 1], 1e-4, 1.0)
             score += float(np.mean(np.log(p1x)))
 
+    if n_beats > 0 and grid._beat_seg and grid.metre_segments:
+        b_segs = grid._beat_seg[:n_beats]
+        segs = grid.metre_segments
+        grp_lookup = np.array([int(s.pulse_grouping_id) for s in segs], dtype=np.int64)
+        wts_lookup = np.array([int(s.written_ts_id) for s in segs], dtype=np.int64)
+        seg_idx_arr = np.asarray(b_segs, dtype=np.int64)
+        raw_g_ids = grp_lookup[seg_idx_arr]
+        raw_w_ids = wts_lookup[seg_idx_arr]
+    elif n_beats > 0:
+        raw_g_ids = np.array([int(grid.segment_at_beat(b).pulse_grouping_id) for b in range(n_beats)], dtype=np.int64)
+        raw_w_ids = np.array([int(grid.segment_at_beat(b).written_ts_id) for b in range(n_beats)], dtype=np.int64)
+    else:
+        raw_g_ids = np.empty((0,), dtype=np.int64)
+        raw_w_ids = np.empty((0,), dtype=np.int64)
+
     grp_p = bm_preds.get("grouping_probs")
     if grp_p is not None and len(grp_p) > 0 and n_beats > 0:
         grp_arr = np.asarray(grp_p, dtype=np.float64)
         if grp_arr.ndim == 2 and grp_arr.shape[1] > 0:
             n_eval = min(n_beats, len(grp_arr))
             n_g = grp_arr.shape[1]
-            g_ids = np.array(
-                [min(n_g - 1, max(0, int(grid.segment_at_beat(b).pulse_grouping_id))) for b in range(n_eval)],
-                dtype=np.int64,
-            )
+            g_ids = np.clip(raw_g_ids[:n_eval], 0, n_g - 1)
             p_actual_g = np.clip(grp_arr[np.arange(n_eval), g_ids], 1e-4, 1.0)
             score += 0.50 * float(np.mean(np.log(p_actual_g)))
 
     wts_p = bm_preds.get("written_ts_probs")
-    if wts_p is not None and len(wts_p) > 0 and n_beats > 0:
+    if float(written_ts_weight) != 0.0 and wts_p is not None and len(wts_p) > 0 and n_beats > 0:
         wts_arr = np.asarray(wts_p, dtype=np.float64)
         if wts_arr.ndim == 2 and wts_arr.shape[1] > 0:
             n_eval = min(n_beats, len(wts_arr))
             n_w = wts_arr.shape[1]
-            w_ids = np.array(
-                [min(n_w - 1, max(0, int(grid.segment_at_beat(b).written_ts_id))) for b in range(n_eval)],
-                dtype=np.int64,
-            )
+            w_ids = np.clip(raw_w_ids[:n_eval], 0, n_w - 1)
             p_actual_w = np.clip(wts_arr[np.arange(n_eval), w_ids], 1e-4, 1.0)
-            score += 0.35 * float(np.mean(np.log(p_actual_w)))
+            score += float(written_ts_weight) * float(np.mean(np.log(p_actual_w)))
 
     return float(score)
 
@@ -588,6 +603,24 @@ def _aggregate_candidate_window_metrics(
     return (w_nll * inv_w, w_fb * inv_w, w_ext * inv_w, sp_agg)
 
 
+_HOISTED_PASS1_JIT_FN = None
+
+
+def _get_hoisted_pass1_jit():
+    """Return a single module-level pure `@jax.jit` Pass-1 forward callable reused across pieces."""
+    global _HOISTED_PASS1_JIT_FN
+    if _HOISTED_PASS1_JIT_FN is None:
+        import jax
+        from flax import nnx
+
+        @functools.partial(jax.jit, static_argnums=(0,))
+        def _run_p1(gdef, state, x_in, m_in):
+            return nnx.merge(gdef, state)(x_in, m_in, deterministic=True)
+
+        _HOISTED_PASS1_JIT_FN = _run_p1
+    return _HOISTED_PASS1_JIT_FN
+
+
 class BatchedModel2GridScorer:
     """Single-forward-call batched Model 2 scorer for `<25 ms` top-K grid reranking."""
 
@@ -648,22 +681,36 @@ class BatchedModel2GridScorer:
                 batch_snaps.append(snap)
                 batch_weights.append(max(1, min(len(w_notes), self.window_notes)))
 
-        x_b = jnp.asarray(np.stack(batch_feats, axis=0), dtype=jnp.float32)
-        m_b = jnp.asarray(np.stack(batch_masks, axis=0), dtype=jnp.float32)
+        total_b = len(batch_feats)
         p1_mod = getattr(self.model2, "pass1", self.model2)
-        if not hasattr(self, "_jit_p1"):
+        try:
             from flax import nnx
 
-            @nnx.jit
-            def _run_p1(mod, x_in, m_in):
-                return mod(x_in, m_in, deterministic=True)
+            is_nnx = isinstance(p1_mod, nnx.Module)
+        except Exception:
+            is_nnx = False
 
-            self._jit_p1 = _run_p1
-        out = self._jit_p1(p1_mod, x_b, m_b)
+        if is_nnx:
+            from flax import nnx
 
-        onset_all = np.asarray(out["onset_logits"])
-        dur_all = np.asarray(out["duration_logits"]) if "duration_logits" in out else None
-        scale_all = np.asarray(out["scale_logits"]) if "scale_logits" in out else None
+            pad_b = 2 if total_b <= 2 else (4 if total_b <= 4 else (8 if total_b <= 8 else ((total_b + 7) // 8) * 8))
+            xs_pad = list(batch_feats)
+            ms_pad = list(batch_masks)
+            while len(xs_pad) < pad_b:
+                xs_pad.append(xs_pad[-1])
+                ms_pad.append(ms_pad[-1])
+            x_b = jnp.asarray(np.stack(xs_pad, axis=0), dtype=jnp.float32)
+            m_b = jnp.asarray(np.stack(ms_pad, axis=0), dtype=jnp.float32)
+            gdef, state = nnx.split(p1_mod)
+            out = _get_hoisted_pass1_jit()(gdef, state, x_b, m_b)
+        else:
+            x_b = jnp.asarray(np.stack(batch_feats, axis=0), dtype=jnp.float32)
+            m_b = jnp.asarray(np.stack(batch_masks, axis=0), dtype=jnp.float32)
+            out = p1_mod(x_b, m_b, deterministic=True)
+
+        onset_all = np.asarray(out["onset_logits"])[:total_b]
+        dur_all = np.asarray(out["duration_logits"])[:total_b] if "duration_logits" in out else None
+        scale_all = np.asarray(out["scale_logits"])[:total_b] if "scale_logits" in out else None
 
         results: List[Model2ScoreTuple] = []
         idx = 0
@@ -816,6 +863,118 @@ def _has_finite_scale_evidence(scale_probs: ScaleProbsType) -> bool:
     return float(np.sum(np.maximum(arr, 0.0))) > 0.0
 
 
+def _extract_mean_written_ts_log_probs(
+    emissions: Optional[Dict[str, np.ndarray]],
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], int, int, float]:
+    """Return `(per_tok_log_probs, piece_mean_log_probs, n_wts_classes, tok_stride, origin_sec)` from Model 1."""
+    n_wts_classes = len(WRITTEN_TS_NAMES)
+    if emissions is None or emissions.get("written_ts_logits") is None:
+        return None, None, n_wts_classes, M1_STRIDE, 0.0
+    wts = np.asarray(emissions["written_ts_logits"], dtype=np.float64)
+    if wts.ndim != 2 or wts.shape[-1] <= 0:
+        return None, None, n_wts_classes, M1_STRIDE, 0.0
+    n_wts_classes = int(wts.shape[-1])
+    if len(wts) == 0 or not np.all(np.isfinite(wts)):
+        return None, None, n_wts_classes, M1_STRIDE, 0.0
+    wts_shift = wts - np.max(wts, axis=-1, keepdims=True)
+    wts_lp = wts_shift - np.log(np.sum(np.exp(wts_shift), axis=-1, keepdims=True))
+    ev_p = emissions.get("event_probs")
+    n_f = len(ev_p) if ev_p is not None else 0
+    n_t = len(wts_lp)
+    tok_stride = max(1, int(round(n_f / n_t))) if (n_f > 0 and n_t > 0) else M1_STRIDE
+    raw_orig = emissions.get("timeline_origin_sec", emissions.get("trim_offset_sec", 0.0))
+    origin_sec = 0.0
+    if raw_orig is not None:
+        try:
+            ov = float(np.asarray(raw_orig, dtype=np.float64).reshape(-1)[0])
+            if math.isfinite(ov):
+                origin_sec = ov
+        except Exception:
+            origin_sec = 0.0
+    return wts_lp, np.mean(wts_lp, axis=0), n_wts_classes, tok_stride, origin_sec
+
+
+def _grid_written_ts_log_prior(
+    grid: BeatGridV2,
+    *,
+    m1_wts_lp: Optional[np.ndarray],
+    m1_mean_wts_lp: Optional[np.ndarray],
+    n_m1_wts: int,
+    m1_tok_stride: int = M1_STRIDE,
+    m1_origin_sec: float = 0.0,
+    bm_preds: Optional[Dict[str, np.ndarray]] = None,
+) -> float:
+    """Compute per-candidate written-TS mean log-posterior from M1 emissions or BeatMetre preds."""
+    segs = grid.metre_segments
+    if m1_mean_wts_lp is not None:
+        if not segs:
+            return 0.0
+        oov_lp = min(float(np.min(m1_mean_wts_lp)), -math.log(float(max(2, n_m1_wts))))
+        uniq_w = {int(s.written_ts_id) for s in segs}
+        if len(uniq_w) == 1:
+            w_id = next(iter(uniq_w))
+            if 0 <= w_id < n_m1_wts and math.isfinite(float(m1_mean_wts_lp[w_id])):
+                return float(m1_mean_wts_lp[w_id])
+            return oov_lp
+        if len(grid.beats_sec) > 0 and m1_wts_lp is not None and len(m1_wts_lp) > 0:
+            n_t = len(m1_wts_lp)
+            n_b = len(grid.beats_sec)
+            b_arr = np.asarray(grid.beats_sec, dtype=np.float64)
+            t_m1 = np.maximum(0.0, b_arr - float(m1_origin_sec))
+            tok_idx = np.clip(
+                np.floor(np.round(t_m1 * FRAME_RATE_HZ / max(1, int(m1_tok_stride)), 9)).astype(np.int64),
+                0,
+                n_t - 1,
+            )
+            if grid._beat_seg:
+                wts_lookup = np.array([int(s.written_ts_id) for s in segs], dtype=np.int64)
+                w_ids = wts_lookup[np.asarray(grid._beat_seg[:n_b], dtype=np.int64)]
+            else:
+                w_ids = np.array([int(grid.segment_at_beat(b).written_ts_id) for b in range(n_b)], dtype=np.int64)
+            valid_m = (w_ids >= 0) & (w_ids < n_m1_wts)
+            safe_w = np.clip(w_ids, 0, max(0, n_m1_wts - 1))
+            vals = np.where(valid_m, m1_wts_lp[tok_idx, safe_w], oov_lp)
+            return float(np.mean(vals))
+        total_w = 0.0
+        total_bars = 0
+        for s in segs:
+            bars = max(1, int(s.end_bar) - int(s.start_bar))
+            w_id = int(s.written_ts_id)
+            if 0 <= w_id < n_m1_wts and math.isfinite(float(m1_mean_wts_lp[w_id])):
+                total_w += bars * float(m1_mean_wts_lp[w_id])
+            else:
+                total_w += bars * oov_lp
+            total_bars += bars
+        return (total_w / float(total_bars)) if total_bars > 0 else oov_lp
+
+    if bm_preds is not None and len(grid.beats_sec) > 0:
+        wts_p = bm_preds.get("written_ts_probs")
+        if wts_p is None and bm_preds.get("written_ts_logits") is not None:
+            raw_lg = np.asarray(bm_preds["written_ts_logits"], dtype=np.float64)
+            if raw_lg.ndim == 2 and len(raw_lg) > 0 and np.all(np.isfinite(raw_lg)):
+                sh = raw_lg - np.max(raw_lg, axis=-1, keepdims=True)
+                wts_p = np.exp(sh - np.log(np.sum(np.exp(sh), axis=-1, keepdims=True)))
+        if wts_p is not None and len(wts_p) > 0:
+            wts_arr = np.asarray(wts_p, dtype=np.float64)
+            if wts_arr.ndim == 2 and wts_arr.shape[1] > 0:
+                n_eval = min(len(grid.beats_sec), len(wts_arr))
+                n_w = wts_arr.shape[1]
+                oov_bm_lp = math.log(1e-4)
+                if grid._beat_seg and segs:
+                    wts_lookup = np.array([int(s.written_ts_id) for s in segs], dtype=np.int64)
+                    w_ids = wts_lookup[np.asarray(grid._beat_seg[:n_eval], dtype=np.int64)]
+                else:
+                    w_ids = np.array(
+                        [int(grid.segment_at_beat(b).written_ts_id) for b in range(n_eval)],
+                        dtype=np.int64,
+                    )
+                valid_m = (w_ids >= 0) & (w_ids < n_w)
+                safe_w = np.clip(w_ids, 0, max(0, n_w - 1))
+                p_act = np.clip(wts_arr[np.arange(n_eval), safe_w], 1e-4, 1.0)
+                return float(np.mean(np.where(valid_m, np.log(p_act), oov_bm_lp)))
+    return 0.0
+
+
 def select_best_written_scale_sibling(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
@@ -851,16 +1010,7 @@ def select_best_written_scale_sibling(
     primary_wts = int(dom_seg.written_ts_id)
     orig_hyp_kind = str(grid.debug.get("hypothesis_kind", "primary"))
 
-    mean_wts_lp: Optional[np.ndarray] = None
-    n_wts_classes = len(WRITTEN_TS_NAMES)
-    if emissions is not None and emissions.get("written_ts_logits") is not None:
-        wts = np.asarray(emissions["written_ts_logits"], dtype=np.float64)
-        if wts.ndim == 2 and wts.shape[-1] > 0:
-            n_wts_classes = int(wts.shape[-1])
-            if len(wts) > 0 and np.all(np.isfinite(wts)):
-                wts_shift = wts - np.max(wts, axis=-1, keepdims=True)
-                wts_lp = wts_shift - np.log(np.sum(np.exp(wts_shift), axis=-1, keepdims=True))
-                mean_wts_lp = np.mean(wts_lp, axis=0)
+    _m1_wts_lp, mean_wts_lp, n_wts_classes, _ts, _orig = _extract_mean_written_ts_log_probs(emissions)
 
     compat = tuple(w for w in compatible_written_ts_ids(primary_grp) if w < n_wts_classes)
     alt_wts = [w for w in compat if w != primary_wts]
@@ -956,6 +1106,7 @@ def select_best_written_scale_sibling(
             scale_mismatch_penalty=scale_pen,
             parsimony_penalty=parsimony_pen,
             total_score=total_sc,
+            written_ts_prior=wts_prior,
         )
         scored.append((total_sc, ci, diag))
 
@@ -984,6 +1135,7 @@ def select_best_written_scale_sibling(
                 scale_mismatch_penalty=diag.scale_mismatch_penalty,
                 parsimony_penalty=diag.parsimony_penalty,
                 total_score=diag.total_score,
+                written_ts_prior=diag.written_ts_prior,
             )
         )
 
@@ -1010,6 +1162,7 @@ def rerank_beatgrids_with_model2(
     dp_scores: Optional[Sequence[float]] = None,
     beat_metre_scores: Optional[Sequence[float]] = None,
     beat_metre_preds: Optional[Sequence[Optional[Dict[str, np.ndarray]]]] = None,
+    emissions: Optional[Dict[str, np.ndarray]] = None,
     config: RerankConfig = RerankConfig(),
 ) -> Tuple[BeatGridV2, List[CandidateRerankDiagnostic]]:
     """Rerank top-K `BeatGridV2` hypotheses using comparable DP, BeatMetre, and Model 2 consistency.
@@ -1082,7 +1235,13 @@ def rerank_beatgrids_with_model2(
     )
 
     parsed_scales = [_parse_scale_probs(m[3]) for m in m2_scores]
-    use_scale_penalty = all(sp is not None for sp in parsed_scales)
+    valid_scale_pens = [_scale_mismatch_penalty(sp) for sp in parsed_scales if sp is not None]
+    missing_scale_pen = (
+        max(-math.log(1.0 / 3.0), max(valid_scale_pens))
+        if valid_scale_pens
+        else 0.0
+    )
+    m1_wts_lp, m1_mean_wts_lp, n_m1_wts, m1_tok_stride, m1_origin_sec = _extract_mean_written_ts_log_probs(emissions)
 
     scored: List[Tuple[float, int, CandidateRerankDiagnostic]] = []
     for ci, grid in enumerate(candidate_grids):
@@ -1090,16 +1249,41 @@ def rerank_beatgrids_with_model2(
         n_bars = len(grid.downbeat_indices)
         dp_norm = dp_norms[ci]
 
+        bm_pred_i = beat_metre_preds[ci] if beat_metre_preds is not None else None
         if beat_metre_scores is not None:
             bm_sc = float(beat_metre_scores[ci])
-        elif beat_metre_preds is not None:
-            bm_sc = compute_beat_metre_candidate_score(grid, beat_metre_preds[ci])
+        elif bm_pred_i is not None:
+            bm_wts_w = 0.0 if (m1_mean_wts_lp is None and config.written_ts_prior_weight != 0.0) else 0.35
+            bm_sc = compute_beat_metre_candidate_score(grid, bm_pred_i, written_ts_weight=bm_wts_w)
         else:
             bm_sc = 0.0
 
+        wts_prior = 0.0
+        if config.written_ts_prior_weight != 0.0:
+            if m1_mean_wts_lp is not None:
+                wts_prior = _grid_written_ts_log_prior(
+                    grid,
+                    m1_wts_lp=m1_wts_lp,
+                    m1_mean_wts_lp=m1_mean_wts_lp,
+                    n_m1_wts=n_m1_wts,
+                    m1_tok_stride=m1_tok_stride,
+                    m1_origin_sec=m1_origin_sec,
+                    bm_preds=None,
+                )
+            elif beat_metre_scores is None and bm_pred_i is not None:
+                wts_prior = _grid_written_ts_log_prior(
+                    grid,
+                    m1_wts_lp=None,
+                    m1_mean_wts_lp=None,
+                    n_m1_wts=n_m1_wts,
+                    m1_tok_stride=m1_tok_stride,
+                    m1_origin_sec=m1_origin_sec,
+                    bm_preds=bm_pred_i,
+                )
+
         mean_nll, fb_rate, ext_rate, _sp_raw = m2_scores[ci]
         sp = parsed_scales[ci]
-        scale_pen = _scale_mismatch_penalty(sp) if use_scale_penalty else 0.0
+        scale_pen = _scale_mismatch_penalty(sp) if sp is not None else missing_scale_pen
         parsimony_pen = (
             config.fallback_weight * float(fb_rate)
             + config.extreme_subdiv_weight * float(ext_rate)
@@ -1108,6 +1292,7 @@ def rerank_beatgrids_with_model2(
         total_sc = (
             config.dp_weight * dp_norm
             + config.beat_metre_weight * bm_sc
+            + config.written_ts_prior_weight * wts_prior
             - config.onset_nll_weight * float(mean_nll)
             - parsimony_pen
         )
@@ -1142,6 +1327,7 @@ def rerank_beatgrids_with_model2(
             scale_mismatch_penalty=scale_pen,
             parsimony_penalty=parsimony_pen,
             total_score=total_sc,
+            written_ts_prior=wts_prior,
         )
         scored.append((total_sc, ci, diag))
 
@@ -1169,6 +1355,7 @@ def rerank_beatgrids_with_model2(
                 scale_mismatch_penalty=diag.scale_mismatch_penalty,
                 parsimony_penalty=diag.parsimony_penalty,
                 total_score=diag.total_score,
+                written_ts_prior=diag.written_ts_prior,
             )
         )
 

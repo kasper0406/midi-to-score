@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 from ..types import BeatGrid, TimeSignature
 from .vocab import (
     PULSE_GROUPING_BEATS_PER_BAR,
@@ -111,6 +113,7 @@ class BeatGridV2:
 
     def __post_init__(self) -> None:
         # Precompute per-beat bar index, beat-in-bar, segment index, and continuous cumulative quarter position
+        self._np_lookup_cache = None
         n_b = len(self.beats_sec)
         self._beat_bar = [0] * n_b
         self._beat_in_bar = [0] * n_b
@@ -200,6 +203,68 @@ class BeatGridV2:
         span = max(beats[hi] - beats[lo], 1e-6)
         return float(lo) + (t_sec - beats[lo]) / span
 
+    def secs_to_beats(self, times_sec: Sequence[float] | np.ndarray) -> np.ndarray:
+        """Vectorized continuous beat coordinates matching `sec_to_beat`."""
+        ts = np.asarray(times_sec, dtype=np.float64)
+        if ts.size == 0:
+            return ts.copy()
+        n = len(self.beats_sec)
+        if n == 0:
+            return ts * (self.tempo_bpm_median / 60.0)
+        _, beats_arr, _, _, _, _ = self._ensure_np_cache()
+        if n == 1:
+            ibi = 60.0 / max(self.tempo_bpm_median, 1e-3)
+            return (ts - beats_arr[0]) / ibi
+        b0 = beats_arr[0]
+        bl = beats_arr[-1]
+        ibi0 = max(float(beats_arr[1] - b0), 1e-3)
+        ibil = max(float(bl - beats_arr[-2]), 1e-3)
+
+        out = np.empty_like(ts, dtype=np.float64)
+        m_le = ts <= b0
+        m_ge = (~m_le) & (ts >= bl)
+        m_mid = ~(m_le | m_ge)
+        if np.any(m_le):
+            out[m_le] = (ts[m_le] - b0) / ibi0
+        if np.any(m_ge):
+            out[m_ge] = float(n - 1) + (ts[m_ge] - bl) / ibil
+        if np.any(m_mid):
+            ts_m = ts[m_mid]
+            lo = np.clip(np.searchsorted(beats_arr, ts_m, side="right") - 1, 0, n - 2)
+            span = np.maximum(beats_arr[lo + 1] - beats_arr[lo], 1e-6)
+            out[m_mid] = lo.astype(np.float64) + (ts_m - beats_arr[lo]) / span
+        return out
+
+    def _ensure_np_cache(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cache = getattr(self, "_np_lookup_cache", None)
+        if (
+            cache is not None
+            and cache[0] == self.beats_sec
+            and cache[1] == self.downbeat_indices
+            and cache[2] == self.metre_segments
+            and cache[3] == self._beat_cum_q
+        ):
+            return cache[4]
+        cum_q_arr = np.asarray(self._beat_cum_q, dtype=np.float64)
+        beats_arr = np.asarray(self.beats_sec, dtype=np.float64)
+        dbs_arr = np.asarray(self.downbeat_indices, dtype=np.int64)
+        beat_seg_arr = np.asarray(self._beat_seg, dtype=np.int64)
+        if self.metre_segments:
+            seg_qpb = np.array([float(s.quarters_per_beat) for s in self.metre_segments], dtype=np.float64)
+            seg_bpb = np.array([max(1, int(s.beats_per_bar)) for s in self.metre_segments], dtype=np.int32)
+        else:
+            seg_qpb = np.array([1.0], dtype=np.float64)
+            seg_bpb = np.array([4], dtype=np.int32)
+        packed = (cum_q_arr, beats_arr, dbs_arr, beat_seg_arr, seg_qpb, seg_bpb)
+        self._np_lookup_cache = (
+            list(self.beats_sec),
+            list(self.downbeat_indices),
+            list(self.metre_segments),
+            list(self._beat_cum_q),
+            packed,
+        )
+        return packed
+
     def beat_to_quarter(self, beat_pos: float) -> float:
         """Continuous cumulative quarter-note coordinate accounting for local `quarters_per_beat`."""
         n = len(self._beat_cum_q)
@@ -214,6 +279,31 @@ class BeatGridV2:
         lo = int(beat_pos)
         frac = beat_pos - lo
         return self._beat_cum_q[lo] + frac * (self._beat_cum_q[lo + 1] - self._beat_cum_q[lo])
+
+    def beats_to_quarters(self, beat_positions: Sequence[float] | np.ndarray) -> np.ndarray:
+        """Vectorized cumulative quarter-note coordinates matching `beat_to_quarter`."""
+        bp = np.asarray(beat_positions, dtype=np.float64)
+        n = len(self._beat_cum_q)
+        if n == 0 or bp.size == 0:
+            return bp.copy()
+        cum_q_arr, _, _, beat_seg_arr, seg_qpb, _ = self._ensure_np_cache()
+        qpb0 = float(seg_qpb[beat_seg_arr[0]]) if beat_seg_arr.size > 0 else float(seg_qpb[0])
+        qpbl = float(seg_qpb[beat_seg_arr[-1]]) if beat_seg_arr.size > 0 else float(seg_qpb[0])
+        out = np.empty_like(bp, dtype=np.float64)
+        m_le0 = bp <= 0.0
+        m_ge = (~m_le0) & (bp >= (n - 1))
+        m_mid = ~(m_le0 | m_ge)
+        if np.any(m_le0):
+            out[m_le0] = cum_q_arr[0] + bp[m_le0] * qpb0
+        if np.any(m_ge):
+            out[m_ge] = cum_q_arr[-1] + (bp[m_ge] - (n - 1)) * qpbl
+        if np.any(m_mid):
+            bp_m = bp[m_mid]
+            lo = np.minimum(n - 2, np.maximum(0, bp_m.astype(np.int64)))
+            frac = bp_m - lo
+            c_lo = cum_q_arr[lo]
+            out[m_mid] = c_lo + frac * (cum_q_arr[lo + 1] - c_lo)
+        return out
 
     def quarter_to_beat(self, quarter_pos: float) -> float:
         """Exact piecewise-linear inverse of `beat_to_quarter` across mixed-metre segments."""
@@ -273,6 +363,89 @@ class BeatGridV2:
                 rel = max(0.0, rel - extra_bars * bpb)
                 seg = self.segment_at_beat(n - 1)
         return measure, rel, seg
+
+    def beats_to_bars_and_beats(
+        self, beat_positions: Sequence[float] | np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized `(measure, beat_in_measure, quarters_per_beat, beats_per_bar)` matching `beat_to_bar_and_beat`."""
+        bp = np.asarray(beat_positions, dtype=np.float64)
+        if bp.size == 0:
+            return (
+                np.empty(bp.shape, dtype=np.int32),
+                np.empty(bp.shape, dtype=np.float64),
+                np.empty(bp.shape, dtype=np.float64),
+                np.empty(bp.shape, dtype=np.int32),
+            )
+        n = len(self.beats_sec)
+        _, _, dbs_arr, beat_seg_arr, seg_qpb, seg_bpb = self._ensure_np_cache()
+        if n == 0 or dbs_arr.size == 0:
+            seg0 = self.segment_at_beat(0)
+            bpb0 = max(1, int(seg0.beats_per_bar))
+            qpb0 = float(seg0.quarters_per_beat)
+            m = (1 + np.floor(np.maximum(0.0, bp + 1e-5) / bpb0)).astype(np.int32)
+            bib = np.maximum(0.0, bp - (m - 1) * bpb0)
+            return (
+                m,
+                bib,
+                np.full(bp.shape, qpb0, dtype=np.float64),
+                np.full(bp.shape, bpb0, dtype=np.int32),
+            )
+
+        seg_len = beat_seg_arr.size
+        first_seg_idx = int(beat_seg_arr[0]) if seg_len > 0 else 0
+        last_seg_idx = int(beat_seg_arr[seg_len - 1]) if seg_len > 0 else 0
+        db0 = int(dbs_arr[0])
+        m_pu = (bp < (db0 - 1e-5)) if db0 > 0 else np.zeros(bp.shape, dtype=bool)
+        meas = np.empty(bp.shape, dtype=np.int32)
+        bib = np.empty(bp.shape, dtype=np.float64)
+        seg_ids = np.empty(bp.shape, dtype=np.int64)
+
+        if np.any(m_pu):
+            meas[m_pu] = 0
+            bib[m_pu] = np.maximum(0.0, bp[m_pu])
+            seg_ids[m_pu] = first_seg_idx
+
+        m_main = ~m_pu
+        if np.any(m_main):
+            bp_m = bp[m_main]
+            n_dbs = dbs_arr.size
+            lo = np.clip(np.searchsorted(dbs_arr, bp_m + 1e-5, side="right") - 1, 0, n_dbs - 1)
+            db_b = dbs_arr[lo]
+            if seg_len > 0:
+                seg_m = beat_seg_arr[np.clip(db_b, 0, seg_len - 1)].copy()
+            else:
+                seg_m = np.zeros(bp_m.shape, dtype=np.int64)
+            rel = np.maximum(0.0, bp_m - db_b.astype(np.float64))
+            meas_m = (lo + 1).astype(np.int32)
+
+            m_last = lo == (n_dbs - 1)
+            if np.any(m_last):
+                bpb_last = seg_bpb[seg_m[m_last]]
+                rel_last = rel[m_last]
+                m_over = rel_last >= (bpb_last - 1e-5)
+                if np.any(m_over):
+                    extra = np.floor((rel_last[m_over] + 1e-5) / bpb_last[m_over]).astype(np.int32)
+                    idx_last = np.flatnonzero(m_last)[m_over]
+                    meas_m[idx_last] += extra
+                    rel[idx_last] = np.maximum(0.0, rel_last[m_over] - extra * bpb_last[m_over])
+                    seg_m[idx_last] = last_seg_idx
+
+            meas[m_main] = meas_m
+            bib[m_main] = rel
+            seg_ids[m_main] = seg_m
+
+        return meas, bib, seg_qpb[seg_ids], seg_bpb[seg_ids]
+
+    def beats_to_bar_rem_q(self, beat_positions: Sequence[float] | np.ndarray) -> np.ndarray:
+        """Vectorized remaining quarter-notes to current barline."""
+        bp = np.asarray(beat_positions, dtype=np.float64)
+        meas, bib, qpbs, bpbs = self.beats_to_bars_and_beats(bp)
+        db0 = float(self.downbeat_indices[0]) if self.downbeat_indices else 0.0
+        if db0 > 0.0:
+            rem_b = np.where(meas == 0, np.maximum(0.0, db0 - bp), np.maximum(0.0, bpbs.astype(np.float64) - bib))
+        else:
+            rem_b = np.maximum(0.0, bpbs.astype(np.float64) - bib)
+        return rem_b * np.maximum(0.0625, qpbs)
 
     def measure_time_signatures(self) -> List[Tuple[int, int, TimeSignature]]:
         """Return `(start_bar_0based, end_bar_0based_excl, TimeSignature)` per metre segment for MusicXML."""

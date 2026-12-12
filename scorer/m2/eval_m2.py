@@ -674,6 +674,15 @@ def infer_production_beatgrid(
             )
         ]
 
+    def _post_bm_grid_sig(gr: BeatGridV2) -> Tuple[Any, ...]:
+        return (
+            beat_sequence_key(gr.beats_sec),
+            tuple(int(d) for d in gr.downbeat_indices),
+            tuple((int(s.start_bar), int(s.end_bar), int(s.pulse_grouping_id), int(s.written_ts_id)) for s in gr.metre_segments),
+        )
+
+    pre_sigs = [_post_bm_grid_sig(g) for g in cand_grids]
+
     # Backward-extrapolate opening beat(s) when real opening attacks precede beats_sec[0]
     # BEFORE BeatMetre and Model 2 so pickups/sparse intros never collapse onto beat 0.0.
     cand_grids = [prepend_opening_beats_for_notes(g, work_notes, locks=work_locks) for g in cand_grids]
@@ -682,7 +691,8 @@ def infer_production_beatgrid(
     bm_cache: Dict[bytes, Dict[str, np.ndarray]] = {}
     if beat_metre_model is not None:
         refined_cands: List[BeatGridV2] = []
-        bm_scores = []
+        collect_bm_scores = len(cand_grids) > 1
+        bm_scores = [] if collect_bm_scores else None
         for g in cand_grids:
             hyp = str(g.debug.get("hypothesis_kind", g.debug.get("hypothesis", "primary")))
             bkey = beat_sequence_key(g.beats_sec)
@@ -703,18 +713,62 @@ def infer_production_beatgrid(
                 if "dp_score_per_beat" in g.debug:
                     g_ref.debug["dp_score_per_beat"] = g.debug["dp_score_per_beat"]
                 g_ref.debug["hypothesis_kind"] = hyp
-                if len(cand_grids) > 1:
-                    comp_tot, comp_pb = score_beatgrid_under_emissions(
-                        g_ref, work_emissions, resolved_reconciler_cfg
-                    )
-                    g_ref.debug["comparable_dp_score"] = comp_tot
-                    g_ref.debug["comparable_dp_score_per_beat"] = comp_pb
-            # Score the candidate's ACTUAL assigned phase, grouping, written TS, and 1x octave!
-            bm_scores.append(score_candidate_grid_with_beat_metre(g_ref, bm_preds))
+            # Skip BeatMetre candidate scoring entirely on K=1 (single-candidate fast path)
+            if bm_scores is not None:
+                bm_scores.append(score_candidate_grid_with_beat_metre(g_ref, bm_preds))
             refined_cands.append(g_ref)
         cand_grids = refined_cands
 
-    scorer_fn = make_model2_scorer_fn(model2, offset_semantics=offset_semantics) if (model2 is not None and work_notes) else None
+    if len(cand_grids) > 1:
+        # Refresh comparable_dp_score for every candidate modified by prepend or BeatMetre refinement
+        for ci_g, g_cand in enumerate(cand_grids):
+            if _post_bm_grid_sig(g_cand) != pre_sigs[ci_g] or "comparable_dp_score" not in g_cand.debug:
+                comp_tot, comp_pb = score_beatgrid_under_emissions(
+                    g_cand, work_emissions, resolved_reconciler_cfg
+                )
+                g_cand.debug["comparable_dp_score"] = comp_tot
+                g_cand.debug["comparable_dp_score_per_beat"] = comp_pb
+
+        # Deduplicate identical post-BM grids cleanly before invoking Model 2 reranking
+        dedup_grids: List[BeatGridV2] = []
+        dedup_bm: Optional[List[float]] = [] if bm_scores is not None else None
+        seen_post: Dict[Tuple[Any, ...], int] = {}
+        for ci_g, g_cand in enumerate(cand_grids):
+            sig = _post_bm_grid_sig(g_cand)
+            bm_v = float(bm_scores[ci_g]) if bm_scores is not None else 0.0
+            if sig not in seen_post:
+                seen_post[sig] = len(dedup_grids)
+                dedup_grids.append(g_cand)
+                if dedup_bm is not None:
+                    dedup_bm.append(bm_v)
+            else:
+                prev_pos = seen_post[sig]
+                prev_g = dedup_grids[prev_pos]
+                prev_bm = dedup_bm[prev_pos] if dedup_bm is not None else 0.0
+                cur_dp = float(
+                    g_cand.debug.get(
+                        "comparable_dp_score_per_beat",
+                        g_cand.debug.get("dp_score_per_beat", -1e9),
+                    )
+                )
+                prev_dp = float(
+                    prev_g.debug.get(
+                        "comparable_dp_score_per_beat",
+                        prev_g.debug.get("dp_score_per_beat", -1e9),
+                    )
+                )
+                if (cur_dp + bm_v) > (prev_dp + prev_bm) + 1e-6:
+                    dedup_grids[prev_pos] = g_cand
+                    if dedup_bm is not None:
+                        dedup_bm[prev_pos] = bm_v
+        cand_grids = dedup_grids
+        bm_scores = dedup_bm
+
+    scorer_fn = (
+        make_model2_scorer_fn(model2, offset_semantics=offset_semantics)
+        if (len(cand_grids) > 1 and model2 is not None and work_notes)
+        else None
+    )
     rerank_diag = None
     if len(cand_grids) > 1 and scorer_fn is not None:
         work_grid_v2, rerank_diag = rerank_beatgrids_with_model2(
@@ -723,6 +777,7 @@ def infer_production_beatgrid(
             cand_grids,
             scorer_fn,
             beat_metre_scores=bm_scores,
+            emissions=work_emissions,
             config=resolved_rerank_cfg,
         )
         rerank_executed = True
