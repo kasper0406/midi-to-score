@@ -1,1 +1,468 @@
 //! Feature builders and overlap window stitching for Model 1, BeatMetre, and Model 2.
+
+pub mod m1;
+pub mod m2;
+
+use crate::m1::frames::normalize_zero_f32;
+
+/// Row-major dense `f32` 2D feature matrix `[rows, cols]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatrixF32 {
+    pub data: Vec<f32>,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl MatrixF32 {
+    /// Allocate a zero-initialized `[rows, cols]` matrix.
+    pub fn zeros(rows: usize, cols: usize) -> Self {
+        Self {
+            data: vec![0.0_f32; rows * cols],
+            rows,
+            cols,
+        }
+    }
+
+    /// Construct from an existing row-major `Vec<f32>`.
+    pub fn from_vec(data: Vec<f32>, rows: usize, cols: usize) -> score_domain::ScoreResult<Self> {
+        if data.len() != rows * cols {
+            return Err(score_domain::ScoreError::InvalidArgument(format!(
+                "MatrixF32 length {} does not match shape ({rows}, {cols})",
+                data.len()
+            )));
+        }
+        Ok(Self { data, rows, cols })
+    }
+
+    /// Immutable slice for row `r`.
+    #[inline]
+    pub fn row(&self, r: usize) -> &[f32] {
+        let start = r * self.cols;
+        &self.data[start..start + self.cols]
+    }
+
+    /// Mutable slice for row `r`.
+    #[inline]
+    pub fn row_mut(&mut self, r: usize) -> &mut [f32] {
+        let start = r * self.cols;
+        &mut self.data[start..start + self.cols]
+    }
+
+    /// Read element `(r, c)`.
+    #[inline]
+    pub fn get(&self, r: usize, c: usize) -> f32 {
+        self.data[r * self.cols + c]
+    }
+
+    /// Write element `(r, c)`.
+    #[inline]
+    pub fn set(&mut self, r: usize, c: usize, val: f32) {
+        self.data[r * self.cols + c] = val;
+    }
+
+    /// Normalize `-0.0` entries to `+0.0` across the entire buffer.
+    pub fn normalize_neg_zero(&mut self) {
+        for v in &mut self.data {
+            *v = normalize_zero_f32(*v);
+        }
+    }
+}
+
+pub use m1::{
+    build_model1_targets, compute_cluster_index_periodicity, compute_stream_ioi_and_bt,
+    encode_piece_frames, extract_global_context_frames, ibi_sec_to_soft_target,
+    model1_global_slice_bounds, model1_window_slice_bounds, slice_model1_global_window,
+    slice_model1_window, GlobalContextWindow, GlobalSliceBounds, Model1Targets, Model1Window,
+    WindowSliceBounds,
+};
+pub use m2::{
+    encode_note_window_features, encode_note_window_features_for_grid, extract_note_grid_inputs,
+    NoteGridInputs, NoteWindowFeatures,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use score_domain::vocabulary::{
+        EVENT_DOWNBEAT, EVENT_NO_EVENT, EVENT_OTHER_BEAT, FRAME_RATE_HZ, M1_GLOBAL_DIM,
+        M1_GLOBAL_STRIDE, M1_GLOBAL_TOKENS, M1_INPUT_DIM, M1_INPUT_DIM_V7, M1_STRIDE,
+        M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_WINDOW_NOTES, NUM_IBI_BINS,
+    };
+    use score_domain::{BeatGridV2, MetreSegment, NoteEvent, PedalInterval, TimeSignature};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn encode_piece_frames_edge_cases_and_held_boundaries() {
+        // Empty piece -> >= 16 frames, valid/pedal/sem flags, finite, no -0.0
+        let empty = encode_piece_frames(&[], &[], -0.0, false, None, true);
+        assert!(empty.rows >= 16 && empty.cols == M1_INPUT_DIM_V7);
+        for f in 0..empty.rows {
+            assert_eq!(empty.get(f, 176), 1.0);
+            assert_eq!(empty.get(f, 178), 0.0);
+            assert_eq!(empty.get(f, 179), 0.0);
+        }
+        assert!(empty.data.iter().all(|v| v.is_finite() && !(v.is_sign_negative() && *v == 0.0)));
+
+        // Held note/pedal before t=0 preserves occupancy/sustain without fake frame-0 onset
+        let held_notes = vec![
+            NoteEvent {
+                onset_sec: -0.5,
+                offset_sec: 0.3,
+                pitch: 60,
+                velocity: 80,
+                note_id: "h0".into(),
+            },
+            NoteEvent {
+                onset_sec: 0.6,
+                offset_sec: f64::NAN,
+                pitch: 64,
+                velocity: 80,
+                note_id: "i1".into(),
+            },
+            NoteEvent {
+                onset_sec: 0.8,
+                offset_sec: 1.0,
+                pitch: 120, // out of 88-key range
+                velocity: 80,
+                note_id: "hi".into(),
+            },
+        ];
+        let held_pedals = vec![PedalInterval {
+            onset_sec: -0.4,
+            offset_sec: 0.5,
+            value: 0.9,
+        }];
+        let x_held = encode_piece_frames(&held_notes, &held_pedals, 0.0, true, Some(1.5), false);
+        assert_eq!(x_held.cols, M1_INPUT_DIM);
+        assert_eq!(x_held.get(0, 60 - 21), 0.0);
+        assert!(x_held.get(0, 88 + 60 - 21) > 0.9);
+        assert!((x_held.get(0, 177) - 0.9).abs() < 1e-6);
+        assert_eq!(x_held.get(0, 180), 0.0);
+        assert!(x_held.data.iter().all(|v| v.is_finite()));
+        // Out-of-range pitch note at 0.8s (frame 40) has no 88-key onset, but increases onset rate ch 203
+        assert_eq!(x_held.get(40, 189), 0.0);
+        assert!(x_held.get(40, 203) > 0.0);
+
+        // Single-onset chord stays finite and non-zero on rate ch 203
+        let single_chord = vec![
+            NoteEvent {
+                onset_sec: 0.5,
+                offset_sec: 1.5,
+                pitch: 60,
+                velocity: 80,
+                note_id: "c0".into(),
+            },
+            NoteEvent {
+                onset_sec: 0.51,
+                offset_sec: 1.5,
+                pitch: 64,
+                velocity: 80,
+                note_id: "c1".into(),
+            },
+        ];
+        let x_one = encode_piece_frames(&single_chord, &[], 0.0, true, None, true);
+        assert!(x_one.data.iter().all(|v| v.is_finite()));
+        assert!(x_one.get(25, 203) > 0.0);
+    }
+
+    #[test]
+    fn cluster_periodicity_detects_waltz_lag3_under_rubato() {
+        let make_waltz = |warped: bool| -> Vec<NoteEvent> {
+            let mut notes = Vec::new();
+            let mut t = 0.25_f64;
+            for i in 0..48 {
+                let step = i % 3;
+                if step == 0 {
+                    notes.push(NoteEvent {
+                        onset_sec: t,
+                        offset_sec: t + 0.35,
+                        pitch: 43,
+                        velocity: 98,
+                        note_id: format!("b{i}"),
+                    });
+                    notes.push(NoteEvent {
+                        onset_sec: t + 0.005,
+                        offset_sec: t + 0.35,
+                        pitch: 67,
+                        velocity: 88,
+                        note_id: format!("m{i}"),
+                    });
+                } else {
+                    notes.push(NoteEvent {
+                        onset_sec: t,
+                        offset_sec: t + 0.20,
+                        pitch: 60,
+                        velocity: if step == 1 { 62 } else { 58 },
+                        note_id: format!("c1_{i}"),
+                    });
+                    notes.push(NoteEvent {
+                        onset_sec: t + 0.004,
+                        offset_sec: t + 0.20,
+                        pitch: 64,
+                        velocity: if step == 1 { 60 } else { 56 },
+                        note_id: format!("c2_{i}"),
+                    });
+                }
+                let dt = if warped {
+                    0.40 * (1.0 + 0.45 * (2.0 * std::f64::consts::PI * (i as f64) / 11.0).sin())
+                } else {
+                    0.40
+                };
+                t += dt;
+            }
+            notes
+        };
+
+        let x272 = encode_piece_frames(&make_waltz(false), &[], 0.0, true, None, false);
+        let x284_s = encode_piece_frames(&make_waltz(false), &[], 0.0, true, None, true);
+        let x284_w = encode_piece_frames(&make_waltz(true), &[], 0.0, true, None, true);
+        assert_eq!(x272.cols, M1_INPUT_DIM);
+        assert_eq!(x284_s.cols, M1_INPUT_DIM_V7);
+        for f in 0..x272.rows {
+            assert_eq!(&x284_s.row(f)[..M1_INPUT_DIM], x272.row(f));
+        }
+
+        let mean_lag = |mat: &MatrixF32, lag_idx: usize| -> f64 {
+            let lo = 100usize;
+            let hi = mat.rows - 100;
+            let sum: f64 = (lo..hi).map(|f| mat.get(f, M1_INPUT_DIM + lag_idx) as f64).sum();
+            sum / ((hi - lo) as f64)
+        };
+        assert!(mean_lag(&x284_s, 2) > mean_lag(&x284_s, 0));
+        assert!(mean_lag(&x284_s, 2) > mean_lag(&x284_s, 1));
+        assert!(mean_lag(&x284_s, 2) > mean_lag(&x284_s, 3));
+        assert!(mean_lag(&x284_w, 2) > mean_lag(&x284_w, 0));
+        assert!(mean_lag(&x284_w, 2) > mean_lag(&x284_w, 1));
+        assert!(mean_lag(&x284_w, 2) > mean_lag(&x284_w, 3));
+    }
+
+    #[test]
+    fn stream_ioi_and_cluster_periodicity_validation() {
+        assert!(compute_stream_ioi_and_bt(&[0.0], &[0.5, 0.6], 10, &[0; 10], &[1; 10], 0.038).is_err());
+        assert!(compute_stream_ioi_and_bt(&[0.0, 0.5], &[0.5, 0.6], 4, &[2, 0, 0, 0], &[1, 1, 1, 1], 0.038).is_err());
+        let (z_ioi, z_bt) = compute_stream_ioi_and_bt(&[0.1], &[0.5], 8, &[0; 8], &[1; 8], 0.038).unwrap();
+        assert_eq!(z_ioi, vec![0.0; 8]);
+        assert_eq!(z_bt, vec![0.0; 8]);
+
+        let cp_short = compute_cluster_index_periodicity(
+            &[0.1, 0.5, 0.9],
+            &[0.5, 0.5, 0.5],
+            &[60.0, 62.0, 64.0],
+            &[0.4, 0.4, 0.4],
+            &[0.4, 0.4, 0.4],
+            &[0.0, 0.5],
+            12,
+        )
+        .unwrap();
+        assert!(cp_short.data.iter().all(|&v| v == 0.0));
+        assert!(compute_cluster_index_periodicity(&[0.1], &[0.5, 0.6], &[60.0], &[0.4], &[0.4], &[0.0], 12).is_err());
+    }
+
+    #[test]
+    fn targets_and_window_slicing_boundaries() {
+        let empty_t = build_model1_targets::<&str>(0, &[], &[], &[], &[], false);
+        assert_eq!(empty_t.num_frames, 0);
+        assert_eq!(empty_t.num_tokens, 0);
+        assert!(empty_t.ibi_soft.is_none());
+
+        // Beats with bR unreliable span and compound->simple TS change
+        let beats: Vec<f64> = (0..12).map(|k| 1.0 + 0.6 * (k as f64)).collect();
+        let dbs = vec![1.0, 2.2, 3.4, 5.8];
+        let btypes = vec!["db", "b", "db", "b", "bR", "bR", "b", "b", "db", "b", "b", "b"];
+        let tss = vec![
+            (0.0, TimeSignature { numerator: 6, denominator: 8 }, Some(2)),
+            (beats[6], TimeSignature { numerator: 4, denominator: 4 }, Some(4)),
+        ];
+        let num_frames = ((beats.last().unwrap() + 2.0) * FRAME_RATE_HZ).ceil() as usize;
+        let tgts = build_model1_targets(num_frames, &beats, &dbs, &btypes, &tss, true);
+
+        assert_eq!(tgts.event[(1.0 * FRAME_RATE_HZ).round() as usize], EVENT_DOWNBEAT as i32);
+        assert_eq!(tgts.event[(1.6 * FRAME_RATE_HZ).round() as usize], EVENT_OTHER_BEAT as i32);
+        // Leading/trailing tails masked out
+        assert_eq!(tgts.event_mask[0], 0.0);
+        assert_eq!(tgts.event_mask[num_frames - 1], 0.0);
+        // bR frame masked out
+        let br_f = (beats[4] * FRAME_RATE_HZ).round() as usize;
+        assert_eq!(tgts.event_mask[br_f], 0.0);
+        assert_eq!(tgts.event[br_f], EVENT_NO_EVENT as i32);
+        // ibi_soft row sums to 1.0 at reliable beat[1]
+        let b1_f = (beats[1] * FRAME_RATE_HZ).round() as usize;
+        let soft_sum: f32 = tgts.ibi_soft.as_ref().unwrap().row(b1_f).iter().sum();
+        assert!((soft_sum - 1.0).abs() < 1e-5);
+        assert_eq!(tgts.ibi_soft.as_ref().unwrap().cols, NUM_IBI_BINS);
+        // Compound subbeat pulse at 1/3 and 2/3 between beats[0] and beats[1]
+        let sb_third = ((beats[0] + (1.0 / 3.0) * 0.6) * FRAME_RATE_HZ).round() as usize;
+        assert_eq!(tgts.subbeat[sb_third], 1.0);
+        // ts_change peaks near beats[6]
+        let chg_tok = ((beats[6] * FRAME_RATE_HZ / (M1_STRIDE as f64)).floor() as usize).min(tgts.num_tokens - 1);
+        assert!(tgts.ts_change[chg_tok] > 0.9);
+
+        // Negative odd start_frame snaps down (-3 -> -4) cleanly
+        let x_full = MatrixF32::zeros(num_frames, M1_INPUT_DIM);
+        let win = slice_model1_window(&x_full, Some(&tgts), -3, M1_WINDOW_FRAMES).unwrap();
+        assert_eq!(win.x_win.rows, M1_WINDOW_FRAMES);
+        assert_eq!(win.valid_mask[..4], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(win.valid_mask[4], 1.0);
+        let wt = win.targets.unwrap();
+        assert_eq!(wt.event.len(), M1_WINDOW_FRAMES);
+        assert_eq!(wt.grouping.len(), M1_WINDOW_FRAMES / M1_STRIDE);
+        assert_eq!(wt.event[4 + (1.0 * FRAME_RATE_HZ).round() as usize], EVENT_DOWNBEAT as i32);
+    }
+
+    #[test]
+    fn global_context_pooling_and_window_slicing() {
+        let mut x_full = MatrixF32::zeros(35, M1_INPUT_DIM);
+        // Frame 34 is in bin 1 (valid frames 32..35 -> v_cnt = 3, NOT 32!)
+        x_full.set(34, 0, 0.9); // A0 onset
+        x_full.set(34, 88, 0.6); // A0 active -> mean across 3 frames = 0.2
+        x_full.set(34, 177, 0.75); // pedal -> mean across 3 frames = 0.25
+        let g = extract_global_context_frames(&x_full, M1_GLOBAL_STRIDE).unwrap();
+        assert_eq!(g.rows, 2);
+        assert_eq!(g.cols, M1_GLOBAL_DIM);
+        // Key 0 is A0 (MIDI 21 -> pitch class 9)
+        assert!((g.get(1, 9) - 0.9).abs() < 1e-6);
+        assert!((g.get(1, 12 + 9) - 0.2).abs() < 1e-6);
+        assert!((g.get(1, 32) - 0.25).abs() < 1e-6);
+
+        let gw = slice_model1_global_window(Some(&g), 0, M1_WINDOW_FRAMES, M1_GLOBAL_TOKENS, M1_GLOBAL_STRIDE).unwrap();
+        assert_eq!(gw.x_global.rows, M1_GLOBAL_TOKENS);
+        assert_eq!(gw.x_global.cols, M1_GLOBAL_DIM);
+        // center_g = (0 + 768) / 32 = 24; g_start = 24 - 96 = -72 -> dst 72..74 valid
+        assert_eq!(gw.global_mask[71], 0.0);
+        assert_eq!(gw.global_mask[72], 1.0);
+        assert_eq!(gw.global_mask[73], 1.0);
+        assert_eq!(gw.global_mask[74], 0.0);
+
+        let gw_empty = slice_model1_global_window(None, 0, M1_WINDOW_FRAMES, M1_GLOBAL_TOKENS, M1_GLOBAL_STRIDE).unwrap();
+        assert_eq!(gw_empty.x_global.cols, M1_GLOBAL_DIM);
+        assert!(gw_empty.global_mask.iter().all(|&m| m == 0.0));
+    }
+
+    #[test]
+    fn note_window_features_for_grid_and_stable_chord_ranks() {
+        let grid = BeatGridV2::new(
+            (0..12).map(|i| 0.5 * (i as f64)).collect(),
+            vec![1, 5, 9],
+            vec![
+                MetreSegment {
+                    start_bar: 0,
+                    end_bar: 1,
+                    pulse_grouping_id: 2,
+                    written_ts_id: 0,
+                    quarters_per_beat: 1.0,
+                    runner_up_ts_id: None,
+                    ts_margin: 0.0,
+                },
+                MetreSegment {
+                    start_bar: 1,
+                    end_bar: 3,
+                    pulse_grouping_id: 3,
+                    written_ts_id: 3,
+                    quarters_per_beat: 1.5,
+                    runner_up_ts_id: None,
+                    ts_margin: 0.0,
+                },
+            ],
+            1,
+            120.0,
+            vec![0.9; 12],
+            vec![],
+            BTreeMap::new(),
+        );
+
+        let mut notes: Vec<NoteEvent> = (0..24)
+            .map(|k| NoteEvent {
+                onset_sec: 0.0,
+                offset_sec: 0.25,
+                pitch: if k < 20 { 60 } else { 64 },
+                velocity: 70 + (k % 30),
+                note_id: format!("c{k}"),
+            })
+            .collect();
+        notes.push(NoteEvent {
+            onset_sec: 2.5, // beat 5 -> bar 2 -> 6/8 (pulse_grouping_id 3, qpb 1.5)
+            offset_sec: 3.0,
+            pitch: 48,
+            velocity: 90,
+            note_id: "b5".into(),
+        });
+
+        let out = encode_note_window_features_for_grid(
+            &notes,
+            &[PedalInterval {
+                onset_sec: 0.0,
+                offset_sec: 0.4,
+                value: 1.0,
+            }],
+            &grid,
+            0.0,
+            M2_WINDOW_NOTES,
+        )
+        .unwrap();
+        assert_eq!(out.features.rows, M2_WINDOW_NOTES);
+        assert_eq!(out.features.cols, M2_PASS1_DIM);
+        assert_eq!(out.mask[24], 1.0);
+        assert_eq!(out.mask[25], 0.0);
+        for k in 0..20 {
+            assert!((out.features.get(k, 21) - (k as f32) / 23.0).abs() < 1e-6);
+        }
+        // Note 24 at beat 5: pulse_grouping_id == 3 -> one-hot at col 47+3 = 50, qpb=1.5 -> log2(1.5)
+        assert_eq!(out.features.get(24, 50), 1.0);
+        assert!((out.features.get(24, 46) - 1.5_f32.log2()).abs() < 1e-6);
+        assert!((out.features.get(24, 57) - 0.9_f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn constant_velocity_512_notes_and_half_frame_chroma_lag_rounding() {
+        // 1. 512 constant-velocity (vel=100) notes must yield zero normalized velocity in channel 15
+        let const_notes: Vec<NoteEvent> = (0..M2_WINDOW_NOTES)
+            .map(|k| NoteEvent {
+                onset_sec: 0.25 * (k as f64),
+                offset_sec: 0.25 * (k as f64) + 0.15,
+                pitch: 60 + ((k % 12) as i32),
+                velocity: 100,
+                note_id: format!("v{k}"),
+            })
+            .collect();
+        let zeros = vec![0.0; M2_WINDOW_NOTES];
+        let ones = vec![1.0; M2_WINDOW_NOTES];
+        let gids = vec![2_i32; M2_WINDOW_NOTES];
+        let feats = encode_note_window_features(
+            &const_notes,
+            &[],
+            &zeros,
+            &zeros,
+            &ones,
+            &gids,
+            &ones,
+            &ones,
+            0.0,
+            M2_WINDOW_NOTES,
+        )
+        .unwrap();
+        for idx in 0..M2_WINDOW_NOTES {
+            assert!(
+                feats.features.get(idx, 15).abs() < 1e-7,
+                "constant velocity ch15 non-zero at {idx}: {}",
+                feats.features.get(idx, 15)
+            );
+        }
+
+        // 2. Regular 0.33 s IOI -> 0.33_f32 * 50.0_f32 == 16.5_f32 -> lag 16 (0.5), whereas lag 17 gives 0.0
+        let ioi_notes: Vec<NoteEvent> = (0..24)
+            .map(|k| NoteEvent {
+                onset_sec: (k as f64) * 0.33,
+                offset_sec: (k as f64) * 0.33 + 0.01,
+                pitch: if (k / 2) % 2 == 0 { 60 } else { 61 },
+                velocity: 80,
+                note_id: format!("i{k}"),
+            })
+            .collect();
+        let x_ioi = encode_piece_frames(&ioi_notes, &[], 0.0, false, None, false);
+        assert!(
+            (x_ioi.get(176, 269) - 0.5_f32).abs() < 1e-6,
+            "expected half-frame lag=16 similarity 0.5 at frame 176, got {}",
+            x_ioi.get(176, 269)
+        );
+    }
+}

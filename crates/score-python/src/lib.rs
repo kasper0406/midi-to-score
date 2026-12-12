@@ -28,6 +28,8 @@ use score_domain::silence::{
 };
 use score_domain::vocabulary;
 
+mod features;
+
 const NATIVE_ABI_VERSION: u32 = 1;
 
 fn to_py_err(err: score_domain::ScoreError) -> PyErr {
@@ -701,5 +703,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(vocab_spelling_step_to_alter_octave, m)?)?;
     m.add_function(wrap_pyfunction!(vocab_nearest_onset_class, m)?)?;
     m.add_function(wrap_pyfunction!(vocab_nearest_duration_class, m)?)?;
+    features::register(m)?;
     Ok(())
 }
