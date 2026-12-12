@@ -2001,50 +2001,39 @@ _M2_FORK_CTX: Dict[str, object] = {}
 def _precompute_m1_grids_worker(
     model1_ckpt_str: str,
     payload_items: List[Tuple[str, str, float, List[NoteEvent], List[PedalInterval]]],
+    *,
+    beat_metre_ckpt_str: Optional[str] = None,
 ) -> Dict[Tuple[str, str], BeatGridV2]:
-    """Run Model 1 + Rust reconciler in an isolated `spawn` child process so parent remains CUDA-free before `fork`."""
-    from concurrent.futures import ThreadPoolExecutor
-    from .features import encode_piece_frames
-    from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
-    from .train_model1 import load_model1_checkpoint, predict_piece_model1
-    from .vocab import M1_INPUT_DIM, M1_INPUT_DIM_V7
+    """Run production `infer_production_beatgrid` in an isolated `spawn` child process so parent remains CUDA-free before `fork`."""
+    from .beat_metre_nnx import load_beat_metre_checkpoint
+    from .eval_m2 import infer_production_beatgrid
+    from .train_model1 import load_model1_checkpoint
 
     m1_model, m1_extra = load_model1_checkpoint(Path(model1_ckpt_str))
-    use_cluster_per = bool(getattr(m1_model.config, "input_dim", M1_INPUT_DIM) >= M1_INPUT_DIM_V7)
-    cal = m1_extra.get("calibration", {})
-    ev_t = float(cal.get("event_temp", 1.0))
-    ev_b = np.asarray(cal["event_bias"], dtype=np.float32) if cal.get("event_bias") else None
-    rc_dict = cal.get("reconciler_config")
-    m1_rc = ReconcilerConfig(**rc_dict) if isinstance(rc_dict, dict) else ReconcilerConfig()
-
-    ems = []
-    for pid, skind, sem, nts, pds in payload_items:
-        xf = encode_piece_frames(
-            nts, pds, offset_semantics=sem, include_cluster_periodicity=use_cluster_per
-        )
-        if xf.shape[1] < int(m1_model.config.input_dim):
-            raise ValueError(
-                f"Model 1 input_dim mismatch in Model 2 precompute: encoded {xf.shape[1]} < "
-                f"checkpoint {m1_model.config.input_dim} (piece={pid})"
-            )
-        em = predict_piece_model1(m1_model, xf, batch_size=4, event_temp=ev_t, event_bias=ev_b)
-        ems.append((pid, skind, em))
-
-    def _dec(row):
-        pid, skind, em = row
-        try:
-            pg = reconcile_beats_semi_markov(em, config=m1_rc, use_rust=True)
-            if len(pg.beats_sec) >= 4:
-                return (pid, skind), pg
-        except Exception:
-            pass
-        return None
+    bm_model = load_beat_metre_checkpoint(Path(beat_metre_ckpt_str))[0] if beat_metre_ckpt_str else None
 
     out: Dict[Tuple[str, str], BeatGridV2] = {}
-    with ThreadPoolExecutor(max_workers=12) as ex:
-        for res in ex.map(_dec, ems):
-            if res is not None:
-                out[res[0]] = res[1]
+    for pid, skind, sem, nts, pds in payload_items:
+        try:
+            pg = infer_production_beatgrid(
+                nts,
+                pds,
+                model1=m1_model,
+                model1_extra=m1_extra,
+                beat_metre_model=bm_model,
+                offset_semantics=float(sem),
+                use_rust=True,
+            )
+            if len(pg.beats_sec) >= 4:
+                out[(pid, skind)] = pg
+        except Exception as exc:
+            if isinstance(exc, ValueError) and "input_dim" in str(exc):
+                raise
+            warnings.warn(
+                f"Precompute infer_production_beatgrid failed for {(pid, skind)}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
     return out
 
 
@@ -2267,11 +2256,22 @@ def _load_pdmx_scores_with_ottava(
     reserved_wids: Optional[Set[str]] = None,
     reserved_score_keys: Optional[Set[str]] = None,
     protected_eq_keys: Optional[Set[str]] = None,
+    split_policy_path: Optional[Path] = None,
+    exclude_works_manifest: Optional[Path] = None,
 ) -> List[Tuple[List[Any], List[ScoreNote], bool]]:
     """Load PDMX clean scores with optional manifest-validated ottava label attachment & strict dev/reserved exclusion."""
     eff_prot_eq = set(protected_eq_keys) if protected_eq_keys is not None else _collect_manifest_protected_eq_keys(manifest_path)
-    has_exclusions = bool(reserved_eq_keys or reserved_wids or reserved_score_keys or eff_prot_eq)
-    if ottava_sidecar is None and not has_exclusions:
+    exclusion_filter = None
+    if split_policy_path is not None or exclude_works_manifest is not None:
+        from .split_policy import build_exclusion_filter
+
+        exclusion_filter = build_exclusion_filter(
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
+            manifest_path=manifest_path,
+        )
+    has_exclusions = bool(reserved_eq_keys or reserved_wids or reserved_score_keys or eff_prot_eq or exclusion_filter is not None)
+    if ottava_sidecar is None and not has_exclusions and max_scores is None:
         return load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path, max_scores=max_scores)
 
     from .ottava_labels import attach_ottava_to_pdmx_notes, work_equiv_key
@@ -2283,14 +2283,21 @@ def _load_pdmx_scores_with_ottava(
     pdmx_clean_dir = Path(pdmx_clean_dir)
     if not pdmx_clean_dir.is_dir():
         return []
+    cap = int(max_scores) if max_scores is not None else None
+    if cap is not None and cap <= 0:
+        return []
+
     shard_paths = resolve_pdmx_shards(pdmx_clean_dir, manifest_path=manifest_path)
-    scores: List[Tuple[List[ScoreBar], List[ScoreNote], bool]] = []
+    ottava_8vb_scores: List[Tuple[List[ScoreBar], List[ScoreNote], bool]] = []
+    regular_scores: List[Tuple[List[ScoreBar], List[ScoreNote], bool]] = []
     for sp in shard_paths:
         with gzip.open(sp, "rt", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
                     continue
                 rec = json.loads(line)
+                if exclusion_filter is not None and exclusion_filter.is_record_excluded(rec):
+                    continue
                 sid = str(rec.get("score_id", ""))
                 wid = str(
                     rec.get("canonical_work_id")
@@ -2304,6 +2311,13 @@ def _load_pdmx_scores_with_ottava(
                     or (eff_prot_eq and eq_k in eff_prot_eq)
                 ):
                     continue
+                sidecar_entry = ottava_sidecar.lookup(key=f"pdmx::{sid}", rel_path=sid) if ottava_sidecar is not None else None
+                raw_notes = rec["notes"]
+                if cap is not None and (len(ottava_8vb_scores) + len(regular_scores)) >= cap:
+                    # Reserve capacity for 8vb-bearing scores across all shards before evicting non-8vb fillers
+                    maybe_inline_8vb = any(len(n) >= 7 and int(n[5]) == -1 and bool(n[6]) for n in raw_notes)
+                    if sidecar_entry is None and not maybe_inline_8vb:
+                        continue
                 bars = [ScoreBar(float(b[0]), float(b[1]), int(b[2]), int(b[3])) for b in rec["bars"]]
                 notes = [
                     ScoreNote(
@@ -2315,18 +2329,21 @@ def _load_pdmx_scores_with_ottava(
                         int(n[5]) if len(n) >= 7 else 0,
                         bool(n[6]) if len(n) >= 7 else False,
                     )
-                    for n in rec["notes"]
+                    for n in raw_notes
                 ]
-                if ottava_sidecar is not None and not any(n.ottava_mask for n in notes):
-                    entry = ottava_sidecar.lookup(key=f"pdmx::{sid}", rel_path=sid)
-                    if entry is not None:
-                        notes = attach_ottava_to_pdmx_notes(notes, entry)
+                if sidecar_entry is not None and not any(n.ottava_mask for n in notes):
+                    notes = attach_ottava_to_pdmx_notes(notes, sidecar_entry)
                 ts_set = {(b.ts_num, b.ts_den) for b in bars}
                 is_rare = (len(ts_set) > 1) or any(t not in ((4, 4), (3, 4), (2, 4)) for t in ts_set)
-                scores.append((bars, notes, is_rare))
-                if max_scores is not None and len(scores) >= max_scores:
-                    return scores
-    return scores
+                has_8vb = any(int(n.ottava_shift) == -1 and n.ottava_mask for n in notes)
+                if has_8vb:
+                    ottava_8vb_scores.append((bars, notes, is_rare))
+                    if cap is not None and len(ottava_8vb_scores) >= cap:
+                        return ottava_8vb_scores[:cap]
+                elif cap is None or (len(ottava_8vb_scores) + len(regular_scores)) < cap:
+                    regular_scores.append((bars, notes, is_rare))
+    combined = ottava_8vb_scores + regular_scores
+    return combined[:cap] if cap is not None else combined
 
 
 def _build_noisy_pass2_inputs(
@@ -3654,6 +3671,8 @@ def train_model2(
     new_head_lr_mult: float = 1.0,
     ottava_sidecar_path: Optional[Path] = None,
     reserved_dev_8vb_manifest: Optional[Path] = None,
+    split_policy_path: Optional[Path] = None,
+    exclude_works_manifest: Optional[Path] = None,
     dotted_dur_weight: float = 1.5,
     dur_exp_log2_weight: float = 0.35,
     ottava_loss_weight: float = 0.25,
@@ -3793,6 +3812,16 @@ def train_model2(
         reserved_dev_8vb_manifest,
         manifest_path=manifest_path,
     )
+    exclusion_filter = None
+    if split_policy_path is not None or exclude_works_manifest is not None:
+        from .split_policy import build_exclusion_filter
+
+        exclusion_filter = build_exclusion_filter(
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
+            manifest_path=manifest_path,
+            asap_train_mode=True,
+        )
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3834,6 +3863,10 @@ def train_model2(
     for idx, e in enumerate(entries, start=1):
         row = rows_by_id[e.piece_id]
         sp = row["split"]
+        if sp == "train" and exclusion_filter is not None and exclusion_filter.is_excluded(
+            row["canonical_work_id"], asap_train_mode=True
+        ):
+            continue
         piece = load_asap_piece(e, asap_dir, maestro_dir, annotations=anns, load_score_alignment=True)
         if not piece.score_notes or not piece.perf_to_score_id:
             continue
@@ -3902,6 +3935,8 @@ def train_model2(
             max_perfs_per_work=external_max_perfs_per_work,
             load_score_alignment=True,
             ottava_sidecar=ottava_sidecar,
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
         ):
             cwid_e = _canon_wid(ep.composer, ep.title)
             eq_e = work_equiv_key(cwid_e)
@@ -4182,12 +4217,14 @@ def train_model2(
         _load_pdmx_scores_with_ottava(
             pdmx_clean_dir,
             manifest_path=manifest_path,
-            max_scores=15000,
+            max_scores=20000,
             ottava_sidecar=ottava_sidecar,
             reserved_eq_keys=reserved_eq_keys,
             reserved_wids=reserved_wids,
             reserved_score_keys=reserved_score_keys,
             protected_eq_keys=protected_eq_keys,
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
         )
         if pdmx_clean_dir
         else []
@@ -4829,6 +4866,8 @@ def main() -> None:
     p.add_argument("--pass1-oof-warmup-steps", type=int, default=0)
     p.add_argument("--ottava-sidecar", type=Path, default=None)
     p.add_argument("--reserved-dev-8vb-manifest", type=Path, default=None)
+    p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
+    p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional JSON manifest of extra canonical work_ids to exclude from training.")
     p.add_argument("--dotted-dur-weight", type=float, default=1.5)
     p.add_argument("--dur-exp-log2-weight", type=float, default=0.35)
     p.add_argument("--ottava-loss-weight", type=float, default=0.25)
@@ -4909,6 +4948,8 @@ def main() -> None:
         new_head_lr_mult=args.new_head_lr_mult,
         ottava_sidecar_path=args.ottava_sidecar,
         reserved_dev_8vb_manifest=args.reserved_dev_8vb_manifest,
+        split_policy_path=args.split_policy,
+        exclude_works_manifest=args.exclude_works_manifest,
         dotted_dur_weight=args.dotted_dur_weight,
         dur_exp_log2_weight=args.dur_exp_log2_weight,
         ottava_loss_weight=args.ottava_loss_weight,

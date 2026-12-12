@@ -4634,6 +4634,8 @@ def train_beat_metre(
     min_segment_bars: int = 2,
     oof_grid_cache: Optional[Path] = None,
     oof_allowed_artifact_kinds: Optional[Sequence[str]] = None,
+    split_policy_path: Optional[Path] = None,
+    exclude_works_manifest: Optional[Path] = None,
     seed: int = 42,
 ) -> Path:
     """Fast GPU training for `BeatMetreTransformerNNX` on real Model 1 grids + `(n)ASAP` + PDMX.
@@ -4665,6 +4667,16 @@ def train_beat_metre(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Load CPU datasets (clean MIDI + optional v0.4.0 cached transcriptions) BEFORE any JAX GPU call!
+    exclusion_filter = None
+    if split_policy_path is not None or exclude_works_manifest is not None:
+        from .split_policy import build_exclusion_filter
+
+        exclusion_filter = build_exclusion_filter(
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
+            manifest_path=manifest_path,
+            asap_train_mode=True,
+        )
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     rows_by_id = {r["piece_id"]: r for r in manifest["rows"] if r["split"] in ("train", "internal_dev")}
     anns = load_annotations_json(asap_dir)
@@ -4698,6 +4710,10 @@ def train_beat_metre(
 
     for e in entries:
         row = rows_by_id[e.piece_id]
+        if row["split"] == "train" and exclusion_filter is not None and exclusion_filter.is_excluded(
+            row["canonical_work_id"], asap_train_mode=True
+        ):
+            continue
         piece = load_asap_piece(e, asap_dir, maestro_dir, annotations=anns, load_score_alignment=False)
         if len(piece.beats_sec) < 8:
             continue
@@ -4772,6 +4788,8 @@ def train_beat_metre(
             license_filter=external_license,
             max_perfs_per_work=external_max_perfs_per_work,
             load_score_alignment=False,
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
         )
         for ep in ext_pieces:
             if len(ep.beats_sec) < 8:
@@ -4850,9 +4868,17 @@ def train_beat_metre(
                 min_segment_bars=int(min_segment_bars),
                 dedup=True,
                 multi_ts_only=False,
+                split_policy_path=split_policy_path,
+                exclude_works_manifest=exclude_works_manifest,
             )
         else:
-            pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path, max_scores=max_pdmx_scores)
+            pdmx_scores = load_pdmx_scores(
+                pdmx_clean_dir,
+                manifest_path=manifest_path,
+                max_scores=max_pdmx_scores,
+                split_policy_path=split_policy_path,
+                exclude_works_manifest=exclude_works_manifest,
+            )
     else:
         pdmx_scores = []
     pdmx_rare_indices = [i for i, (_, _, is_rare) in enumerate(pdmx_scores) if is_rare]
@@ -5392,6 +5418,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
     p.add_argument("--oof-split-policy", type=Path, default=None, help="Optional split policy file to SHA256-tag in OOF provenance.")
     p.add_argument("--oof-split-policy-sha256", type=str, default=None, help="Optional explicit split policy SHA256 tag in OOF provenance.")
+    p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
+    p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional JSON manifest of extra canonical work_ids to exclude from training.")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -5453,6 +5481,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             min_segment_bars=int(args.min_segment_bars),
             oof_grid_cache=args.oof_grid_cache,
             oof_allowed_artifact_kinds=args.oof_allowed_artifact_kinds,
+            split_policy_path=args.split_policy or args.oof_split_policy,
+            exclude_works_manifest=args.exclude_works_manifest,
             seed=args.seed,
         )
         print(f"Saved best BeatMetreTransformerNNX checkpoint to {ckpt}", flush=True)

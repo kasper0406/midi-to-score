@@ -949,7 +949,7 @@ def load_es_dataset_records(
             # Only compact m1 fields needed by refine_grid_with_beat_metre
             m1_p = r["m1_preds"]
             compact_m1: Dict[str, np.ndarray] = {}
-            for mk in ("ts_change_probs", "written_ts_logits", "event_probs"):
+            for mk in ("ts_change_probs", "written_ts_logits", "event_probs", "timeline_origin_sec", "trim_offset_sec"):
                 if mk in m1_p:
                     compact_m1[mk] = m1_p[mk]
             rec_out = {

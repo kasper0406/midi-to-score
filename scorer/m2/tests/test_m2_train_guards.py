@@ -208,11 +208,24 @@ def _annotate_1a_cache_artifact_kind(
     extra_top: Dict[str, Any] | None = None,
 ) -> None:
     payload = pickle.loads(cache_path.read_bytes())
+    prov = payload.setdefault("provenance", {})
     if artifact_kind is not None:
         payload["artifact_kind"] = artifact_kind
-        payload["provenance"]["artifact_kind"] = artifact_kind
+        prov["artifact_kind"] = artifact_kind
     if oof_membership_verified is not None:
-        payload["provenance"]["oof_membership_verified"] = bool(oof_membership_verified)
+        prov["oof_membership_verified"] = bool(oof_membership_verified)
+    if (
+        (artifact_kind or prov.get("artifact_kind")) == "true_oof"
+        and bool(prov.get("oof_membership_verified"))
+        and not any(isinstance(ev, (list, tuple)) and len(ev) > 0 for ev in (prov.get("checkpoint_oof_evidence") or {}).values())
+    ):
+        prov["m1_ckpt_file_sha256"] = prov.get("m1_ckpt_file_sha256") or ("a" * 64)
+        prov["m1_ckpt_hash"] = prov.get("m1_ckpt_hash") or ("a" * 64)
+        prov["checkpoint_oof_evidence"] = {
+            "model1_ckpt": ["train_work_ids"],
+            "bm_ckpt": None,
+            "model2_ckpt": None,
+        }
     if extra_top:
         payload.update(extra_top)
     cache_path.write_bytes(pickle.dumps(payload))
@@ -287,6 +300,7 @@ def test_load_oof_prod_grid_cache_artifact_kind_guards(tmp_path: Path) -> None:
         fold_piece_ids=["tr_1", "dev_1"],
         items=[_make_1a_item("tr_1", "c::tr1", "train", pg), _make_1a_item("dev_1", "c::dev1", "internal_dev", pg)],
         allowed_splits=("train", "internal_dev"),
+        artifact_kind="frozen_teacher_prediction",
     )
     _annotate_1a_cache_artifact_kind(oof_unverified, artifact_kind="true_oof", oof_membership_verified=False)
     with pytest.raises(ValueError, match="without verified"):
@@ -943,6 +957,7 @@ def test_true_oof_strict_per_entry_and_oracle_or_perturbed_guards(tmp_path: Path
         fold_piece_ids=["tr_1"],
         items=[_make_1a_item("tr_1", "c::tr1", "train", pg)],
         allowed_splits=("train", "internal_dev"),
+        artifact_kind="frozen_teacher_prediction",
     )
     _annotate_1a_cache_artifact_kind(cache_1a, artifact_kind="true_oof", oof_membership_verified=True)
     payload_no_fold = pickle.loads(cache_1a.read_bytes())
@@ -1037,6 +1052,7 @@ def test_oof_pass1_ckpt_identity_and_provenance_guards(tmp_path: Path) -> None:
             _make_1a_item("p_dev/perf.mid", "test::p_dev", "internal_dev", pg),
         ],
         allowed_splits=("train", "internal_dev"),
+        artifact_kind="frozen_teacher_prediction",
     )
     _annotate_1a_cache_artifact_kind(oof_cache, artifact_kind="true_oof", oof_membership_verified=True)
 
@@ -1229,6 +1245,7 @@ def test_pass1_oof_precompute_partial_and_pred_grid_fail_closed(tmp_path: Path) 
             _make_1a_item("p_dev/perf.mid", "test::p_dev", "internal_dev", pg),
         ],
         allowed_splits=("train", "internal_dev"),
+        artifact_kind="frozen_teacher_prediction",
     )
     _annotate_1a_cache_artifact_kind(oof_cache, artifact_kind="true_oof", oof_membership_verified=True)
 
@@ -1689,6 +1706,7 @@ def test_external_reserved_key_matching_and_zero_external_mix_oof_guard(tmp_path
             _make_1a_item("p_dev/perf.mid", "test::p_dev", "internal_dev", pg),
         ],
         allowed_splits=("train", "internal_dev"),
+        artifact_kind="frozen_teacher_prediction",
     )
     _annotate_1a_cache_artifact_kind(asap_only_oof, artifact_kind="true_oof", oof_membership_verified=True)
 
@@ -1764,3 +1782,173 @@ def test_external_reserved_key_matching_and_zero_external_mix_oof_guard(tmp_path
     )
     proc_ext = subprocess.run([sys.executable, "-c", code_with_ext], cwd=str(repo_root), env=sub_env, capture_output=True, text=True, check=False)
     assert proc_ext.returncode == 0, f"external_mix=0.25 subprocess failed:\nSTDOUT:\n{proc_ext.stdout}\nSTDERR:\n{proc_ext.stderr}"
+
+
+def test_phase0_bridges_precompute_worker_pdmx_8vb_priority_and_split_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scorer.m2.beat_metre_nnx as bm_mod
+    import scorer.m2.eval_m2 as eval_m2_mod
+    import scorer.m2.split_policy as sp_mod
+    import scorer.m2.train_model1 as tm1_mod
+    from scorer.m2.train_model2 import _precompute_m1_grids_worker
+
+    # (a) _precompute_m1_grids_worker routes via infer_production_beatgrid and filters <4 beats
+    long_pg = _make_grid()
+    short_pg = BeatGridV2(
+        beats_sec=[0.0, 0.5, 1.0],
+        downbeat_indices=[0],
+        metre_segments=[MetreSegment(0, 1, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        tempo_bpm_median=120.0,
+        beat_confidences=[1.0, 1.0, 1.0],
+    )
+    seen_calls: list[dict[str, Any]] = []
+    dummy_m1 = object()
+    dummy_extra = {"calibration": {}}
+    dummy_bm = object()
+
+    monkeypatch.setattr(tm1_mod, "load_model1_checkpoint", lambda p: (dummy_m1, dummy_extra))
+    monkeypatch.setattr(bm_mod, "load_beat_metre_checkpoint", lambda p: (dummy_bm, {}))
+
+    def _fake_infer(notes, pedals, *, model1=None, model1_extra=None, beat_metre_model=None, offset_semantics=0.0, use_rust=True, **kwargs):
+        seen_calls.append(
+            {
+                "n0_pitch": notes[0].pitch,
+                "model1": model1,
+                "beat_metre_model": beat_metre_model,
+                "offset_semantics": offset_semantics,
+                "use_rust": use_rust,
+            }
+        )
+        if notes[0].pitch == 60:
+            return long_pg
+        if notes[0].pitch == 62:
+            return short_pg
+        if notes[0].pitch == 64:
+            raise RuntimeError("transient single-piece decode error")
+        raise ValueError("Model 1 input_dim mismatch in bridge test")
+
+    monkeypatch.setattr(eval_m2_mod, "infer_production_beatgrid", _fake_infer)
+
+    ok_notes = [NoteEvent(0.0, 0.4, 60, 80, "ok0")]
+    short_notes = [NoteEvent(0.0, 0.4, 62, 80, "sh0")]
+    warn_notes = [NoteEvent(0.0, 0.4, 64, 80, "wn0")]
+    with pytest.warns(RuntimeWarning, match="Precompute infer_production_beatgrid failed"):
+        out = _precompute_m1_grids_worker(
+            "m1.pkl",
+            [
+                ("p_ok", "asap_v040", 1.0, ok_notes, []),
+                ("p_short", "asap_clean", 0.0, short_notes, []),
+                ("p_warn", "asap_clean", 0.0, warn_notes, []),
+            ],
+            beat_metre_ckpt_str="bm.pkl",
+        )
+    assert set(out.keys()) == {("p_ok", "asap_v040")}
+    assert len(seen_calls) == 3
+    assert seen_calls[0]["offset_semantics"] == pytest.approx(1.0)
+    assert seen_calls[0]["use_rust"] is True
+    assert seen_calls[0]["beat_metre_model"] is dummy_bm
+    assert seen_calls[1]["offset_semantics"] == pytest.approx(0.0)
+
+    bad_dim_notes = [NoteEvent(0.0, 0.4, 67, 80, "bd0")]
+    with pytest.raises(ValueError, match="input_dim mismatch"):
+        _precompute_m1_grids_worker("m1.pkl", [("p_bad", "asap_clean", 0.0, bad_dim_notes, [])])
+
+    # (b) _load_pdmx_scores_with_ottava prioritizes 8vb scores ahead of max_scores and honors exclude_works_manifest & split_policy_path
+    man = tmp_path / "man_pdmx.json"
+    man.write_text(
+        json.dumps({"rows": [{"piece_id": "tr_1", "canonical_work_id": "traincomp::piece", "split": "train"}]}),
+        encoding="utf-8",
+    )
+    fp = compute_protected_works_fingerprint(man)
+    excl_man = tmp_path / "excl.json"
+    excl_man.write_text(
+        json.dumps({"works": [{"canonical_work_id": "exclcomp::excluded work"}]}),
+        encoding="utf-8",
+    )
+
+    pdmx_dir = tmp_path / "pdmx_clean"
+    pdmx_dir.mkdir()
+    pdmx_recs = [
+        {"score_id": "mxl/reg_0.mxl", "canonical_work_id": "safecomp::reg0", "composer": "SafeComp", "title": "Reg 0", "bars": [[0.0, 4.0, 4, 4]], "notes": [[0.0, 1.0, 60, 1, 1]]},
+        {"score_id": "mxl/reg_1.mxl", "canonical_work_id": "safecomp::reg1", "composer": "SafeComp", "title": "Reg 1", "bars": [[0.0, 4.0, 4, 4]], "notes": [[0.0, 1.0, 62, 1, 1]]},
+        {"score_id": "mxl/reg_2.mxl", "canonical_work_id": "safecomp::reg2", "composer": "SafeComp", "title": "Reg 2", "bars": [[0.0, 4.0, 4, 4]], "notes": [[0.0, 1.0, 64, 1, 1]]},
+        {"score_id": "mxl/excl.mxl", "canonical_work_id": "exclcomp::excluded work", "composer": "ExclComp", "title": "Excluded Work", "bars": [[0.0, 4.0, 4, 4]], "notes": [[0.0, 1.0, 66, 1, 1, -1, True]]},
+        {"score_id": "mxl/8vb_a.mxl", "canonical_work_id": "safecomp::vb a", "composer": "SafeComp", "title": "Vb A", "bars": [[0.0, 4.0, 4, 4]], "notes": [[0.0, 1.0, 36, 1, 2, -1, True]]},
+        {"score_id": "mxl/8vb_b.mxl", "canonical_work_id": "safecomp::vb b", "composer": "SafeComp", "title": "Vb B", "bars": [[0.0, 4.0, 4, 4]], "notes": [[0.0, 1.0, 38, 1, 2, -1, True]]},
+    ]
+    shard_p = pdmx_dir / "pdmx_0000.jsonl.gz"
+    with gzip.open(shard_p, "wt", encoding="utf-8") as gz:
+        for r in pdmx_recs:
+            gz.write(json.dumps(r) + "\n")
+    (pdmx_dir / "pdmx_shards_manifest.json").write_text(
+        json.dumps(
+            {
+                "protected_manifest_sha256": fp,
+                "shards": ["pdmx_0000.jsonl.gz"],
+                "shard_sha256s": {"pdmx_0000.jsonl.gz": hashlib.sha256(shard_p.read_bytes()).hexdigest()},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded_cap = _load_pdmx_scores_with_ottava(
+        pdmx_dir,
+        manifest_path=man,
+        max_scores=3,
+        exclude_works_manifest=excl_man,
+    )
+    assert len(loaded_cap) == 3
+    pitches_loaded = [nts[0].pitch for _, nts, _ in loaded_cap]
+    assert 66 not in pitches_loaded
+    assert 36 in pitches_loaded and 38 in pitches_loaded
+
+    sp_calls: list[Any] = []
+    orig_build_ef = sp_mod.build_exclusion_filter
+
+    def _spy_build_ef(*, split_policy_path=None, exclude_works_manifest=None, **kw):
+        sp_calls.append(split_policy_path)
+        return orig_build_ef(split_policy_path=None, exclude_works_manifest=excl_man, manifest_path=kw.get("manifest_path"))
+
+    monkeypatch.setattr(sp_mod, "build_exclusion_filter", _spy_build_ef)
+    fake_policy = tmp_path / "split_policy.json"
+    fake_policy.write_text("{}", encoding="utf-8")
+    loaded_sp = _load_pdmx_scores_with_ottava(
+        pdmx_dir,
+        manifest_path=man,
+        max_scores=3,
+        split_policy_path=fake_policy,
+    )
+    assert sp_calls == [fake_policy]
+    assert all(nts[0].pitch != 66 for _, nts, _ in loaded_sp)
+
+    # (c) true_oof 1A cache missing checkpoint_oof_evidence OR missing fold bounds both fail closed
+    pg_ok = _make_grid()
+    bad_no_ckpt_ev = tmp_path / "bad_no_ckpt_ev.pkl"
+    build_oof_production_grid_cache(
+        manifest_path=man,
+        output_path=bad_no_ckpt_ev,
+        fold_id="f0",
+        fold_piece_ids=["tr_1"],
+        items=[_make_1a_item("tr_1", "traincomp::piece", "train", pg_ok)],
+        allowed_splits=("train", "internal_dev"),
+        artifact_kind="frozen_teacher_prediction",
+    )
+    raw_no_ev = pickle.loads(bad_no_ckpt_ev.read_bytes())
+    raw_no_ev["artifact_kind"] = "true_oof"
+    raw_no_ev["provenance"]["artifact_kind"] = "true_oof"
+    raw_no_ev["provenance"]["oof_membership_verified"] = True
+    bad_no_ckpt_ev.write_bytes(pickle.dumps(raw_no_ev))
+    with pytest.raises(ValueError, match="checkpoint_oof_evidence|checkpoint"):
+        load_oof_prod_grid_cache(bad_no_ckpt_ev, manifest_path=man, expected_grid_artifact_kind="true_oof")
+
+    bad_ev_no_fold = tmp_path / "bad_ev_no_fold.pkl"
+    raw_no_fold = pickle.loads(bad_no_ckpt_ev.read_bytes())
+    raw_no_fold["provenance"]["fold_piece_ids"] = []
+    raw_no_fold["provenance"]["fold_work_ids"] = []
+    raw_no_fold["provenance"]["m1_ckpt_file_sha256"] = "b" * 64
+    raw_no_fold["provenance"]["m1_ckpt_hash"] = "b" * 64
+    raw_no_fold["provenance"]["checkpoint_oof_evidence"] = {"model1_ckpt": ["train_work_ids"], "bm_ckpt": None, "model2_ckpt": None}
+    bad_ev_no_fold.write_bytes(pickle.dumps(raw_no_fold))
+    with pytest.raises(ValueError, match="fold"):
+        load_oof_prod_grid_cache(bad_ev_no_fold, manifest_path=man, expected_grid_artifact_kind="true_oof")
