@@ -80,7 +80,6 @@ _WTS_DENOM_BUCKETS: Tuple[Tuple[int, ...], ...] = (
 OCTAVE_HALF: int = 0   # Beats are 0.5x too slow (missing every other beat)
 OCTAVE_ONE: int = 1    # Correct 1.0x metrical beat level
 OCTAVE_DOUBLE: int = 2 # Beats are 2.0x too fast (tracking subdivisions)
-MAX_BM_SEGS: int = 6   # Maximum contiguous segment-pooled metre targets per crop
 
 
 @dataclass(frozen=True)
@@ -94,9 +93,6 @@ class BeatMetreConfig:
     dropout_rate: float = 0.15
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
-    use_transition_heads: bool = False
-    grp_chg_calib: Tuple[float, float] = (1.0, 0.0)
-    wts_chg_calib: Tuple[float, float] = (1.0, 0.0)
 
 
 class BeatMetreTransformerNNX(nnx.Module):
@@ -132,9 +128,6 @@ class BeatMetreTransformerNNX(nnx.Module):
         self.grouping_head = nnx.Linear(d, NUM_PULSE_GROUPINGS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.written_ts_head = nnx.Linear(d, NUM_WRITTEN_TS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.octave_head = nnx.Linear(d, 3, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
-        if config.use_transition_heads:
-            self.grouping_change_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
-            self.written_change_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
 
         cos, sin = precompute_rope_cos_sin(
             config.max_beats, d // config.num_heads, theta=config.base_rope_theta
@@ -177,16 +170,12 @@ class BeatMetreTransformerNNX(nnx.Module):
             h = block(h, mask_safe, cos, sin, deterministic=deterministic, rngs=rngs)
 
         h = self.out_norm(h).astype(dt) * mask_f[:, :, None]
-        out: Dict[str, jax.Array] = {
+        return {
             "downbeat_logits": self.downbeat_head(h)[..., 0],     # [B, 1024]
             "grouping_logits": self.grouping_head(h),             # [B, 1024, 10]
             "written_ts_logits": self.written_ts_head(h),         # [B, 1024, 18]
             "octave_logits": self.octave_head(h),                 # [B, 1024, 3]
         }
-        if self.config.use_transition_heads:
-            out["grouping_change_logits"] = self.grouping_change_head(h)[..., 0]  # [B, 1024]
-            out["written_change_logits"] = self.written_change_head(h)[..., 0]    # [B, 1024]
-        return out
 
 
 # ---------------------------------------------------------------------------
@@ -940,38 +929,16 @@ def _predict_batch_beat_metre(
 _ORIG_PREDICT_BATCH_BEAT_METRE = _predict_batch_beat_metre
 
 
-def _resolve_model_transition_calib(
-    model: BeatMetreTransformerNNX,
-    explicit_calib: Optional[Mapping[str, Any]] = None,
-) -> Optional[Dict[str, Tuple[float, float]]]:
-    """Resolve transition calibration dict from explicit mapping or model config."""
-    if isinstance(explicit_calib, Mapping):
-        return {
-            "grp_chg": _resolve_transition_calib_pair(explicit_calib, "grp_chg", (1.0, 0.0)),
-            "wts_chg": _resolve_transition_calib_pair(explicit_calib, "wts_chg", (1.0, 0.0)),
-        }
-    g_raw = getattr(model.config, "grp_chg_calib", (1.0, 0.0))
-    w_raw = getattr(model.config, "wts_chg_calib", (1.0, 0.0))
-    g_c = (float(g_raw[0]), float(g_raw[1]))
-    w_c = (float(w_raw[0]), float(w_raw[1]))
-    if g_c != (1.0, 0.0) or w_c != (1.0, 0.0):
-        return {"grp_chg": g_c, "wts_chg": w_c}
-    return None
-
-
 def _predict_beat_metre_from_feats(
     model: BeatMetreTransformerNNX,
     feats: np.ndarray,
     *,
     batch_size: int = 4,
-    transition_calibration: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, np.ndarray]:
     """Run BeatMetreTransformerNNX over pre-extracted `[N_beats, feature_dim]` features."""
     n_b = len(feats)
-    has_trans_heads = bool(getattr(model.config, "use_transition_heads", False))
-    eff_calib = _resolve_model_transition_calib(model, transition_calibration)
     if n_b == 0:
-        empty_out: Dict[str, Any] = {
+        return {
             "downbeat_logits": np.zeros((0,), dtype=np.float32),
             "downbeat_probs": np.zeros((0,), dtype=np.float32),
             "grouping_logits": np.zeros((0, NUM_PULSE_GROUPINGS), dtype=np.float32),
@@ -981,14 +948,6 @@ def _predict_beat_metre_from_feats(
             "octave_logits": np.zeros((0, 3), dtype=np.float32),
             "octave_probs": np.zeros((0, 3), dtype=np.float32),
         }
-        if has_trans_heads:
-            empty_out["grouping_change_logits"] = np.zeros((0,), dtype=np.float32)
-            empty_out["grouping_change_probs"] = np.zeros((0,), dtype=np.float32)
-            empty_out["written_change_logits"] = np.zeros((0,), dtype=np.float32)
-            empty_out["written_change_probs"] = np.zeros((0,), dtype=np.float32)
-        if eff_calib is not None:
-            empty_out["transition_calibration"] = eff_calib
-        return empty_out
 
     max_b = int(model.config.max_beats)
     feat_dim = int(model.config.feature_dim)
@@ -1010,10 +969,6 @@ def _predict_beat_metre_from_feats(
     acc_grp = np.zeros((n_b, NUM_PULSE_GROUPINGS), dtype=np.float64)
     acc_wts = np.zeros((n_b, NUM_WRITTEN_TS), dtype=np.float64)
     acc_oct = np.zeros((n_b, 3), dtype=np.float64)
-    acc_gchg = np.zeros((n_b,), dtype=np.float64) if has_trans_heads else None
-    acc_wchg = np.zeros((n_b,), dtype=np.float64) if has_trans_heads else None
-    saw_gchg = False
-    saw_wchg = False
     acc_w = np.zeros((n_b,), dtype=np.float64)
 
     use_pure_bm = isinstance(model, nnx.Module) and (_predict_batch_beat_metre is _ORIG_PREDICT_BATCH_BEAT_METRE)
@@ -1050,8 +1005,6 @@ def _predict_beat_metre_from_feats(
         grp_np = np.asarray(out["grouping_logits"][:real_n], dtype=np.float64)
         wts_np = np.asarray(out["written_ts_logits"][:real_n], dtype=np.float64)
         oct_np = np.asarray(out["octave_logits"][:real_n], dtype=np.float64)
-        gchg_np = np.asarray(out["grouping_change_logits"][:real_n], dtype=np.float64) if "grouping_change_logits" in out else None
-        wchg_np = np.asarray(out["written_change_logits"][:real_n], dtype=np.float64) if "written_change_logits" in out else None
 
         for i, s in enumerate(chunk):
             ln = min(max_b, n_b - s)
@@ -1064,16 +1017,6 @@ def _predict_beat_metre_from_feats(
             acc_grp[s : s + ln] += grp_np[i, :ln] * w[:, None]
             acc_wts[s : s + ln] += wts_np[i, :ln] * w[:, None]
             acc_oct[s : s + ln] += oct_np[i, :ln] * w[:, None]
-            if gchg_np is not None:
-                if acc_gchg is None:
-                    acc_gchg = np.zeros((n_b,), dtype=np.float64)
-                acc_gchg[s : s + ln] += gchg_np[i, :ln] * w
-                saw_gchg = True
-            if wchg_np is not None:
-                if acc_wchg is None:
-                    acc_wchg = np.zeros((n_b,), dtype=np.float64)
-                acc_wchg[s : s + ln] += wchg_np[i, :ln] * w
-                saw_wchg = True
             acc_w[s : s + ln] += w
 
     w_safe = np.maximum(acc_w, 1e-6)
@@ -1083,7 +1026,7 @@ def _predict_beat_metre_from_feats(
     oct_lg = (acc_oct / w_safe[:, None]).astype(np.float32)
 
     db_p = (1.0 / (1.0 + np.exp(-np.clip(db_lg.astype(np.float64), -30.0, 30.0)))).astype(np.float32)
-    preds_out: Dict[str, Any] = {
+    return {
         "downbeat_logits": db_lg,
         "downbeat_probs": db_p,
         "grouping_logits": grp_lg,
@@ -1093,21 +1036,6 @@ def _predict_beat_metre_from_feats(
         "octave_logits": oct_lg,
         "octave_probs": _softmax_np(oct_lg),
     }
-    if saw_gchg and acc_gchg is not None:
-        gchg_lg = (acc_gchg / w_safe).astype(np.float32)
-        preds_out["grouping_change_logits"] = gchg_lg
-        preds_out["grouping_change_probs"] = (
-            1.0 / (1.0 + np.exp(-np.clip(gchg_lg.astype(np.float64), -30.0, 30.0)))
-        ).astype(np.float32)
-    if saw_wchg and acc_wchg is not None:
-        wchg_lg = (acc_wchg / w_safe).astype(np.float32)
-        preds_out["written_change_logits"] = wchg_lg
-        preds_out["written_change_probs"] = (
-            1.0 / (1.0 + np.exp(-np.clip(wchg_lg.astype(np.float64), -30.0, 30.0)))
-        ).astype(np.float32)
-    if eff_calib is not None:
-        preds_out["transition_calibration"] = eff_calib
-    return preds_out
 
 
 def predict_beat_metre(
@@ -1118,21 +1046,17 @@ def predict_beat_metre(
     m1_preds: Optional[Dict[str, np.ndarray]] = None,
     *,
     batch_size: int = 4,
-    extra: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, np.ndarray]:
     """Run BeatMetreTransformerNNX over a full beat sequence (single pass <=1024 beats, Hann stitch if longer)."""
     feat_dim = int(model.config.feature_dim)
-    raw_calib = extra.get("transition_calibration") if isinstance(extra, Mapping) else None
-    calib = _resolve_model_transition_calib(model, raw_calib if isinstance(raw_calib, Mapping) else None)
     if len(beats_sec) == 0:
         return _predict_beat_metre_from_feats(
             model,
             np.zeros((0, feat_dim), dtype=np.float32),
             batch_size=batch_size,
-            transition_calibration=calib,
         )
     feats = extract_beat_sync_features(notes, pedals, beats_sec, m1_preds=m1_preds, feature_dim=feat_dim)
-    return _predict_beat_metre_from_feats(model, feats, batch_size=batch_size, transition_calibration=calib)
+    return _predict_beat_metre_from_feats(model, feats, batch_size=batch_size)
 
 
 def score_candidate_grid_with_beat_metre(
@@ -1526,18 +1450,12 @@ def repair_grid_local_octaves_two_pass(
     g2.locks = list(locks)
     if not _respects_user_locks(g2, locks, emissions=emissions):
         return grid, bm_preds, False
-    calib_extra = (
-        {"transition_calibration": bm_preds["transition_calibration"]}
-        if isinstance(bm_preds, Mapping) and "transition_calibration" in bm_preds
-        else None
-    )
     bm_preds2 = predict_beat_metre(
         beat_metre_model,
         work_notes,
         work_pedals,
         g2.beats_sec,
         m1_preds=emissions,
-        extra=calib_extra,
     )
 
     # Strict acceptance on common time samples: require finite octave_probs, density move in requested
@@ -1923,71 +1841,6 @@ def _refine_metre_boundaries_locally(
     return dbs, grps
 
 
-@dataclass(frozen=True)
-class BeatMetreDecodeConfig:
-    """Parameters for joint boundary-conditioned `(grouping, phase, written_ts)` decoding."""
-
-    use_joint_decoder: Optional[bool] = None
-    top_m_paths: int = 4
-    alpha_g: float = 20.0
-    alpha_w: float = 20.0
-    g_cost_base: float = 120.0
-    g_cost_min: float = 8.0
-    g_cost_max: float = 140.0
-    w_cost_base: float = 65.0
-    w_cost_min: float = 4.0
-    w_cost_max: float = 85.0
-    allow_joint_incomp_at_trans_prob: float = 0.55
-    grp_chg_calib: Tuple[float, float] = (1.0, 0.0)
-    wts_chg_calib: Tuple[float, float] = (1.0, 0.0)
-    wts_lookahead_weight: float = 0.85
-
-
-def _resolve_transition_calib_pair(
-    raw_calib: object,
-    key: str,
-    cfg_pair: Tuple[float, float],
-) -> Tuple[float, float]:
-    if cfg_pair != (1.0, 0.0):
-        return (float(cfg_pair[0]), float(cfg_pair[1]))
-    if isinstance(raw_calib, Mapping):
-        entry = raw_calib.get(key)
-        if isinstance(entry, Mapping):
-            return (float(entry.get("slope", 1.0)), float(entry.get("intercept", 0.0)))
-        if isinstance(entry, (tuple, list)) and len(entry) >= 2:
-            return (float(entry[0]), float(entry[1]))
-    return (1.0, 0.0)
-
-
-def _extract_transition_log_odds(
-    bm_preds: Mapping[str, Any],
-    n_b: int,
-    dcfg: BeatMetreDecodeConfig,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Extract calibrated boundary probabilities and log-odds for grouping & written-TS transitions."""
-    raw_calib = bm_preds.get("transition_calibration")
-    g_slope, g_bias = _resolve_transition_calib_pair(raw_calib, "grp_chg", dcfg.grp_chg_calib)
-    w_slope, w_bias = _resolve_transition_calib_pair(raw_calib, "wts_chg", dcfg.wts_chg_calib)
-
-    def _one(prob_k: str, logit_k: str, slope: float, bias: float) -> Tuple[np.ndarray, np.ndarray]:
-        if prob_k in bm_preds and len(bm_preds[prob_k]) == n_b:
-            p_raw = np.clip(np.asarray(bm_preds[prob_k], dtype=np.float64), 1e-5, 1.0 - 1e-5)
-            raw_lo = np.log(p_raw / (1.0 - p_raw))
-            cal_lo = slope * raw_lo + bias
-            p_cal = 1.0 / (1.0 + np.exp(-np.clip(cal_lo, -30.0, 30.0)))
-            return p_cal, cal_lo
-        if logit_k in bm_preds and len(bm_preds[logit_k]) == n_b:
-            raw_lo = np.asarray(bm_preds[logit_k], dtype=np.float64)
-            cal_lo = slope * raw_lo + bias
-            p_cal = 1.0 / (1.0 + np.exp(-np.clip(cal_lo, -30.0, 30.0)))
-            return p_cal, cal_lo
-        return np.zeros((n_b,), dtype=np.float64), np.zeros((n_b,), dtype=np.float64)
-
-    gp, glo = _one("grouping_change_probs", "grouping_change_logits", g_slope, g_bias)
-    wp, wlo = _one("written_change_probs", "written_change_logits", w_slope, w_bias)
-    return gp, glo, wp, wlo
-
-
 def refine_grid_with_beat_metre(
     grid: BeatGridV2,
     bm_preds: Dict[str, np.ndarray],
@@ -2003,18 +1856,20 @@ def refine_grid_with_beat_metre(
     grouping_weight: float = 1.0,
     downbeat_weight: float = 1.2,
     bm_wts_weight: float = 0.75,
+    wts_rel_weight: float = 0.5,
+    joint_wts_change_frac: float = 0.25,
     incomplete_bar_switch_cost: float = 9.0,
     notes: Optional[Sequence[NoteEvent]] = None,
     local_boundary_max_shift_bars: int = 2,
     local_onset_stats: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
-    decode_cfg: Optional[BeatMetreDecodeConfig] = None,
 ) -> BeatGridV2:
-    """Refine a candidate `BeatGridV2`'s bar phase, pulse grouping & written TS via dwell- & boundary-gated Viterbi.
+    """Refine a candidate `BeatGridV2`'s bar phase, pulse grouping & written TS via conservative conditional Viterbi.
 
     Explicitly evaluates in contention under the exact same objective:
-      1. The best global constant-metre `(g_id, phase_0)` candidate across the entire piece.
+      1. The best global constant-metre `(g_id, phase_0)` candidate per active grouping.
       2. The incoming Rust `grid`'s bar-phase & metre sequence.
-      3. The dwell- and `ts_change_probs`-boundary-gated multi-metre Viterbi path.
+      3. The dwell- and `ts_change_probs`-boundary-gated multi-metre Viterbi path, scored jointly
+         with conditional relative written-TS regret `r_t(w|g)`.
     User locks (`downbeat`, `beat`, `grouping`, `written_ts`, `tempo_scale`) are enforced locally.
     """
     eff_locks: List[UserOverrideLock] = list(locks) if locks else list(grid.locks)
@@ -2111,52 +1966,13 @@ def refine_grid_with_beat_metre(
     grp_lp = grp_lg - np.log(np.sum(np.exp(grp_lg), axis=-1, keepdims=True))
     grp_p = np.exp(grp_lp)
 
-    # Per-beat Model 1 ts_change boundary peak and boundary-conditioned switch penalties
-    has_trans_preds = any(
-        k in bm_preds and len(bm_preds[k]) == n_b
-        for k in ("grouping_change_probs", "written_change_probs", "grouping_change_logits", "written_change_logits")
-    )
-    if decode_cfg is not None and decode_cfg.use_joint_decoder is not None:
-        use_joint = bool(decode_cfg.use_joint_decoder)
-    else:
-        use_joint = bool(has_trans_preds)
-    dcfg = decode_cfg if decode_cfg is not None else BeatMetreDecodeConfig(use_joint_decoder=use_joint)
-
+    # Per-beat Model 1 ts_change boundary peak and bounded switch penalties
     ts_chg = _extract_beat_ts_change_peaks(beats_sec, m1_preds)
-    log_ts_chg = np.log(np.maximum(ts_chg, 0.01) / 0.05)
-    if use_joint:
-        grp_chg_p, grp_chg_lo, wts_chg_p, wts_chg_lo = _extract_transition_log_odds(bm_preds, n_b, dcfg)
-        cg_base = float(dcfg.g_cost_base) if (decode_cfg is not None and decode_cfg.g_cost_base != 120.0) else float(metre_change_cost)
-        cw_base = float(dcfg.w_cost_base) if (decode_cfg is not None and decode_cfg.w_cost_base != 65.0) else float(written_ts_change_cost)
-        eff_switch_cost = np.clip(
-            cg_base - float(dcfg.alpha_g) * grp_chg_lo - 0.5 * float(boundary_bonus) * log_ts_chg,
-            float(dcfg.g_cost_min),
-            float(dcfg.g_cost_max),
-        )
-        eff_w_cost_vec = np.clip(
-            cw_base - float(dcfg.alpha_w) * wts_chg_lo - 0.5 * float(boundary_bonus) * log_ts_chg,
-            float(dcfg.w_cost_min),
-            float(dcfg.w_cost_max),
-        )
-        strong_g_peak_vec = (ts_chg >= strong_boundary_thresh) | (
-            grp_chg_p >= float(dcfg.allow_joint_incomp_at_trans_prob)
-        )
-        strong_w_peak_vec = (ts_chg >= strong_boundary_thresh) | (
-            wts_chg_p >= float(dcfg.allow_joint_incomp_at_trans_prob)
-        )
-    else:
-        grp_chg_p = np.zeros((n_b,), dtype=np.float64)
-        wts_chg_p = np.zeros((n_b,), dtype=np.float64)
-        eff_switch_cost = np.maximum(
-            6.0,
-            float(metre_change_cost) - float(boundary_bonus) * log_ts_chg,
-        )
-        eff_w_cost_vec = np.maximum(
-            4.0,
-            float(written_ts_change_cost) - 0.5 * float(boundary_bonus) * log_ts_chg,
-        )
-        strong_g_peak_vec = ts_chg >= strong_boundary_thresh
-        strong_w_peak_vec = ts_chg >= strong_boundary_thresh
+    b_m1 = np.clip(np.log(np.maximum(ts_chg, 0.01) / 0.05), -1.6, 3.0)
+    eff_switch_cost = np.maximum(12.0, float(metre_change_cost) - float(boundary_bonus) * b_m1)
+    eff_w_cost_vec = np.maximum(6.0, float(written_ts_change_cost) - 0.5 * float(boundary_bonus) * b_m1)
+    strong_g_peak_vec = ts_chg >= strong_boundary_thresh
+    strong_w_peak_vec = ts_chg >= strong_boundary_thresh
 
     # Active groupings: BM_DP_GROUPINGS plus any groupings required/unlocked by explicit grouping or written_ts locks
     active_groupings_list: List[int] = [g for g in BM_DP_GROUPINGS if g < grp_lp.shape[1]]
@@ -2298,40 +2114,39 @@ def refine_grid_with_beat_metre(
                 return False
         return True
 
-    # 1. Global constant-metre candidate (best single (g_id, phase_0) over entire piece that obeys all locks)
+    # 1. Best lock-feasible global constant-metre candidate per grouping (g_id, phase_0)
     beat_idx_arr = np.arange(n_b, dtype=np.int64)
     const_sc = -1e18
-    const_g = active_groupings[0]
-    const_ph0 = 0
-    const_valid = False
+    const_hypotheses: List[Tuple[List[int], List[int]]] = []
     for g_id in active_groupings:
         if not all(g_id in beat_allowed_g[i] for i in range(n_b)):
             continue
         bpb = PULSE_GROUPING_BEATS_PER_BAR[g_id]
         g_sum = float(np.sum(grouping_weight * grp_lp[:, g_id]))
+        best_g_const_sc = -1e18
+        best_g_dbs: Optional[List[int]] = None
         for ph0 in range(bpb):
             is_db_c = ((beat_idx_arr + ph0) % bpb) == 0
+            cand_dbs_c = [i for i in range(n_b) if bool(is_db_c[i])]
+            if not cand_dbs_c:
+                continue
             if locked_db_beats and not all(bool(is_db_c[bi]) for bi in locked_db_beats):
                 continue
             if any(force_db_boundary[bi] and not bool(is_db_c[bi]) for bi in range(n_b)):
                 continue
-            cand_dbs_c = [i for i in range(n_b) if bool(is_db_c[i])]
             if not _bars_separate_wts_locks(cand_dbs_c):
                 continue
+            cand_grps_c = [g_id] * len(cand_dbs_c)
+            if has_eff_locks and not _candidate_satisfies_pickup_and_wts(cand_dbs_c, cand_grps_c):
+                continue
             sc = g_sum + float(np.sum(downbeat_weight * np.where(is_db_c, log_db, log_not_db)))
-            if sc > const_sc:
-                const_sc = sc
-                const_g = g_id
-                const_ph0 = ph0
-                const_valid = True
-    const_bpb = PULSE_GROUPING_BEATS_PER_BAR[const_g]
-    const_db_indices = [i for i in range(n_b) if (i + const_ph0) % const_bpb == 0]
-    if not const_db_indices:
-        const_db_indices = [0]
-    const_bar_groupings = [const_g] * len(const_db_indices)
-    if has_eff_locks and const_valid and not _candidate_satisfies_pickup_and_wts(const_db_indices, const_bar_groupings):
-        const_valid = False
-        const_sc = -1e18
+            if sc > best_g_const_sc:
+                best_g_const_sc = sc
+                best_g_dbs = cand_dbs_c
+        if best_g_dbs is not None:
+            const_hypotheses.append((best_g_dbs, [g_id] * len(best_g_dbs)))
+            if best_g_const_sc > const_sc:
+                const_sc = best_g_const_sc
 
     # 2. Incoming Rust grid candidate evaluated under the exact same objective (if lock-compatible)
     inc_valid = False
@@ -2388,18 +2203,11 @@ def refine_grid_with_beat_metre(
         if ph > 0
     ]
 
-    def _run_bm_dp(
-        *,
-        no_pickup: bool = False,
-        em_mat_override: Optional[np.ndarray] = None,
-        switch_cost_vec: Optional[np.ndarray] = None,
-        strong_peak_override: Optional[np.ndarray] = None,
-        dwell_override: Optional[int] = None,
-    ) -> Tuple[float, bool, List[int], List[int]]:
-        em_src = em_mat if em_mat_override is None else em_mat_override
-        sw_vec_src = eff_switch_cost if switch_cost_vec is None else switch_cost_vec
-        sp_vec_src = strong_g_peak_vec if strong_peak_override is None else strong_peak_override
-        eff_dwell_cap = max(1, int(dwell_override)) if dwell_override is not None else dwell_cap
+    def _run_bm_dp(*, no_pickup: bool = False) -> Tuple[float, bool, List[int], List[int]]:
+        em_src = em_mat
+        sw_vec_src = eff_switch_cost
+        sp_vec_src = strong_g_peak_vec
+        eff_dwell_cap = dwell_cap
         eff_nd = eff_dwell_cap + 1
         eff_d_arange = np.arange(eff_nd, dtype=np.int32)
 
@@ -2593,28 +2401,10 @@ def refine_grid_with_beat_metre(
                 bar_groupings_out = [states[dp_path[0]][0]]
         return sc_out, valid_out, db_indices_out, bar_groupings_out
 
-    def _run_dp_with_pickup_guard(
-        *,
-        em_mat_override: Optional[np.ndarray] = None,
-        switch_cost_vec: Optional[np.ndarray] = None,
-        strong_peak_override: Optional[np.ndarray] = None,
-        dwell_override: Optional[int] = None,
-    ) -> Tuple[float, bool, List[int], List[int]]:
-        sc_r, ok_r, dbs_r, grps_r = _run_bm_dp(
-            no_pickup=False,
-            em_mat_override=em_mat_override,
-            switch_cost_vec=switch_cost_vec,
-            strong_peak_override=strong_peak_override,
-            dwell_override=dwell_override,
-        )
+    def _run_dp_with_pickup_guard() -> Tuple[float, bool, List[int], List[int]]:
+        sc_r, ok_r, dbs_r, grps_r = _run_bm_dp(no_pickup=False)
         if has_eff_locks and ((not ok_r) or not _candidate_satisfies_pickup_and_wts(dbs_r, grps_r)):
-            sc_np, ok_np, dbs_np, grps_np = _run_bm_dp(
-                no_pickup=True,
-                em_mat_override=em_mat_override,
-                switch_cost_vec=switch_cost_vec,
-                strong_peak_override=strong_peak_override,
-                dwell_override=dwell_override,
-            )
+            sc_np, ok_np, dbs_np, grps_np = _run_bm_dp(no_pickup=True)
             if ok_np and _candidate_satisfies_pickup_and_wts(dbs_np, grps_np):
                 return sc_np, True, dbs_np, grps_np
             return -1e18, False, [], []
@@ -2622,21 +2412,35 @@ def refine_grid_with_beat_metre(
 
     dp_sc, dp_valid, dp_db_indices, dp_bar_groupings = _run_dp_with_pickup_guard()
 
-    # Prepare pooled written-TS log-probs upfront so joint decoding and run Viterbi share identical inputs
+    # Precompute fused per-beat written-TS log-probs q_wts(w) once (BM + M1 aligned via m1_origin)
     wts_lg = bm_preds["written_ts_logits"].astype(np.float64)
     wts_lg = wts_lg - np.max(wts_lg, axis=-1, keepdims=True)
-    bm_wts_lp = wts_lg - np.log(np.sum(np.exp(wts_lg), axis=-1, keepdims=True))
-
-    m1_wts_lp: Optional[np.ndarray] = None
-    m1_tok_stride = M1_STRIDE
-    m1_origin = _m1_timeline_origin_sec(m1_preds)
+    q_wts = wts_lg - np.log(np.sum(np.exp(wts_lg), axis=-1, keepdims=True))
     if m1_preds is not None and "written_ts_logits" in m1_preds and len(m1_preds["written_ts_logits"]) > 0:
         mw = m1_preds["written_ts_logits"].astype(np.float64)
         mw = mw - np.max(mw, axis=-1, keepdims=True)
         m1_wts_lp = mw - np.log(np.sum(np.exp(mw), axis=-1, keepdims=True))
-        ev_p = m1_preds.get("event_probs")
-        if ev_p is not None and len(ev_p) > 0:
-            m1_tok_stride = max(1, int(round(len(ev_p) / len(m1_wts_lp))))
+        if m1_wts_lp.shape[1] == q_wts.shape[1]:
+            n_tok_w = len(m1_wts_lp)
+            m1_tok_stride = M1_STRIDE
+            ev_p = m1_preds.get("event_probs")
+            if ev_p is not None and len(ev_p) > 0:
+                m1_tok_stride = max(1, int(round(len(ev_p) / n_tok_w)))
+            m1_origin = _m1_timeline_origin_sec(m1_preds)
+            m1_beat_wts = np.zeros_like(q_wts)
+            for bi_w in range(n_b):
+                tb_s = round(max(0.0, float(beats_sec[bi_w]) - m1_origin), 12)
+                tb_e = round(
+                    max(
+                        tb_s,
+                        (float(beats_sec[bi_w + 1]) if bi_w + 1 < n_b else (float(beats_sec[-1]) + 0.5)) - m1_origin,
+                    ),
+                    12,
+                )
+                t_lo = max(0, min(n_tok_w - 1, int(round(round(tb_s * FRAME_RATE_HZ / m1_tok_stride, 9)))))
+                t_hi = max(t_lo + 1, min(n_tok_w, int(round(round(tb_e * FRAME_RATE_HZ / m1_tok_stride, 9)))))
+                m1_beat_wts[bi_w] = np.mean(m1_wts_lp[t_lo:t_hi], axis=0)
+            q_wts = float(bm_wts_weight) * q_wts + (1.0 - float(bm_wts_weight)) * m1_beat_wts
 
     def _score_gp_sequence(cand_dbs: Sequence[int], cand_grps: Sequence[int]) -> float:
         if not cand_dbs or len(cand_dbs) != len(cand_grps):
@@ -2695,31 +2499,26 @@ def refine_grid_with_beat_metre(
             n_run = e_bar - s_bar
             n_c = len(compat)
             bar_lp = np.zeros((n_run, n_c), dtype=np.float64)
-            bar_lens = np.ones((n_run,), dtype=np.float64)
             bar_w_pen = np.zeros((n_run,), dtype=np.float64)
             bar_strong_w = np.zeros((n_run,), dtype=bool)
             bar_locked_ci: List[Optional[int]] = [None] * n_run
 
+            compat_idx = [w for w in compat if w < q_wts.shape[1]]
+            if compat_idx:
+                q_comp = q_wts[:, compat_idx]
+                r_comp = q_comp - np.max(q_comp, axis=1, keepdims=True)
+            else:
+                r_comp = np.full((n_b, n_c), -10.0, dtype=np.float64)
+
             for bi in range(n_run):
                 b_abs = s_bar + bi
                 i_lo = cand_dbs[b_abs]
-                # Score pickup beats [0 .. cand_dbs[0]) under bar 0's signature in joint mode so
-                # hypotheses with different opening downbeat offsets account for all n_b beats equally.
-                i_lo_wts = 0 if (use_joint and b_abs == 0) else i_lo
+                # Account for all pickup beats [0 .. cand_dbs[0]) once inside bar 0
+                i_lo_wts = 0 if b_abs == 0 else i_lo
                 i_hi = cand_dbs[b_abs + 1] if (b_abs + 1 < num_bars_c) else n_b
-                bar_lens[bi] = float(max(1, i_hi - i_lo_wts))
                 bar_w_pen[bi] = float(eff_w_cost_vec[i_lo])
                 bar_strong_w[bi] = bool(strong_w_peak_vec[i_lo])
-                mlp = np.mean(bm_wts_lp[i_lo_wts : max(i_lo_wts + 1, i_hi)], axis=0)
-                if m1_wts_lp is not None:
-                    n_tok = len(m1_wts_lp)
-                    tb_s = round(max(0.0, float(beats_sec[i_lo_wts]) - m1_origin), 12)
-                    tb_e = round(max(tb_s, (float(beats_sec[i_hi]) if i_hi < n_b else (float(beats_sec[-1]) + 0.5)) - m1_origin), 12)
-                    t_lo = max(0, min(n_tok - 1, int(round(round(tb_s * FRAME_RATE_HZ / m1_tok_stride, 9)))))
-                    t_hi = max(t_lo + 1, min(n_tok, int(round(round(tb_e * FRAME_RATE_HZ / m1_tok_stride, 9)))))
-                    m1_bar = np.mean(m1_wts_lp[t_lo:t_hi], axis=0)
-                    if m1_bar.shape[0] == mlp.shape[0]:
-                        mlp = bm_wts_weight * mlp + (1.0 - bm_wts_weight) * m1_bar
+                r_bar = np.mean(r_comp[i_lo_wts : max(i_lo_wts + 1, i_hi)], axis=0)
 
                 bar_t_s = float(beats_sec[0]) if b_abs == 0 else float(beats_sec[i_lo])
                 bar_t_e = float(beats_sec[i_hi]) if i_hi < n_b else (float(beats_sec[-1]) + 0.5)
@@ -2736,20 +2535,15 @@ def refine_grid_with_beat_metre(
                         raise ValueError(f"Written TS lock {req_w} incompatible with bar grouping {g_id}.")
                     bar_locked_ci[bi] = compat.index(req_w)
 
-                for ci, w_id in enumerate(compat):
+                for ci in range(n_c):
                     if bar_locked_ci[bi] is not None and ci != bar_locked_ci[bi]:
                         bar_lp[bi, ci] = -1e12
                     else:
-                        raw_lp = float(mlp[w_id]) if w_id < len(mlp) else -10.0
-                        bar_lp[bi, ci] = raw_lp * float(bar_lens[bi]) if use_joint else raw_lp
+                        bar_lp[bi, ci] = float(r_bar[ci]) if ci < r_bar.shape[0] else -10.0
 
             if n_c == 1:
                 w_id = compat[0]
-                wts_beat_sc_tot += (
-                    float(np.sum(bar_lp[:, 0]))
-                    if use_joint
-                    else float(np.sum(bar_lens * bar_lp[:, 0]))
-                )
+                wts_beat_sc_tot += float(np.sum(bar_lp[:, 0]))
                 segs_out.append(
                     MetreSegment(
                         start_bar=s_bar,
@@ -2854,11 +2648,7 @@ def refine_grid_with_beat_metre(
                 dec = [best_const_ci] * n_run
 
             for bi in range(n_run):
-                wts_beat_sc_tot += (
-                    float(bar_lp[bi, dec[bi]])
-                    if use_joint
-                    else float(bar_lens[bi]) * float(bar_lp[bi, dec[bi]])
-                )
+                wts_beat_sc_tot += float(bar_lp[bi, dec[bi]])
                 if bi > 0 and dec[bi] != dec[bi - 1]:
                     w_lock_b = bar_locked_ci[bi] != bar_locked_ci[bi - 1]
                     if not w_lock_b:
@@ -2869,11 +2659,7 @@ def refine_grid_with_beat_metre(
                 if bi == n_run or dec[bi] != dec[sub_s]:
                     w_idx = dec[sub_s]
                     best_w = compat[w_idx]
-                    if use_joint:
-                        sub_denom = max(1.0, float(np.sum(bar_lens[sub_s:bi])))
-                        sub_means = np.sum(bar_lp[sub_s:bi], axis=0) / sub_denom
-                    else:
-                        sub_means = np.mean(bar_lp[sub_s:bi], axis=0)
+                    sub_means = np.mean(bar_lp[sub_s:bi], axis=0)
                     best_sc_w = float(sub_means[w_idx])
                     runners = sorted(((float(sub_means[j]), compat[j]) for j in range(n_c) if j != w_idx), reverse=True)
                     runner_sc, runner_w = runners[0]
@@ -2895,28 +2681,15 @@ def refine_grid_with_beat_metre(
         local_onset_stats is not None and len(local_onset_stats) == 4 and len(local_onset_stats[0]) == n_b
     )
 
-    extra_joint_debug: Dict[str, float] = {}
-    if not use_joint:
-        # Pick winner among valid constant-metre, incoming Rust grid, and dwell/boundary-gated DP
-        best_sc = const_sc if const_valid else -1e18
-        downbeat_indices = const_db_indices if const_valid else []
-        bar_groupings = const_bar_groupings if const_valid else []
-        if inc_valid and inc_sc > best_sc + 1e-6:
-            best_sc = inc_sc
-            downbeat_indices = inc_dbs
-            bar_groupings = inc_bar_groupings
-        if dp_valid and dp_sc > best_sc + 1e-6:
-            best_sc = dp_sc
-            downbeat_indices = dp_db_indices
-            bar_groupings = dp_bar_groupings
-
-        if not downbeat_indices:
-            raise ValueError("No feasible downbeat/metre path satisfies user locks in refine_grid_with_beat_metre.")
-
+    raw_hypotheses: List[Tuple[List[int], List[int]]] = list(const_hypotheses)
+    if inc_valid and inc_dbs:
+        raw_hypotheses.append((inc_dbs, inc_bar_groupings))
+    if dp_valid and dp_db_indices:
+        dp_ref_dbs, dp_ref_grps = dp_db_indices, dp_bar_groupings
         if has_local_notes_or_stats and int(local_boundary_max_shift_bars) > 0:
-            downbeat_indices, bar_groupings = _refine_metre_boundaries_locally(
-                downbeat_indices,
-                bar_groupings,
+            dp_ref_dbs, dp_ref_grps = _refine_metre_boundaries_locally(
+                dp_ref_dbs,
+                dp_ref_grps,
                 beats_sec,
                 grp_lp,
                 log_db,
@@ -2933,174 +2706,57 @@ def refine_grid_with_beat_metre(
                 force_db_boundaries=force_db_boundary,
                 beat_locked_wts=beat_locked_wts,
             )
+        if (not has_eff_locks) or _candidate_satisfies_pickup_and_wts(dp_ref_dbs, dp_ref_grps):
+            raw_hypotheses.append((dp_ref_dbs, dp_ref_grps))
+            dp_sc = _score_gp_sequence(dp_ref_dbs, dp_ref_grps)
 
-        segments, _ = _solve_written_ts_for_bars(downbeat_indices, bar_groupings)
-    else:
-        # Joint Boundary-Conditioned Destination Selection over top-M diverse (grouping, phase) hypotheses
-        comb_wts_beat = bm_wts_lp
-        if m1_wts_lp is not None:
-            n_tok_w = len(m1_wts_lp)
-            m1_beat_wts = np.zeros_like(bm_wts_lp)
-            for bi_w in range(n_b):
-                tb_s = round(max(0.0, float(beats_sec[bi_w]) - m1_origin), 12)
-                tb_e = round(
-                    max(tb_s, (float(beats_sec[bi_w + 1]) if bi_w + 1 < n_b else (float(beats_sec[-1]) + 0.5)) - m1_origin),
-                    12,
-                )
-                t_lo = max(0, min(n_tok_w - 1, int(round(round(tb_s * FRAME_RATE_HZ / m1_tok_stride, 9)))))
-                t_hi = max(t_lo + 1, min(n_tok_w, int(round(round(tb_e * FRAME_RATE_HZ / m1_tok_stride, 9)))))
-                m1_b_mean = np.mean(m1_wts_lp[t_lo:t_hi], axis=0)
-                if m1_b_mean.shape[0] == bm_wts_lp.shape[1]:
-                    m1_beat_wts[bi_w] = m1_b_mean
-            comb_wts_beat = float(bm_wts_weight) * bm_wts_lp + (1.0 - float(bm_wts_weight)) * m1_beat_wts
+    dedup_hyps: List[Tuple[List[int], List[int]]] = []
+    seen_sigs: set[Tuple[Tuple[int, ...], Tuple[int, ...]]] = set()
+    for h_dbs, h_grps in raw_hypotheses:
+        sig = (tuple(h_dbs), tuple(h_grps))
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        dedup_hyps.append((list(h_dbs), list(h_grps)))
 
-        best_g_wts_lp = np.full((n_b, NUM_PULSE_GROUPINGS), -10.0, dtype=np.float64)
-        for g_cand in active_groupings:
-            compat_c = [w for w in compatible_written_ts_ids(g_cand) if w < comb_wts_beat.shape[1]]
-            if compat_c:
-                best_g_wts_lp[:, g_cand] = np.max(comb_wts_beat[:, compat_c], axis=1)
+    if not dedup_hyps:
+        raise ValueError("No feasible downbeat/metre path satisfies user locks in refine_grid_with_beat_metre.")
 
-        em_wts_aware = em_mat.copy()
-        w_look = float(dcfg.wts_lookahead_weight)
-        for s_idx, (g_id, _ph) in enumerate(states):
-            valid_mask_s = state_allowed[:, s_idx]
-            em_wts_aware[valid_mask_s, s_idx] += w_look * best_g_wts_lp[valid_mask_s, g_id]
+    best_joint_sc = -1e18
+    best_wts_sc = -1e18
+    downbeat_indices = dedup_hyps[0][0]
+    bar_groupings = dedup_hyps[0][1]
+    segments = []
+    wts_rel_w = float(wts_rel_weight)
+    cross_wts_frac = float(joint_wts_change_frac)
+    for c_dbs, c_grps in dedup_hyps:
+        gp_sc_c = _score_gp_sequence(c_dbs, c_grps)
+        segs_c, wts_sc_c = _solve_written_ts_for_bars(c_dbs, c_grps)
+        cross_wts_pen = 0.0
+        for s_i in range(1, len(segs_c)):
+            prev_s = segs_c[s_i - 1]
+            cur_s = segs_c[s_i]
+            if (
+                int(cur_s.written_ts_id) != int(prev_s.written_ts_id)
+                and int(cur_s.pulse_grouping_id) != int(prev_s.pulse_grouping_id)
+            ):
+                b_beat = c_dbs[cur_s.start_bar] if 0 <= cur_s.start_bar < len(c_dbs) else 0
+                if 0 <= b_beat < n_b and not constraint_changed[b_beat]:
+                    cross_wts_pen += cross_wts_frac * wts_rel_w * float(eff_w_cost_vec[b_beat])
+        joint_sc_c = gp_sc_c + wts_rel_w * wts_sc_c - cross_wts_pen
+        if joint_sc_c > best_joint_sc + 1e-6 or not segments:
+            best_joint_sc = joint_sc_c
+            best_wts_sc = wts_sc_c
+            downbeat_indices = c_dbs
+            bar_groupings = c_grps
+            segments = segs_c
 
-        raw_hypotheses: List[Tuple[List[int], List[int]]] = []
-        if dp_valid and dp_db_indices:
-            raw_hypotheses.append((dp_db_indices, dp_bar_groupings))
-        if const_valid and const_db_indices:
-            raw_hypotheses.append((const_db_indices, const_bar_groupings))
-        if inc_valid and inc_dbs:
-            raw_hypotheses.append((inc_dbs, inc_bar_groupings))
-
-        _, ok_wa, dbs_wa, grps_wa = _run_dp_with_pickup_guard(em_mat_override=em_wts_aware)
-        if ok_wa and dbs_wa:
-            raw_hypotheses.append((dbs_wa, grps_wa))
-
-        soft_sw = np.minimum(
-            eff_switch_cost,
-            np.clip(0.35 * eff_switch_cost, float(dcfg.g_cost_min), float(dcfg.g_cost_max)),
-        )
-        soft_sp = strong_g_peak_vec | (wts_chg_p >= float(dcfg.allow_joint_incomp_at_trans_prob))
-        _, ok_soft, dbs_soft, grps_soft = _run_dp_with_pickup_guard(
-            em_mat_override=em_wts_aware,
-            switch_cost_vec=soft_sw,
-            strong_peak_override=soft_sp,
-            dwell_override=min(dwell_cap, 2),
-        )
-        if ok_soft and dbs_soft:
-            raw_hypotheses.append((dbs_soft, grps_soft))
-
-        # Best constant-metre grouping under joint grouping + written_ts affinity (if different from const_g)
-        c2_sc = -1e18
-        c2_dbs: List[int] = []
-        c2_grps: List[int] = []
-        for g_id in active_groupings:
-            if not all(g_id in beat_allowed_g[i] for i in range(n_b)):
-                continue
-            bpb = PULSE_GROUPING_BEATS_PER_BAR[g_id]
-            g_sum = float(np.sum(grouping_weight * grp_lp[:, g_id] + w_look * best_g_wts_lp[:, g_id]))
-            for ph0 in range(bpb):
-                is_db_c = ((beat_idx_arr + ph0) % bpb) == 0
-                if locked_db_beats and not all(bool(is_db_c[bi]) for bi in locked_db_beats):
-                    continue
-                if any(force_db_boundary[bi] and not bool(is_db_c[bi]) for bi in range(n_b)):
-                    continue
-                cand_dbs_c = [i for i in range(n_b) if bool(is_db_c[i])]
-                if not _bars_separate_wts_locks(cand_dbs_c):
-                    continue
-                cand_grps_c = [g_id] * len(cand_dbs_c)
-                if has_eff_locks and not _candidate_satisfies_pickup_and_wts(cand_dbs_c, cand_grps_c):
-                    continue
-                sc = g_sum + float(np.sum(downbeat_weight * np.where(is_db_c, log_db, log_not_db)))
-                if sc > c2_sc:
-                    c2_sc = sc
-                    c2_dbs = cand_dbs_c
-                    c2_grps = cand_grps_c
-        if c2_dbs:
-            raw_hypotheses.append((c2_dbs, c2_grps))
-
-        top_m = max(1, int(dcfg.top_m_paths))
-        all_dedup_hyps: List[Tuple[List[int], List[int]]] = []
-        seen_sigs: set[Tuple[Tuple[int, ...], Tuple[int, ...]]] = set()
-        for h_dbs, h_grps in raw_hypotheses:
-            sig = (tuple(h_dbs), tuple(h_grps))
-            if sig in seen_sigs:
-                continue
-            seen_sigs.add(sig)
-            all_dedup_hyps.append((list(h_dbs), list(h_grps)))
-
-        def _fast_joint_proxy(h_dbs: Sequence[int], h_grps: Sequence[int]) -> float:
-            gp_p = _score_gp_sequence(h_dbs, h_grps)
-            beat_g_p = [h_grps[0]] * n_b
-            for b_idx, db_i in enumerate(h_dbs):
-                nxt_db = h_dbs[b_idx + 1] if (b_idx + 1 < len(h_dbs)) else n_b
-                start_fill = 0 if b_idx == 0 else db_i
-                for k in range(start_fill, nxt_db):
-                    beat_g_p[k] = h_grps[b_idx]
-            wts_p = 0.0
-            for k in range(n_b):
-                if beat_locked_wts[k]:
-                    w_req_k = next(iter(beat_locked_wts[k]))
-                    wts_p += float(comb_wts_beat[k, w_req_k]) if w_req_k < comb_wts_beat.shape[1] else -10.0
-                else:
-                    wts_p += float(best_g_wts_lp[k, beat_g_p[k]])
-            return float(gp_p + wts_p)
-
-        scored_hyps = [
-            (_fast_joint_proxy(h_d, h_g), -idx_h, h_d, h_g)
-            for idx_h, (h_d, h_g) in enumerate(all_dedup_hyps)
-        ]
-        scored_hyps.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        dedup_hyps = [(item[2], item[3]) for item in scored_hyps[:top_m]]
-
-        if not dedup_hyps:
-            raise ValueError("No feasible downbeat/metre path satisfies user locks in refine_grid_with_beat_metre.")
-
-        best_joint_sc = -1e18
-        best_wts_sc = -1e18
-        downbeat_indices = dedup_hyps[0][0]
-        bar_groupings = dedup_hyps[0][1]
-        segments = []
-        for h_dbs, h_grps in dedup_hyps:
-            c_dbs, c_grps = h_dbs, h_grps
-            if has_local_notes_or_stats and int(local_boundary_max_shift_bars) > 0:
-                c_dbs, c_grps = _refine_metre_boundaries_locally(
-                    c_dbs,
-                    c_grps,
-                    beats_sec,
-                    grp_lp,
-                    log_db,
-                    log_not_db,
-                    notes,
-                    local_onset_stats=local_onset_stats,
-                    eff_switch_cost=eff_switch_cost,
-                    grouping_weight=float(grouping_weight),
-                    downbeat_weight=float(downbeat_weight),
-                    incomplete_bar_switch_cost=float(incomplete_bar_switch_cost),
-                    max_shift_bars=int(local_boundary_max_shift_bars),
-                    locked_db_beats=locked_db_beats,
-                    beat_allowed_groupings=beat_allowed_g,
-                    force_db_boundaries=force_db_boundary,
-                    beat_locked_wts=beat_locked_wts,
-                )
-            gp_sc_c = _score_gp_sequence(c_dbs, c_grps)
-            segs_c, wts_sc_c = _solve_written_ts_for_bars(c_dbs, c_grps)
-            joint_sc_c = gp_sc_c + wts_sc_c
-            if joint_sc_c > best_joint_sc + 1e-6 or not segments:
-                best_joint_sc = joint_sc_c
-                best_wts_sc = wts_sc_c
-                downbeat_indices = c_dbs
-                bar_groupings = c_grps
-                segments = segs_c
-
-        extra_joint_debug = {
-            "bm_joint_decoder": 1.0,
-            "bm_joint_candidates": float(len(dedup_hyps)),
-            "bm_joint_best_score": float(best_joint_sc),
-            "bm_joint_wts_score": float(best_wts_sc),
-        }
+    extra_joint_debug = {
+        "bm_joint_decoder": 1.0,
+        "bm_joint_candidates": float(len(dedup_hyps)),
+        "bm_joint_best_score": float(best_joint_sc),
+        "bm_joint_wts_score": float(best_wts_sc),
+    }
 
     # Summarize whole-piece octave diagnostic
     oct_p = bm_preds["octave_probs"].astype(np.float64)
@@ -3153,11 +2809,6 @@ def save_beat_metre_checkpoint(path: Path, model: BeatMetreTransformerNNX, confi
     path.parent.mkdir(parents=True, exist_ok=True)
     _, params, _ = nnx.split(model, nnx.Param, ...)
     params_np = jax.tree.map(lambda x: np.asarray(x, dtype=np.float32), nnx.to_pure_dict(params))
-    raw_calib = extra.get("transition_calibration") if isinstance(extra, Mapping) else None
-    g_cfg = tuple(float(v) for v in getattr(config, "grp_chg_calib", (1.0, 0.0)))
-    w_cfg = tuple(float(v) for v in getattr(config, "wts_chg_calib", (1.0, 0.0)))
-    g_cal = _resolve_transition_calib_pair(raw_calib, "grp_chg", g_cfg) if g_cfg == (1.0, 0.0) else g_cfg
-    w_cal = _resolve_transition_calib_pair(raw_calib, "wts_chg", w_cfg) if w_cfg == (1.0, 0.0) else w_cfg
     export_cfg = BeatMetreConfig(
         max_beats=config.max_beats,
         feature_dim=config.feature_dim,
@@ -3168,9 +2819,6 @@ def save_beat_metre_checkpoint(path: Path, model: BeatMetreTransformerNNX, confi
         dropout_rate=config.dropout_rate,
         base_rope_theta=config.base_rope_theta,
         compute_dtype="float32",
-        use_transition_heads=bool(getattr(config, "use_transition_heads", False)),
-        grp_chg_calib=g_cal,
-        wts_chg_calib=w_cal,
     )
     payload = {"config": asdict(export_cfg), "params": params_np, "extra": extra}
     tmp = path.with_suffix(".tmp")
@@ -3179,25 +2827,22 @@ def save_beat_metre_checkpoint(path: Path, model: BeatMetreTransformerNNX, confi
     tmp.replace(path)
 
 
+_RETIRED_BM_PARAM_KEYS = frozenset(
+    {"grouping_change_head", "written_change_head", "transition_mlp_in", "transition_mlp_out"}
+)
+
+
 def load_beat_metre_checkpoint(path: Path) -> Tuple[BeatMetreTransformerNNX, dict]:
     with Path(path).open("rb") as f:
         payload = pickle.load(f)
     extra = payload.get("extra", {}) or {}
-    raw_calib = extra.get("transition_calibration") if isinstance(extra, Mapping) else None
     raw_cfg = {k: v for k, v in payload["config"].items() if k in BeatMetreConfig.__dataclass_fields__}
     raw_cfg["compute_dtype"] = "float32"
-    if "grp_chg_calib" in raw_cfg and tuple(raw_cfg["grp_chg_calib"]) != (1.0, 0.0):
-        raw_cfg["grp_chg_calib"] = (float(raw_cfg["grp_chg_calib"][0]), float(raw_cfg["grp_chg_calib"][1]))
-    else:
-        raw_cfg["grp_chg_calib"] = _resolve_transition_calib_pair(raw_calib, "grp_chg", (1.0, 0.0))
-    if "wts_chg_calib" in raw_cfg and tuple(raw_cfg["wts_chg_calib"]) != (1.0, 0.0):
-        raw_cfg["wts_chg_calib"] = (float(raw_cfg["wts_chg_calib"][0]), float(raw_cfg["wts_chg_calib"][1]))
-    else:
-        raw_cfg["wts_chg_calib"] = _resolve_transition_calib_pair(raw_calib, "wts_chg", (1.0, 0.0))
     cfg = BeatMetreConfig(**raw_cfg)
     model = BeatMetreTransformerNNX(cfg, rngs=nnx.Rngs(0))
     graphdef, params, rest = nnx.split(model, nnx.Param, ...)
-    loaded = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), payload["params"])
+    raw_params = {k: v for k, v in payload["params"].items() if k not in _RETIRED_BM_PARAM_KEYS}
+    loaded = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), raw_params)
     nnx.replace_by_pure_dict(params, loaded)
     model = nnx.merge(graphdef, params, rest)
     return model, extra
@@ -3232,23 +2877,13 @@ def compute_beat_metre_loss(
     w_grouping: Optional[float] = None,
     w_written_ts: Optional[float] = None,
     w_octave: Optional[float] = None,
-    w_seg_pool: Optional[float] = None,
-    w_piece_pool: Optional[float] = None,
-    w_grp_chg: Optional[float] = None,
-    w_wts_chg: Optional[float] = None,
-    chg_pos_weight: float = 8.0,
 ) -> Tuple[jax.Array, Dict[str, jax.Array]]:
-    """Multi-task loss for BeatMetreTransformerNNX (beat, segment/piece pooling, transition boundaries, & jitter JS)."""
+    """Multi-task loss for BeatMetreTransformerNNX (beat emission heads & jitter consistency JS)."""
     cdtype = model.compute_dtype if model.compute_dtype is not None else jnp.float32
-    has_trans_heads = bool(getattr(model.config, "use_transition_heads", False))
-    eff_w_db = float((1.0 if has_trans_heads else 1.00) if w_downbeat is None else w_downbeat)
-    eff_w_grp = float((1.0 if has_trans_heads else 0.70) if w_grouping is None else w_grouping)
-    eff_w_wts = float((1.0 if has_trans_heads else 0.50) if w_written_ts is None else w_written_ts)
-    eff_w_oct = float((0.5 if has_trans_heads else 0.65) if w_octave is None else w_octave)
-    eff_w_seg = float((0.5 if has_trans_heads else 0.0) if w_seg_pool is None else w_seg_pool)
-    eff_w_piece = float((0.25 if has_trans_heads else 0.0) if w_piece_pool is None else w_piece_pool)
-    eff_w_gchg = float((0.25 if has_trans_heads else 0.0) if w_grp_chg is None else w_grp_chg)
-    eff_w_wchg = float((0.25 if has_trans_heads else 0.0) if w_wts_chg is None else w_wts_chg)
+    eff_w_db = float(1.00 if w_downbeat is None else w_downbeat)
+    eff_w_grp = float(0.70 if w_grouping is None else w_grouping)
+    eff_w_wts = float(0.50 if w_written_ts is None else w_written_ts)
+    eff_w_oct = float(0.65 if w_octave is None else w_octave)
 
     x = batch["x_beats"].astype(cdtype)
     v_mask = batch["valid_mask"].astype(jnp.float32)
@@ -3283,72 +2918,7 @@ def compute_beat_metre_loss(
     oct_ce = optax.softmax_cross_entropy(out["octave_logits"].astype(jnp.float32), oct_sm)
     loss_oct = jnp.sum(oct_ce * o_mask) / jnp.maximum(1.0, jnp.sum(o_mask))
 
-    # 5. Segment-pooled grouping + written_ts destination loss (averaged logits per contiguous constant segment)
-    loss_seg = jnp.asarray(0.0, dtype=jnp.float32)
-    if eff_w_seg > 0.0 and "seg_ids" in batch and "seg_grp" in batch and "seg_wts" in batch and "seg_valid" in batch:
-        seg_ids = batch["seg_ids"].astype(jnp.int32)
-        seg_valid = batch["seg_valid"].astype(jnp.float32)
-        seg_oh = (seg_ids[:, :, None] == jnp.arange(MAX_BM_SEGS, dtype=jnp.int32)[None, None, :]).astype(jnp.float32)
-        seg_oh = seg_oh * m_mask[:, :, None]
-        seg_cnt = jnp.maximum(1.0, jnp.sum(seg_oh, axis=1))
-        seg_grp_lg = jnp.einsum("bns,bnc->bsc", seg_oh, grp_lg) / seg_cnt[:, :, None]
-        seg_wts_lg = jnp.einsum("bns,bnc->bsc", seg_oh, wts_lg) / seg_cnt[:, :, None]
-
-        sg_oh = jax.nn.one_hot(batch["seg_grp"], NUM_PULSE_GROUPINGS)
-        sg_sm = sg_oh * 0.95 + (0.05 / float(NUM_PULSE_GROUPINGS))
-        sw_oh = jax.nn.one_hot(batch["seg_wts"], NUM_WRITTEN_TS)
-        sw_sm = sw_oh * 0.95 + (0.05 / float(NUM_WRITTEN_TS))
-
-        seg_has_beats = (jnp.sum(seg_oh, axis=1) > 0.5).astype(jnp.float32) * seg_valid
-        seg_denom = jnp.maximum(1.0, jnp.sum(seg_has_beats))
-        loss_seg_grp = jnp.sum(optax.softmax_cross_entropy(seg_grp_lg, sg_sm) * seg_has_beats) / seg_denom
-        loss_seg_wts = jnp.sum(optax.softmax_cross_entropy(seg_wts_lg, sw_sm) * seg_has_beats) / seg_denom
-        loss_seg = 0.5 * (loss_seg_grp + loss_seg_wts)
-
-    # 6. Piece-pooled grouping + written_ts loss on constant-metre crops
-    loss_piece = jnp.asarray(0.0, dtype=jnp.float32)
-    if eff_w_piece > 0.0 and "piece_is_const" in batch and "piece_grp" in batch and "piece_wts" in batch:
-        m_cnt_b = jnp.sum(m_mask, axis=1)
-        p_mask = batch["piece_is_const"].astype(jnp.float32) * (m_cnt_b > 0.5).astype(jnp.float32)
-        m_denom_b = jnp.maximum(1.0, m_cnt_b)
-        p_grp_lg = jnp.sum(grp_lg * m_mask[:, :, None], axis=1) / m_denom_b[:, None]
-        p_wts_lg = jnp.sum(wts_lg * m_mask[:, :, None], axis=1) / m_denom_b[:, None]
-
-        pg_oh = jax.nn.one_hot(batch["piece_grp"], NUM_PULSE_GROUPINGS)
-        pg_sm = pg_oh * 0.95 + (0.05 / float(NUM_PULSE_GROUPINGS))
-        pw_oh = jax.nn.one_hot(batch["piece_wts"], NUM_WRITTEN_TS)
-        pw_sm = pw_oh * 0.95 + (0.05 / float(NUM_WRITTEN_TS))
-
-        p_denom = jnp.maximum(1.0, jnp.sum(p_mask))
-        loss_piece_grp = jnp.sum(optax.softmax_cross_entropy(p_grp_lg, pg_sm) * p_mask) / p_denom
-        loss_piece_wts = jnp.sum(optax.softmax_cross_entropy(p_wts_lg, pw_sm) * p_mask) / p_denom
-        loss_piece = 0.5 * (loss_piece_grp + loss_piece_wts)
-
-    # 7. Per-beat transition boundary BCE (grouping_change & written_change) with positive weight
-    c_mask = (
-        batch["change_mask"].astype(jnp.float32)
-        if "change_mask" in batch
-        else jnp.concatenate([jnp.zeros_like(m_mask[:, :1]), m_mask[:, 1:] * m_mask[:, :-1]], axis=1)
-    ) * v_mask
-    pos_w_chg = max(1.0, float(chg_pos_weight))
-
-    loss_grp_chg = jnp.asarray(0.0, dtype=jnp.float32)
-    if eff_w_gchg > 0.0 and "grouping_change_logits" in out and "grouping_change" in batch:
-        gchg_lg = out["grouping_change_logits"].astype(jnp.float32)
-        gchg_tgt = batch["grouping_change"].astype(jnp.float32)
-        gchg_bce = optax.sigmoid_binary_cross_entropy(gchg_lg, gchg_tgt)
-        gchg_w = jnp.where(gchg_tgt > 0.5, pos_w_chg, 1.0) * c_mask
-        loss_grp_chg = jnp.sum(gchg_bce * gchg_w) / jnp.maximum(1.0, jnp.sum(gchg_w))
-
-    loss_wts_chg = jnp.asarray(0.0, dtype=jnp.float32)
-    if eff_w_wchg > 0.0 and "written_change_logits" in out and "written_change" in batch:
-        wchg_lg = out["written_change_logits"].astype(jnp.float32)
-        wchg_tgt = batch["written_change"].astype(jnp.float32)
-        wchg_bce = optax.sigmoid_binary_cross_entropy(wchg_lg, wchg_tgt)
-        wchg_w = jnp.where(wchg_tgt > 0.5, pos_w_chg, 1.0) * c_mask
-        loss_wts_chg = jnp.sum(wchg_bce * wchg_w) / jnp.maximum(1.0, jnp.sum(wchg_w))
-
-    # 8. Optional paired audio-jitter consistency regularization on grouping & written_ts logits
+    # 5. Optional paired audio-jitter consistency regularization on grouping & written_ts logits
     loss_jit = jnp.asarray(0.0, dtype=jnp.float32)
     j_weight = float(jitter_consistency_weight)
     if j_weight > 0.0 and "x_beats_jitter" in batch:
@@ -3363,10 +2933,6 @@ def compute_beat_metre_loss(
         + eff_w_grp * loss_grp
         + eff_w_wts * loss_wts
         + eff_w_oct * loss_oct
-        + eff_w_seg * loss_seg
-        + eff_w_piece * loss_piece
-        + eff_w_gchg * loss_grp_chg
-        + eff_w_wchg * loss_wts_chg
         + j_weight * loss_jit
     )
     return total, {
@@ -3375,10 +2941,6 @@ def compute_beat_metre_loss(
         "grouping": loss_grp,
         "written_ts": loss_wts,
         "octave": loss_oct,
-        "seg_pool": loss_seg,
-        "piece_pool": loss_piece,
-        "grp_chg": loss_grp_chg,
-        "wts_chg": loss_wts_chg,
         "jitter_consistency": loss_jit,
     }
 
@@ -3800,95 +3362,17 @@ def _align_predicted_grid_targets(
     return db_tgt, grp_tgt, wts_tgt, metre_mask, oct_tgt, oct_mask
 
 
-def _build_bm_transition_and_segment_targets(
-    m_mask: np.ndarray,
-    grp_pad: np.ndarray,
-    wts_pad: np.ndarray,
-    max_segs: int = MAX_BM_SEGS,
-) -> Dict[str, np.ndarray]:
-    """Compute per-beat transition boundary targets and segment/piece-pooled metre targets."""
-    n_b = len(m_mask)
-    valid_b = m_mask > 0.5
-    change_mask = np.zeros((n_b,), dtype=np.float32)
-    grp_chg = np.zeros((n_b,), dtype=np.float32)
-    wts_chg = np.zeros((n_b,), dtype=np.float32)
-    if n_b >= 2:
-        cm = (m_mask[1:] * m_mask[:-1]).astype(np.float32)
-        cm_b = valid_b[1:] & valid_b[:-1]
-        change_mask[1:] = cm
-        grp_chg[1:] = ((grp_pad[1:] != grp_pad[:-1]) & cm_b).astype(np.float32)
-        wts_chg[1:] = ((wts_pad[1:] != wts_pad[:-1]) & cm_b).astype(np.float32)
-
-    seg_ids = np.full((n_b,), -1, dtype=np.int32)
-    seg_grp = np.zeros((max_segs,), dtype=np.int32)
-    seg_wts = np.zeros((max_segs,), dtype=np.int32)
-    seg_valid = np.zeros((max_segs,), dtype=np.float32)
-
-    cur_seg_idx = -1
-    prev_was_valid = False
-    prev_pair = (-1, -1)
-    first_pair: Optional[Tuple[int, int]] = None
-    all_same_pair = False
-    for t in range(n_b):
-        if not valid_b[t]:
-            prev_was_valid = False
-            continue
-        pair = (int(grp_pad[t]), int(wts_pad[t]))
-        if first_pair is None:
-            first_pair = pair
-            all_same_pair = True
-        elif pair != first_pair:
-            all_same_pair = False
-        if (not prev_was_valid) or (pair != prev_pair):
-            cur_seg_idx += 1
-            if cur_seg_idx < max_segs:
-                seg_grp[cur_seg_idx] = pair[0]
-                seg_wts[cur_seg_idx] = pair[1]
-                seg_valid[cur_seg_idx] = 1.0
-        if 0 <= cur_seg_idx < max_segs:
-            seg_ids[t] = cur_seg_idx
-        prev_was_valid = True
-        prev_pair = pair
-
-    if first_pair is not None and all_same_pair:
-        piece_is_const = np.float32(1.0)
-        piece_grp = np.int32(first_pair[0])
-        piece_wts = np.int32(first_pair[1])
-    else:
-        piece_is_const = np.float32(0.0)
-        piece_grp = np.int32(0)
-        piece_wts = np.int32(0)
-
-    return {
-        "grouping_change": grp_chg,
-        "written_change": wts_chg,
-        "change_mask": change_mask,
-        "seg_ids": seg_ids,
-        "seg_grp": seg_grp,
-        "seg_wts": seg_wts,
-        "seg_valid": seg_valid,
-        "piece_is_const": piece_is_const,
-        "piece_grp": piece_grp,
-        "piece_wts": piece_wts,
-    }
-
-
 def _empty_bm_example(max_beats: int = BM_MAX_BEATS, feature_dim: int = BM_FEATURE_DIM) -> Dict[str, np.ndarray]:
-    m_pad = np.zeros((max_beats,), dtype=np.float32)
-    grp_pad = np.zeros((max_beats,), dtype=np.int32)
-    wts_pad = np.zeros((max_beats,), dtype=np.int32)
-    out = {
+    return {
         "x_beats": np.zeros((max_beats, feature_dim), dtype=np.float32),
         "valid_mask": np.zeros((max_beats,), dtype=np.float32),
-        "metre_mask": m_pad,
+        "metre_mask": np.zeros((max_beats,), dtype=np.float32),
         "octave_mask": np.zeros((max_beats,), dtype=np.float32),
         "downbeat": np.zeros((max_beats,), dtype=np.float32),
-        "grouping": grp_pad,
-        "written_ts": wts_pad,
+        "grouping": np.zeros((max_beats,), dtype=np.int32),
+        "written_ts": np.zeros((max_beats,), dtype=np.int32),
         "octave": np.ones((max_beats,), dtype=np.int32),
     }
-    out.update(_build_bm_transition_and_segment_targets(m_pad, grp_pad, wts_pad))
-    return out
 
 
 def jitter_performance_for_consistency(
@@ -4214,7 +3698,6 @@ def _build_augmented_bm_example(
         "written_ts": wts_pad,
         "octave": oct_pad,
     }
-    out_ex.update(_build_bm_transition_and_segment_targets(m_pad, grp_pad, wts_pad))
     if feats_jit is not None:
         xj_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
         xj_pad[:ln] = feats_jit
@@ -4376,7 +3859,6 @@ def _build_real_grid_bm_example(
         "written_ts": wts_pad,
         "octave": oct_pad,
     }
-    out_ex.update(_build_bm_transition_and_segment_targets(m_pad, grp_pad, wts_pad))
     if feats_jit is not None:
         xj_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
         xj_pad[:ln] = feats_jit
@@ -6243,16 +5725,10 @@ def train_beat_metre(
     oof_allowed_artifact_kinds: Optional[Sequence[str]] = None,
     split_policy_path: Optional[Path] = None,
     exclude_works_manifest: Optional[Path] = None,
-    use_transition_heads: bool = False,
     w_downbeat: Optional[float] = None,
     w_grouping: Optional[float] = None,
     w_written_ts: Optional[float] = None,
     w_octave: Optional[float] = None,
-    w_seg_pool: Optional[float] = None,
-    w_piece_pool: Optional[float] = None,
-    w_grp_chg: Optional[float] = None,
-    w_wts_chg: Optional[float] = None,
-    chg_pos_weight: float = 8.0,
     seed: int = 42,
 ) -> Path:
     """Fast GPU training for `BeatMetreTransformerNNX` on real Model 1 grids + `(n)ASAP` + PDMX.
@@ -6711,12 +6187,10 @@ def train_beat_metre(
     train_cfg = BeatMetreConfig(
         feature_dim=int(feature_dim),
         compute_dtype="bfloat16" if use_bf16 else "float32",
-        use_transition_heads=bool(use_transition_heads),
     )
     eval_cfg = BeatMetreConfig(
         feature_dim=int(feature_dim),
         compute_dtype="float32",
-        use_transition_heads=bool(use_transition_heads),
     )
     model = BeatMetreTransformerNNX(train_cfg, rngs=nnx.Rngs(seed))
     print(
@@ -6761,11 +6235,6 @@ def train_beat_metre(
                     w_grouping=w_grouping,
                     w_written_ts=w_written_ts,
                     w_octave=w_octave,
-                    w_seg_pool=w_seg_pool,
-                    w_piece_pool=w_piece_pool,
-                    w_grp_chg=w_grp_chg,
-                    w_wts_chg=w_wts_chg,
-                    chg_pos_weight=float(chg_pos_weight),
                 )
 
             (_loss, met), g = jax.value_and_grad(loss_fn, has_aux=True)(ps)
@@ -6800,9 +6269,6 @@ def train_beat_metre(
         ora_grp_w: Dict[str, List[float]] = {}
         ora_wts_w: Dict[str, List[float]] = {}
         ora_oct_w: Dict[str, List[float]] = {}
-        gchg_tp = gchg_fp = gchg_fn = 0
-        wchg_tp = wchg_fp = wchg_fn = 0
-        saw_trans_preds = False
 
         for it in dev_ora_cache:
             wid = it["work_id"]
@@ -6815,20 +6281,6 @@ def train_beat_metre(
             ora_db_w.setdefault(wid, []).append((2.0 * tp) / max(1.0, 2.0 * tp + fp + fn))
             ora_grp_w.setdefault(wid, []).append(float(np.mean(np.argmax(pred["grouping_logits"], axis=-1) == it["grp_t"])))
             ora_wts_w.setdefault(wid, []).append(float(np.mean(np.argmax(pred["written_ts_logits"], axis=-1) == it["wts_t"])))
-            if "grouping_change_probs" in pred and len(it["grp_t"]) >= 2:
-                saw_trans_preds = True
-                gt_gc = it["grp_t"][1:] != it["grp_t"][:-1]
-                pr_gc = np.asarray(pred["grouping_change_probs"])[1:] >= 0.5
-                gchg_tp += int(np.sum(pr_gc & gt_gc))
-                gchg_fp += int(np.sum(pr_gc & (~gt_gc)))
-                gchg_fn += int(np.sum((~pr_gc) & gt_gc))
-            if "written_change_probs" in pred and len(it["wts_t"]) >= 2:
-                saw_trans_preds = True
-                gt_wc = it["wts_t"][1:] != it["wts_t"][:-1]
-                pr_wc = np.asarray(pred["written_change_probs"])[1:] >= 0.5
-                wchg_tp += int(np.sum(pr_wc & gt_wc))
-                wchg_fp += int(np.sum(pr_wc & (~gt_wc)))
-                wchg_fn += int(np.sum((~pr_wc) & gt_wc))
 
             oct_parts = [float(np.mean(np.argmax(pred["octave_logits"], axis=-1) == OCTAVE_ONE))]
             if it["feats_half"] is not None:
@@ -6844,12 +6296,6 @@ def train_beat_metre(
             "dev_grp_acc": _work_macro_mean(ora_grp_w),
             "dev_wts_acc": _work_macro_mean(ora_wts_w),
             "dev_oct_acc": _work_macro_mean(ora_oct_w),
-            "dev_grp_chg_f1": (
-                (2.0 * gchg_tp / max(1, 2 * gchg_tp + gchg_fp + gchg_fn)) if saw_trans_preds else 0.0
-            ),
-            "dev_wts_chg_f1": (
-                (2.0 * wchg_tp / max(1, 2 * wchg_tp + wchg_fp + wchg_fn)) if saw_trans_preds else 0.0
-            ),
         }
 
         if dev_e2e_cache:
@@ -6865,7 +6311,11 @@ def train_beat_metre(
             for it in dev_e2e_cache:
                 wid = it["work_id"]
                 bm_p = _predict_beat_metre_from_feats(ema_m, it["feats_pg"], batch_size=4)
-                ref_grid = refine_grid_with_beat_metre(it["pred_grid"], bm_p, m1_preds=it["m1_preds"])
+                ref_grid = refine_grid_with_beat_metre(
+                    it["pred_grid"],
+                    bm_p,
+                    m1_preds=it["m1_preds"],
+                )
                 est_db = np.asarray(ref_grid.downbeats_sec, dtype=np.float64)
                 ref_db = it["downbeats_sec"]
                 dbf1 = (
@@ -6997,16 +6447,10 @@ def train_beat_metre(
                 mp_m = {k: float(v) for k, v in metrics.items()}
                 dt = time.perf_counter() - t0
                 ms_step = (dt / step) * 1000.0
-                extra_log = (
-                    f" seg={mp_m['seg_pool']:.4f} pc={mp_m['piece_pool']:.4f} "
-                    f"gc={mp_m['grp_chg']:.4f} wc={mp_m['wts_chg']:.4f}"
-                    if use_transition_heads
-                    else ""
-                )
                 print(
                     f"step {step:4d}/{num_steps} ({dt:5.1f}s, {ms_step:5.1f}ms/st) | tot={mp_m['total']:.4f} "
                     f"db={mp_m['downbeat']:.4f} grp={mp_m['grouping']:.4f} wts={mp_m['written_ts']:.4f} "
-                    f"oct={mp_m['octave']:.4f}{extra_log}",
+                    f"oct={mp_m['octave']:.4f}",
                     flush=True,
                 )
 
@@ -7033,16 +6477,14 @@ def train_beat_metre(
                         f"wOct={dm['dev_e2e_work_oct']:.3f} wToF1={dm['dev_e2e_written_to_f1']:.3f} "
                         f"segs={dm['dev_e2e_avg_segs']:.2f} | "
                         f"ORA wDBF1={dm['dev_db_f1']:.3f} wGrp={dm['dev_grp_acc']:.3f} "
-                        f"wWts={dm['dev_wts_acc']:.3f} wOct={dm['dev_oct_acc']:.3f} "
-                        f"gcF1={dm['dev_grp_chg_f1']:.3f} wcF1={dm['dev_wts_chg_f1']:.3f} | score={sc:.3f}",
+                        f"wWts={dm['dev_wts_acc']:.3f} wOct={dm['dev_oct_acc']:.3f} | score={sc:.3f}",
                         flush=True,
                     )
                 else:
                     sc = ora_sc
                     print(
                         f"  [DEV step {step}] ORA wDBF1={dm['dev_db_f1']:.3f} wGrp={dm['dev_grp_acc']:.3f} "
-                        f"wWts={dm['dev_wts_acc']:.3f} wOct={dm['dev_oct_acc']:.3f} "
-                        f"gcF1={dm['dev_grp_chg_f1']:.3f} wcF1={dm['dev_wts_chg_f1']:.3f} score={sc:.3f}",
+                        f"wWts={dm['dev_wts_acc']:.3f} wOct={dm['dev_oct_acc']:.3f} score={sc:.3f}",
                         flush=True,
                     )
                 history.append({"step": step, **dm, "score": sc})
@@ -7131,16 +6573,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--oof-split-policy-sha256", type=str, default=None, help="Optional explicit split policy SHA256 tag in OOF provenance.")
     p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
     p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional JSON manifest of extra canonical work_ids to exclude from training.")
-    p.add_argument("--use-transition-heads", action=argparse.BooleanOptionalAction, default=False, help="Enable BM v6 boundary transition heads & multi-task losses.")
     p.add_argument("--w-downbeat", type=float, default=None)
     p.add_argument("--w-grouping", type=float, default=None)
     p.add_argument("--w-written-ts", type=float, default=None)
     p.add_argument("--w-octave", type=float, default=None)
-    p.add_argument("--w-seg-pool", type=float, default=None)
-    p.add_argument("--w-piece-pool", type=float, default=None)
-    p.add_argument("--w-grp-chg", type=float, default=None)
-    p.add_argument("--w-wts-chg", type=float, default=None)
-    p.add_argument("--chg-pos-weight", type=float, default=8.0)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -7205,16 +6641,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             oof_allowed_artifact_kinds=args.oof_allowed_artifact_kinds,
             split_policy_path=args.split_policy or args.oof_split_policy,
             exclude_works_manifest=args.exclude_works_manifest,
-            use_transition_heads=bool(args.use_transition_heads),
             w_downbeat=args.w_downbeat,
             w_grouping=args.w_grouping,
             w_written_ts=args.w_written_ts,
             w_octave=args.w_octave,
-            w_seg_pool=args.w_seg_pool,
-            w_piece_pool=args.w_piece_pool,
-            w_grp_chg=args.w_grp_chg,
-            w_wts_chg=args.w_wts_chg,
-            chg_pos_weight=float(args.chg_pos_weight),
             seed=args.seed,
         )
         print(f"Saved best BeatMetreTransformerNNX checkpoint to {ckpt}", flush=True)

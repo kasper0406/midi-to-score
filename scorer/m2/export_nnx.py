@@ -76,6 +76,8 @@ def _extract_beat_metre_refiner_defaults(bm_extra: Optional[Mapping[str, Any]] =
         "grouping_weight",
         "downbeat_weight",
         "bm_wts_weight",
+        "wts_rel_weight",
+        "joint_wts_change_frac",
         "incomplete_bar_switch_cost",
         "local_boundary_max_shift_bars",
     )

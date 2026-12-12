@@ -968,15 +968,23 @@ def test_refine_metre_boundaries_locally_compound_simple() -> None:
 
 
 def test_export_nnx_refiner_defaults_includes_step4_scalars() -> None:
-    """Export refiner defaults stays JSON-serializable and includes Step 4 scalar knobs without `notes`."""
+    """Export refiner defaults stays JSON-serializable and includes Step 4 + conditional decoder knobs."""
     import json as _json
     from scorer.m2.export_nnx import _extract_beat_metre_refiner_defaults
 
     d = _extract_beat_metre_refiner_defaults()
     assert "incomplete_bar_switch_cost" in d
     assert "local_boundary_max_shift_bars" in d
+    assert d["wts_rel_weight"] == 0.5
+    assert d["joint_wts_change_frac"] == 0.25
     assert "notes" not in d
     _json.dumps(d)
+
+    d_over = _extract_beat_metre_refiner_defaults(
+        {"refiner_config": {"wts_rel_weight": 0.4, "joint_wts_change_frac": 0.3}}
+    )
+    assert d_over["wts_rel_weight"] == 0.4
+    assert d_over["joint_wts_change_frac"] == 0.3
 
 
 def test_train_beat_metre_es_reward_and_head_step() -> None:
