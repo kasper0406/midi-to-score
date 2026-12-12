@@ -31,12 +31,15 @@ from ..pitch import estimate_key_signature
 from ..types import NoteEvent, PedalInterval
 from .beatgrid_v2 import BeatGridV2
 from .model1_nnx import CoreMLTransformerBlock, precompute_rope_cos_sin, resolve_jnp_dtype
+from .pedal_utils import compute_effective_sounding_offsets
 from .vocab import (
     M2_PASS1_DIM,
     M2_PASS2_DIM,
     M2_PASS2_DIM_V3,
+    M2_PASS2_DIM_V4,
     M2_PASS2_EXTRA_DIM,
     M2_PASS2_EXTRA_DIM_V3,
+    M2_PASS2_EXTRA_DIM_V4,
     M2_VOICE_LOOKBACK,
     M2_WINDOW_NOTES,
     NUM_DURATION_CLASSES,
@@ -99,27 +102,30 @@ class Model2Pass1Config:
 @dataclass(frozen=True)
 class Model2Pass2Config:
     window_notes: int = M2_WINDOW_NOTES  # 512
-    input_dim: int = M2_PASS2_DIM  # 84
+    input_dim: int = M2_PASS2_DIM_V4  # 102
     d_model: int = 192
     num_heads: int = 6
     num_layers: int = 4
     ffn_mult: int = 4
     voice_dim: int = 32
     voice_lookback: int = M2_VOICE_LOOKBACK  # 32
-    full_window_voice_pointer: bool = False
+    full_window_voice_pointer: bool = True
     dropout_rate: float = 0.12
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
-    enable_ottava_head: bool = False
-    use_v3_dur_features: bool = False
-    use_voice_rel_bias: bool = False
-    pass2_extra_dim: int = M2_PASS2_EXTRA_DIM
+    enable_ottava_head: bool = True
+    use_voice_rel_bias: bool = True
+    pass2_extra_dim: int = M2_PASS2_EXTRA_DIM_V4  # 38
 
     def __post_init__(self) -> None:
-        if self.use_voice_rel_bias and (not self.use_v3_dur_features or int(self.pass2_extra_dim) < 33):
+        if int(self.pass2_extra_dim) not in (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4):
             raise ValueError(
-                "Model2Pass2Config: use_voice_rel_bias=True requires use_v3_dur_features=True "
-                "with pass2_extra_dim >= 33 for real pitch and onset coordinates."
+                f"Model2Pass2Config: unsupported pass2_extra_dim={self.pass2_extra_dim}; expected 20, 33, or 38."
+            )
+        if self.use_voice_rel_bias and int(self.pass2_extra_dim) < M2_PASS2_EXTRA_DIM_V3:
+            raise ValueError(
+                "Model2Pass2Config: use_voice_rel_bias=True requires pass2_extra_dim >= 33 "
+                "for real pitch and onset coordinates."
             )
 
 
@@ -129,7 +135,7 @@ class Model2Config:
 
     window_notes: int = M2_WINDOW_NOTES  # 512
     pass1_input_dim: int = M2_PASS1_DIM  # 64
-    pass2_input_dim: int = M2_PASS2_DIM  # 84
+    pass2_input_dim: int = M2_PASS2_DIM_V4  # 102
     d_model: int = 192
     num_heads: int = 6
     pass1_layers: int = 3
@@ -137,33 +143,43 @@ class Model2Config:
     ffn_mult: int = 4
     voice_dim: int = 32
     voice_lookback: int = M2_VOICE_LOOKBACK  # 32
-    full_window_voice_pointer: bool = False
+    full_window_voice_pointer: bool = True
     dropout_rate: float = 0.12
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
     shared_encoder: bool = False
-    enable_ottava_head: bool = False
-    use_v3_dur_features: bool = False
-    use_voice_rel_bias: bool = False
+    enable_ottava_head: bool = True
+    use_voice_rel_bias: bool = True
 
     def __post_init__(self) -> None:
-        if self.use_voice_rel_bias and not self.use_v3_dur_features:
+        extra = self.effective_extra_dim
+        if self.use_voice_rel_bias and extra < M2_PASS2_EXTRA_DIM_V3:
             raise ValueError(
-                "Model2Config: use_voice_rel_bias=True requires use_v3_dur_features=True "
-                "so pitch and onset coordinates are valid in both standard and shared-encoder modes."
+                "Model2Config: use_voice_rel_bias=True requires pass2_extra_dim >= 33 "
+                "(pass2_input_dim >= 97) so pitch and onset coordinates are valid."
             )
 
     @property
     def effective_extra_dim(self) -> int:
-        return M2_PASS2_EXTRA_DIM_V3 if self.use_v3_dur_features else M2_PASS2_EXTRA_DIM
+        allowed = (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4)
+        p2_in = int(self.pass2_input_dim)
+        raw_ext = p2_in - int(self.pass1_input_dim)
+        if raw_ext in allowed:
+            return raw_ext
+        if self.shared_encoder:
+            sh_ext = p2_in - int(self.d_model)
+            if sh_ext in allowed:
+                return sh_ext
+        raise ValueError(
+            f"Unsupported Model2Config pass2_input_dim={p2_in} "
+            f"(pass1_input_dim={self.pass1_input_dim}, shared_encoder={self.shared_encoder}, d_model={self.d_model})."
+        )
 
     @property
     def effective_pass2_input_dim(self) -> int:
         if self.shared_encoder:
-            return self.d_model + self.effective_extra_dim
-        if self.use_v3_dur_features and self.pass2_input_dim == M2_PASS2_DIM:
-            return M2_PASS2_DIM_V3
-        return self.pass2_input_dim
+            return int(self.d_model) + self.effective_extra_dim
+        return int(self.pass1_input_dim) + self.effective_extra_dim
 
     @property
     def pass1_config(self) -> Model2Pass1Config:
@@ -198,7 +214,6 @@ class Model2Config:
             base_rope_theta=self.base_rope_theta,
             compute_dtype=self.compute_dtype,
             enable_ottava_head=self.enable_ottava_head,
-            use_v3_dur_features=self.use_v3_dur_features,
             use_voice_rel_bias=self.use_voice_rel_bias,
             pass2_extra_dim=p2_extra,
         )
@@ -414,9 +429,9 @@ class NoteRefinerPass2NNX(nnx.Module):
 
         if self.config.use_voice_rel_bias:
             extra_dim = int(self.config.pass2_extra_dim)
-            if (not self.config.use_v3_dur_features) or extra_dim < 33:
+            if extra_dim < M2_PASS2_EXTRA_DIM_V3:
                 raise ValueError(
-                    "NoteRefinerPass2NNX requires use_v3_dur_features=True and pass2_extra_dim >= 33 "
+                    "NoteRefinerPass2NNX requires pass2_extra_dim >= 33 "
                     "when use_voice_rel_bias=True."
                 )
             extra_f = x2[..., -extra_dim:].astype(h.dtype)
@@ -567,16 +582,30 @@ def build_pass2_extra_features(
     key_fifths: Optional[int] = None,
     key_mode: Optional[str] = None,
     window_size: Optional[int] = M2_WINDOW_NOTES,
-    use_v3_dur_features: bool = False,
+    extra_dim: int = M2_PASS2_EXTRA_DIM_V4,
     pedals: Optional[Sequence[PedalInterval]] = None,
-) -> np.ndarray:
-    """Compute 20-dim (or 33-dim v3) Pass-2 extra features conditioned on Pass-1 quantized onsets & staff IDs."""
+    offset_semantics: float = 0.0,
+    return_aux: bool = False,
+) -> np.ndarray | tuple[np.ndarray, Dict[str, np.ndarray]]:
+    """Compute 20-dim, 33-dim (v3), or 38-dim (v4) Pass-2 extra features conditioned on Pass-1 outputs."""
+    out_dim = int(extra_dim)
+    if out_dim not in (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4):
+        raise ValueError(f"Unsupported build_pass2_extra_features extra_dim={out_dim}; expected 20, 33, or 38.")
+    if return_aux and out_dim < M2_PASS2_EXTRA_DIM_V3:
+        raise ValueError(f"build_pass2_extra_features(return_aux=True) requires extra_dim >= 33, got {out_dim}.")
     n_notes = len(notes)
     n = n_notes if window_size is None else min(n_notes, int(window_size))
     out_rows = n_notes if window_size is None else int(window_size)
-    out_dim = M2_PASS2_EXTRA_DIM_V3 if use_v3_dur_features else M2_PASS2_EXTRA_DIM
     extra = np.zeros((out_rows, out_dim), dtype=np.float32)
     if n == 0:
+        if return_aux:
+            return extra, {
+                "on_q": np.empty(0, dtype=np.float32),
+                "bar_rem_q": np.empty(0, dtype=np.float32),
+                "next_same_staff_gap_q": np.empty(0, dtype=np.float32),
+                "has_next_same": np.empty(0, dtype=bool),
+                "eff_sound_dur_q": np.empty(0, dtype=np.float32),
+            }
         return extra
 
     pitches = np.array([notes[i].pitch for i in range(n)], dtype=np.int32)
@@ -807,7 +836,7 @@ def build_pass2_extra_features(
     f[:, 18] = kf_norm
     f[:, 19] = km_val
 
-    if use_v3_dur_features:
+    if out_dim >= M2_PASS2_EXTRA_DIM_V3:
         on_q = grid.beats_to_quarters(ob)
         perf_dur_q = np.maximum(
             1.0 / 64.0,
@@ -953,5 +982,40 @@ def build_pass2_extra_features(
             else np.clip((on_q - on0_q) / 128.0, 0.0, 8.0).astype(np.float32)
         )
         f[:, 32] = (np.mod(on_q, 2.0) - 1.0).astype(np.float32)
+
+        eff_sound_dur_q = perf_dur_q
+        if out_dim >= M2_PASS2_EXTRA_DIM_V4 or return_aux:
+            eff_off_sec, under_ped, _ = compute_effective_sounding_offsets(
+                notes[:n],
+                pedals,
+                offset_semantics=offset_semantics,
+                onset_order_keys=ob_key,
+                return_details=True,
+            )
+            eff_sound_dur_q = np.maximum(
+                1.0 / 64.0,
+                grid.beats_to_quarters(grid.secs_to_beats(eff_off_sec))
+                - grid.beats_to_quarters(grid.secs_to_beats(on_sec)),
+            )
+
+        if out_dim >= M2_PASS2_EXTRA_DIM_V4:
+            f[:, 33] = (np.clip(np.log2(eff_sound_dur_q), -4.0, 5.0) / 5.0).astype(np.float32)
+            f[:, 34] = (np.clip(np.log2(eff_sound_dur_q / np.maximum(1.0 / 64.0, perf_dur_q)), 0.0, 6.0) / 6.0).astype(np.float32)
+            f[:, 35] = (np.clip(eff_sound_dur_q / np.maximum(0.25, bar_rem_q), 0.0, 4.0) / 4.0).astype(np.float32)
+            f[:, 36] = np.where(
+                has_next_same > 0.5,
+                np.clip(eff_sound_dur_q / np.maximum(0.125, next_same_staff_gap_q), 0.0, 4.0) / 4.0,
+                0.0,
+            ).astype(np.float32)
+            f[:, 37] = under_ped.astype(np.float32)
+
+        if return_aux:
+            return extra, {
+                "on_q": on_q.astype(np.float32),
+                "bar_rem_q": bar_rem_q.astype(np.float32),
+                "next_same_staff_gap_q": next_same_staff_gap_q.astype(np.float32),
+                "has_next_same": (has_next_same > 0.5),
+                "eff_sound_dur_q": eff_sound_dur_q.astype(np.float32),
+            }
 
     return extra

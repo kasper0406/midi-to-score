@@ -15,7 +15,15 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from ..ottava import DEFAULT_OTTAVA_NEURAL_WEIGHT
+from ..ottava import (
+    DEFAULT_OTTAVA_BIAS_8VA,
+    DEFAULT_OTTAVA_BIAS_8VB,
+    DEFAULT_OTTAVA_COST_8VA,
+    DEFAULT_OTTAVA_COST_8VB,
+    DEFAULT_OTTAVA_NEURAL_WEIGHT,
+    DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA,
+    DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB,
+)
 from .beat_metre_nnx import BeatMetreConfig, BeatMetreTransformerNNX, refine_grid_with_beat_metre
 from .model1_nnx import Model1Config, SymbolicBeatTrackerNNX, count_parameters
 from .model2_nnx import Model2Config, TwoPassNoteRefinerNNX
@@ -32,6 +40,8 @@ from .vocab import (
     M1_WINDOW_FRAMES,
     M2_PASS1_DIM,
     M2_PASS2_DIM,
+    M2_PASS2_DIM_V4,
+    M2_PASS2_EXTRA_DIM_V4,
     M2_WINDOW_NOTES,
     NUM_OTTAVA_CLASSES,
 )
@@ -171,7 +181,7 @@ def build_ios_runtime_config(
             "shared_encoder": bool(getattr(m2.config, "shared_encoder", False)),
             "full_window_voice_pointer": bool(getattr(m2.pass2.config, "full_window_voice_pointer", False)),
             "enable_ottava_head": bool(getattr(m2.pass2.config, "enable_ottava_head", False)),
-            "use_v3_dur_features": bool(getattr(m2.pass2.config, "use_v3_dur_features", False)),
+            "pass2_extra_dim": int(getattr(m2.pass2.config, "pass2_extra_dim", M2_PASS2_EXTRA_DIM_V4)),
             "use_voice_rel_bias": bool(getattr(m2.pass2.config, "use_voice_rel_bias", False)),
             "ottava_logits_dim": (
                 int(NUM_OTTAVA_CLASSES) if bool(getattr(m2.pass2.config, "enable_ottava_head", False)) else 0
@@ -208,6 +218,12 @@ def build_ios_runtime_config(
         "beat_metre_refiner": bm_refiner_cfg,
         "ottava": {
             "neural_weight": float(DEFAULT_OTTAVA_NEURAL_WEIGHT),
+            "neural_weight_8va": float(DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA),
+            "neural_weight_8vb": float(DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB),
+            "cost_8va": float(DEFAULT_OTTAVA_COST_8VA),
+            "cost_8vb": float(DEFAULT_OTTAVA_COST_8VB),
+            "bias_8va": float(DEFAULT_OTTAVA_BIAS_8VA),
+            "bias_8vb": float(DEFAULT_OTTAVA_BIAS_8VB),
         },
         "models": models_meta,
     }
@@ -367,14 +383,14 @@ def _make_sample_pass2_inputs(
     *,
     batch_size: int = 1,
 ) -> np.ndarray:
-    """Build valid representative inputs matching v2 or v3 Pass-2 kinematics for FP16 parity checks."""
+    """Build valid representative inputs matching v2, v3, or v4 Pass-2 kinematics for FP16 parity checks."""
     p2_in_dim = int(m2.pass2.config.input_dim)
     x2_p2 = rng.uniform(-1.0, 1.0, size=(batch_size, M2_WINDOW_NOTES, p2_in_dim)).astype(np.float32)
     extra_dim = int(getattr(m2.pass2.config, "pass2_extra_dim", 20))
     if p2_in_dim >= extra_dim:
         ex_off = p2_in_dim - extra_dim
         x2_p2[:, :, ex_off] = rng.integers(0, 2, size=(batch_size, M2_WINDOW_NOTES)).astype(np.float32)
-        if bool(getattr(m2.pass2.config, "use_v3_dur_features", False)) and extra_dim >= 33:
+        if extra_dim >= 33:
             pitches = rng.integers(24, 105, size=(batch_size, M2_WINDOW_NOTES)).astype(np.float32)
             on_steps = np.cumsum(
                 rng.choice([0.0, 0.25, 0.5, 1.0], size=(batch_size, M2_WINDOW_NOTES), p=[0.25, 0.35, 0.25, 0.15]),
@@ -383,16 +399,22 @@ def _make_sample_pass2_inputs(
             x2_p2[:, :, ex_off + 30] = (pitches - 60.0) / 32.0
             x2_p2[:, :, ex_off + 31] = np.clip(on_steps / 128.0, 0.0, 8.0)
             x2_p2[:, :, ex_off + 32] = np.mod(on_steps, 2.0) - 1.0
+        if extra_dim >= 38:
+            x2_p2[:, :, ex_off + 33] = rng.uniform(-0.8, 0.8, size=(batch_size, M2_WINDOW_NOTES)).astype(np.float32)
+            x2_p2[:, :, ex_off + 34] = rng.uniform(0.0, 0.5, size=(batch_size, M2_WINDOW_NOTES)).astype(np.float32)
+            x2_p2[:, :, ex_off + 35] = rng.uniform(0.0, 1.0, size=(batch_size, M2_WINDOW_NOTES)).astype(np.float32)
+            x2_p2[:, :, ex_off + 36] = rng.uniform(0.0, 1.0, size=(batch_size, M2_WINDOW_NOTES)).astype(np.float32)
+            x2_p2[:, :, ex_off + 37] = rng.integers(0, 2, size=(batch_size, M2_WINDOW_NOTES)).astype(np.float32)
     return x2_p2
 
 
 def run_phase20_smoke_check(
     save_mlir_dir: Path | None = None,
     *,
-    full_window_voice_pointer: bool = False,
-    enable_ottava_head: bool = False,
-    use_v3_dur_features: bool = False,
-    use_voice_rel_bias: bool = False,
+    full_window_voice_pointer: bool = True,
+    enable_ottava_head: bool = True,
+    use_voice_rel_bias: bool = True,
+    pass2_input_dim: int = M2_PASS2_DIM_V4,
 ) -> dict:
     """Smoke-test all 4 NNX graphs: param counts, StableHLO export, op audit, FP16 parity, & 2-phase skip impulse."""
     rngs = nnx.Rngs(0)
@@ -400,9 +422,9 @@ def run_phase20_smoke_check(
     bm = BeatMetreTransformerNNX(BeatMetreConfig(), rngs=rngs)
     m2 = TwoPassNoteRefinerNNX(
         Model2Config(
+            pass2_input_dim=pass2_input_dim,
             full_window_voice_pointer=full_window_voice_pointer,
             enable_ottava_head=enable_ottava_head,
-            use_v3_dur_features=use_v3_dur_features,
             use_voice_rel_bias=use_voice_rel_bias,
         ),
         rngs=rngs,
@@ -466,6 +488,11 @@ def run_phase20_smoke_check(
         (save_mlir_dir / "beat_metre_transformer.mlir").write_text(mlir_bm, encoding="utf-8")
         (save_mlir_dir / "model2_pass1.mlir").write_text(mlir2_p1, encoding="utf-8")
         (save_mlir_dir / "model2_pass2.mlir").write_text(mlir2_p2, encoding="utf-8")
+        runtime_cfg = build_ios_runtime_config(m1, None, m2, bm=bm)
+        (save_mlir_dir / "runtime_config.json").write_text(
+            json.dumps(runtime_cfg, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
 
     return {
         "model1_params": count_parameters(m1),

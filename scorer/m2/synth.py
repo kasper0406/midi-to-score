@@ -15,6 +15,7 @@ Three independent layers:
 
 from __future__ import annotations
 
+import bisect as _bisect
 import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -590,6 +591,7 @@ def synthesize_expressive_performance(
     corrupt_transcription: Optional[bool] = None,
     target_window_sec: Optional[float] = None,
     target_window_notes: Optional[int] = None,
+    anchor_score_note_idx: Optional[int] = None,
     rubato_aug_config: Optional[Any] = None,
     corruption_config: Optional[Any] = None,
 ) -> SynthPerformance:
@@ -644,7 +646,14 @@ def synthesize_expressive_performance(
         total_sec = float(beats_sec[-1])
         win_span = float(target_window_sec) + 2.0
         if total_sec > win_span:
-            t_lo = float(rng.uniform(0.0, total_sec - win_span))
+            t_lo_min = 0.0
+            t_lo_max = total_sec - win_span
+            if anchor_score_note_idx is not None and 0 <= int(anchor_score_note_idx) < len(score_notes):
+                anc_q = float(score_notes[int(anchor_score_note_idx)].onset_q)
+                anc_t = float(np.interp(anc_q, beat_qs, beats_sec))
+                t_lo_min = max(0.0, min(t_lo_max, anc_t - win_span + 0.5))
+                t_lo_max = max(t_lo_min, min(total_sec - win_span, anc_t - 0.5))
+            t_lo = t_lo_min if t_lo_max <= t_lo_min else float(rng.uniform(t_lo_min, t_lo_max))
             t_hi = t_lo + win_span
             b_lo = max(0, int(np.searchsorted(beats_sec, t_lo)) - 2)
             b_hi = min(len(beats_sec), int(np.searchsorted(beats_sec, t_hi)) + 2)
@@ -728,7 +737,14 @@ def synthesize_expressive_performance(
     ]
     if target_window_notes is not None and len(valid_idxs) > target_window_notes + 64:
         span_n = target_window_notes + 48
-        s_off = int(rng.integers(0, len(valid_idxs) - span_n + 1))
+        max_s = len(valid_idxs) - span_n
+        lo_s, hi_s = 0, max_s
+        if anchor_score_note_idx is not None and valid_idxs:
+            anc_i = int(anchor_score_note_idx)
+            apos = min(len(valid_idxs) - 1, _bisect.bisect_left(valid_idxs, anc_i))
+            lo_s = max(0, apos - span_n + 1)
+            hi_s = min(max_s, apos)
+        s_off = lo_s if lo_s >= hi_s else int(rng.integers(lo_s, hi_s + 1))
         valid_idxs = valid_idxs[s_off : s_off + span_n]
 
     m_notes = len(valid_idxs)

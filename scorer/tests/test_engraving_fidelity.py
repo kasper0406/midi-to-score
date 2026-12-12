@@ -638,7 +638,17 @@ def test_export_trained_checkpoints_writes_clean_runtime_config_json(tmp_path: P
     loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert loaded["schema_version"] == RUNTIME_CONFIG_SCHEMA_VERSION
     assert loaded["model_version"] == RUNTIME_CONFIG_MODEL_VERSION == "v0.5.0"
-    assert loaded["ottava"] == {"neural_weight": pytest.approx(DEFAULT_OTTAVA_NEURAL_WEIGHT)}
+    loaded_ottava = loaded["ottava"]
+    assert loaded_ottava["neural_weight"] == pytest.approx(DEFAULT_OTTAVA_NEURAL_WEIGHT)
+    assert set(loaded_ottava.keys()) == {
+        "neural_weight",
+        "neural_weight_8va",
+        "neural_weight_8vb",
+        "cost_8va",
+        "cost_8vb",
+        "bias_8va",
+        "bias_8vb",
+    }
 
     m1_sec = loaded["model1"]
     assert m1_sec["event_calib"]["event_temp"] == pytest.approx(1.08, abs=1e-5)

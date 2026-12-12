@@ -66,6 +66,9 @@ def test_full_window_voice_pointer_forward_loss_checkpoint_and_stitching(tmp_pat
         ffn_mult=2,
         voice_dim=32,
         full_window_voice_pointer=True,
+        pass2_input_dim=M2_PASS2_DIM,
+        enable_ottava_head=False,
+        use_voice_rel_bias=False,
         dropout_rate=0.0,
         compute_dtype="float32",
     )
@@ -176,6 +179,9 @@ def test_full_window_voice_pointer_stablehlo_audit_and_fp16_parity():
         ffn_mult=2,
         voice_dim=48,
         full_window_voice_pointer=True,
+        pass2_input_dim=M2_PASS2_DIM,
+        enable_ottava_head=False,
+        use_voice_rel_bias=False,
         dropout_rate=0.0,
         compute_dtype="float32",
     )
@@ -495,7 +501,8 @@ def test_full_length_nonzero_bias_fp16_and_bf16_parity_and_multipositives():
     """Full 512-note lag-511 nonzero distance bias parity (FP16 & BF16) + multi-positive chord targets."""
     cfg = Model2Config(
         d_model=144, num_heads=6, pass1_layers=1, pass2_layers=2, ffn_mult=2,
-        voice_dim=48, full_window_voice_pointer=True, dropout_rate=0.0, compute_dtype="float32",
+        voice_dim=48, full_window_voice_pointer=True, pass2_input_dim=M2_PASS2_DIM,
+        enable_ottava_head=False, use_voice_rel_bias=False, dropout_rate=0.0, compute_dtype="float32",
     )
     m2 = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(0))
     m2.pass2.voice_dist_bias[...] = jnp.linspace(-0.4, 0.4, m2.pass2.voice_dist_bias[...].shape[0], dtype=jnp.float32)

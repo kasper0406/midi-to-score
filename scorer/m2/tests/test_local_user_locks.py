@@ -488,7 +488,7 @@ def test_7_prepend_opening_and_m2_negative_lead_with_locks(monkeypatch):
     dummy_m2 = SimpleNamespace(
         config=SimpleNamespace(shared_encoder=False),
         pass1=SimpleNamespace(config=SimpleNamespace()),
-        pass2=SimpleNamespace(config=SimpleNamespace(use_v3_dur_features=False, full_window_voice_pointer=False, voice_lookback=16)),
+        pass2=SimpleNamespace(config=SimpleNamespace(pass2_extra_dim=20, pass2_input_dim=84, full_window_voice_pointer=False, voice_lookback=16)),
     )
 
     mid_locks = [UserOverrideLock(kind="downbeat", time_sec=3.0)]
@@ -672,7 +672,7 @@ def test_9_heterogeneous_tempo_gap_wts_24_16_unmatched_anchors_and_earlier_lock(
     dummy_m2 = SimpleNamespace(
         config=SimpleNamespace(shared_encoder=False),
         pass1=SimpleNamespace(config=SimpleNamespace()),
-        pass2=SimpleNamespace(config=SimpleNamespace(use_v3_dur_features=False, full_window_voice_pointer=False, voice_lookback=16)),
+        pass2=SimpleNamespace(config=SimpleNamespace(pass2_extra_dim=20, pass2_input_dim=84, full_window_voice_pointer=False, voice_lookback=16)),
     )
     beats_late = [3.0 + 0.5 * i for i in range(8)]
     notes_late = [NoteEvent(2.5, 2.8, 60, 80, "s0")] + [NoteEvent(t, t + 0.4, 62, 80, "s0") for t in beats_late]

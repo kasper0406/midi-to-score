@@ -153,6 +153,9 @@ def _build_mini_asap_env(tmp_path: Path) -> Dict[str, Any]:
         ffn_mult=2,
         voice_dim=16,
         full_window_voice_pointer=True,
+        pass2_input_dim=84,
+        enable_ottava_head=False,
+        use_voice_rel_bias=False,
         dropout_rate=0.0,
         compute_dtype="float32",
     )
@@ -167,8 +170,8 @@ def _build_mini_asap_env(tmp_path: Path) -> Dict[str, Any]:
         ffn_mult=2,
         voice_dim=16,
         full_window_voice_pointer=True,
+        pass2_input_dim=97,
         enable_ottava_head=True,
-        use_v3_dur_features=True,
         use_voice_rel_bias=True,
         dropout_rate=0.0,
         compute_dtype="float32",
@@ -574,7 +577,7 @@ def test_warm_start_strict_arch_conflicts_and_no_strict_resize(
             full_window_voice_pointer=None,
             shared_encoder=None,
             enable_ottava_head=False,
-            use_v3_dur_features=None,
+            pass2_input_dim=None,
             use_voice_rel_bias=None,
             strict_arch=True,
         )
@@ -616,7 +619,7 @@ def test_warm_start_strict_arch_conflicts_and_no_strict_resize(
         f"asap_dir=Path({str(env['asap_dir'])!r}), maestro_dir=Path({str(env['maestro_dir'])!r}), "
         "v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"init_ckpt=Path({str(env['init_v2'])!r}), strict_arch=False, voice_dim=32, "
-        "enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True, "
+        "enable_ottava_head=True, pass2_input_dim=97, use_voice_rel_bias=True, "
         "new_head_lr_mult=3.0, freeze_pass1=True, "
         f"output_dir=Path({str(out_resize)!r}), num_steps=1, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "ckpt = pickle.loads(best.read_bytes()); "
@@ -639,8 +642,8 @@ def test_post_init_verification_checks_realized_arch_and_optimizer() -> None:
         ffn_mult=2,
         voice_dim=16,
         full_window_voice_pointer=True,
+        pass2_input_dim=97,
         enable_ottava_head=True,
-        use_v3_dur_features=True,
         use_voice_rel_bias=True,
         dropout_rate=0.0,
         compute_dtype="float32",
@@ -1417,8 +1420,8 @@ def test_verify_optimizer_empty_new_head_and_missing_tx_fail_closed() -> None:
         ffn_mult=2,
         voice_dim=16,
         full_window_voice_pointer=True,
+        pass2_input_dim=97,
         enable_ottava_head=True,
-        use_v3_dur_features=True,
         use_voice_rel_bias=True,
         dropout_rate=0.0,
         compute_dtype="float32",
@@ -1486,8 +1489,8 @@ def test_strict_arch_infers_missing_checkpoint_config_from_params(tmp_path: Path
         ffn_mult=2,
         voice_dim=16,
         full_window_voice_pointer=True,
+        pass2_input_dim=97,
         enable_ottava_head=True,
-        use_v3_dur_features=True,
         use_voice_rel_bias=True,
         dropout_rate=0.0,
         compute_dtype="float32",
@@ -1512,7 +1515,7 @@ def test_strict_arch_infers_missing_checkpoint_config_from_params(tmp_path: Path
         "full_window_voice_pointer": None,
         "shared_encoder": None,
         "enable_ottava_head": None,
-        "use_v3_dur_features": None,
+        "pass2_input_dim": None,
         "use_voice_rel_bias": None,
         "strict_arch": True,
     }
@@ -1529,7 +1532,7 @@ def test_strict_arch_infers_missing_checkpoint_config_from_params(tmp_path: Path
 
     # Note: num_heads is not stored in Param tree (rope_cos is an nnx.Variable), so when d_model != defaults[num_heads]
     # multiple cleanly pass matching num_heads=4 (or d_model=192 resolves num_heads=6 by default).
-    resolved, _saved_cfg, _overrides = _resolve_and_validate_m2_arch_config(**{**base_resolve_kw, "num_heads": 4})
+    resolved, _overrides, saved_cfg = _resolve_and_validate_m2_arch_config(**{**base_resolve_kw, "num_heads": 4})
     assert resolved["d_model"] == 64
     assert resolved["num_heads"] == 4
     assert resolved["voice_dim"] == 16
@@ -1538,7 +1541,8 @@ def test_strict_arch_infers_missing_checkpoint_config_from_params(tmp_path: Path
     assert resolved["ffn_mult"] == 2
     assert resolved["full_window_voice_pointer"] is True
     assert resolved["enable_ottava_head"] is True
-    assert resolved["use_v3_dur_features"] is True
+    assert saved_cfg["pass2_input_dim"] == 97
+    assert resolved["pass2_input_dim"] == 102
     assert resolved["use_voice_rel_bias"] is True
 
     v3_192_cfg = Model2Config(
@@ -1550,7 +1554,7 @@ def test_strict_arch_infers_missing_checkpoint_config_from_params(tmp_path: Path
         voice_dim=32,
         full_window_voice_pointer=True,
         enable_ottava_head=True,
-        use_v3_dur_features=True,
+        pass2_input_dim=97,
         use_voice_rel_bias=True,
         dropout_rate=0.0,
         compute_dtype="float32",
@@ -1573,7 +1577,7 @@ def test_strict_arch_infers_missing_checkpoint_config_from_params(tmp_path: Path
             full_window_voice_pointer=None,
             shared_encoder=None,
             enable_ottava_head=None,
-            use_v3_dur_features=None,
+            pass2_input_dim=None,
             use_voice_rel_bias=None,
             strict_arch=True,
         )
@@ -1589,7 +1593,7 @@ def test_strict_arch_infers_missing_checkpoint_config_from_params(tmp_path: Path
         full_window_voice_pointer=None,
         shared_encoder=None,
         enable_ottava_head=None,
-        use_v3_dur_features=None,
+        pass2_input_dim=None,
         use_voice_rel_bias=None,
         strict_arch=True,
     )

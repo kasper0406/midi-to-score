@@ -195,6 +195,10 @@ M2_PASS2_EXTRA_DIM: int = 20  # per-staff + Pass-1-conditioned note features
 M2_PASS2_DIM: int = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM  # 84
 M2_PASS2_EXTRA_DIM_V3: int = 33  # base 20 + 13 v3 rhythmic/pedal/kinematic features
 M2_PASS2_DIM_V3: int = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM_V3  # 97
+M2_PASS2_EXTRA_DIM_V4: int = 38  # v3 33 + 5 effective pedal-sounding & continuation ratio features
+M2_PASS2_DIM_V4: int = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM_V4  # 102
+M2_PASS2_EXTRA_DIM_PROD: int = M2_PASS2_EXTRA_DIM_V4
+M2_PASS2_DIM_PROD: int = M2_PASS2_DIM_V4
 
 # Ottava annotation classes (non-transposing grand staff):
 #   0 = loco (ottava_shift = 0)

@@ -13,14 +13,26 @@ from .quantize import DIVISIONS_PER_QUARTER
 from .types import QuantizedNote, ScoreResult
 
 __all__ = [
+    "DEFAULT_OTTAVA_BIAS_8VA",
+    "DEFAULT_OTTAVA_BIAS_8VB",
+    "DEFAULT_OTTAVA_COST_8VA",
+    "DEFAULT_OTTAVA_COST_8VB",
     "DEFAULT_OTTAVA_NEURAL_WEIGHT",
+    "DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA",
+    "DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB",
     "OttavaSpan",
     "clone_note_ottava_probs",
     "estimate_ottava_spans",
     "resolve_note_ottava_probs",
 ]
 
-DEFAULT_OTTAVA_NEURAL_WEIGHT: float = 0.75
+DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA: float = 0.75
+DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB: float = 1.25
+DEFAULT_OTTAVA_NEURAL_WEIGHT: float = DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA
+DEFAULT_OTTAVA_COST_8VA: float = 1.15
+DEFAULT_OTTAVA_COST_8VB: float = 1.65
+DEFAULT_OTTAVA_BIAS_8VA: float = 0.0
+DEFAULT_OTTAVA_BIAS_8VB: float = 0.0
 
 _STEP_TO_DIATONIC: Dict[str, int] = {
     "C": 0,
@@ -318,7 +330,13 @@ def estimate_ottava_spans(
     bass_low_trough: int = 31,
     switch_cost: float = 4.0,
     note_ottava_probs: Optional[Mapping[str, Tuple[float, float, float]]] = None,
-    neural_weight: float = DEFAULT_OTTAVA_NEURAL_WEIGHT,
+    neural_weight: Optional[float] = None,
+    neural_weight_8va: Optional[float] = None,
+    neural_weight_8vb: Optional[float] = None,
+    cost_8va: float = DEFAULT_OTTAVA_COST_8VA,
+    cost_8vb: float = DEFAULT_OTTAVA_COST_8VB,
+    bias_8va: float = DEFAULT_OTTAVA_BIAS_8VA,
+    bias_8vb: float = DEFAULT_OTTAVA_BIAS_8VB,
 ) -> List[OttavaSpan]:
     """Estimate deterministic `8va` (`down` on treble) and `8vb` (`up` on bass) spans.
 
@@ -337,8 +355,17 @@ def estimate_ottava_spans(
         return []
 
     blocked = {int(b) for b in (blocked_boundary_divs or ()) if total_start < int(b) < total_divs}
-    eff_neural_w = float(neural_weight)
-    use_neural = bool(note_ottava_probs) and eff_neural_w != 0.0
+    eff_w_8va = (
+        float(neural_weight_8va)
+        if neural_weight_8va is not None
+        else (float(neural_weight) if neural_weight is not None else float(DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA))
+    )
+    eff_w_8vb = (
+        float(neural_weight_8vb)
+        if neural_weight_8vb is not None
+        else (float(neural_weight) if neural_weight is not None else float(DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB))
+    )
+    use_neural = bool(note_ottava_probs) and (eff_w_8va != 0.0 or eff_w_8vb != 0.0)
 
     def _note_llrs(nt_id: str) -> Tuple[float, float]:
         if not use_neural or note_ottava_probs is None:
@@ -469,11 +496,12 @@ def estimate_ottava_spans(
                     else:
                         g_ok = max(g.pitch for g in g_in) <= bass_max_pitch
                 cost_ott = (0.08 * dur_beats) if (g_ok and dur_beats <= 2.0) else 1e12
-                if use_neural and g_in and cost_ott < 1e11:
+                w_dir = eff_w_8va if clef_k == "treble" else eff_w_8vb
+                if use_neural and g_in and cost_ott < 1e11 and w_dir != 0.0:
                     g_llr = (
                         sum(g.llr_8va for g in g_in) if clef_k == "treble" else sum(g.llr_8vb for g in g_in)
                     ) / float(len(g_in))
-                    cost_ott -= eff_neural_w * dur_beats * g_llr
+                    cost_ott -= w_dir * dur_beats * g_llr
                 cells.append(
                     _IntervalCell(
                         a=a,
@@ -499,15 +527,18 @@ def estimate_ottava_spans(
                 ll_norm = [_ledger_lines(d, "bass") for d in all_diats]
                 ll_ott = [_ledger_lines(d + 7, "bass") for d in all_diats]
 
+            dir_cost = float(cost_8va) if clef_k == "treble" else float(cost_8vb)
+            dir_bias = float(bias_8va) if clef_k == "treble" else float(bias_8vb)
+            w_dir = eff_w_8va if clef_k == "treble" else eff_w_8vb
             norm_sc = 0.70 * float(max(ll_norm)) + 0.30 * float(np.mean(ll_norm))
-            ott_sc = 0.70 * float(max(ll_ott)) + 0.30 * float(np.mean(ll_ott)) + 1.15
-            if use_neural and feasible:
+            ott_sc = 0.70 * float(max(ll_ott)) + 0.30 * float(np.mean(ll_ott)) + dir_cost - dir_bias
+            if use_neural and feasible and w_dir != 0.0:
                 n_cell = float(len(active) + len(g_in))
                 if clef_k == "treble":
                     cell_llr = (sum(n.llr_8va for n in active) + sum(g.llr_8va for g in g_in)) / n_cell
                 else:
                     cell_llr = (sum(n.llr_8vb for n in active) + sum(g.llr_8vb for g in g_in)) / n_cell
-                ott_sc -= eff_neural_w * cell_llr
+                ott_sc -= w_dir * cell_llr
             cells.append(
                 _IntervalCell(
                     a=a,

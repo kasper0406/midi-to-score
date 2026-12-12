@@ -58,8 +58,10 @@ from scorer.m2.vocab import (
     M2_PASS1_DIM,
     M2_PASS2_DIM,
     M2_PASS2_DIM_V3,
+    M2_PASS2_DIM_V4,
     M2_PASS2_EXTRA_DIM,
     M2_PASS2_EXTRA_DIM_V3,
+    M2_PASS2_EXTRA_DIM_V4,
     M2_WINDOW_NOTES,
     NUM_OTTAVA_CLASSES,
     OTTAVA_8VA,
@@ -70,7 +72,16 @@ from scorer.m2.vocab import (
     ottava_shift_to_class,
 )
 from scorer.musicxml import build_musicxml_tree, export_musicxml, validate_musicxml
-from scorer.ottava import DEFAULT_OTTAVA_NEURAL_WEIGHT, estimate_ottava_spans
+from scorer.ottava import (
+    DEFAULT_OTTAVA_BIAS_8VA,
+    DEFAULT_OTTAVA_BIAS_8VB,
+    DEFAULT_OTTAVA_COST_8VA,
+    DEFAULT_OTTAVA_COST_8VB,
+    DEFAULT_OTTAVA_NEURAL_WEIGHT,
+    DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA,
+    DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB,
+    estimate_ottava_spans,
+)
 from scorer.quantize import DIVISIONS_PER_QUARTER
 from scorer.repeats import RepeatConfig
 from scorer.silence import restore_score_timestamps
@@ -403,12 +414,18 @@ def test_legacy_5arg_scorenote_and_v2_checkpoint_compat(tmp_path: Path) -> None:
     assert ap_rt.score_notes["s0"].ottava_shift == 1
     assert ap_rt.score_notes["s0"].ottava_mask is True
 
-    # Default Model2Config flags are all False & match 84-dim legacy checkpoint
+    # Default Model2Config uses unified v4 (102-dim Pass 2, ottava head, voice rel bias, full pointer),
+    # while explicit 84-dim config still builds legacy v2 architecture cleanly.
     cfg_def = Model2Config()
-    assert cfg_def.enable_ottava_head is False
-    assert cfg_def.use_v3_dur_features is False
-    assert cfg_def.use_voice_rel_bias is False
-    assert cfg_def.effective_pass2_input_dim == M2_PASS2_DIM
+    assert cfg_def.enable_ottava_head is True
+    assert cfg_def.use_voice_rel_bias is True
+    assert cfg_def.full_window_voice_pointer is True
+    assert cfg_def.effective_pass2_input_dim == M2_PASS2_DIM_V4
+    assert cfg_def.effective_extra_dim == M2_PASS2_EXTRA_DIM_V4
+    cfg_v2_exp = Model2Config(
+        pass2_input_dim=M2_PASS2_DIM, enable_ottava_head=False, use_voice_rel_bias=False, full_window_voice_pointer=False
+    )
+    assert cfg_v2_exp.effective_pass2_input_dim == M2_PASS2_DIM
 
     # OOF prod grid cache anti-leakage verification
     fake_man = tmp_path / "man.json"
@@ -493,7 +510,7 @@ def test_neural_ottava_viterbi_fusion_and_musicxml_auto_activation(tmp_path: Pat
     cfg_v3 = Model2Config(
         d_model=48, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2,
         voice_dim=48, full_window_voice_pointer=True, dropout_rate=0.0,
-        enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True,
+        enable_ottava_head=True, pass2_input_dim=M2_PASS2_DIM_V3, use_voice_rel_bias=True,
     )
     m_v3 = TwoPassNoteRefinerNNX(cfg_v3, rngs=nnx.Rngs(11))
     # Strongly bias ottava_head toward 8va [class 1] to verify MusicXML auto-activation & pitch conservation
@@ -547,14 +564,14 @@ def test_v3_duration_features_parity_loss_and_cross_scale_safety() -> None:
     ob = np.array([0.0, 0.75, 1.5, 2.0, 3.0], dtype=np.float64)
     st = np.array([0, 0, 0, 1, 0], dtype=np.int32)
 
-    ex_v2 = build_pass2_extra_features(notes, grid, ob, st, key_fifths=0, key_mode="major", window_size=16, use_v3_dur_features=False)
-    ex_v3 = build_pass2_extra_features(notes, grid, ob, st, key_fifths=0, key_mode="major", window_size=16, use_v3_dur_features=True, pedals=pedals)
+    ex_v2 = build_pass2_extra_features(notes, grid, ob, st, key_fifths=0, key_mode="major", window_size=16, extra_dim=M2_PASS2_EXTRA_DIM)
+    ex_v3 = build_pass2_extra_features(notes, grid, ob, st, key_fifths=0, key_mode="major", window_size=16, extra_dim=M2_PASS2_EXTRA_DIM_V3, pedals=pedals)
     assert ex_v2.shape == (16, M2_PASS2_EXTRA_DIM)
     assert ex_v3.shape == (16, M2_PASS2_EXTRA_DIM_V3)
     np.testing.assert_allclose(ex_v3[:, :M2_PASS2_EXTRA_DIM], ex_v2, atol=1e-7)
 
     # Check train/infer parity (full piece window_size=None vs windowed chunk match identically on valid prefix)
-    ex_v3_full = build_pass2_extra_features(notes, grid, ob, st, key_fifths=0, key_mode="major", window_size=None, use_v3_dur_features=True, pedals=pedals)
+    ex_v3_full = build_pass2_extra_features(notes, grid, ob, st, key_fifths=0, key_mode="major", window_size=None, extra_dim=M2_PASS2_EXTRA_DIM_V3, pedals=pedals)
     np.testing.assert_allclose(ex_v3[:5], ex_v3_full, atol=1e-7)
 
     # Feature assertions on v3 cols: offbeat indicator, dotted indicator, pedal overlap > 0
@@ -568,7 +585,7 @@ def test_v3_duration_features_parity_loss_and_cross_scale_safety() -> None:
     cfg = Model2Config(
         d_model=48, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2,
         voice_dim=48, full_window_voice_pointer=True, dropout_rate=0.0,
-        enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True,
+        enable_ottava_head=True, pass2_input_dim=M2_PASS2_DIM_V3, use_voice_rel_bias=True,
     )
     m = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(3))
     # Test single dotted note vs quarter note weighted loss
@@ -650,7 +667,7 @@ def test_voice_pointer_masking_rel_bias_migration_and_cpu_train_smoke() -> None:
     cfg = Model2Config(
         d_model=48, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2,
         voice_dim=48, full_window_voice_pointer=True, dropout_rate=0.0,
-        enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True,
+        enable_ottava_head=True, pass2_input_dim=M2_PASS2_DIM_V3, use_voice_rel_bias=True,
     )
     m = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(7))
     x1 = np.zeros((1, M2_WINDOW_NOTES, M2_PASS1_DIM), dtype=np.float32)
@@ -693,22 +710,25 @@ def test_voice_pointer_masking_rel_bias_migration_and_cpu_train_smoke() -> None:
             v2_ckpt = _REAL_V2_CKPT
             m2_src, _ = load_model2_checkpoint(v2_ckpt)
         else:
-            v2_cfg = Model2Config(d_model=48, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2, voice_dim=48, full_window_voice_pointer=True)
+            v2_cfg = Model2Config(
+                d_model=48, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2, voice_dim=48,
+                full_window_voice_pointer=True, pass2_input_dim=M2_PASS2_DIM, enable_ottava_head=False, use_voice_rel_bias=False,
+            )
             m2_src = TwoPassNoteRefinerNNX(v2_cfg, rngs=nnx.Rngs(1))
             v2_ckpt = Path(td) / "v2.pkl"
             save_model2_checkpoint(v2_ckpt, m2_src, v2_cfg, {"step": 100})
 
         m3_mig, cfg_mig, _info = migrate_model2_v2_to_v3(
-            v2_ckpt, enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True
+            v2_ckpt, enable_ottava_head=True, use_voice_rel_bias=True
         )
-        assert cfg_mig.effective_pass2_input_dim == M2_PASS2_DIM_V3
+        assert cfg_mig.effective_pass2_input_dim == M2_PASS2_DIM_V4
 
         x2_v2_part = np.zeros((1, M2_WINDOW_NOTES, M2_PASS2_DIM), dtype=np.float32)
         x2_v2_part[0, :4, :] = np.random.default_rng(5).uniform(-0.5, 0.5, size=(4, M2_PASS2_DIM))
         x2_v2_part[0, :4, M2_PASS1_DIM] = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32)
-        x2_v3_part = np.zeros((1, M2_WINDOW_NOTES, M2_PASS2_DIM_V3), dtype=np.float32)
+        x2_v3_part = np.zeros((1, M2_WINDOW_NOTES, M2_PASS2_DIM_V4), dtype=np.float32)
         x2_v3_part[:, :, :M2_PASS2_DIM] = x2_v2_part
-        x2_v3_part[:, :, M2_PASS2_DIM:] = 1.0  # nonzero new v3 features MUST be ignored at init due to zero-padded weights!
+        x2_v3_part[:, :, M2_PASS2_DIM:] = 1.0  # nonzero new v3/v4 features MUST be ignored at init due to zero-padded weights!
 
         o2 = m2_src(jnp.asarray(x1), jnp.asarray(x2_v2_part), jnp.asarray(vm), deterministic=True)
         o3 = m3_mig(jnp.asarray(x1), jnp.asarray(x2_v3_part), jnp.asarray(vm), deterministic=True)
@@ -770,8 +790,8 @@ def test_v3_stablehlo_mlir_audit_and_fp16_parity() -> None:
     smoke = run_phase20_smoke_check(
         full_window_voice_pointer=True,
         enable_ottava_head=True,
-        use_v3_dur_features=True,
         use_voice_rel_bias=True,
+        pass2_input_dim=M2_PASS2_DIM_V3,
     )
     assert smoke["model2_pass2_audit"]["while_ops"] == 0
     assert smoke["model2_pass2_audit"]["dynamic_gather_ops"] == 0
@@ -784,7 +804,7 @@ def test_v3_stablehlo_mlir_audit_and_fp16_parity() -> None:
     cfg = Model2Config(
         d_model=144, num_heads=6, pass1_layers=2, pass2_layers=2, ffn_mult=2,
         voice_dim=48, full_window_voice_pointer=True, dropout_rate=0.0,
-        enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True,
+        enable_ottava_head=True, pass2_input_dim=M2_PASS2_DIM_V3, use_voice_rel_bias=True,
     )
     m = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(21))
     m.pass2.voice_rel_pair_w[...] = jnp.asarray([0.2, -0.1, 0.25, 0.3, 0.45], dtype=jnp.float32)
@@ -817,7 +837,7 @@ def test_voice_loss_intersects_noisy_staff_mask_with_targets() -> None:
             full_window_voice_pointer=full_ptr,
             dropout_rate=0.0,
             enable_ottava_head=True,
-            use_v3_dur_features=True,
+            pass2_input_dim=M2_PASS2_DIM_V3,
             use_voice_rel_bias=True,
         )
         m = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(3))
@@ -885,7 +905,7 @@ def test_lookback_mode_voice_rel_bias_grads_and_export() -> None:
         full_window_voice_pointer=False,
         dropout_rate=0.0,
         enable_ottava_head=True,
-        use_v3_dur_features=True,
+        pass2_input_dim=M2_PASS2_DIM_V3,
         use_voice_rel_bias=True,
     )
     m = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(11))
@@ -935,11 +955,11 @@ def test_coarse_onset_feature_beyond_1024_quarters_and_window_parity() -> None:
     ob = np.array([0.0, 1500.0, 1502.0], dtype=np.float64)
     st = np.array([0, 0, 0], dtype=np.int32)
 
-    ex_full = build_pass2_extra_features(notes, grid, ob, st, window_size=None, use_v3_dur_features=True)
+    ex_full = build_pass2_extra_features(notes, grid, ob, st, window_size=None, extra_dim=M2_PASS2_EXTRA_DIM_V3)
     # Whole-piece output must NOT saturate at 8.0 (1024q)
     assert float(ex_full[1, 31]) > 10.0
     # Slicing window from s=1 with window-relative origin reset MUST match standalone per-window computation!
-    ex_win_gt = build_pass2_extra_features(notes[1:], grid, ob[1:], st[1:], window_size=M2_WINDOW_NOTES, use_v3_dur_features=True)
+    ex_win_gt = build_pass2_extra_features(notes[1:], grid, ob[1:], st[1:], window_size=M2_WINDOW_NOTES, extra_dim=M2_PASS2_EXTRA_DIM_V3)
     sliced_coarse = np.clip(ex_full[1:, 31] - ex_full[1, 31], 0.0, 8.0)
     np.testing.assert_allclose(sliced_coarse, ex_win_gt[:2, 31], atol=1e-6)
     # Crucially preserves 2-quarter difference instead of colliding to 0!
@@ -1111,11 +1131,18 @@ def test_fail_closed_missing_reserved_manifest_and_runtime_config_output_names(t
 
     # Runtime config exposes exact Pass-2 output names aligned with JAX MLIR export order
     m1 = SymbolicBeatTrackerNNX(Model1Config(d_model=64, num_heads=4, num_layers=1), rngs=nnx.Rngs(0))
-    m2_v2 = TwoPassNoteRefinerNNX(Model2Config(d_model=64, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2), rngs=nnx.Rngs(0))
+    m2_v2 = TwoPassNoteRefinerNNX(
+        Model2Config(
+            d_model=64, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2,
+            pass2_input_dim=M2_PASS2_DIM, enable_ottava_head=False, use_voice_rel_bias=False,
+            full_window_voice_pointer=False,
+        ),
+        rngs=nnx.Rngs(0),
+    )
     m2_v3 = TwoPassNoteRefinerNNX(
         Model2Config(
             d_model=64, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2,
-            enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True,
+            enable_ottava_head=True, pass2_input_dim=M2_PASS2_DIM_V3, use_voice_rel_bias=True,
             full_window_voice_pointer=True,
         ),
         rngs=nnx.Rngs(0),
@@ -1156,11 +1183,11 @@ def test_pedal_sweep_duplicate_ids_rel_bias_cfg_and_ottava_label_edge_cases(tmp_
     from scorer.m2.ottava_labels import OttavaSidecarCache, _serialize_ottava_entry
     from scorer.types import NoteEvent, PedalInterval
 
-    # 1. Config rejects use_voice_rel_bias=True without use_v3_dur_features=True
-    with pytest.raises(ValueError, match="use_v3_dur_features=True"):
-        Model2Config(use_voice_rel_bias=True, use_v3_dur_features=False)
-    with pytest.raises(ValueError, match="use_v3_dur_features=True"):
-        Model2Pass2Config(use_voice_rel_bias=True, use_v3_dur_features=False, pass2_extra_dim=20)
+    # 1. Config rejects use_voice_rel_bias=True when pass2_extra_dim < 33
+    with pytest.raises(ValueError, match="pass2_extra_dim >= 33"):
+        Model2Config(use_voice_rel_bias=True, pass2_input_dim=M2_PASS2_DIM)
+    with pytest.raises(ValueError, match="pass2_extra_dim >= 33"):
+        Model2Pass2Config(use_voice_rel_bias=True, input_dim=M2_PASS2_DIM, pass2_extra_dim=20)
 
     # 2. Sweep-line pedal overlap matches exact pairwise definition on overlapping pedals + unsorted notes
     beats = [0.5 * i for i in range(60)]
@@ -1177,7 +1204,7 @@ def test_pedal_sweep_duplicate_ids_rel_bias_cfg_and_ottava_label_edge_cases(tmp_
     ]
     ob_p = np.array([2.4, 0.4, 6.0], dtype=np.float64)
     st_p = np.array([0, 0, 0], dtype=np.int32)
-    ex_sw = build_pass2_extra_features(notes_p, grid, ob_p, st_p, window_size=None, use_v3_dur_features=True, pedals=pedals_p)
+    ex_sw = build_pass2_extra_features(notes_p, grid, ob_p, st_p, window_size=None, extra_dim=M2_PASS2_EXTRA_DIM_V3, pedals=pedals_p)
     # Direct formula check
     for i, nt in enumerate(notes_p):
         dur_s = max(0.02, nt.offset_sec - nt.onset_sec)
@@ -1220,7 +1247,7 @@ def test_pedal_sweep_duplicate_ids_rel_bias_cfg_and_ottava_label_edge_cases(tmp_
     cfg_v3 = Model2Config(
         d_model=64, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2,
         voice_dim=16, full_window_voice_pointer=True, dropout_rate=0.0,
-        enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True,
+        enable_ottava_head=True, pass2_input_dim=M2_PASS2_DIM_V3, use_voice_rel_bias=True,
     )
     m_v3 = TwoPassNoteRefinerNNX(cfg_v3, rngs=nnx.Rngs(5))
     dup_notes = [
@@ -1374,7 +1401,7 @@ def test_static_dev_eval_ottava_voice_cache_equiv_and_guardrails() -> None:
         dropout_rate=0.0,
         compute_dtype="float32",
         enable_ottava_head=True,
-        use_v3_dur_features=True,
+        pass2_input_dim=M2_PASS2_DIM_V3,
         use_voice_rel_bias=True,
     )
     model = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(11))
@@ -1437,7 +1464,7 @@ def test_static_dev_eval_ottava_voice_cache_equiv_and_guardrails() -> None:
         pure_eval_pass1_fn=_p1_fn,
         pure_eval_pass2_fn=_p2_fn,
         shared_encoder=False,
-        use_v3_dur_features=True,
+        extra_dim=M2_PASS2_EXTRA_DIM_V3,
         eval_cfg=cfg,
     )
     assert m_uncached["ott_8va_sup"] == 4
@@ -1447,7 +1474,7 @@ def test_static_dev_eval_ottava_voice_cache_equiv_and_guardrails() -> None:
 
     sdev_cached = dict(sdev_uncached)
     _attach_frozen_pass1_dev_cache(
-        params, sdev_cached, pure_eval_pass1_fn=_p1_fn, shared_encoder=False, use_v3_dur_features=True
+        params, sdev_cached, pure_eval_pass1_fn=_p1_fn, shared_encoder=False, extra_dim=M2_PASS2_EXTRA_DIM_V3
     )
     assert "cached_x2" in sdev_cached and "cached_p1" in sdev_cached
     m_cached = _eval_static_dev_with_fns(
@@ -1456,7 +1483,7 @@ def test_static_dev_eval_ottava_voice_cache_equiv_and_guardrails() -> None:
         pure_eval_pass1_fn=_p1_fn,
         pure_eval_pass2_fn=_p2_fn,
         shared_encoder=False,
-        use_v3_dur_features=True,
+        extra_dim=M2_PASS2_EXTRA_DIM_V3,
         eval_cfg=cfg,
     )
     for key_m in ("dur_strict", "dur_dry", "dur_pedal", "staff", "subbeat", "spell", "voice_ptr_acc", "ott_pos_macro_f1"):
@@ -1607,7 +1634,8 @@ def test_train_model2_fail_closed_dev_coverage_and_atomic_artifacts(tmp_path: Pa
     # Initial v2 checkpoint for frozen-Pass-1 v3 warm-start
     v2_cfg = Model2Config(
         d_model=64, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2, voice_dim=16,
-        full_window_voice_pointer=True, dropout_rate=0.0, compute_dtype="float32",
+        full_window_voice_pointer=True, pass2_input_dim=M2_PASS2_DIM, enable_ottava_head=False, use_voice_rel_bias=False,
+        dropout_rate=0.0, compute_dtype="float32",
     )
     init_ckpt = tmp_path / "init_v2.pkl"
     save_model2_checkpoint(init_ckpt, TwoPassNoteRefinerNNX(v2_cfg, rngs=nnx.Rngs(0)), v2_cfg, {"step": 1})
@@ -1680,7 +1708,7 @@ def test_train_model2_fail_closed_dev_coverage_and_atomic_artifacts(tmp_path: Pa
         f"best = train_model2(manifest_path=Path({str(manifest_path)!r}), asap_dir=Path({str(asap_dir)!r}), "
         f"maestro_dir=Path({str(maestro_dir)!r}), v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"oof_grid_cache=Path({str(full_oof_cache)!r}), allow_missing_train_grid_fallback=True, init_ckpt=Path({str(init_ckpt)!r}), "
-        "freeze_pass1=True, enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True, "
+        "freeze_pass1=True, enable_ottava_head=True, pass2_input_dim=97, use_voice_rel_bias=True, "
         f"output_dir=Path({str(out_dir)!r}), num_steps=3, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "assert best.is_file()"
     )
@@ -1725,7 +1753,7 @@ def test_end_to_end_ottava_propagation_and_default_weight(tmp_path: Path) -> Non
             full_window_voice_pointer=True,
             dropout_rate=0.0,
             enable_ottava_head=True,
-            use_v3_dur_features=True,
+            pass2_input_dim=M2_PASS2_DIM_V3,
             use_voice_rel_bias=True,
         ),
         rngs=nnx.Rngs(5),
@@ -1743,7 +1771,7 @@ def test_end_to_end_ottava_propagation_and_default_weight(tmp_path: Path) -> Non
             full_window_voice_pointer=False,
             dropout_rate=0.0,
             enable_ottava_head=False,
-            use_v3_dur_features=False,
+            pass2_input_dim=M2_PASS2_DIM,
             use_voice_rel_bias=False,
         ),
         rngs=nnx.Rngs(7),
@@ -1751,7 +1779,15 @@ def test_end_to_end_ottava_propagation_and_default_weight(tmp_path: Path) -> Non
 
     rcfg = build_ios_runtime_config(m1, {}, m2_v3)
     assert rcfg["model_version"] == "v0.5.0"
-    assert rcfg["ottava"] == {"neural_weight": pytest.approx(0.75)}
+    assert rcfg["ottava"] == {
+        "neural_weight": pytest.approx(DEFAULT_OTTAVA_NEURAL_WEIGHT),
+        "neural_weight_8va": pytest.approx(DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA),
+        "neural_weight_8vb": pytest.approx(DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB),
+        "cost_8va": pytest.approx(DEFAULT_OTTAVA_COST_8VA),
+        "cost_8vb": pytest.approx(DEFAULT_OTTAVA_COST_8VB),
+        "bias_8va": pytest.approx(DEFAULT_OTTAVA_BIAS_8VA),
+        "bias_8vb": pytest.approx(DEFAULT_OTTAVA_BIAS_8VB),
+    }
 
     # Build a piece with high treble notes + 6-note simultaneous RH chord + quiet short ghost notes so easy simplify drops some
     base_events: list[NoteEvent] = []
