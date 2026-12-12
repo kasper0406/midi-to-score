@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import pickle
 import time
-from collections import defaultdict
+import warnings
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -58,6 +60,9 @@ from .vocab import (
     DURATION_QUARTERS_VOCAB,
     M2_PASS1_DIM,
     M2_PASS2_DIM,
+    M2_PASS2_DIM_V3,
+    M2_PASS2_EXTRA_DIM,
+    M2_PASS2_EXTRA_DIM_V3,
     M2_STRIDE_NOTES,
     M2_VOICE_LOGITS,
     M2_VOICE_LOOKBACK,
@@ -1055,6 +1060,20 @@ def migrate_model2_v2_to_v3(
     return model, eff_cfg, info
 
 
+def _label_model2_param_groups(tree: Any) -> Any:
+    """Partition Model 2 parameters into `'new_head'` (v3 heads/biases) vs `'base'`."""
+    new_tokens = ("ottava_head", "voice_rel_pair_w", "voice_rel_gap_bias")
+
+    def _lbl(path, _leaf):
+        p_str = "/".join(str(getattr(k, "key", k)) for k in path)
+        for tok in new_tokens:
+            if tok in p_str:
+                return "new_head"
+        return "base"
+
+    return jax.tree_util.tree_map_with_path(_lbl, tree)
+
+
 def build_model2_optimizer(
     params_state: nnx.State,
     schedule: optax.Schedule,
@@ -1064,28 +1083,18 @@ def build_model2_optimizer(
     grad_clip_norm: float = 1.0,
 ) -> optax.GradientTransformation:
     """Build Muon+AdamW optimizer with optional higher LR multiplier for newly added v3 heads/biases."""
+    if float(new_head_lr_mult) <= 0.0 or not math.isfinite(float(new_head_lr_mult)):
+        raise ValueError(f"new_head_lr_mult must be finite and > 0, got {new_head_lr_mult!r}")
     mult = float(new_head_lr_mult)
     if abs(mult - 1.0) <= 1e-6:
         return build_muon_optimizer(schedule, weight_decay=weight_decay, grad_clip_norm=grad_clip_norm)
-
-    new_tokens = ("ottava_head", "voice_rel_pair_w", "voice_rel_gap_bias")
-
-    def _label_tree(tree: Any) -> Any:
-        def _lbl(path, _leaf):
-            p_str = "/".join(str(getattr(k, "key", k)) for k in path)
-            for tok in new_tokens:
-                if tok in p_str:
-                    return "new_head"
-            return "base"
-
-        return jax.tree_util.tree_map_with_path(_lbl, tree)
 
     head_sched: optax.Schedule = lambda step: schedule(step) * mult  # noqa: E731
     base_tx = build_muon_optimizer(schedule, weight_decay=weight_decay, grad_clip_norm=1e9)
     head_tx = build_muon_optimizer(head_sched, weight_decay=weight_decay, grad_clip_norm=1e9)
     return optax.chain(
         optax.clip_by_global_norm(grad_clip_norm),
-        optax.multi_transform({"base": base_tx, "new_head": head_tx}, param_labels=_label_tree),
+        optax.multi_transform({"base": base_tx, "new_head": head_tx}, param_labels=_label_model2_param_groups),
     )
 
 
@@ -1684,23 +1693,79 @@ def _beatgrid_from_cache_entry(val: Any) -> Optional[BeatGridV2]:
     return None
 
 
+VALID_GRID_ARTIFACT_KINDS: Tuple[str, ...] = (
+    "true_oof",
+    "frozen_teacher_prediction",
+    "production_dev_prediction",
+    "oracle_or_perturbed",
+)
+
+
+def _extract_grid_cache_artifact_kind(payload: Mapping[str, Any]) -> Optional[str]:
+    """Extract and consistency-check `artifact_kind` across 1A provenance, top-level, and extra metadata."""
+    cands: List[Tuple[str, str]] = []
+    top_v = payload.get("artifact_kind")
+    if top_v is not None and str(top_v).strip():
+        cands.append(("top", str(top_v).strip()))
+    prov = payload.get("provenance")
+    if isinstance(prov, Mapping):
+        pv = prov.get("artifact_kind")
+        if pv is not None and str(pv).strip():
+            cands.append(("provenance", str(pv).strip()))
+    extra = payload.get("extra")
+    if isinstance(extra, Mapping):
+        ev = extra.get("artifact_kind")
+        if ev is not None and str(ev).strip():
+            cands.append(("extra", str(ev).strip()))
+    if not cands:
+        return None
+    uniq = {val for _, val in cands}
+    if len(uniq) > 1:
+        raise ValueError(f"Conflicting grid cache artifact_kind metadata: {cands}")
+    kind = cands[0][1]
+    if kind not in VALID_GRID_ARTIFACT_KINDS:
+        raise ValueError(
+            f"Unsupported grid cache artifact_kind={kind!r}; expected one of {VALID_GRID_ARTIFACT_KINDS}."
+        )
+    return kind
+
+
 def save_oof_prod_grid_cache(
     cache_path: Path,
     grid_map: Mapping[Tuple[str, str], BeatGridV2],
     *,
     manifest_path: Path,
+    artifact_kind: Optional[str] = None,
     extra_meta: Optional[Mapping[str, Any]] = None,
 ) -> Path:
-    """Save manifest-bound OOF production BeatGridV2 cache atomically."""
+    """Save manifest-bound OOF/teacher production BeatGridV2 cache atomically."""
+    if artifact_kind is not None and str(artifact_kind) not in VALID_GRID_ARTIFACT_KINDS:
+        raise ValueError(
+            f"Invalid artifact_kind={artifact_kind!r}; expected one of {VALID_GRID_ARTIFACT_KINDS}."
+        )
+    extra_dict = dict(extra_meta) if extra_meta is not None else {}
+    if artifact_kind is not None and "artifact_kind" in extra_dict:
+        if str(extra_dict["artifact_kind"]) != str(artifact_kind):
+            raise ValueError(
+                f"Conflicting artifact_kind={artifact_kind!r} vs extra_meta['artifact_kind']={extra_dict['artifact_kind']!r}"
+            )
+    eff_kind = str(artifact_kind) if artifact_kind is not None else (
+        str(extra_dict["artifact_kind"]) if extra_dict.get("artifact_kind") is not None else None
+    )
+    if eff_kind is not None and eff_kind not in VALID_GRID_ARTIFACT_KINDS:
+        raise ValueError(f"Invalid artifact_kind={eff_kind!r}; expected one of {VALID_GRID_ARTIFACT_KINDS}.")
+
     cache_path = Path(cache_path)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     fp = compute_protected_works_fingerprint(Path(manifest_path))
-    payload = {
+    payload: Dict[str, Any] = {
         "schema_version": 1,
         "protected_manifest_sha256": fp,
-        "extra": dict(extra_meta) if extra_meta is not None else {},
+        "extra": extra_dict,
         "grids": dict(grid_map),
     }
+    if eff_kind is not None:
+        payload["artifact_kind"] = eff_kind
     tmp = cache_path.with_suffix(cache_path.suffix + ".tmp")
     with tmp.open("wb") as f:
         pickle.dump(payload, f)
@@ -1708,12 +1773,18 @@ def save_oof_prod_grid_cache(
     return cache_path
 
 
-def load_oof_prod_grid_cache(
+def _load_oof_prod_grid_cache_with_meta(
     cache_path: Path,
     *,
     manifest_path: Path,
-) -> Dict[Tuple[str, str], BeatGridV2]:
-    """Load and anti-leakage verify an OOF production BeatGridV2 cache (`1A` contract or fallback)."""
+    expected_grid_artifact_kind: Optional[str] = None,
+) -> Tuple[Dict[Tuple[str, str], BeatGridV2], Optional[str], Optional[Tuple[str, ...]]]:
+    """Load and verify OOF/teacher production BeatGridV2 cache in a single read, returning `(grids, artifact_kind, allowed_splits)`."""
+    if expected_grid_artifact_kind is not None and str(expected_grid_artifact_kind) not in VALID_GRID_ARTIFACT_KINDS:
+        raise ValueError(
+            f"Unsupported expected_grid_artifact_kind={expected_grid_artifact_kind!r}; "
+            f"expected one of {VALID_GRID_ARTIFACT_KINDS}."
+        )
     cache_path = Path(cache_path)
     if not cache_path.is_file():
         raise FileNotFoundError(f"OOF production grid cache not found: {cache_path}")
@@ -1725,20 +1796,76 @@ def load_oof_prod_grid_cache(
     if not isinstance(payload, Mapping):
         raise ValueError(f"Invalid OOF production grid cache payload in {cache_path}")
 
+    actual_kind = _extract_grid_cache_artifact_kind(payload)
+    if actual_kind == "oracle_or_perturbed" and expected_grid_artifact_kind != "oracle_or_perturbed":
+        raise ValueError(
+            f"Grid cache {cache_path} declares artifact_kind='oracle_or_perturbed', "
+            f"which is disallowed unless expected_grid_artifact_kind='oracle_or_perturbed'."
+        )
+    if expected_grid_artifact_kind is not None:
+        if actual_kind is None:
+            raise ValueError(
+                f"Grid cache {cache_path} is missing required 'artifact_kind' provenance "
+                f"(expected {expected_grid_artifact_kind!r})."
+            )
+        if actual_kind != str(expected_grid_artifact_kind):
+            raise ValueError(
+                f"Grid cache {cache_path} has artifact_kind={actual_kind!r}, "
+                f"expected {expected_grid_artifact_kind!r}."
+            )
+
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    protected_pids = {
-        str(r.get("piece_id", ""))
+    split_by_pid = {
+        str(r.get("piece_id", "")): str(r.get("split", ""))
         for r in manifest.get("rows", [])
-        if str(r.get("split", "")) in ("heldout_eval", "excluded_overlap")
+        if r.get("piece_id")
+    }
+    wid_by_pid = {
+        str(r.get("piece_id", "")): str(r.get("canonical_work_id", ""))
+        for r in manifest.get("rows", [])
+        if r.get("piece_id") and r.get("canonical_work_id")
+    }
+    protected_pids = {
+        pid for pid, spl in split_by_pid.items() if spl in ("heldout_eval", "excluded_overlap")
     }
 
     # Accept 1A `build_oof_production_grid_cache` provenance schema directly
     if isinstance(payload.get("provenance"), Mapping) and isinstance(payload.get("items"), (list, tuple)):
         from .beat_metre_nnx import validate_oof_production_grid_cache
 
-        validate_oof_production_grid_cache(dict(payload), manifest_path=Path(manifest_path))
+        prov = validate_oof_production_grid_cache(dict(payload), manifest_path=Path(manifest_path))
+        raw_allowed = prov.get("allowed_splits")
+        allowed_splits = tuple(str(x) for x in raw_allowed) if raw_allowed is not None else None
+        items_list = payload.get("items", ())
+        if actual_kind == "production_dev_prediction":
+            if (allowed_splits is not None and any(s != "internal_dev" for s in allowed_splits)) or any(
+                (not isinstance(it, Mapping))
+                or (split_by_pid.get(str(it.get("piece_id", ""))) != "internal_dev")
+                or (str(it.get("split", "")) != "internal_dev")
+                for it in items_list
+            ):
+                raise ValueError(
+                    f"Grid cache {cache_path} declares artifact_kind='production_dev_prediction' but contains non-internal_dev entries."
+                )
+        elif actual_kind == "true_oof":
+            has_train_item = any(
+                isinstance(it, Mapping) and (str(it.get("split", "")) == "train" or split_by_pid.get(str(it.get("piece_id", ""))) == "train")
+                for it in items_list
+            )
+            has_ext_item = any(
+                isinstance(it, Mapping) and str(it.get("source_kind", "")).startswith("ext_")
+                for it in items_list
+            )
+            has_fold_bound = bool(prov.get("fold_piece_ids")) or bool(prov.get("fold_work_ids"))
+            if (prov.get("oof_membership_verified") is not True) or not has_train_item or not has_fold_bound or has_ext_item:
+                raise ValueError(
+                    f"Grid cache {cache_path} declares artifact_kind='true_oof' without verified OOF train coverage "
+                    f"(oof_membership_verified={prov.get('oof_membership_verified')!r}, has_train_item={has_train_item}, "
+                    f"has_fold_bound={has_fold_bound}, has_ext_item={has_ext_item})."
+                )
+
         out: Dict[Tuple[str, str], BeatGridV2] = {}
-        for it in payload.get("items", ()):
+        for it in items_list:
             if not isinstance(it, Mapping):
                 continue
             pid = str(it.get("piece_id", ""))
@@ -1748,7 +1875,7 @@ def load_oof_prod_grid_cache(
             bg = _beatgrid_from_cache_entry(it.get("pred_grid"))
             if bg is not None and len(bg.beats_sec) >= 4:
                 out[(pid, skind)] = bg
-        return out
+        return out, actual_kind, allowed_splits
 
     exp_fp = compute_protected_works_fingerprint(Path(manifest_path))
     act_fp = str(payload.get("protected_manifest_sha256", ""))
@@ -1759,7 +1886,7 @@ def load_oof_prod_grid_cache(
         )
 
     raw_grids = payload.get("grids", {})
-    out: Dict[Tuple[str, str], BeatGridV2] = {}
+    out = {}
     if isinstance(raw_grids, Mapping):
         for raw_k, raw_v in raw_grids.items():
             if isinstance(raw_k, tuple) and len(raw_k) == 2:
@@ -1773,7 +1900,84 @@ def load_oof_prod_grid_cache(
             bg = _beatgrid_from_cache_entry(raw_v)
             if bg is not None and len(bg.beats_sec) >= 4:
                 out[(pid, skind)] = bg
-    return out
+
+    if actual_kind == "production_dev_prediction":
+        bad_non_dev = [pid for pid, _ in out if split_by_pid.get(pid) != "internal_dev"]
+        if bad_non_dev:
+            raise ValueError(
+                f"Grid cache {cache_path} declares artifact_kind='production_dev_prediction' "
+                f"but contains {len(bad_non_dev)} non-internal_dev entries (e.g. {bad_non_dev[:3]})."
+            )
+    elif actual_kind == "true_oof":
+        extra_d = payload.get("extra") if isinstance(payload.get("extra"), Mapping) else {}
+        raw_oof_ok = payload.get("oof_membership_verified", extra_d.get("oof_membership_verified", False))
+        oof_ok = raw_oof_ok is True
+        has_train = any(split_by_pid.get(pid) == "train" for pid, _ in out)
+        if not oof_ok or not has_train:
+            raise ValueError(
+                f"Legacy grid cache {cache_path} cannot satisfy artifact_kind='true_oof' without "
+                f"oof_membership_verified=True and train coverage (oof_ok={raw_oof_ok!r}, has_train={has_train})."
+            )
+        raw_fold_p = payload.get("fold_piece_ids", extra_d.get("fold_piece_ids"))
+        if raw_fold_p is None:
+            raw_fold_p = payload.get("oof_piece_ids", extra_d.get("oof_piece_ids"))
+        legacy_fold_pids: Optional[Set[str]] = (
+            {str(x) for x in raw_fold_p} if isinstance(raw_fold_p, (list, tuple, set)) else None
+        )
+        raw_fold_w = payload.get("fold_work_ids", extra_d.get("fold_work_ids"))
+        if raw_fold_w is None:
+            raw_fold_w = payload.get("oof_work_ids", extra_d.get("oof_work_ids"))
+        legacy_fold_wids: Optional[Set[str]] = (
+            {str(x) for x in raw_fold_w} if isinstance(raw_fold_w, (list, tuple, set)) else None
+        )
+        raw_verified_ext = payload.get("verified_oof_entries", extra_d.get("verified_oof_entries"))
+        verified_ext_entries: Set[Any] = set()
+        if isinstance(raw_verified_ext, Mapping):
+            for k_raw, v_flag in raw_verified_ext.items():
+                if v_flag is True:
+                    verified_ext_entries.add(tuple(str(p) for p in k_raw) if isinstance(k_raw, (list, tuple)) else k_raw)
+        elif isinstance(raw_verified_ext, (list, tuple, set)):
+            for x in raw_verified_ext:
+                verified_ext_entries.add(tuple(str(p) for p in x) if isinstance(x, (list, tuple)) else x)
+        for pid, skind in out:
+            mspl = split_by_pid.get(pid)
+            is_ext = skind.startswith("ext_") or (mspl not in ("train", "internal_dev"))
+            if is_ext:
+                in_verified_ext = (pid in verified_ext_entries) or ((pid, skind) in verified_ext_entries) or (f"{pid}::{skind}" in verified_ext_entries)
+                if not in_verified_ext:
+                    raise ValueError(
+                        f"Legacy grid cache {cache_path} with artifact_kind='true_oof' contains unverified/unknown or external entry "
+                        f"({pid!r}, {skind!r}); use artifact_kind='frozen_teacher_prediction' for unverified or external predictions."
+                    )
+            elif mspl == "train":
+                if legacy_fold_pids is not None and pid not in legacy_fold_pids:
+                    raise ValueError(
+                        f"Legacy grid cache {cache_path} with artifact_kind='true_oof' contains train entry {pid!r} "
+                        f"outside declared fold_piece_ids."
+                    )
+                if legacy_fold_wids is not None:
+                    wid_m = wid_by_pid.get(pid, "")
+                    if not wid_m or wid_m not in legacy_fold_wids:
+                        raise ValueError(
+                            f"Legacy grid cache {cache_path} with artifact_kind='true_oof' contains train entry {pid!r} "
+                            f"(work_id={wid_m!r}) outside declared fold_work_ids."
+                        )
+    return out, actual_kind, None
+
+
+def load_oof_prod_grid_cache(
+    cache_path: Path,
+    *,
+    manifest_path: Path,
+    expected_grid_artifact_kind: Optional[str] = None,
+) -> Dict[Tuple[str, str], BeatGridV2]:
+    """Load and anti-leakage verify an OOF/teacher production BeatGridV2 cache (`1A` contract or legacy dict)."""
+    grids, _, _ = _load_oof_prod_grid_cache_with_meta(
+        cache_path,
+        manifest_path=manifest_path,
+        expected_grid_artifact_kind=expected_grid_artifact_kind,
+    )
+    return grids
 
 
 def _match_tx_notes_to_score_refs(piece: AsapPiece, tx_notes: Sequence[NoteEvent]) -> List[Optional[ScoreNoteRef]]:
@@ -1848,6 +2052,8 @@ def _precompute_pass1_oof_worker(
     model2_ckpt_str: str,
     payload_items: List[Tuple[str, str, float, str, List[NoteEvent], List[PedalInterval], BeatGridV2]],
     batch_size: int = 16,
+    *,
+    fail_on_error: bool = False,
 ) -> Dict[Tuple[str, str, str], Tuple[np.ndarray, np.ndarray]]:
     """Run stitched structured Pass 1 (`decode_onsets_structured` + `decode_staves_viterbi`) in a `spawn` child."""
     from concurrent.futures import ThreadPoolExecutor
@@ -1862,9 +2068,11 @@ def _precompute_pass1_oof_worker(
     stitched_jobs: List[
         Tuple[Tuple[str, str, str], List[NoteEvent], BeatGridV2, np.ndarray, np.ndarray, np.ndarray]
     ] = []
+    errors: List[str] = []
     for pid, skind, sem, gtag, nts, pds, grid in payload_items:
         n_total = len(nts)
         if n_total == 0:
+            errors.append(f"({pid!r}, {skind!r}, {gtag!r}): empty notes")
             continue
         try:
             b_pos, bib, ibis, g_ids, qpbs, confs = extract_note_grid_inputs(nts, pds, grid, offset_semantics=sem)
@@ -1923,23 +2131,30 @@ def _precompute_pass1_oof_worker(
                 (acc_onset / w_node[:, None]).astype(np.float32),
                 (acc_staff / w_node[:, None]).astype(np.float32),
             ))
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"({pid!r}, {skind!r}, {gtag!r}): {exc!r}")
 
     def _dec(row):
         key, nts, grid, b_pos, s_on, s_st = row
         try:
             ob, _, _, _ = decode_onsets_structured(nts, b_pos, s_on, grid)
             st = decode_staves_viterbi(nts, ob, s_st)
-            return key, (ob.astype(np.float32), st.astype(np.int8))
-        except Exception:
-            return None
+            return True, key, (ob.astype(np.float32), st.astype(np.int8))
+        except Exception as exc:
+            return False, key, repr(exc)
 
     out: Dict[Tuple[str, str, str], Tuple[np.ndarray, np.ndarray]] = {}
     with ThreadPoolExecutor(max_workers=12) as ex:
-        for res in ex.map(_dec, stitched_jobs):
-            if res is not None:
-                out[res[0]] = res[1]
+        for ok, key, res_val in ex.map(_dec, stitched_jobs):
+            if ok:
+                out[key] = res_val
+            else:
+                errors.append(f"{key!r}: {res_val}")
+    if errors:
+        msg = f"Pass-1 OOF precomputation encountered {len(errors)} error(s): {errors[:3]}"
+        if fail_on_error:
+            raise RuntimeError(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
     return out
 
 
@@ -1984,6 +2199,64 @@ def _simulate_sustain_extension_notes(
 _NOISY_ONSET_JITTERS = np.array([-0.25, -1.0 / 6.0, -0.125, 0.125, 1.0 / 6.0, 0.25], dtype=np.float64)
 
 
+def _collect_manifest_protected_eq_keys(manifest_path: Optional[Path]) -> Set[str]:
+    """Build equivalence keys for all heldout/excluded/internal_dev works in the split manifest."""
+    if manifest_path is None:
+        return set()
+    from .ottava_labels import work_equiv_key
+    from .splits import canonical_work_id
+
+    data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    out: Set[str] = set()
+    for row in data.get("rows", []):
+        if str(row.get("split", "")) in ("heldout_eval", "excluded_overlap", "internal_dev"):
+            wid = str(
+                row.get("canonical_work_id")
+                or canonical_work_id(str(row.get("composer", "")), str(row.get("title", "")))
+            )
+            if wid:
+                out.add(work_equiv_key(wid))
+    return out
+
+
+def _collect_reserved_dev_exclusions(
+    reserved_dev_8vb_manifest: Optional[Path],
+    *,
+    manifest_path: Path,
+) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Load and fingerprint-validate reserved 8vb dev exclusion keys `(eq_keys, work_ids, score_keys)`."""
+    if reserved_dev_8vb_manifest is None:
+        return set(), set(), set()
+    rm_path = Path(reserved_dev_8vb_manifest)
+    if not rm_path.is_file():
+        raise FileNotFoundError(f"Requested reserved 8vb dev manifest does not exist: {rm_path}")
+    rm_payload = json.loads(rm_path.read_text(encoding="utf-8"))
+    exp_fp = compute_protected_works_fingerprint(manifest_path)
+    act_fp = str(rm_payload.get("protected_manifest_sha256", ""))
+    if act_fp != exp_fp:
+        raise ValueError(f"Reserved 8vb dev manifest fingerprint mismatch ({act_fp[:12]} != {exp_fp[:12]})")
+
+    from .ottava_labels import work_equiv_key
+
+    eq_keys: Set[str] = set()
+    wids: Set[str] = set()
+    score_keys: Set[str] = set()
+    for rw in rm_payload.get("reserved_works", []):
+        eq_v = str(rw.get("work_equiv_key", "")).strip()
+        wid_v = str(rw.get("canonical_work_id", "")).strip()
+        if eq_v:
+            eq_keys.add(eq_v)
+        elif wid_v:
+            eq_keys.add(work_equiv_key(wid_v))
+        if wid_v:
+            wids.add(wid_v)
+        for sk_field in ("key", "rel_path", "score_id"):
+            sv = str(rw.get(sk_field, "")).strip()
+            if sv:
+                score_keys.add(sv)
+    return eq_keys, wids, score_keys
+
+
 def _load_pdmx_scores_with_ottava(
     pdmx_clean_dir: Path,
     *,
@@ -1991,9 +2264,14 @@ def _load_pdmx_scores_with_ottava(
     max_scores: Optional[int] = None,
     ottava_sidecar: Optional[Any] = None,
     reserved_eq_keys: Optional[Set[str]] = None,
+    reserved_wids: Optional[Set[str]] = None,
+    reserved_score_keys: Optional[Set[str]] = None,
+    protected_eq_keys: Optional[Set[str]] = None,
 ) -> List[Tuple[List[Any], List[ScoreNote], bool]]:
-    """Load PDMX clean scores with optional manifest-validated ottava label attachment & dev exclusion."""
-    if ottava_sidecar is None and not reserved_eq_keys:
+    """Load PDMX clean scores with optional manifest-validated ottava label attachment & strict dev/reserved exclusion."""
+    eff_prot_eq = set(protected_eq_keys) if protected_eq_keys is not None else _collect_manifest_protected_eq_keys(manifest_path)
+    has_exclusions = bool(reserved_eq_keys or reserved_wids or reserved_score_keys or eff_prot_eq)
+    if ottava_sidecar is None and not has_exclusions:
         return load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path, max_scores=max_scores)
 
     from .ottava_labels import attach_ottava_to_pdmx_notes, work_equiv_key
@@ -2013,13 +2291,19 @@ def _load_pdmx_scores_with_ottava(
                 if not line.strip():
                     continue
                 rec = json.loads(line)
-                if reserved_eq_keys:
-                    wid = str(
-                        rec.get("canonical_work_id")
-                        or canonical_work_id(str(rec.get("composer", "")), str(rec.get("title", "")))
-                    )
-                    if work_equiv_key(wid) in reserved_eq_keys:
-                        continue
+                sid = str(rec.get("score_id", ""))
+                wid = str(
+                    rec.get("canonical_work_id")
+                    or canonical_work_id(str(rec.get("composer", "")), str(rec.get("title", "")))
+                )
+                eq_k = work_equiv_key(wid) if wid else ""
+                if (
+                    (reserved_score_keys and (sid in reserved_score_keys or f"pdmx::{sid}" in reserved_score_keys))
+                    or (reserved_wids and wid in reserved_wids)
+                    or (reserved_eq_keys and eq_k in reserved_eq_keys)
+                    or (eff_prot_eq and eq_k in eff_prot_eq)
+                ):
+                    continue
                 bars = [ScoreBar(float(b[0]), float(b[1]), int(b[2]), int(b[3])) for b in rec["bars"]]
                 notes = [
                     ScoreNote(
@@ -2034,7 +2318,6 @@ def _load_pdmx_scores_with_ottava(
                     for n in rec["notes"]
                 ]
                 if ottava_sidecar is not None and not any(n.ottava_mask for n in notes):
-                    sid = str(rec.get("score_id", ""))
                     entry = ottava_sidecar.lookup(key=f"pdmx::{sid}", rel_path=sid)
                     if entry is not None:
                         notes = attach_ottava_to_pdmx_notes(notes, entry)
@@ -2874,6 +3157,465 @@ def _prebuild_static_m2_dev(
     }
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _infer_saved_m2_cfg_from_params(init_payload: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Infer realized Model 2 architecture metadata directly from checkpoint parameter shapes."""
+    if not isinstance(init_payload, Mapping):
+        return {}
+    params = init_payload.get("params")
+    if not isinstance(params, Mapping):
+        return {}
+    inferred: Dict[str, Any] = {}
+    p1 = params.get("pass1")
+    p2 = params.get("pass2")
+
+    d_model_inf: Optional[int] = None
+    if isinstance(p1, Mapping):
+        ip1 = p1.get("in_proj")
+        if isinstance(ip1, Mapping) and "kernel" in ip1:
+            k_sh = tuple(np.asarray(ip1["kernel"]).shape)
+            if len(k_sh) == 2:
+                d_model_inf = int(k_sh[1])
+                inferred["d_model"] = d_model_inf
+        b1 = p1.get("blocks")
+        if isinstance(b1, (Mapping, Sequence)):
+            inferred["pass1_layers"] = len(b1)
+            b0 = None
+            if isinstance(b1, Mapping):
+                b0 = b1.get(0, b1.get("0"))
+            elif len(b1) > 0:
+                b0 = b1[0]
+            if isinstance(b0, Mapping) and isinstance(b0.get("ff1"), Mapping) and "kernel" in b0["ff1"] and d_model_inf:
+                ff_dim = int(np.asarray(b0["ff1"]["kernel"]).shape[-1])
+                if ff_dim > 0 and ff_dim % d_model_inf == 0:
+                    inferred["ffn_mult"] = ff_dim // d_model_inf
+
+    if isinstance(p2, Mapping):
+        ip2 = p2.get("in_proj")
+        p2_in_dim: Optional[int] = None
+        if isinstance(ip2, Mapping) and "kernel" in ip2:
+            k2_sh = tuple(np.asarray(ip2["kernel"]).shape)
+            if len(k2_sh) == 2:
+                p2_in_dim = int(k2_sh[0])
+                inferred["pass2_input_dim"] = p2_in_dim
+                if d_model_inf is None:
+                    d_model_inf = int(k2_sh[1])
+                    inferred["d_model"] = d_model_inf
+        b2 = p2.get("blocks")
+        if isinstance(b2, (Mapping, Sequence)):
+            inferred["pass2_layers"] = len(b2)
+            if "ffn_mult" not in inferred and d_model_inf:
+                b20 = b2.get(0, b2.get("0")) if isinstance(b2, Mapping) else (b2[0] if len(b2) > 0 else None)
+                if isinstance(b20, Mapping) and isinstance(b20.get("ff1"), Mapping) and "kernel" in b20["ff1"]:
+                    ff2_dim = int(np.asarray(b20["ff1"]["kernel"]).shape[-1])
+                    if ff2_dim > 0 and ff2_dim % d_model_inf == 0:
+                        inferred["ffn_mult"] = ff2_dim // d_model_inf
+        vq = p2.get("voice_q")
+        if isinstance(vq, Mapping) and "kernel" in vq:
+            vq_sh = tuple(np.asarray(vq["kernel"]).shape)
+            if len(vq_sh) == 2:
+                inferred["voice_dim"] = int(vq_sh[1])
+        inferred["full_window_voice_pointer"] = "voice_dist_bias" in p2
+        inferred["enable_ottava_head"] = "ottava_head" in p2
+        inferred["use_voice_rel_bias"] = "voice_rel_pair_w" in p2
+        if p2_in_dim is not None and d_model_inf is not None:
+            if d_model_inf != M2_PASS1_DIM:
+                if p2_in_dim in (M2_PASS2_DIM, M2_PASS2_DIM_V3):
+                    inferred["shared_encoder"] = False
+                elif p2_in_dim in (d_model_inf + M2_PASS2_EXTRA_DIM, d_model_inf + M2_PASS2_EXTRA_DIM_V3):
+                    inferred["shared_encoder"] = True
+            sh_val = inferred.get("shared_encoder")
+            if sh_val is True:
+                inferred["use_v3_dur_features"] = (p2_in_dim == d_model_inf + M2_PASS2_EXTRA_DIM_V3) or inferred["use_voice_rel_bias"]
+            elif sh_val is False:
+                inferred["use_v3_dur_features"] = (p2_in_dim == M2_PASS2_DIM_V3) or inferred["use_voice_rel_bias"]
+            elif p2_in_dim in (M2_PASS2_DIM_V3, d_model_inf + M2_PASS2_EXTRA_DIM_V3) or inferred["use_voice_rel_bias"]:
+                inferred["use_v3_dur_features"] = True
+            elif p2_in_dim in (M2_PASS2_DIM, d_model_inf + M2_PASS2_EXTRA_DIM):
+                inferred["use_v3_dur_features"] = False
+    rc = None
+    if isinstance(p1, Mapping) and p1.get("rope_cos") is not None:
+        rc = p1.get("rope_cos")
+    elif isinstance(p2, Mapping) and p2.get("rope_cos") is not None:
+        rc = p2.get("rope_cos")
+    if rc is not None and d_model_inf:
+        rc_sh = tuple(np.asarray(rc).shape)
+        if len(rc_sh) >= 1 and int(rc_sh[-1]) > 0 and d_model_inf % int(rc_sh[-1]) == 0:
+            inferred["num_heads"] = d_model_inf // int(rc_sh[-1])
+    return inferred
+
+
+def _resolve_and_validate_m2_arch_config(
+    *,
+    init_payload: Optional[Mapping[str, Any]],
+    init_ckpt: Optional[Path],
+    d_model: Optional[int],
+    num_heads: Optional[int],
+    pass1_layers: Optional[int],
+    pass2_layers: Optional[int],
+    ffn_mult: Optional[int],
+    voice_dim: Optional[int],
+    full_window_voice_pointer: Optional[bool],
+    shared_encoder: Optional[bool],
+    enable_ottava_head: Optional[bool],
+    use_v3_dur_features: Optional[bool],
+    use_voice_rel_bias: Optional[bool],
+    strict_arch: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """Resolve effective Model 2 arch config and reject explicit CLI/init_ckpt conflicts."""
+    defaults: Dict[str, Any] = {
+        "d_model": 192,
+        "num_heads": 6,
+        "pass1_layers": 3,
+        "pass2_layers": 4,
+        "ffn_mult": 4,
+        "voice_dim": 32,
+        "full_window_voice_pointer": False,
+        "shared_encoder": False,
+        "enable_ottava_head": False,
+        "use_v3_dur_features": False,
+        "use_voice_rel_bias": False,
+    }
+    raw_req: Dict[str, Any] = {
+        "d_model": d_model,
+        "num_heads": num_heads,
+        "pass1_layers": pass1_layers,
+        "pass2_layers": pass2_layers,
+        "ffn_mult": ffn_mult,
+        "voice_dim": voice_dim,
+        "full_window_voice_pointer": full_window_voice_pointer,
+        "shared_encoder": shared_encoder,
+        "enable_ottava_head": enable_ottava_head,
+        "use_v3_dur_features": use_v3_dur_features,
+        "use_voice_rel_bias": use_voice_rel_bias,
+    }
+
+    raw_saved_cfg: Dict[str, Any] = {}
+    if init_payload is not None:
+        raw_saved = init_payload.get("config", {})
+        if not isinstance(raw_saved, Mapping):
+            raise ValueError(f"Invalid config mapping inside init_ckpt {init_ckpt}: {type(raw_saved)!r}")
+        raw_saved_cfg = dict(raw_saved)
+    inferred_cfg = _infer_saved_m2_cfg_from_params(init_payload)
+    saved_cfg: Dict[str, Any] = {**inferred_cfg, **raw_saved_cfg}
+
+    has_saved = bool(saved_cfg)
+    conflicts: List[str] = []
+    explicit_overrides: Dict[str, Any] = {}
+    resolved: Dict[str, Any] = {}
+
+    int_structural = ("d_model", "num_heads", "pass1_layers", "pass2_layers", "ffn_mult")
+    for k in int_structural:
+        req_v = raw_req[k]
+        if req_v is not None:
+            req_i = int(req_v)
+            explicit_overrides[k] = req_i
+            if has_saved and k in saved_cfg and int(saved_cfg[k]) != req_i:
+                conflicts.append(f"{k}: requested={req_i} != init_ckpt={int(saved_cfg[k])}")
+            resolved[k] = req_i
+        elif has_saved and k in saved_cfg:
+            resolved[k] = int(saved_cfg[k])
+        else:
+            if strict_arch and init_payload is not None and k == "num_heads":
+                conflicts.append(
+                    "num_heads: missing from init_ckpt config and cannot be inferred from saved Param tensors "
+                    "(pass explicit --num-heads or --no-strict-arch)"
+                )
+            resolved[k] = int(defaults[k])
+
+    req_sh = raw_req["shared_encoder"]
+    if req_sh is not None:
+        req_sh_b = bool(req_sh)
+        explicit_overrides["shared_encoder"] = req_sh_b
+        if has_saved and "shared_encoder" in saved_cfg and bool(saved_cfg["shared_encoder"]) != req_sh_b:
+            conflicts.append(f"shared_encoder: requested={req_sh_b} != init_ckpt={bool(saved_cfg['shared_encoder'])}")
+        resolved["shared_encoder"] = req_sh_b
+    elif has_saved and "shared_encoder" in saved_cfg:
+        resolved["shared_encoder"] = bool(saved_cfg["shared_encoder"])
+    else:
+        resolved["shared_encoder"] = bool(defaults["shared_encoder"])
+
+    req_vd = raw_req["voice_dim"]
+    if req_vd is not None:
+        req_vd_i = int(req_vd)
+        explicit_overrides["voice_dim"] = req_vd_i
+        if has_saved and "voice_dim" in saved_cfg and int(saved_cfg["voice_dim"]) != req_vd_i and strict_arch:
+            conflicts.append(
+                f"voice_dim: requested={req_vd_i} != init_ckpt={int(saved_cfg['voice_dim'])} "
+                f"(pass --no-strict-arch to resize voice head)"
+            )
+        resolved["voice_dim"] = req_vd_i
+    elif has_saved and "voice_dim" in saved_cfg:
+        resolved["voice_dim"] = int(saved_cfg["voice_dim"])
+    else:
+        resolved["voice_dim"] = int(defaults["voice_dim"])
+
+    req_vp = raw_req["full_window_voice_pointer"]
+    if req_vp is not None:
+        req_vp_b = bool(req_vp)
+        explicit_overrides["full_window_voice_pointer"] = req_vp_b
+        if has_saved and "full_window_voice_pointer" in saved_cfg:
+            saved_vp_b = bool(saved_cfg["full_window_voice_pointer"])
+            if saved_vp_b != req_vp_b:
+                if strict_arch:
+                    conflicts.append(
+                        f"full_window_voice_pointer: requested={req_vp_b} != init_ckpt={saved_vp_b} "
+                        f"(pass --no-strict-arch to migrate voice pointer head)"
+                    )
+                elif saved_vp_b and not req_vp_b:
+                    conflicts.append(
+                        "full_window_voice_pointer: cannot downgrade from True to False on warm-start init_ckpt"
+                    )
+        resolved["full_window_voice_pointer"] = req_vp_b
+    elif has_saved and "full_window_voice_pointer" in saved_cfg:
+        resolved["full_window_voice_pointer"] = bool(saved_cfg["full_window_voice_pointer"])
+    else:
+        resolved["full_window_voice_pointer"] = bool(defaults["full_window_voice_pointer"])
+
+    for k in ("enable_ottava_head", "use_v3_dur_features", "use_voice_rel_bias"):
+        req_b_opt = raw_req[k]
+        if req_b_opt is not None:
+            req_b = bool(req_b_opt)
+            explicit_overrides[k] = req_b
+            if has_saved and k in saved_cfg:
+                saved_b = bool(saved_cfg[k])
+                if saved_b and not req_b:
+                    conflicts.append(f"{k}: requested=False conflicts with init_ckpt=True (downgrade disallowed)")
+            resolved[k] = req_b
+        elif has_saved and k in saved_cfg:
+            resolved[k] = bool(saved_cfg[k])
+        else:
+            resolved[k] = bool(defaults[k])
+
+    if conflicts:
+        raise ValueError(
+            f"Architecture config mismatch vs init_ckpt ({init_ckpt}): "
+            + "; ".join(conflicts)
+            + "."
+        )
+    if resolved["d_model"] <= 0 or resolved["num_heads"] <= 0 or resolved["d_model"] % resolved["num_heads"] != 0:
+        raise ValueError(
+            f"Invalid Model 2 transformer dimensions: d_model={resolved['d_model']}, num_heads={resolved['num_heads']}."
+        )
+    if resolved["voice_dim"] <= 0:
+        raise ValueError(f"voice_dim must be > 0, got {resolved['voice_dim']}.")
+    if resolved["use_voice_rel_bias"] and not resolved["use_v3_dur_features"]:
+        raise ValueError("use_voice_rel_bias=True requires use_v3_dur_features=True.")
+
+    return resolved, explicit_overrides, saved_cfg
+
+
+def _verify_realized_model2_and_optimizer(
+    *,
+    model: TwoPassNoteRefinerNNX,
+    eval_tmpl: TwoPassNoteRefinerNNX,
+    train_cfg: Model2Config,
+    eval_cfg: Model2Config,
+    explicit_overrides: Mapping[str, Any],
+    init_payload: Optional[Mapping[str, Any]],
+    skipped_keys: Sequence[str],
+    freeze_pass1: bool,
+    params_state: nnx.State,
+    opt_state: Any,
+    tx: Optional[optax.GradientTransformation] = None,
+    schedule: optax.Schedule,
+    lr: float,
+    warmup_steps: int,
+    new_head_lr_mult: float,
+) -> Dict[str, Any]:
+    """Fail-closed post-init verification of realized Model 2 shapes, parameter counts, and optimizer LRs."""
+    checks: List[Tuple[str, Any, Any]] = [
+        ("model.config.d_model", int(model.config.d_model), int(train_cfg.d_model)),
+        ("model.config.num_heads", int(model.config.num_heads), int(train_cfg.num_heads)),
+        ("model.config.pass1_layers", int(model.config.pass1_layers), int(train_cfg.pass1_layers)),
+        ("model.config.pass2_layers", int(model.config.pass2_layers), int(train_cfg.pass2_layers)),
+        ("model.config.ffn_mult", int(model.config.ffn_mult), int(train_cfg.ffn_mult)),
+        ("model.config.shared_encoder", bool(model.config.shared_encoder), bool(train_cfg.shared_encoder)),
+        ("model.config.voice_dim", int(model.config.voice_dim), int(train_cfg.voice_dim)),
+        (
+            "model.config.full_window_voice_pointer",
+            bool(model.config.full_window_voice_pointer),
+            bool(train_cfg.full_window_voice_pointer),
+        ),
+        ("model.config.enable_ottava_head", bool(model.config.enable_ottava_head), bool(train_cfg.enable_ottava_head)),
+        ("model.config.use_v3_dur_features", bool(model.config.use_v3_dur_features), bool(train_cfg.use_v3_dur_features)),
+        ("model.config.use_voice_rel_bias", bool(model.config.use_voice_rel_bias), bool(train_cfg.use_voice_rel_bias)),
+        ("eval_cfg.d_model", int(eval_tmpl.config.d_model), int(eval_cfg.d_model)),
+        ("eval_cfg.voice_dim", int(eval_tmpl.config.voice_dim), int(eval_cfg.voice_dim)),
+        ("pass1.blocks", len(model.pass1.blocks), int(train_cfg.pass1_layers)),
+        ("pass2.blocks", len(model.pass2.blocks), int(train_cfg.pass2_layers)),
+        ("pass1.num_heads", int(model.pass1.config.num_heads), int(train_cfg.num_heads)),
+        ("pass2.num_heads", int(model.pass2.config.num_heads), int(train_cfg.num_heads)),
+        ("pass1.in_proj.out", int(model.pass1.in_proj.kernel[...].shape[-1]), int(train_cfg.d_model)),
+        (
+            "pass2.in_proj.shape",
+            tuple(int(x) for x in model.pass2.in_proj.kernel[...].shape),
+            (int(train_cfg.effective_pass2_input_dim), int(train_cfg.d_model)),
+        ),
+        ("pass2.voice_q.out", int(model.pass2.voice_q.kernel[...].shape[-1]), int(train_cfg.voice_dim)),
+    ]
+    for ov_k, ov_v in explicit_overrides.items():
+        checks.append((f"override.{ov_k}", getattr(model.config, ov_k), ov_v))
+    for label, act, exp in checks:
+        if act != exp:
+            raise RuntimeError(f"Post-init Model 2 verification failed for {label}: realized={act!r} != expected={exp!r}")
+
+    n_params_train = int(count_parameters(model))
+    n_params_eval = int(count_parameters(eval_tmpl))
+    if n_params_train != n_params_eval:
+        raise RuntimeError(
+            f"Train/eval Model 2 parameter count mismatch: train={n_params_train} != eval={n_params_eval}"
+        )
+    if init_payload is not None and not skipped_keys:
+        ckpt_params = int(sum(int(np.asarray(x).size) for x in jax.tree.leaves(init_payload["params"])))
+        if n_params_train != ckpt_params:
+            raise RuntimeError(
+                f"Realized Model 2 parameter count mismatch vs init_ckpt: realized={n_params_train} != init={ckpt_params}"
+            )
+
+    if freeze_pass1:
+        if "pass1" in params_state or "pass2" not in params_state:
+            raise RuntimeError(
+                f"freeze_pass1=True optimizer state verification failed: keys={list(params_state.keys())}"
+            )
+    else:
+        if "pass1" not in params_state or "pass2" not in params_state:
+            raise RuntimeError(
+                f"freeze_pass1=False optimizer state verification failed: keys={list(params_state.keys())}"
+            )
+
+    realized_peak_lr = float(np.asarray(schedule(warmup_steps)))
+    if not math.isclose(realized_peak_lr, float(lr), rel_tol=1e-5, abs_tol=1e-12):
+        raise RuntimeError(
+            f"Optimizer schedule peak LR verification failed at warmup_steps={warmup_steps}: "
+            f"realized={realized_peak_lr!r} != requested lr={lr!r}"
+        )
+
+    mult = float(new_head_lr_mult)
+    labels_tree = _label_model2_param_groups(params_state)
+    lbl_counts = Counter(str(x) for x in jax.tree.leaves(labels_tree))
+    if lbl_counts.get("base", 0) <= 0:
+        raise RuntimeError(f"Optimizer param-group verification failed: no 'base' parameters found ({dict(lbl_counts)}).")
+    if (train_cfg.enable_ottava_head or train_cfg.use_voice_rel_bias or abs(mult - 1.0) > 1e-6) and lbl_counts.get("new_head", 0) <= 0:
+        raise RuntimeError(
+            f"Optimizer param-group verification failed: 0 parameters labeled 'new_head' "
+            f"(enable_ottava_head={train_cfg.enable_ottava_head}, use_voice_rel_bias={train_cfg.use_voice_rel_bias}, "
+            f"new_head_lr_mult={mult})."
+        )
+    if abs(mult - 1.0) > 1e-6:
+        inner_states = getattr(opt_state[1], "inner_states", None) if isinstance(opt_state, tuple) and len(opt_state) >= 2 else None
+        if not isinstance(inner_states, Mapping) or set(inner_states.keys()) != {"base", "new_head"}:
+            raise RuntimeError(
+                f"Optimizer PartitionState keys verification failed for new_head_lr_mult={mult}: "
+                f"got {list(inner_states.keys()) if isinstance(inner_states, Mapping) else type(opt_state)!r}"
+            )
+
+    realized_mult = 1.0
+    base_probe_path: Optional[Tuple[Any, ...]] = None
+    head_probe_path: Optional[Tuple[Any, ...]] = None
+    for (path, leaf), (_, lbl) in zip(
+        jax.tree_util.tree_leaves_with_path(params_state),
+        jax.tree_util.tree_leaves_with_path(labels_tree),
+    ):
+        if getattr(leaf, "ndim", 0) != 1:
+            continue
+        if lbl == "base" and base_probe_path is None:
+            base_probe_path = path
+        elif lbl == "new_head" and head_probe_path is None:
+            head_probe_path = path
+
+    if abs(mult - 1.0) > 1e-6 and (tx is None or base_probe_path is None or head_probe_path is None):
+        raise RuntimeError(
+            f"Optimizer new_head_lr_mult={mult} requires runnable tx.update probe with 1D 'base' and 'new_head' leaves "
+            f"(tx={tx is not None}, base_probe={base_probe_path is not None}, head_probe={head_probe_path is not None})."
+        )
+
+    if tx is not None and base_probe_path is not None and head_probe_path is not None:
+        zero_p = jax.tree.map(jnp.zeros_like, params_state)
+
+        def _make_probe(path, leaf):
+            if path == base_probe_path or path == head_probe_path:
+                return jnp.full_like(leaf, 1e-3, dtype=jnp.float32)
+            return jnp.zeros_like(leaf, dtype=jnp.float32)
+
+        def _extract_probe_mags(upd_tree) -> Tuple[float, float]:
+            bv, hv = 0.0, 0.0
+            for path, leaf in jax.tree_util.tree_leaves_with_path(upd_tree):
+                if path == base_probe_path:
+                    bv = float(jnp.mean(jnp.abs(leaf)))
+                elif path == head_probe_path:
+                    hv = float(jnp.mean(jnp.abs(leaf)))
+            return bv, hv
+
+        probe_g = jax.tree_util.tree_map_with_path(_make_probe, zero_p)
+        upd0, _ = tx.update(probe_g, opt_state, zero_p)
+        b0, h0 = _extract_probe_mags(upd0)
+        if b0 <= 0.0:
+            raise RuntimeError("Optimizer step-0 probe produced zero update on 'base' group.")
+        realized_mult = h0 / b0
+        if not math.isclose(realized_mult, mult, rel_tol=1e-2, abs_tol=1e-3):
+            raise RuntimeError(
+                f"Optimizer new_head LR multiplier verification failed via step-0 tx.update probe: "
+                f"realized ratio={realized_mult:.4f} != expected={mult:.4f}"
+            )
+        if int(warmup_steps) > 0:
+            has_sched_state = any(
+                type(v).__name__ == "ScaleByScheduleState"
+                for v in jax.tree.leaves(opt_state, is_leaf=lambda n: type(n).__name__ == "ScaleByScheduleState")
+            )
+            if has_sched_state:
+                opt_warm = jax.tree.map(
+                    lambda n: n._replace(count=jnp.asarray(int(warmup_steps), dtype=n.count.dtype))
+                    if type(n).__name__ == "ScaleByScheduleState"
+                    else n,
+                    opt_state,
+                    is_leaf=lambda n: type(n).__name__ == "ScaleByScheduleState",
+                )
+            else:
+                opt_warm = jax.tree_util.tree_map_with_path(
+                    lambda p, x: jnp.asarray(int(warmup_steps), dtype=x.dtype)
+                    if any(getattr(k, "name", "") == "count" for k in p)
+                    else x,
+                    opt_state,
+                )
+            updw, _ = tx.update(probe_g, opt_warm, zero_p)
+            bw, hw = _extract_probe_mags(updw)
+            if bw <= 0.0:
+                raise RuntimeError("Optimizer warmup-step probe produced zero update on 'base' group.")
+            realized_mult_w = hw / bw
+            if not math.isclose(realized_mult_w, mult, rel_tol=1e-2, abs_tol=1e-3):
+                raise RuntimeError(
+                    f"Optimizer new_head LR multiplier verification failed via warmup tx.update probe: "
+                    f"realized ratio={realized_mult_w:.4f} != expected={mult:.4f}"
+                )
+            sched_0 = float(np.asarray(schedule(0)))
+            if float(lr) > sched_0 + 1e-12 and (has_sched_state or float(lr) > sched_0 * 10.0) and bw <= b0:
+                raise RuntimeError(
+                    f"Optimizer warmup schedule progression probe failed: warmup_step_upd={bw:.3e} <= step0_upd={b0:.3e}"
+                )
+
+    realized_head_peak_lr = realized_peak_lr * realized_mult
+    if not math.isclose(realized_head_peak_lr, float(lr) * mult, rel_tol=1e-2, abs_tol=1e-8):
+        raise RuntimeError(
+            f"Optimizer new-head peak LR verification failed: realized={realized_head_peak_lr!r} != expected={float(lr) * mult!r}"
+        )
+
+    return {
+        "params": n_params_train,
+        "base_peak_lr": realized_peak_lr,
+        "new_head_peak_lr": realized_head_peak_lr,
+        "realized_new_head_mult": realized_mult,
+        "group_leaf_counts": dict(lbl_counts),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Main Two-Pass Training Loop (BF16 + Muon + EMA + --grad-accum via lax.scan)
 # ---------------------------------------------------------------------------
@@ -2895,17 +3637,20 @@ def train_model2(
     model1_ckpt: Optional[Path] = None,
     init_ckpt: Optional[Path] = None,
     oof_pass1_ckpt: Optional[Path] = None,
+    allow_insample_pass1_fallback: bool = False,
     pass1_oof_mix: float = 0.0,
     pass1_oof_warmup_steps: int = 0,
     oof_grid_cache: Optional[Path] = None,
+    expected_grid_artifact_kind: Optional[str] = None,
+    allow_missing_train_grid_fallback: bool = False,
     save_oof_grid_cache_path: Optional[Path] = None,
     prod_grid_mix: float = 0.55,
     oracle_grid_mix: float = 0.25,
     perturb_grid_mix: float = 0.20,
     freeze_pass1: bool = False,
-    enable_ottava_head: bool = False,
-    use_v3_dur_features: bool = False,
-    use_voice_rel_bias: bool = False,
+    enable_ottava_head: Optional[bool] = None,
+    use_v3_dur_features: Optional[bool] = None,
+    use_voice_rel_bias: Optional[bool] = None,
     new_head_lr_mult: float = 1.0,
     ottava_sidecar_path: Optional[Path] = None,
     reserved_dev_8vb_manifest: Optional[Path] = None,
@@ -2922,14 +3667,15 @@ def train_model2(
     grad_accum: int = 1,
     lr: float = 1.4e-3,
     eval_every: int = 1000,
-    d_model: int = 192,
-    num_heads: int = 6,
-    pass1_layers: int = 3,
-    pass2_layers: int = 4,
-    ffn_mult: int = 4,
+    d_model: Optional[int] = None,
+    num_heads: Optional[int] = None,
+    pass1_layers: Optional[int] = None,
+    pass2_layers: Optional[int] = None,
+    ffn_mult: Optional[int] = None,
     voice_dim: Optional[int] = None,
-    full_window_voice_pointer: bool = False,
-    shared_encoder: bool = False,
+    full_window_voice_pointer: Optional[bool] = None,
+    shared_encoder: Optional[bool] = None,
+    strict_arch: bool = True,
     dropout_rate: float = 0.12,
     num_workers: int = 12,
     seed: int = 43,
@@ -2944,6 +3690,95 @@ def train_model2(
         raise ValueError("--freeze-pass1 requires --init-ckpt so Pass 1 has trained weights.")
     if init_ckpt is not None and not Path(init_ckpt).is_file():
         raise FileNotFoundError(f"Initial Model 2 checkpoint not found: {init_ckpt}")
+    if expected_grid_artifact_kind is not None and str(expected_grid_artifact_kind) not in VALID_GRID_ARTIFACT_KINDS:
+        raise ValueError(
+            f"Unsupported expected_grid_artifact_kind={expected_grid_artifact_kind!r}; "
+            f"expected one of {VALID_GRID_ARTIFACT_KINDS}."
+        )
+    if float(new_head_lr_mult) <= 0.0 or not math.isfinite(float(new_head_lr_mult)):
+        raise ValueError(f"new_head_lr_mult must be finite and > 0, got {new_head_lr_mult!r}")
+
+    pass1_oof_mix = float(max(0.0, min(1.0, pass1_oof_mix)))
+    oof_ckpt_extra: Dict[str, Any] = {}
+    if pass1_oof_mix > 0.0:
+        if oof_pass1_ckpt is None:
+            if not allow_insample_pass1_fallback:
+                raise ValueError(
+                    "pass1_oof_mix > 0 requires --oof-pass1-ckpt; refusing silent fallback to in-sample --init-ckpt. "
+                    "Pass allow_insample_pass1_fallback=True (--allow-insample-pass1-fallback) to explicitly override."
+                )
+            if init_ckpt is None:
+                raise ValueError("--allow-insample-pass1-fallback with pass1_oof_mix > 0 requires --init-ckpt.")
+            warnings.warn(
+                f"Using in-sample init_ckpt ({init_ckpt}) for Pass-1 OOF mix because allow_insample_pass1_fallback=True.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        else:
+            oof_p1_path = Path(oof_pass1_ckpt)
+            if not oof_p1_path.is_file():
+                raise FileNotFoundError(f"OOF Pass-1 checkpoint not found: {oof_p1_path}")
+            if init_ckpt is not None:
+                init_res = Path(init_ckpt).resolve()
+                oof_res = oof_p1_path.resolve()
+                if oof_res == init_res or _file_sha256(oof_res) == _file_sha256(init_res):
+                    if not allow_insample_pass1_fallback:
+                        raise ValueError(
+                            f"oof_pass1_ckpt ({oof_pass1_ckpt}) matches init_ckpt ({init_ckpt}) by resolved path or SHA-256; "
+                            f"refusing in-sample Pass-1 OOF unless allow_insample_pass1_fallback=True."
+                        )
+                    warnings.warn(
+                        f"oof_pass1_ckpt ({oof_pass1_ckpt}) matches init_ckpt ({init_ckpt}); proceeding because allow_insample_pass1_fallback=True.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+            with oof_p1_path.open("rb") as f_oof_p1:
+                oof_p1_payload = pickle.load(f_oof_p1)
+            raw_oof_extra = oof_p1_payload.get("extra", {}) if isinstance(oof_p1_payload, Mapping) else {}
+            if isinstance(raw_oof_extra, Mapping):
+                oof_ckpt_extra = dict(raw_oof_extra)
+            om_v = oof_ckpt_extra.get("oof_membership_verified")
+            if (om_v is False or (isinstance(om_v, str) and om_v.strip().lower() == "false")) and not allow_insample_pass1_fallback:
+                raise ValueError(
+                    f"oof_pass1_ckpt ({oof_pass1_ckpt}) declares oof_membership_verified={om_v!r}; "
+                    f"refusing unverified Pass-1 OOF unless allow_insample_pass1_fallback=True."
+                )
+
+    init_payload = None
+    if init_ckpt is not None:
+        with Path(init_ckpt).open("rb") as f:
+            init_payload = pickle.load(f)
+
+    arch_resolved, arch_explicit_overrides, saved_cfg = _resolve_and_validate_m2_arch_config(
+        init_payload=init_payload,
+        init_ckpt=Path(init_ckpt) if init_ckpt is not None else None,
+        d_model=d_model,
+        num_heads=num_heads,
+        pass1_layers=pass1_layers,
+        pass2_layers=pass2_layers,
+        ffn_mult=ffn_mult,
+        voice_dim=voice_dim,
+        full_window_voice_pointer=full_window_voice_pointer,
+        shared_encoder=shared_encoder,
+        enable_ottava_head=enable_ottava_head,
+        use_v3_dur_features=use_v3_dur_features,
+        use_voice_rel_bias=use_voice_rel_bias,
+        strict_arch=bool(strict_arch),
+    )
+    d_model = int(arch_resolved["d_model"])
+    num_heads = int(arch_resolved["num_heads"])
+    pass1_layers = int(arch_resolved["pass1_layers"])
+    pass2_layers = int(arch_resolved["pass2_layers"])
+    ffn_mult = int(arch_resolved["ffn_mult"])
+    eff_voice_dim = int(arch_resolved["voice_dim"])
+    full_window_voice_pointer = bool(arch_resolved["full_window_voice_pointer"])
+    shared_encoder = bool(arch_resolved["shared_encoder"])
+    enable_ottava_head = bool(arch_resolved["enable_ottava_head"])
+    use_v3_dur_features = bool(arch_resolved["use_v3_dur_features"])
+    use_voice_rel_bias = bool(arch_resolved["use_voice_rel_bias"])
+    saved_vdim = int(saved_cfg.get("voice_dim", 32)) if saved_cfg else 32
+    saved_vptr = bool(saved_cfg.get("full_window_voice_pointer", False)) if saved_cfg else False
+    saved_p2_in = int(saved_cfg.get("pass2_input_dim", M2_PASS2_DIM)) if saved_cfg else M2_PASS2_DIM
 
     ottava_sidecar = None
     if ottava_sidecar_path is not None:
@@ -2953,23 +3788,11 @@ def train_model2(
 
         ottava_sidecar = load_ottava_sidecar_cache(Path(ottava_sidecar_path), manifest_path=manifest_path)
 
-    reserved_eq_keys: Set[str] = set()
-    if reserved_dev_8vb_manifest is not None:
-        if not Path(reserved_dev_8vb_manifest).is_file():
-            raise FileNotFoundError(
-                f"Requested reserved 8vb dev manifest does not exist: {reserved_dev_8vb_manifest}"
-            )
-        rm_payload = json.loads(Path(reserved_dev_8vb_manifest).read_text(encoding="utf-8"))
-        exp_fp = compute_protected_works_fingerprint(manifest_path)
-        act_fp = str(rm_payload.get("protected_manifest_sha256", ""))
-        if act_fp != exp_fp:
-            raise ValueError(
-                f"Reserved 8vb dev manifest fingerprint mismatch ({act_fp[:12]} != {exp_fp[:12]})"
-            )
-        for rw in rm_payload.get("reserved_works", []):
-            eq_v = str(rw.get("work_equiv_key", ""))
-            if eq_v:
-                reserved_eq_keys.add(eq_v)
+    protected_eq_keys = _collect_manifest_protected_eq_keys(manifest_path)
+    reserved_eq_keys, reserved_wids, reserved_score_keys = _collect_reserved_dev_exclusions(
+        reserved_dev_8vb_manifest,
+        manifest_path=manifest_path,
+    )
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3061,11 +3884,17 @@ def train_model2(
     dev_audio_tag = "v050" if dev_v050 else "v040"
 
     train_ext_by_work: Dict[str, List[_M2CachedPiece]] = defaultdict(list)
-    if external_dir is not None and Path(external_dir).is_dir():
+    ext_work_id_by_piece: Dict[Tuple[str, str], str] = {}
+    if external_dir is not None and Path(external_dir).is_dir() and float(external_mix) > 0.0:
         from .external_corpus import iter_external_asap_pieces
         from .ottava_labels import work_equiv_key
         from .splits import canonical_work_id as _canon_wid
 
+        reserved_ext_dirs = {
+            str(Path(rk).parent)
+            for rk in reserved_score_keys
+            if rk.lower().endswith((".mxl", ".xml", ".musicxml")) and str(Path(rk).parent) not in ("", ".")
+        }
         for ep in iter_external_asap_pieces(
             Path(external_dir),
             manifest_path=manifest_path,
@@ -3075,7 +3904,30 @@ def train_model2(
             ottava_sidecar=ottava_sidecar,
         ):
             cwid_e = _canon_wid(ep.composer, ep.title)
-            if reserved_eq_keys and work_equiv_key(cwid_e) in reserved_eq_keys:
+            eq_e = work_equiv_key(cwid_e)
+            src_raw = str(getattr(ep, "corpus_source", "") or "")
+            src_norm = "vienna4x22" if src_raw in ("vienna", "vienna4x22_clean") else src_raw
+            ep_folder = str(getattr(ep, "folder", "") or "")
+            if (
+                (
+                    reserved_score_keys
+                    and (
+                        ep.piece_id in reserved_score_keys
+                        or f"ext::{ep.piece_id}" in reserved_score_keys
+                        or f"{src_raw}::{cwid_e}" in reserved_score_keys
+                        or f"{src_norm}::{cwid_e}" in reserved_score_keys
+                        or f"{src_raw}::{ep.piece_id}" in reserved_score_keys
+                        or f"{src_norm}::{ep.piece_id}" in reserved_score_keys
+                    )
+                )
+                or (
+                    reserved_ext_dirs
+                    and any(ep_folder == d or ep_folder.startswith(d + "/") for d in reserved_ext_dirs)
+                )
+                or (reserved_wids and cwid_e in reserved_wids)
+                or (reserved_eq_keys and eq_e in reserved_eq_keys)
+                or (protected_eq_keys and eq_e in protected_eq_keys)
+            ):
                 continue
             if not ep.score_notes or not ep.perf_to_score_id or len(ep.beats_sec) < 8:
                 continue
@@ -3086,24 +3938,34 @@ def train_model2(
                 continue
             rp_e, _ = compute_piece_ref_pulses(ord_e, refs_e, oracle_e)
             ekf, ekm = estimate_key_signature(ord_e)
+            sk_e = f"ext_{src_raw}"
             e_item = _M2CachedPiece(
-                ep.piece_id, "train", ord_e, ep.pedals, refs_e, rp_e, oracle_e, None, 0.0, ekf, ekm, f"ext_{ep.corpus_source}"
+                ep.piece_id, "train", ord_e, ep.pedals, refs_e, rp_e, oracle_e, None, 0.0, ekf, ekm, sk_e
             )
             train_ext_by_work[cwid_e].append(e_item)
+            ext_work_id_by_piece[(ep.piece_id, sk_e)] = cwid_e
         print(
             f"Loaded {sum(len(v) for v in train_ext_by_work.values())} verified external pieces across "
             f"{len(train_ext_by_work)} works for Model 2 (license={external_license}).",
             flush=True,
         )
+    elif external_dir is not None and float(external_mix) <= 0.0:
+        print("Skipping external corpus loading because external_mix <= 0.0.", flush=True)
     train_ext_buckets = list(train_ext_by_work.values())
     train_ext_flat = [it for bkt in train_ext_buckets for it in bkt]
 
     # Load manifest-validated OOF production grids or precompute via Model 1 + Rust fallback
-    train_m1_items = train_clean + train_v050 + train_v040 + train_ext_flat
+    active_ext_items = train_ext_flat if (float(external_mix) > 0.0 and bool(train_ext_buckets)) else []
+    train_m1_items = train_clean + train_v050 + train_v040 + active_ext_items
     all_m1_items = train_m1_items + dev_audio + dev_clean
     loaded_oof_grids: Dict[Tuple[str, str], BeatGridV2] = {}
     if oof_grid_cache is not None:
-        loaded_oof_grids = load_oof_prod_grid_cache(Path(oof_grid_cache), manifest_path=manifest_path)
+        oof_cache_path = Path(oof_grid_cache)
+        loaded_oof_grids, cache_actual_kind, _cache_allowed_splits = _load_oof_prod_grid_cache_with_meta(
+            oof_cache_path,
+            manifest_path=manifest_path,
+            expected_grid_artifact_kind=expected_grid_artifact_kind,
+        )
         for item in all_m1_items:
             pg = loaded_oof_grids.get((item.piece_id, item.source_kind))
             if pg is not None:
@@ -3112,7 +3974,7 @@ def train_model2(
         n_hit_dev_aud = sum(1 for it in dev_audio if it.pred_grid is not None)
         n_hit_dev_cln = sum(1 for it in dev_clean if it.pred_grid is not None)
         print(
-            f"Loaded OOF prod grids from {oof_grid_cache}: "
+            f"Loaded OOF prod grids from {oof_cache_path} (artifact_kind={cache_actual_kind!r}): "
             f"train={n_hit_train}/{len(train_m1_items)}, "
             f"dev_{dev_audio_tag}={n_hit_dev_aud}/{len(dev_audio)}, "
             f"dev_clean={n_hit_dev_cln}/{len(dev_clean)}.",
@@ -3122,13 +3984,37 @@ def train_model2(
         missing_dev_cln = [(it.piece_id, it.source_kind) for it in dev_clean if it.pred_grid is None]
         if missing_dev_aud or missing_dev_cln:
             raise RuntimeError(
-                f"Fail-closed OOF dev coverage check failed for {oof_grid_cache}: "
+                f"Fail-closed OOF dev coverage check failed for {oof_cache_path}: "
                 f"missing dev_{dev_audio_tag}={len(missing_dev_aud)} {missing_dev_aud[:3]}, "
                 f"dev_clean={len(missing_dev_cln)} {missing_dev_cln[:3]}."
             )
+        missing_train = [it for it in train_m1_items if it.pred_grid is None]
+        if missing_train and float(prod_grid_mix) > 0.0:
+            miss_by_src = dict(Counter(it.source_kind for it in missing_train))
+            if not bool(allow_missing_train_grid_fallback):
+                raise RuntimeError(
+                    f"Fail-closed OOF train coverage check failed for {oof_cache_path} "
+                    f"(artifact_kind={cache_actual_kind!r}, expected={expected_grid_artifact_kind!r}): "
+                    f"missing {len(missing_train)}/{len(train_m1_items)} train entries {miss_by_src} "
+                    f"(e.g. {[(it.piece_id, it.source_kind) for it in missing_train[:3]]}). "
+                    f"Pass allow_missing_train_grid_fallback=True (--allow-missing-train-grid-fallback) "
+                    f"to explicitly allow oracle/perturbed fallback on uncovered training entries."
+                )
+            warnings.warn(
+                f"oof_grid_cache {oof_cache_path} is missing {len(missing_train)}/{len(train_m1_items)} "
+                f"train entries {miss_by_src}; falling back to oracle/perturbed grids for uncovered entries.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        elif missing_train:
+            print(
+                f"Skipping train OOF grid coverage enforcement ({len(missing_train)}/{len(train_m1_items)} missing) "
+                f"because prod_grid_mix={float(prod_grid_mix):.3f} <= 0.0.",
+                flush=True,
+            )
 
     missing_m1_items = [it for it in all_m1_items if it.pred_grid is None]
-    if missing_m1_items and model1_ckpt is not None and Path(model1_ckpt).is_file():
+    if oof_grid_cache is None and missing_m1_items and model1_ckpt is not None and Path(model1_ckpt).is_file():
         t_p0 = time.perf_counter()
         payload_items = [(it.piece_id, it.source_kind, it.offset_semantics, it.notes, it.pedals) for it in missing_m1_items]
         spawn_ctx = mp.get_context("spawn")
@@ -3150,42 +4036,144 @@ def train_model2(
                 Path(save_oof_grid_cache_path),
                 loaded_oof_grids,
                 manifest_path=manifest_path,
+                artifact_kind="frozen_teacher_prediction",
                 extra_meta={"model1_ckpt": str(model1_ckpt)},
             )
-    for tag_s, seq_s in (("clean", train_clean), ("v050", train_v050), ("v040", train_v040), ("external", train_ext_flat)):
+    for tag_s, seq_s in (("clean", train_clean), ("v050", train_v050), ("v040", train_v040), ("external", active_ext_items)):
         if seq_s:
             cov_s = sum(1 for it in seq_s if it.pred_grid is not None)
             print(f"Realized M2 train pred_grid coverage [{tag_s}]: {cov_s}/{len(seq_s)}", flush=True)
 
     # Precompute stitched production Pass-1 `(onset_beats, staff_ids)` in isolated `spawn` child BEFORE `fork`
-    pass1_oof_mix = float(max(0.0, min(1.0, pass1_oof_mix)))
-    eff_oof_ckpt = oof_pass1_ckpt if oof_pass1_ckpt is not None else (init_ckpt if pass1_oof_mix > 0.0 else None)
+    if oof_pass1_ckpt is not None:
+        eff_oof_ckpt: Optional[Path] = oof_pass1_ckpt
+    elif pass1_oof_mix > 0.0:
+        if not allow_insample_pass1_fallback:
+            raise ValueError(
+                "pass1_oof_mix > 0 requires --oof-pass1-ckpt unless --allow-insample-pass1-fallback is set."
+            )
+        eff_oof_ckpt = init_ckpt
+    else:
+        eff_oof_ckpt = None
     if eff_oof_ckpt is not None and pass1_oof_mix > 0.0:
         eff_oof_path = Path(eff_oof_ckpt)
         if not eff_oof_path.is_file():
             raise FileNotFoundError(f"OOF Pass-1 checkpoint not found: {eff_oof_path}")
         t_o0 = time.perf_counter()
-        oof_items = train_clean + train_v050 + train_v040 + train_ext_flat
+        oof_items = train_m1_items
+        # Validate checkpoint train/OOF membership metadata against active training pieces
+        if oof_items:
+            ckpt_tr_pids: Set[str] = set()
+            for tk in ("train_piece_ids", "seen_piece_ids", "train_pieces"):
+                if isinstance(oof_ckpt_extra.get(tk), (list, tuple, set)):
+                    ckpt_tr_pids.update(str(x) for x in oof_ckpt_extra[tk])
+            ckpt_tr_wids: Set[str] = set()
+            for wk in ("train_work_ids", "seen_work_ids", "train_works"):
+                if isinstance(oof_ckpt_extra.get(wk), (list, tuple, set)):
+                    ckpt_tr_wids.update(str(x) for x in oof_ckpt_extra[wk])
+            ckpt_oof_pids: Optional[Set[str]] = None
+            for ok_p in ("oof_piece_ids", "oof_fold_piece_ids", "fold_piece_ids"):
+                if isinstance(oof_ckpt_extra.get(ok_p), (list, tuple, set)):
+                    cur_op = {str(x) for x in oof_ckpt_extra[ok_p]}
+                    ckpt_oof_pids = cur_op if ckpt_oof_pids is None else (ckpt_oof_pids & cur_op)
+            ckpt_oof_wids: Optional[Set[str]] = None
+            for ok_w in ("oof_work_ids", "oof_fold_work_ids", "fold_work_ids"):
+                if isinstance(oof_ckpt_extra.get(ok_w), (list, tuple, set)):
+                    cur_ow = {str(x) for x in oof_ckpt_extra[ok_w]}
+                    ckpt_oof_wids = cur_ow if ckpt_oof_wids is None else (ckpt_oof_wids & cur_ow)
+
+            insample_hits: List[str] = []
+            outside_fold: List[str] = []
+            for it in oof_items:
+                wid_it = str(rows_by_id.get(it.piece_id, {}).get("canonical_work_id") or ext_work_id_by_piece.get((it.piece_id, it.source_kind), ""))
+                if it.piece_id in ckpt_tr_pids or (wid_it and wid_it in ckpt_tr_wids):
+                    insample_hits.append(it.piece_id)
+                elif (ckpt_oof_pids is not None and it.piece_id not in ckpt_oof_pids) or (
+                    ckpt_oof_wids is not None and (not wid_it or wid_it not in ckpt_oof_wids)
+                ):
+                    outside_fold.append(it.piece_id)
+            if (insample_hits or outside_fold) and not allow_insample_pass1_fallback:
+                raise ValueError(
+                    f"oof_pass1_ckpt ({eff_oof_path}) failed OOF fold provenance check: "
+                    f"insample_overlap={len(insample_hits)} {insample_hits[:3]}, "
+                    f"outside_oof_fold={len(outside_fold)} {outside_fold[:3]}."
+                )
+            has_pos_fold = (ckpt_oof_pids is not None and len(ckpt_oof_pids) > 0) or (
+                ckpt_oof_wids is not None and len(ckpt_oof_wids) > 0
+            )
+            has_verified_excl = (oof_ckpt_extra.get("oof_membership_verified") is True) and bool(
+                ckpt_tr_pids or ckpt_tr_wids
+            )
+            if not (has_pos_fold or has_verified_excl) and not allow_insample_pass1_fallback:
+                raise ValueError(
+                    f"oof_pass1_ckpt ({eff_oof_path}) lacks positive OOF provenance covering active training pieces "
+                    f"(expected 'oof_piece_ids'/'oof_work_ids' or 'oof_membership_verified=True' with 'train_piece_ids'/'train_work_ids'); "
+                    f"refusing potentially in-sample Pass-1 OOF unless allow_insample_pass1_fallback=True."
+                )
+            if insample_hits or outside_fold:
+                warnings.warn(
+                    f"oof_pass1_ckpt ({eff_oof_path}) overlaps training or falls outside declared OOF fold "
+                    f"(insample={len(insample_hits)}, outside={len(outside_fold)}); continuing via allow_insample_pass1_fallback=True.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
+        need_ora = float(oracle_grid_mix) > 0.0
+        need_pred = float(prod_grid_mix) > 0.0
+        expected_ora: List[Tuple[str, str, int]] = []
+        expected_pred: List[Tuple[str, str, int]] = []
         oof_payload: List[Tuple[str, str, float, str, List[NoteEvent], List[PedalInterval], BeatGridV2]] = []
         for it in oof_items:
-            oof_payload.append((it.piece_id, it.source_kind, it.offset_semantics, "oracle", it.notes, it.pedals, it.oracle_grid))
-            if it.pred_grid is not None:
+            if not it.notes:
+                continue
+            if need_ora:
+                expected_ora.append((it.piece_id, it.source_kind, len(it.notes)))
+                oof_payload.append((it.piece_id, it.source_kind, it.offset_semantics, "oracle", it.notes, it.pedals, it.oracle_grid))
+            if need_pred and it.pred_grid is not None:
+                expected_pred.append((it.piece_id, it.source_kind, len(it.notes)))
                 oof_payload.append((it.piece_id, it.source_kind, it.offset_semantics, "pred", it.notes, it.pedals, it.pred_grid))
-        spawn_ctx = mp.get_context("spawn")
-        with spawn_ctx.Pool(processes=1) as sp_pool:
-            oof_map = sp_pool.apply(_precompute_pass1_oof_worker, (str(eff_oof_path), oof_payload))
+
+        oof_map: Dict[Tuple[str, str, str], Tuple[np.ndarray, np.ndarray]] = {}
+        if oof_payload:
+            spawn_ctx = mp.get_context("spawn")
+            with spawn_ctx.Pool(processes=1) as sp_pool:
+                oof_map = sp_pool.apply(
+                    _precompute_pass1_oof_worker,
+                    (str(eff_oof_path), oof_payload),
+                    {"fail_on_error": (not allow_insample_pass1_fallback)},
+                )
         n_oof_ora, n_oof_pred = 0, 0
+        missing_ora: List[Tuple[str, str]] = []
+        missing_pred: List[Tuple[str, str]] = []
         for it in oof_items:
-            po = oof_map.get((it.piece_id, it.source_kind, "oracle"))
-            if po is not None:
-                it.oof_p1_oracle = po
-                n_oof_ora += 1
-            pp = oof_map.get((it.piece_id, it.source_kind, "pred"))
-            if pp is not None:
-                it.oof_p1_pred = pp
-                n_oof_pred += 1
+            if not it.notes:
+                continue
+            if need_ora:
+                po = oof_map.get((it.piece_id, it.source_kind, "oracle"))
+                if po is not None and len(po[0]) == len(it.notes) and len(po[1]) == len(it.notes):
+                    it.oof_p1_oracle = po
+                    n_oof_ora += 1
+                else:
+                    missing_ora.append((it.piece_id, it.source_kind))
+            if need_pred and it.pred_grid is not None:
+                pp = oof_map.get((it.piece_id, it.source_kind, "pred"))
+                if pp is not None and len(pp[0]) == len(it.notes) and len(pp[1]) == len(it.notes):
+                    it.oof_p1_pred = pp
+                    n_oof_pred += 1
+                else:
+                    missing_pred.append((it.piece_id, it.source_kind))
+        if (oof_items and (need_ora or need_pred) and not oof_payload) or missing_ora or missing_pred:
+            err_msg = (
+                f"Fail-closed Pass-1 OOF precompute coverage check failed from {eff_oof_path}: "
+                f"missing_oracle={len(missing_ora)}/{len(expected_ora)} {missing_ora[:3]}, "
+                f"missing_pred={len(missing_pred)}/{len(expected_pred)} {missing_pred[:3]}."
+            )
+            if not allow_insample_pass1_fallback:
+                raise RuntimeError(err_msg)
+            warnings.warn(err_msg, RuntimeWarning, stacklevel=2)
         print(
-            f"Precomputed OOF structured Pass-1 outputs (oracle={n_oof_ora}, pred={n_oof_pred}, mix={pass1_oof_mix:.2f}) "
+            f"Precomputed OOF structured Pass-1 outputs (oracle={n_oof_ora}/{len(expected_ora)}, "
+            f"pred={n_oof_pred}/{len(expected_pred)}, mix={pass1_oof_mix:.2f}) "
             f"from {eff_oof_path.name} in {time.perf_counter()-t_o0:.1f}s.",
             flush=True,
         )
@@ -3197,41 +4185,14 @@ def train_model2(
             max_scores=15000,
             ottava_sidecar=ottava_sidecar,
             reserved_eq_keys=reserved_eq_keys,
+            reserved_wids=reserved_wids,
+            reserved_score_keys=reserved_score_keys,
+            protected_eq_keys=protected_eq_keys,
         )
         if pdmx_clean_dir
         else []
     )
     print(f"Loaded {len(pdmx_scores)} PDMX scores for Model 2 online expressive synthesis.", flush=True)
-
-    # Resolve init_ckpt config BEFORE static dev prebuild & forking CPU workers so target shapes match `full_window_voice_pointer`
-    init_payload = None
-    saved_vptr = False
-    saved_vdim = 32
-    saved_p2_in = M2_PASS2_DIM
-    if init_ckpt is not None:
-        init_path = Path(init_ckpt)
-        if not init_path.is_file():
-            raise FileNotFoundError(f"Initial Model 2 checkpoint not found: {init_path}")
-        with init_path.open("rb") as f:
-            init_payload = pickle.load(f)
-        saved_cfg = init_payload.get("config", {})
-        if isinstance(saved_cfg, dict):
-            d_model = int(saved_cfg.get("d_model", d_model))
-            num_heads = int(saved_cfg.get("num_heads", num_heads))
-            pass1_layers = int(saved_cfg.get("pass1_layers", pass1_layers))
-            pass2_layers = int(saved_cfg.get("pass2_layers", pass2_layers))
-            ffn_mult = int(saved_cfg.get("ffn_mult", ffn_mult))
-            shared_encoder = bool(saved_cfg.get("shared_encoder", shared_encoder))
-            saved_vdim = int(saved_cfg.get("voice_dim", 32))
-            saved_vptr = bool(saved_cfg.get("full_window_voice_pointer", False))
-            saved_p2_in = int(saved_cfg.get("pass2_input_dim", M2_PASS2_DIM))
-            if not full_window_voice_pointer and saved_vptr:
-                full_window_voice_pointer = True
-            enable_ottava_head = bool(enable_ottava_head or saved_cfg.get("enable_ottava_head", False))
-            use_v3_dur_features = bool(use_v3_dur_features or saved_cfg.get("use_v3_dur_features", False))
-            use_voice_rel_bias = bool(use_voice_rel_bias or saved_cfg.get("use_voice_rel_bias", False))
-
-    eff_voice_dim = saved_vdim if (init_payload is not None and voice_dim is None) else (32 if voice_dim is None else int(voice_dim))
 
     dev_v040_cohort = dev_audio
     dev_clean_cohort = dev_clean
@@ -3346,6 +4307,7 @@ def train_model2(
         use_voice_rel_bias=bool(use_voice_rel_bias),
     )
     model = TwoPassNoteRefinerNNX(train_cfg, rngs=nnx.Rngs(seed))
+    skipped_keys: List[str] = []
     if init_payload is not None:
         gd_init, p_init, rest_init = nnx.split(model, nnx.Param, ...)
         need_v3_exp = bool(
@@ -3446,6 +4408,28 @@ def train_model2(
 
     eval_tmpl = TwoPassNoteRefinerNNX(eval_cfg, rngs=nnx.Rngs(0))
     eval_gd, _, eval_rest = nnx.split(eval_tmpl, nnx.Param, ...)
+    ver_info = _verify_realized_model2_and_optimizer(
+        model=model,
+        eval_tmpl=eval_tmpl,
+        train_cfg=train_cfg,
+        eval_cfg=eval_cfg,
+        explicit_overrides=arch_explicit_overrides,
+        init_payload=init_payload,
+        skipped_keys=skipped_keys,
+        freeze_pass1=freeze_pass1,
+        params_state=params_state,
+        opt_state=opt_state,
+        tx=tx,
+        schedule=schedule,
+        lr=lr,
+        warmup_steps=warmup_steps,
+        new_head_lr_mult=new_head_lr_mult,
+    )
+    print(
+        f"[Arch/Opt Verified] params={ver_info['params']:,}, base_peak_lr={ver_info['base_peak_lr']:.2e}, "
+        f"new_head_peak_lr={ver_info['new_head_peak_lr']:.2e}, groups={ver_info['group_leaf_counts']}",
+        flush=True,
+    )
 
     @jax.jit
     def pure_eval_pass1(p_state, x1, vm):
@@ -3791,6 +4775,11 @@ def main() -> None:
         help="Optional Model 2 checkpoint for precomputing stitched production Pass-1 (onset, staff) inputs.",
     )
     p.add_argument(
+        "--allow-insample-pass1-fallback",
+        action="store_true",
+        help="Explicitly allow falling back to in-sample --init-ckpt when --pass1-oof-mix > 0 and --oof-pass1-ckpt is unset.",
+    )
+    p.add_argument(
         "--pass1-oof-mix",
         type=float,
         default=0.0,
@@ -3801,11 +4790,38 @@ def main() -> None:
         action="store_true",
         help="Freeze Pass-1 weights and optimize Pass-2 only (bit-exact Pass-1 preservation).",
     )
-    p.add_argument("--enable-ottava-head", action="store_true", help="Enable v3 Pass-2 3-class ottava head.")
-    p.add_argument("--use-v3-dur-features", action="store_true", help="Enable v3 Pass-2 rhythmic/pedal features.")
-    p.add_argument("--use-voice-rel-bias", action="store_true", help="Enable v3 cross-staff mask & relational bias.")
+    p.add_argument(
+        "--enable-ottava-head",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable v3 Pass-2 3-class ottava head (inherits --init-ckpt if unset).",
+    )
+    p.add_argument(
+        "--use-v3-dur-features",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable v3 Pass-2 rhythmic/pedal features (inherits --init-ckpt if unset).",
+    )
+    p.add_argument(
+        "--use-voice-rel-bias",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable v3 cross-staff mask & relational bias (inherits --init-ckpt if unset).",
+    )
     p.add_argument("--new-head-lr-mult", type=float, default=1.0, help="LR multiplier for new v3 heads/biases.")
     p.add_argument("--oof-grid-cache", type=Path, default=None, help="Manifest-bound OOF production BeatGridV2 cache.")
+    p.add_argument(
+        "--expected-grid-artifact-kind",
+        type=str,
+        default="true_oof",
+        choices=list(VALID_GRID_ARTIFACT_KINDS) + ["any"],
+        help="Required artifact_kind provenance for --oof-grid-cache ('true_oof', 'frozen_teacher_prediction', 'production_dev_prediction', 'oracle_or_perturbed', or 'any').",
+    )
+    p.add_argument(
+        "--allow-missing-train-grid-fallback",
+        action="store_true",
+        help="Explicitly allow falling back to oracle/perturbed grids when --oof-grid-cache lacks training pieces.",
+    )
     p.add_argument("--save-oof-grid-cache", type=Path, default=None, help="Optional path to save computed OOF grids.")
     p.add_argument("--prod-grid-mix", type=float, default=0.55)
     p.add_argument("--oracle-grid-mix", type=float, default=0.25)
@@ -3826,11 +4842,11 @@ def main() -> None:
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--lr", type=float, default=1.4e-3)
     p.add_argument("--eval-every", type=int, default=1000)
-    p.add_argument("--d-model", type=int, default=192)
-    p.add_argument("--num-heads", type=int, default=6)
-    p.add_argument("--pass1-layers", type=int, default=3)
-    p.add_argument("--pass2-layers", type=int, default=4)
-    p.add_argument("--ffn-mult", type=int, default=4)
+    p.add_argument("--d-model", type=int, default=None, help="Transformer d_model (inherits --init-ckpt if unset, else 192).")
+    p.add_argument("--num-heads", type=int, default=None, help="Attention head count (inherits --init-ckpt if unset, else 6).")
+    p.add_argument("--pass1-layers", type=int, default=None, help="Pass-1 layer count (inherits --init-ckpt if unset, else 3).")
+    p.add_argument("--pass2-layers", type=int, default=None, help="Pass-2 layer count (inherits --init-ckpt if unset, else 4).")
+    p.add_argument("--ffn-mult", type=int, default=None, help="FFN expansion multiplier (inherits --init-ckpt if unset, else 4).")
     p.add_argument(
         "--voice-dim",
         type=int,
@@ -3839,18 +4855,27 @@ def main() -> None:
     )
     p.add_argument(
         "--full-window-voice-pointer",
-        action="store_true",
-        help="Use full-window causal [B, 512, 514] bilinear voice pointer head with learned distance-bucket bias.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use full-window causal [B, 512, 514] bilinear voice pointer head (inherits --init-ckpt if unset, else False).",
     )
     p.add_argument(
         "--shared-encoder",
-        action="store_true",
-        help="Share Pass-1 hidden states into Pass-2 refinement (`[hidden, extra_20]` instead of re-encoding x1).",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Share Pass-1 hidden states into Pass-2 refinement (inherits --init-ckpt if unset, else False).",
+    )
+    p.add_argument(
+        "--strict-arch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Fail loudly on any architecture/pointer-head conflict between CLI overrides and --init-ckpt.",
     )
     p.add_argument("--dropout", type=float, default=0.12)
     p.add_argument("--num-workers", type=int, default=12)
     args = p.parse_args()
 
+    exp_kind = None if args.expected_grid_artifact_kind == "any" else str(args.expected_grid_artifact_kind)
     train_model2(
         manifest_path=args.manifest,
         asap_dir=args.asap_dir,
@@ -3867,9 +4892,12 @@ def main() -> None:
         model1_ckpt=args.model1_ckpt,
         init_ckpt=args.init_ckpt,
         oof_pass1_ckpt=args.oof_pass1_ckpt,
+        allow_insample_pass1_fallback=bool(args.allow_insample_pass1_fallback),
         pass1_oof_mix=args.pass1_oof_mix,
         pass1_oof_warmup_steps=args.pass1_oof_warmup_steps,
         oof_grid_cache=args.oof_grid_cache,
+        expected_grid_artifact_kind=exp_kind,
+        allow_missing_train_grid_fallback=bool(args.allow_missing_train_grid_fallback),
         save_oof_grid_cache_path=args.save_oof_grid_cache,
         prod_grid_mix=args.prod_grid_mix,
         oracle_grid_mix=args.oracle_grid_mix,
@@ -3902,6 +4930,7 @@ def main() -> None:
         voice_dim=args.voice_dim,
         full_window_voice_pointer=args.full_window_voice_pointer,
         shared_encoder=args.shared_encoder,
+        strict_arch=bool(args.strict_arch),
         dropout_rate=args.dropout,
         num_workers=args.num_workers,
     )

@@ -1665,7 +1665,7 @@ def test_train_model2_fail_closed_dev_coverage_and_atomic_artifacts(tmp_path: Pa
         "from scorer.m2.train_model2 import train_model2; "
         f"best = train_model2(manifest_path=Path({str(manifest_path)!r}), asap_dir=Path({str(asap_dir)!r}), "
         f"maestro_dir=Path({str(maestro_dir)!r}), v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
-        f"oof_grid_cache=Path({str(full_oof_cache)!r}), init_ckpt=Path({str(init_ckpt)!r}), "
+        f"oof_grid_cache=Path({str(full_oof_cache)!r}), allow_missing_train_grid_fallback=True, init_ckpt=Path({str(init_ckpt)!r}), "
         "freeze_pass1=True, enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True, "
         f"output_dir=Path({str(out_dir)!r}), num_steps=3, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "assert best.is_file()"
