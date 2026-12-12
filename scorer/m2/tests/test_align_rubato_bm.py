@@ -892,6 +892,7 @@ def test_oof_checkpoint_backed_inference_builder(tmp_path: Path, monkeypatch: py
         manifest_path=manifest_file,
         output_path=mixed_cache,
         fold_id="fold_0",
+        bm_ckpt=bm_ckpt,
         fold_piece_ids=["train_1", "dev_1"],
         items=[
             {

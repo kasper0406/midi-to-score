@@ -1262,6 +1262,7 @@ def test_convert_coreml_resolves_v3_and_legacy_output_names(tmp_path: Path) -> N
 def test_load_oof_prod_grid_cache_accepts_1a_provenance_schema(tmp_path: Path) -> None:
     import pickle
     from scorer.m2.beat_metre_nnx import build_oof_production_grid_cache
+    from scorer.m2.train_model1 import save_nnx_checkpoint
     from scorer.m2.train_model2 import load_oof_prod_grid_cache
 
     manifest_path = tmp_path / "manifest.json"
@@ -1289,11 +1290,24 @@ def test_load_oof_prod_grid_cache_accepts_1a_provenance_schema(tmp_path: Path) -
         beat_confidences=[0.95] * len(beats),
     )
 
+    m1_cfg = Model1Config(
+        input_dim=M1_INPUT_DIM,
+        d_model=16,
+        num_heads=2,
+        num_layers=1,
+        ffn_mult=2,
+        dropout_rate=0.0,
+        global_tokens=0,
+    )
+    m1_ckpt = tmp_path / "m1_oof_ev.pkl"
+    save_nnx_checkpoint(m1_ckpt, SymbolicBeatTrackerNNX(m1_cfg, rngs=nnx.Rngs(0)), m1_cfg, extra={"train_work_ids": ["w_other"]})
+
     cache_path = tmp_path / "oof_1a.pkl"
     build_oof_production_grid_cache(
         manifest_path=manifest_path,
         output_path=cache_path,
         fold_id="fold_0",
+        model1_ckpt=m1_ckpt,
         fold_piece_ids=["train_p1", "dev_p1"],
         items=[
             {
