@@ -479,7 +479,7 @@ def _build_short_piece_fallback_grid(
         d0 = fb_dbs[bi]
         d1 = fb_dbs[bi + 1] if (bi + 1 < num_bars) else None
         span_b = (d1 - d0) if d1 is not None else None
-        bar_s = float(fb_beats[d0])
+        bar_s = float(fb_beats[0]) if bi == 0 else float(fb_beats[d0])
         bar_e = (
             float(fb_beats[d1])
             if d1 is not None
@@ -654,6 +654,18 @@ def infer_production_beatgrid(
     else:
         work_locks = ()
 
+    has_tempo_scale_lock = any(lk.kind == "tempo_scale" and lk.value is not None for lk in work_locks)
+    ev_len = len(work_emissions.get("event_probs", ()))
+    tempo_ref_grid: Optional[BeatGridV2] = None
+    if has_tempo_scale_lock and ev_len >= 20:
+        tempo_ref_grid = reconcile_beats_semi_markov(
+            work_emissions,
+            locks=(),
+            config=resolved_reconciler_cfg,
+            use_rust=bool(use_rust),
+        )
+    req_tempo_ev = bool(has_tempo_scale_lock and ev_len >= 20)
+
     use_topk = int(topk_rerank) > 1 and (model2 is not None or beat_metre_model is not None)
     if use_topk:
         cand_grids = reconcile_beats_topk(
@@ -685,7 +697,16 @@ def infer_production_beatgrid(
 
     # Backward-extrapolate opening beat(s) when real opening attacks precede beats_sec[0]
     # BEFORE BeatMetre and Model 2 so pickups/sparse intros never collapse onto beat 0.0.
-    cand_grids = [prepend_opening_beats_for_notes(g, work_notes, locks=work_locks) for g in cand_grids]
+    cand_grids = [
+        prepend_opening_beats_for_notes(
+            g,
+            work_notes,
+            locks=work_locks,
+            reference_grid=tempo_ref_grid,
+            require_tempo_evidence=req_tempo_ev,
+        )
+        for g in cand_grids
+    ]
 
     bm_scores: Optional[List[float]] = None
     bm_cache: Dict[bytes, Dict[str, np.ndarray]] = {}
@@ -804,7 +825,11 @@ def infer_production_beatgrid(
         )
 
     if work_locks and (work_grid_v2.beats_sec or work_notes) and not _respects_user_locks(
-        work_grid_v2, work_locks, emissions=work_emissions
+        work_grid_v2,
+        work_locks,
+        emissions=work_emissions,
+        reference_grid=tempo_ref_grid,
+        require_tempo_evidence=req_tempo_ev,
     ):
         raise ValueError("Inferred beatgrid failed user lock verification.")
 
@@ -817,9 +842,14 @@ def infer_production_beatgrid(
             work_grid_v2,
             offset_semantics=offset_semantics,
             return_effective_grid=True,
+            tempo_reference_grid=tempo_ref_grid,
         )
         if work_locks and not _respects_user_locks(
-            work_grid_v2, work_locks, emissions=work_emissions
+            work_grid_v2,
+            work_locks,
+            emissions=work_emissions,
+            reference_grid=tempo_ref_grid,
+            require_tempo_evidence=req_tempo_ev,
         ):
             raise ValueError("Model 2 effective beatgrid failed user lock verification.")
 
@@ -838,7 +868,13 @@ def infer_production_beatgrid(
             bm_cache[final_bkey] = final_bm
 
     grid_v2 = work_grid_v2.shift_time(trim_offset_sec)
-    if grid_v2.locks and (grid_v2.beats_sec or notes) and not _respects_user_locks(grid_v2, grid_v2.locks):
+    restored_ref_grid = tempo_ref_grid.shift_time(trim_offset_sec) if tempo_ref_grid is not None else None
+    if grid_v2.locks and (grid_v2.beats_sec or notes) and not _respects_user_locks(
+        grid_v2,
+        grid_v2.locks,
+        reference_grid=restored_ref_grid,
+        require_tempo_evidence=req_tempo_ev,
+    ):
         raise ValueError("Restored beatgrid failed user lock verification.")
     if return_aux:
         aux_emissions = dict(work_emissions)

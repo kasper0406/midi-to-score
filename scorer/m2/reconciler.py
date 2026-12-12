@@ -420,11 +420,17 @@ def _resolve_written_ts_per_segment(
             mlp = np.mean(wts_lp[t_lo:t_hi], axis=0)
             for ci_w, w_id in enumerate(compat):
                 bar_lp[bi, ci_w] = float(mlp[w_id])
+            lock_tb_s = beats_sec[0] if b_abs == 0 else tb_s
+            matched_compat: set[int] = set()
             for lk in locks:
                 if lk.kind == "written_ts" and lk.value is not None:
                     lk_end = lk.end_time_sec if lk.end_time_sec is not None else 1e9
-                    if tb_e > lk.time_sec + 1e-6 and tb_s < lk_end - 1e-6 and int(lk.value) in compat:
-                        bar_locked[bi] = compat.index(int(lk.value))
+                    if tb_e > lk.time_sec + 1e-6 and lock_tb_s < lk_end - 1e-6 and int(lk.value) in compat:
+                        matched_compat.add(int(lk.value))
+            if len(matched_compat) > 1:
+                raise ValueError(f"Conflicting written_ts locks {sorted(matched_compat)} intersect bar {b_abs}.")
+            if len(matched_compat) == 1:
+                bar_locked[bi] = compat.index(next(iter(matched_compat)))
 
         # Exact bar-level Viterbi over compatible written signatures using `written_ts_change_cost`
         dp_w = np.full((n_run, n_c), -1e18, dtype=np.float64)
@@ -726,7 +732,7 @@ def reconcile_beats_semi_markov(
     num_bars = len(grid.downbeat_indices)
     beats = grid.beats_sec
     for b_idx in range(num_bars):
-        tb_s = float(beats[grid.downbeat_indices[b_idx]])
+        tb_s = float(beats[0]) if b_idx == 0 else float(beats[grid.downbeat_indices[b_idx]])
         tb_e = (
             float(beats[grid.downbeat_indices[b_idx + 1]])
             if b_idx + 1 < num_bars
@@ -1866,6 +1872,7 @@ def _respects_user_locks(
     *,
     emissions: Optional[Mapping[str, np.ndarray]] = None,
     reference_grid: Optional[BeatGridV2] = None,
+    require_tempo_evidence: bool = False,
 ) -> bool:
     """Return True iff `grid` satisfies all user beat, downbeat, grouping, written_ts, and tempo_scale locks."""
     if not locks:
@@ -1923,14 +1930,15 @@ def _respects_user_locks(
             num_bars = len(grid.downbeat_indices)
             if num_bars > 0:
                 for b_idx in range(num_bars):
-                    tb_s = float(beats[grid.downbeat_indices[b_idx]])
+                    tb_s = float(beats[0]) if b_idx == 0 else float(beats[grid.downbeat_indices[b_idx]])
                     tb_e = (
                         float(beats[grid.downbeat_indices[b_idx + 1]])
                         if b_idx + 1 < num_bars
                         else (float(beats[-1]) + 0.5)
                     )
                     if tb_e > t + 1e-6 and tb_s < t_end - 1e-6:
-                        if grid.segment_at_beat(grid.downbeat_indices[b_idx]).written_ts_id != int(lk.value):
+                        bar_beat = 0 if b_idx == 0 else grid.downbeat_indices[b_idx]
+                        if grid.segment_at_beat(bar_beat).written_ts_id != int(lk.value):
                             return False
             else:
                 t_beat_end = float(lk.end_time_sec) if lk.end_time_sec is not None else float(beats[-1]) + 1.0
@@ -1938,12 +1946,19 @@ def _respects_user_locks(
                     if t - 0.03 <= bt < t_beat_end - 0.03:
                         if grid.segment_at_beat(bi).written_ts_id != int(lk.value):
                             return False
-        elif lk.kind == "tempo_scale" and lk.value is not None and beats.size >= 2:
+        elif lk.kind == "tempo_scale" and lk.value is not None:
             sc = float(lk.value)
-            t_end = float(lk.end_time_sec) if lk.end_time_sec is not None else float(beats[-1]) + 1.0
-            if t_end <= t + 1e-9 or abs(sc - 1.0) <= 1e-6:
+            t_end = (
+                float(lk.end_time_sec)
+                if lk.end_time_sec is not None
+                else (float(beats[-1]) + 1.0 if beats.size > 0 else 1e9)
+            )
+            if t_end <= t + 1e-9:
                 continue
+            if beats.size < 2:
+                return False
             in_ibis: List[float] = []
+            in_dest_sec: List[float] = []
             for bi in range(len(beats) - 1):
                 b_lo = float(beats[bi])
                 b_hi = float(beats[bi + 1])
@@ -1953,9 +1968,8 @@ def _respects_user_locks(
                 t_mid = 0.5 * (b_lo + b_hi)
                 if t <= t_mid < t_end:
                     in_ibis.append(dt)
-            if not in_ibis:
-                continue
-            med_in = float(np.median(in_ibis))
+                    in_dest_sec.append(b_hi)
+            ref_in: List[float] = []
             if ref_beats is not None:
                 ref_in = [
                     float(ref_beats[ri + 1] - ref_beats[ri])
@@ -1963,18 +1977,46 @@ def _respects_user_locks(
                     if t <= 0.5 * float(ref_beats[ri] + ref_beats[ri + 1]) < t_end
                     and (ref_beats[ri + 1] - ref_beats[ri]) > 1e-4
                 ]
-                if ref_in:
-                    med_ref = max(1e-4, float(np.median(ref_in)))
-                    if abs(math.log2((med_in / med_ref) * sc)) > 0.60:
+            overlaps_grid = (
+                (t < float(beats[-1]) + 0.05 and t_end > float(beats[0]) - 0.05)
+                or (lk.end_time_sec is None)
+            )
+            if not in_ibis:
+                if overlaps_grid or ref_in:
+                    return False
+                continue
+            med_in = float(np.median(in_ibis))
+            if ref_beats is not None and ref_in:
+                covered_sec = float(sum(in_ibis))
+                ref_covered = float(sum(ref_in))
+                overlap_span = max(0.0, min(t_end, float(beats[-1])) - max(t, float(beats[0])))
+                if len(ref_in) >= 2 and overlap_span >= 1.0:
+                    if covered_sec < max(0.25, 0.35 * min(overlap_span, ref_covered)):
                         return False
+                    if len(in_ibis) < max(1, int(math.floor(0.25 * len(ref_in) * sc))):
+                        return False
+                med_ref = max(1e-4, float(np.median(ref_in)))
+                if abs(math.log2((med_in / med_ref) * sc)) > 0.60:
+                    return False
             elif ibi_probs_arr is not None:
                 n_f_em = len(ibi_probs_arr)
-                f_lo = max(0, min(n_f_em - 1, int(round(t * FRAME_RATE_HZ))))
-                f_hi = max(f_lo + 1, min(n_f_em, int(round(min(t_end, n_f_em * FRAME_HOP_SEC) * FRAME_RATE_HZ))))
-                sub_ibi = ibi_probs_arr[f_lo:f_hi]
-                peaked = sub_ibi[np.max(sub_ibi, axis=1) >= (2.5 / float(NUM_IBI_BINS))]
-                mean_ibi = np.mean(peaked if len(peaked) > 0 else sub_ibi, axis=0)
-                max_mass = float(np.max(mean_ibi))
+                dest_frames = sorted(
+                    {max(0, min(n_f_em - 1, int(round(b_hi * FRAME_RATE_HZ)))) for b_hi in in_dest_sec}
+                )
+                if dest_frames:
+                    mean_ibi = np.mean(ibi_probs_arr[dest_frames], axis=0)
+                    max_mass = float(np.max(mean_ibi))
+                else:
+                    mean_ibi = np.zeros((ibi_probs_arr.shape[1],), dtype=np.float64)
+                    max_mass = 0.0
+                if max_mass < (2.5 / float(NUM_IBI_BINS)):
+                    f_lo = max(0, min(n_f_em - 1, int(round(t * FRAME_RATE_HZ))))
+                    f_hi = max(f_lo + 1, min(n_f_em, int(round(min(t_end, n_f_em * FRAME_HOP_SEC) * FRAME_RATE_HZ))))
+                    sub_ibi = ibi_probs_arr[f_lo:f_hi]
+                    if len(sub_ibi) > 0:
+                        peaked = sub_ibi[np.max(sub_ibi, axis=1) >= (2.5 / float(NUM_IBI_BINS))]
+                        mean_ibi = np.mean(peaked if len(peaked) > 0 else sub_ibi, axis=0)
+                        max_mass = float(np.max(mean_ibi))
                 if max_mass >= (2.5 / float(NUM_IBI_BINS)):
                     ok_bins = [
                         b_i for b_i in range(len(mean_ibi)) if float(mean_ibi[b_i]) >= 0.5 * max_mass
@@ -1984,6 +2026,10 @@ def _respects_user_locks(
                         for b_i in ok_bins
                     ):
                         return False
+                elif require_tempo_evidence and abs(sc - 1.0) > 1e-6:
+                    return False
+            elif require_tempo_evidence and abs(sc - 1.0) > 1e-6:
+                return False
     return True
 
 
@@ -2217,6 +2263,8 @@ def _run_reconcile_candidate(
     use_rust: bool,
     *,
     score_config: Optional[ReconcilerConfig] = None,
+    reference_grid: Optional[BeatGridV2] = None,
+    require_tempo_evidence: bool = False,
 ) -> Optional[BeatGridV2]:
     try:
         g = reconcile_beats_semi_markov(
@@ -2232,7 +2280,13 @@ def _run_reconcile_candidate(
         return None
     # Keep only actual user locks on the returned BeatGridV2 and verify every lock holds
     g.locks = list(locks)
-    if locks and not _respects_user_locks(g, locks, emissions=emissions):
+    if locks and not _respects_user_locks(
+        g,
+        locks,
+        emissions=emissions,
+        reference_grid=reference_grid,
+        require_tempo_evidence=require_tempo_evidence,
+    ):
         return None
     g.debug["hypothesis_kind"] = kind  # type: ignore[assignment]
     return _attach_comparable_dp_score(
@@ -2333,9 +2387,19 @@ def reconcile_beats_topk(
         return [primary]
     _attach_comparable_score(primary)
 
-    has_tempo_lock = any(lk.kind == "tempo_scale" for lk in locks)
+    has_tempo_lock = any(lk.kind == "tempo_scale" and lk.value is not None for lk in locks)
     has_grouping_lock = any(lk.kind == "grouping" for lk in locks)
     has_written_ts_lock = any(lk.kind == "written_ts" for lk in locks)
+    tempo_ref_grid: Optional[BeatGridV2] = None
+    if has_tempo_lock and len(emissions.get("event_probs", ())) >= 20:
+        tempo_ref_grid = reconcile_beats_semi_markov(
+            emissions,
+            locks=(),
+            config=config,
+            ibi_prior=ibi_prior,
+            use_rust=use_rust,
+        )
+    req_tempo_ev = bool(has_tempo_lock and tempo_ref_grid is not None)
 
     dom_seg = _dominant_segment(primary)
     primary_grp = dom_seg.pulse_grouping_id
@@ -2372,6 +2436,12 @@ def reconcile_beats_topk(
                 if _is_distinct_grid(sib_grid, [primary]):
                     written_cands.append(sib_grid)
 
+    extra_cand_kw = (
+        {"reference_grid": tempo_ref_grid, "require_tempo_evidence": req_tempo_ev}
+        if tempo_ref_grid is not None
+        else {}
+    )
+
     def _run_candidate(
         cand_locks: Sequence[UserOverrideLock],
         cand_cfg: ReconcilerConfig,
@@ -2386,6 +2456,7 @@ def reconcile_beats_topk(
             ibi_prior,
             use_rust,
             score_config=config,
+            **extra_cand_kw,
         )
 
     # 2. Sparse/ambiguous opening opposite half-beat phase parity candidate (cheap pre-gate; slot 1 if triggered)
@@ -2571,6 +2642,8 @@ def prepend_opening_beats_for_notes(
     min_trigger_sec: float = 0.15,
     stop_tol_beats: float = 0.08,
     max_prepend: int = 8,
+    reference_grid: Optional[BeatGridV2] = None,
+    require_tempo_evidence: bool = False,
 ) -> BeatGridV2:
     """Backward-extrapolate opening beat(s) when real opening attacks precede `grid.beats_sec[0]`.
 
@@ -2685,7 +2758,12 @@ def prepend_opening_beats_for_notes(
     # Trim leading prepended beats if any span lock forbids earlier segment coverage
     while prep:
         cand = _build_prepended(prep)
-        if not eff_locks or _respects_user_locks(cand, eff_locks):
+        if not eff_locks or _respects_user_locks(
+            cand,
+            eff_locks,
+            reference_grid=reference_grid,
+            require_tempo_evidence=require_tempo_evidence,
+        ):
             return cand
         prep = prep[1:]
     return grid

@@ -24,6 +24,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import math
+import threading
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -604,20 +605,23 @@ def _aggregate_candidate_window_metrics(
 
 
 _HOISTED_PASS1_JIT_FN = None
+_HOISTED_PASS1_JIT_LOCK = threading.Lock()
 
 
 def _get_hoisted_pass1_jit():
     """Return a single module-level pure `@jax.jit` Pass-1 forward callable reused across pieces."""
     global _HOISTED_PASS1_JIT_FN
     if _HOISTED_PASS1_JIT_FN is None:
-        import jax
-        from flax import nnx
+        with _HOISTED_PASS1_JIT_LOCK:
+            if _HOISTED_PASS1_JIT_FN is None:
+                import jax
+                from flax import nnx
 
-        @functools.partial(jax.jit, static_argnums=(0,))
-        def _run_p1(gdef, state, x_in, m_in):
-            return nnx.merge(gdef, state)(x_in, m_in, deterministic=True)
+                @functools.partial(jax.jit, static_argnums=(0,))
+                def _run_p1(gdef, state, x_in, m_in):
+                    return nnx.merge(gdef, state)(x_in, m_in, deterministic=True)
 
-        _HOISTED_PASS1_JIT_FN = _run_p1
+                _HOISTED_PASS1_JIT_FN = _run_p1
     return _HOISTED_PASS1_JIT_FN
 
 

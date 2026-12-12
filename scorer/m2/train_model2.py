@@ -1137,6 +1137,7 @@ def predict_piece_model2(
     composer: str = "",
     batch_size: int = 16,
     return_diagnostics: bool = False,
+    tempo_reference_grid: Optional[BeatGridV2] = None,
 ) -> Union[ScoreResult, Tuple[ScoreResult, Dict[str, object]]]:
     """Run Two-Pass Model 2 across overlapping 512-note windows with structured Pass-1 & Pass-2 decoding."""
     ordered = sorted(notes, key=lambda n: (n.onset_sec, n.pitch, n.note_id))
@@ -1321,7 +1322,12 @@ def predict_piece_model2(
                     locks=list(grid.locks),
                     debug=dict(grid.debug),
                 )
-                if (not grid.locks) or _respects_user_locks(cand_eff_grid, grid.locks):
+                if (not grid.locks) or _respects_user_locks(
+                    cand_eff_grid,
+                    grid.locks,
+                    reference_grid=tempo_reference_grid,
+                    require_tempo_evidence=(tempo_reference_grid is not None),
+                ):
                     eff_grid = cand_eff_grid
                     onset_beats = np.maximum(0.0, onset_beats + float(lead_shift))
                     beat_modes = {int(k) + lead_shift: v for k, v in beat_modes.items()}
@@ -1668,6 +1674,7 @@ def decode_piece_with_model2(
     composer: str = "",
     batch_size: int = 16,
     return_effective_grid: bool = False,
+    tempo_reference_grid: Optional[BeatGridV2] = None,
 ) -> ScoreResult | Tuple[ScoreResult, BeatGridV2]:
     """Clean alias returning `ScoreResult` (or `(ScoreResult, eff_grid)`) from Two-Pass Model 2 inference."""
     out = predict_piece_model2(
@@ -1680,6 +1687,7 @@ def decode_piece_with_model2(
         composer=composer,
         batch_size=batch_size,
         return_diagnostics=return_effective_grid,
+        tempo_reference_grid=tempo_reference_grid,
     )
     if return_effective_grid:
         assert isinstance(out, tuple)

@@ -1795,13 +1795,20 @@ def _refine_metre_boundaries_locally(
             if allowed_g_sets is not None or beat_locked_wts is not None:
                 valid_g = True
                 for j, db_s in enumerate(c_dbs):
+                    k_start = 0 if (w_lo == 0 and j == 0 and db_s > 0) else db_s
                     db_e = c_dbs[j + 1] if (j + 1 < len(c_dbs)) else beat_w_hi
                     g_bar = c_grps[j]
                     bar_wts: set[int] = set()
-                    for i in range(db_s, db_e):
-                        if allowed_g_sets is not None and g_bar not in allowed_g_sets[i - beat_w_lo]:
-                            valid_g = False
-                            break
+                    for i in range(k_start, db_e):
+                        if allowed_g_sets is not None:
+                            allowed_i = (
+                                beat_allowed_groupings[i]
+                                if i < beat_w_lo
+                                else allowed_g_sets[i - beat_w_lo]
+                            )
+                            if g_bar not in allowed_i:
+                                valid_g = False
+                                break
                         if beat_locked_wts is not None:
                             bar_wts.update(beat_locked_wts[i])
                             if len(bar_wts) > 1:
@@ -2063,12 +2070,33 @@ def refine_grid_with_beat_metre(
     def _bars_separate_wts_locks(db_list: Sequence[int]) -> bool:
         if not wts_spans or not db_list:
             return True
-        if db_list[0] > 0:
-            if len({w for k in range(0, db_list[0]) for w in beat_locked_wts[k]}) > 1:
-                return False
         for b_j, db_s in enumerate(db_list):
+            k_start = 0 if b_j == 0 else db_s
             db_e = db_list[b_j + 1] if (b_j + 1 < len(db_list)) else n_b
-            if len({w for k in range(db_s, db_e) for w in beat_locked_wts[k]}) > 1:
+            if len({w for k in range(k_start, db_e) for w in beat_locked_wts[k]}) > 1:
+                return False
+        return True
+
+    has_eff_locks = bool(eff_locks)
+    prefix_wts_count: List[int] = [0] * n_b
+    prefix_g_allowed: List[set[int]] = []
+    if has_eff_locks:
+        seen_pref_w: set[int] = set()
+        pref_g: set[int] = set(active_groupings)
+        for i in range(n_b):
+            seen_pref_w.update(beat_locked_wts[i])
+            pref_g = pref_g & beat_allowed_g[i]
+            prefix_wts_count[i] = len(seen_pref_w)
+            prefix_g_allowed.append(set(pref_g))
+
+    def _candidate_satisfies_pickup_and_wts(db_list: Sequence[int], g_list: Sequence[int]) -> bool:
+        if not db_list or not g_list:
+            return False
+        if not _bars_separate_wts_locks(db_list):
+            return False
+        if has_eff_locks and db_list[0] > 0:
+            g0 = g_list[0]
+            if not all(g0 in beat_allowed_g[k] for k in range(db_list[0])):
                 return False
         return True
 
@@ -2103,6 +2131,9 @@ def refine_grid_with_beat_metre(
     if not const_db_indices:
         const_db_indices = [0]
     const_bar_groupings = [const_g] * len(const_db_indices)
+    if has_eff_locks and const_valid and not _candidate_satisfies_pickup_and_wts(const_db_indices, const_bar_groupings):
+        const_valid = False
+        const_sc = -1e18
 
     # 2. Incoming Rust grid candidate evaluated under the exact same objective (if lock-compatible)
     inc_valid = False
@@ -2145,177 +2176,219 @@ def refine_grid_with_beat_metre(
                                 inc_sc -= float(incomplete_bar_switch_cost)
                         prev_db_i = i
                 inc_bar_groupings = [inc_g[di] for di in inc_dbs]
+                if has_eff_locks and not _candidate_satisfies_pickup_and_wts(inc_dbs, inc_bar_groupings):
+                    inc_valid = False
+                    inc_sc = -1e18
 
     # 3. Dwell- and boundary-gated bar-aligned Viterbi DP over (g_id, ph, dwell_bars in 0..D)
     dwell_cap = max(1, int(min_dwell_bars))
     n_d = dwell_cap + 1  # d=0: pickup before bar 1; d=1..dwell_cap: full bars completed/active in current grouping
-    dp_prev = np.full((n_s, n_d), -1e18, dtype=np.float64)
-    bp = np.zeros((n_b, n_s, n_d), dtype=np.int32)
     d_arange = np.arange(n_d, dtype=np.int32)
-
-    for s_idx, (_g_id, ph) in enumerate(states):
-        if not state_allowed[0, s_idx]:
-            continue
-        d0 = 1 if ph == 0 else 0
-        dp_prev[s_idx, d0] = em_mat[0, s_idx]
-
     non_db_pairs = [
         (s_idx, state_to_idx[(g_id, ph - 1)])
         for s_idx, (g_id, ph) in enumerate(states)
         if ph > 0
     ]
 
-    for i in range(1, n_b):
-        dp_cur = np.full((n_s, n_d), -1e18, dtype=np.float64)
-        relax_here = (
-            (i in locked_db_beats)
-            or constraint_changed[i]
-            or force_db_boundary[i]
-            or in_wts_split_zone[i]
-        )
-        allow_same_g_resync = (i in locked_db_beats) or force_db_boundary[i] or in_wts_split_zone[i]
+    def _run_bm_dp(*, no_pickup: bool = False) -> Tuple[float, bool, List[int], List[int]]:
+        dp_prev = np.full((n_s, n_d), -1e18, dtype=np.float64)
+        bp = np.zeros((n_b, n_s, n_d), dtype=np.int32)
 
-        # (a) Within-bar continuation (ph > 0): preserve dwell count unless forbidden at beat i
-        for s_idx, prev_s in non_db_pairs:
-            if not state_allowed[i, s_idx]:
+        for s_idx, (g_id, ph) in enumerate(states):
+            if not state_allowed[0, s_idx]:
                 continue
-            dp_cur[s_idx, :] = dp_prev[prev_s, :] + em_mat[i, s_idx]
-            bp[i, s_idx, :] = prev_s * n_d + d_arange
-
-        # (b) Same-grouping next bar (ph == 0): increment dwell count up to dwell_cap
-        for g_id in active_groupings:
-            db_s = db_state_of_g[g_id]
-            if not state_allowed[i, db_s]:
+            if no_pickup and ph > 0:
                 continue
-            eob_s = eob_state_of_g[g_id]
-            em_v = em_mat[i, db_s]
-            if dwell_cap >= 2:
-                for d in range(1, dwell_cap):
-                    dp_cur[db_s, d] = dp_prev[eob_s, d - 1] + em_v
-                    bp[i, db_s, d] = eob_s * n_d + (d - 1)
-            s_dm1 = float(dp_prev[eob_s, dwell_cap - 1])
-            s_d = float(dp_prev[eob_s, dwell_cap])
-            if s_d >= s_dm1:
-                dp_cur[db_s, dwell_cap] = s_d + em_v
-                bp[i, db_s, dwell_cap] = eob_s * n_d + dwell_cap
-            else:
-                dp_cur[db_s, dwell_cap] = s_dm1 + em_v
-                bp[i, db_s, dwell_cap] = eob_s * n_d + (dwell_cap - 1)
+            d0 = 1 if ph == 0 else 0
+            if has_eff_locks and d0 == 0 and (prefix_wts_count[0] > 1 or g_id not in prefix_g_allowed[0]):
+                continue
+            dp_prev[s_idx, d0] = em_mat[0, s_idx]
 
-        # (c) Cross-grouping metre switch (and lock-boundary / phase-resync) at bar boundary (ph == 0)
-        strong_peak = bool(ts_chg[i] >= strong_boundary_thresh)
-        sw_cost = 0.0 if constraint_changed[i] else float(eff_switch_cost[i])
-        incomp_pen_val = 0.0 if relax_here else float(incomplete_bar_switch_cost)
-        rem_beats = n_b - i
+        for i in range(1, n_b):
+            dp_cur = np.full((n_s, n_d), -1e18, dtype=np.float64)
+            relax_here = (
+                (i in locked_db_beats)
+                or constraint_changed[i]
+                or force_db_boundary[i]
+                or in_wts_split_zone[i]
+            )
+            allow_same_g_resync = (i in locked_db_beats) or force_db_boundary[i] or in_wts_split_zone[i]
 
-        e1_sc = -1e18
-        e1_flat = 0
-        e1_g = -1
-        e2_sc = -1e18
-        e2_flat = 0
-        a1_sc = -1e18
-        a1_flat = 0
-        a1_g = -1
-        a2_sc = -1e18
-        a2_flat = 0
-        min_d_incomp = 0 if relax_here else min(dwell_cap, 2)
-        same_g_resync: Dict[int, Tuple[float, int]] = {}
-        for g_prev in active_groupings:
-            bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[g_prev]
-            eob_s_p = eob_state_of_g[g_prev]
-            if relax_here:
-                d_eob = int(np.argmax(dp_prev[eob_s_p, :]))
-            elif strong_peak:
-                d_eob = 1 + int(np.argmax(dp_prev[eob_s_p, 1:]))
-            else:
-                d_eob = dwell_cap
-            cand_eob = float(dp_prev[eob_s_p, d_eob]) - sw_cost
-            flat_eob = eob_s_p * n_d + d_eob
-            if cand_eob > e1_sc:
-                e2_sc, e2_flat = e1_sc, e1_flat
-                e1_sc, e1_flat, e1_g = cand_eob, flat_eob, g_prev
-            elif cand_eob > e2_sc:
-                e2_sc, e2_flat = cand_eob, flat_eob
+            # (a) Within-bar continuation (ph > 0): preserve dwell count unless forbidden at beat i
+            for s_idx, prev_s in non_db_pairs:
+                if not state_allowed[i, s_idx]:
+                    continue
+                dp_cur[s_idx, :] = dp_prev[prev_s, :] + em_mat[i, s_idx]
+                bp[i, s_idx, :] = prev_s * n_d + d_arange
+                if has_eff_locks:
+                    g_s = states[s_idx][0]
+                    if prefix_wts_count[i] > 1 or g_s not in prefix_g_allowed[i]:
+                        dp_cur[s_idx, 0] = -1e18
 
-            best_g_sc = cand_eob
-            best_g_flat = flat_eob
-            best_incomp_raw_sc = -1e18
-            best_incomp_raw_flat = 0
-            if incomp_pen_val < 1e5:
-                min_d_req = 0 if relax_here else (min_d_incomp if strong_peak else dwell_cap)
-                for ph_prev in range(bpb_prev - 1):
-                    prev_s = state_to_idx[(g_prev, ph_prev)]
-                    if min_d_req < dwell_cap:
-                        d_prev = min_d_req + int(np.argmax(dp_prev[prev_s, min_d_req:]))
+            # (b) Same-grouping next bar (ph == 0): increment dwell count up to dwell_cap
+            for g_id in active_groupings:
+                db_s = db_state_of_g[g_id]
+                if not state_allowed[i, db_s]:
+                    continue
+                eob_s = eob_state_of_g[g_id]
+                em_v = em_mat[i, db_s]
+                pickup_bar0_ok = (not has_eff_locks) or (prefix_wts_count[i] <= 1 and g_id in prefix_g_allowed[i])
+                if dwell_cap >= 2:
+                    if pickup_bar0_ok:
+                        dp_cur[db_s, 1] = dp_prev[eob_s, 0] + em_v
+                        bp[i, db_s, 1] = eob_s * n_d
+                    for d in range(2, dwell_cap):
+                        dp_cur[db_s, d] = dp_prev[eob_s, d - 1] + em_v
+                        bp[i, db_s, d] = eob_s * n_d + (d - 1)
+                s_dm1 = float(dp_prev[eob_s, dwell_cap - 1])
+                if dwell_cap == 1 and not pickup_bar0_ok:
+                    s_dm1 = -1e18
+                s_d = float(dp_prev[eob_s, dwell_cap])
+                if s_d >= s_dm1:
+                    dp_cur[db_s, dwell_cap] = s_d + em_v
+                    bp[i, db_s, dwell_cap] = eob_s * n_d + dwell_cap
+                else:
+                    dp_cur[db_s, dwell_cap] = s_dm1 + em_v
+                    bp[i, db_s, dwell_cap] = eob_s * n_d + (dwell_cap - 1)
+
+            # (c) Cross-grouping metre switch (and lock-boundary / phase-resync) at bar boundary (ph == 0)
+            strong_peak = bool(ts_chg[i] >= strong_boundary_thresh)
+            sw_cost = 0.0 if constraint_changed[i] else float(eff_switch_cost[i])
+            incomp_pen_val = 0.0 if relax_here else float(incomplete_bar_switch_cost)
+            rem_beats = n_b - i
+
+            e1_sc = -1e18
+            e1_flat = 0
+            e1_g = -1
+            e2_sc = -1e18
+            e2_flat = 0
+            a1_sc = -1e18
+            a1_flat = 0
+            a1_g = -1
+            a2_sc = -1e18
+            a2_flat = 0
+            min_d_incomp = 0 if relax_here else min(dwell_cap, 2)
+            # Pickup (d=0) belongs to segment 0 and cannot switch grouping at the first downbeat when locks exist.
+            min_d_cross = max(1, min_d_incomp) if has_eff_locks else min_d_incomp
+            same_g_resync: Dict[int, Tuple[float, int]] = {}
+            for g_prev in active_groupings:
+                bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[g_prev]
+                eob_s_p = eob_state_of_g[g_prev]
+                if relax_here:
+                    if has_eff_locks:
+                        d_eob = 1 + int(np.argmax(dp_prev[eob_s_p, 1:]))
                     else:
-                        d_prev = dwell_cap
-                    raw_prev = float(dp_prev[prev_s, d_prev])
-                    cand_inc = raw_prev - sw_cost - incomp_pen_val
-                    if cand_inc > best_g_sc:
-                        best_g_sc = cand_inc
-                        best_g_flat = prev_s * n_d + d_prev
-                    if raw_prev - incomp_pen_val > best_incomp_raw_sc:
-                        best_incomp_raw_sc = raw_prev - incomp_pen_val
-                        best_incomp_raw_flat = prev_s * n_d + d_prev
-            if allow_same_g_resync and best_incomp_raw_sc > -1e17:
-                same_g_resync[g_prev] = (best_incomp_raw_sc, best_incomp_raw_flat)
-            if best_g_sc > a1_sc:
-                a2_sc, a2_flat = a1_sc, a1_flat
-                a1_sc, a1_flat, a1_g = best_g_sc, best_g_flat, g_prev
-            elif best_g_sc > a2_sc:
-                a2_sc, a2_flat = best_g_sc, best_g_flat
+                        d_eob = int(np.argmax(dp_prev[eob_s_p, :]))
+                elif strong_peak:
+                    d_eob = 1 + int(np.argmax(dp_prev[eob_s_p, 1:]))
+                else:
+                    d_eob = dwell_cap
+                cand_eob = float(dp_prev[eob_s_p, d_eob]) - sw_cost
+                flat_eob = eob_s_p * n_d + d_eob
+                if cand_eob > e1_sc:
+                    e2_sc, e2_flat = e1_sc, e1_flat
+                    e1_sc, e1_flat, e1_g = cand_eob, flat_eob, g_prev
+                elif cand_eob > e2_sc:
+                    e2_sc, e2_flat = cand_eob, flat_eob
 
-        db_p_i = float(db_p[i])
-        for g_new in active_groupings:
-            db_s = db_state_of_g[g_new]
-            if not state_allowed[i, db_s]:
-                continue
-            bpb_new = PULSE_GROUPING_BEATS_PER_BAR[g_new]
-            if (not strong_peak) and (not relax_here) and (not future_locked[i]) and (rem_beats < dwell_cap * bpb_new):
-                continue
-            allow_incomp = relax_here or strong_peak or (db_p_i >= 0.90 and float(grp_p[i, g_new]) >= 0.85)
-            if allow_incomp:
-                best_sw_sc = a2_sc if g_new == a1_g else a1_sc
-                best_sw_flat = a2_flat if g_new == a1_g else a1_flat
-            else:
-                best_sw_sc = e2_sc if g_new == e1_g else e1_sc
-                best_sw_flat = e2_flat if g_new == e1_g else e1_flat
-            if allow_same_g_resync and g_new in same_g_resync:
-                sg_sc, sg_flat = same_g_resync[g_new]
-                if sg_sc > best_sw_sc:
-                    best_sw_sc, best_sw_flat = sg_sc, sg_flat
-            if best_sw_sc <= -1e17:
-                continue
-            total_cand = best_sw_sc + em_mat[i, db_s]
-            if total_cand > float(dp_cur[db_s, 1]):
-                dp_cur[db_s, 1] = total_cand
-                bp[i, db_s, 1] = best_sw_flat
+                best_g_sc = cand_eob
+                best_g_flat = flat_eob
+                best_incomp_raw_sc = -1e18
+                best_incomp_raw_flat = 0
+                if incomp_pen_val < 1e5:
+                    min_d_req_cross = min_d_cross if relax_here else (min_d_cross if strong_peak else dwell_cap)
+                    min_d_req_same = min_d_incomp if relax_here else (min_d_incomp if strong_peak else dwell_cap)
+                    same_d0_ok = (not has_eff_locks) or (prefix_wts_count[i] <= 1 and g_prev in prefix_g_allowed[i])
+                    for ph_prev in range(bpb_prev - 1):
+                        prev_s = state_to_idx[(g_prev, ph_prev)]
+                        if min_d_req_cross < dwell_cap:
+                            d_prev_cross = min_d_req_cross + int(np.argmax(dp_prev[prev_s, min_d_req_cross:]))
+                        else:
+                            d_prev_cross = dwell_cap
+                        raw_prev_cross = float(dp_prev[prev_s, d_prev_cross])
+                        cand_inc = raw_prev_cross - sw_cost - incomp_pen_val
+                        if cand_inc > best_g_sc:
+                            best_g_sc = cand_inc
+                            best_g_flat = prev_s * n_d + d_prev_cross
 
-        dp_prev = dp_cur
+                        start_d_same = min_d_req_same if (min_d_req_same > 0 or same_d0_ok) else min(dwell_cap, 1)
+                        if start_d_same < dwell_cap:
+                            d_prev_same = start_d_same + int(np.argmax(dp_prev[prev_s, start_d_same:]))
+                        else:
+                            d_prev_same = dwell_cap
+                        raw_prev_same = float(dp_prev[prev_s, d_prev_same])
+                        if raw_prev_same - incomp_pen_val > best_incomp_raw_sc:
+                            best_incomp_raw_sc = raw_prev_same - incomp_pen_val
+                            best_incomp_raw_flat = prev_s * n_d + d_prev_same
+                if allow_same_g_resync and best_incomp_raw_sc > -1e17:
+                    same_g_resync[g_prev] = (best_incomp_raw_sc, best_incomp_raw_flat)
+                if best_g_sc > a1_sc:
+                    a2_sc, a2_flat = a1_sc, a1_flat
+                    a1_sc, a1_flat, a1_g = best_g_sc, best_g_flat, g_prev
+                elif best_g_sc > a2_sc:
+                    a2_sc, a2_flat = best_g_sc, best_g_flat
 
-    flat_last = dp_prev.reshape(-1)
-    best_flat = int(np.argmax(flat_last))
-    dp_sc = float(flat_last[best_flat])
-    dp_valid = dp_sc > -1e11
-    dp_db_indices: List[int] = []
-    dp_bar_groupings: List[int] = []
-    if dp_valid:
-        dp_path = [0] * n_b
-        cur_flat = best_flat
-        for i in range(n_b - 1, -1, -1):
-            s_idx = cur_flat // n_d
-            dp_path[i] = s_idx
-            if i > 0:
-                cur_flat = int(bp[i, s_idx, cur_flat % n_d])
+            db_p_i = float(db_p[i])
+            for g_new in active_groupings:
+                db_s = db_state_of_g[g_new]
+                if not state_allowed[i, db_s]:
+                    continue
+                bpb_new = PULSE_GROUPING_BEATS_PER_BAR[g_new]
+                if (not strong_peak) and (not relax_here) and (not future_locked[i]) and (rem_beats < dwell_cap * bpb_new):
+                    continue
+                allow_incomp = relax_here or strong_peak or (db_p_i >= 0.90 and float(grp_p[i, g_new]) >= 0.85)
+                if allow_incomp:
+                    best_sw_sc = a2_sc if g_new == a1_g else a1_sc
+                    best_sw_flat = a2_flat if g_new == a1_g else a1_flat
+                else:
+                    best_sw_sc = e2_sc if g_new == e1_g else e1_sc
+                    best_sw_flat = e2_flat if g_new == e1_g else e1_flat
+                if allow_same_g_resync and g_new in same_g_resync:
+                    sg_sc, sg_flat = same_g_resync[g_new]
+                    if sg_sc > best_sw_sc:
+                        best_sw_sc, best_sw_flat = sg_sc, sg_flat
+                if best_sw_sc <= -1e17:
+                    continue
+                total_cand = best_sw_sc + em_mat[i, db_s]
+                if total_cand > float(dp_cur[db_s, 1]):
+                    dp_cur[db_s, 1] = total_cand
+                    bp[i, db_s, 1] = best_sw_flat
 
-        for i, s_idx in enumerate(dp_path):
-            g_id, ph = states[s_idx]
-            if ph == 0:
-                dp_db_indices.append(i)
-                dp_bar_groupings.append(g_id)
-        if not dp_db_indices:
-            dp_db_indices = [0]
-            dp_bar_groupings = [states[dp_path[0]][0]]
+            dp_prev = dp_cur
+
+        flat_last = dp_prev.reshape(-1)
+        best_flat = int(np.argmax(flat_last))
+        sc_out = float(flat_last[best_flat])
+        valid_out = sc_out > -1e11
+        db_indices_out: List[int] = []
+        bar_groupings_out: List[int] = []
+        if valid_out:
+            dp_path = [0] * n_b
+            cur_flat = best_flat
+            for i in range(n_b - 1, -1, -1):
+                s_idx = cur_flat // n_d
+                dp_path[i] = s_idx
+                if i > 0:
+                    cur_flat = int(bp[i, s_idx, cur_flat % n_d])
+
+            for i, s_idx in enumerate(dp_path):
+                g_id, ph = states[s_idx]
+                if ph == 0:
+                    db_indices_out.append(i)
+                    bar_groupings_out.append(g_id)
+            if not db_indices_out:
+                db_indices_out = [0]
+                bar_groupings_out = [states[dp_path[0]][0]]
+        return sc_out, valid_out, db_indices_out, bar_groupings_out
+
+    dp_sc, dp_valid, dp_db_indices, dp_bar_groupings = _run_bm_dp(no_pickup=False)
+    if has_eff_locks and ((not dp_valid) or not _candidate_satisfies_pickup_and_wts(dp_db_indices, dp_bar_groupings)):
+        dp_sc_np, dp_valid_np, dp_dbs_np, dp_grps_np = _run_bm_dp(no_pickup=True)
+        if dp_valid_np and _candidate_satisfies_pickup_and_wts(dp_dbs_np, dp_grps_np):
+            dp_sc, dp_valid, dp_db_indices, dp_bar_groupings = dp_sc_np, True, dp_dbs_np, dp_grps_np
+        else:
+            dp_valid = False
+            dp_sc = -1e18
 
     # Pick winner among valid constant-metre, incoming Rust grid, and dwell/boundary-gated DP
     best_sc = const_sc if const_valid else -1e18
@@ -2391,6 +2464,21 @@ def refine_grid_with_beat_metre(
         compat = compatible_written_ts_ids(g_id)
         if len(compat) == 1:
             w_id = compat[0]
+            if wts_spans:
+                for b_abs in range(s_bar, e_bar):
+                    i_lo = downbeat_indices[b_abs]
+                    i_hi = downbeat_indices[b_abs + 1] if (b_abs + 1 < num_bars) else n_b
+                    bar_t_s = float(beats_sec[0]) if b_abs == 0 else float(beats_sec[i_lo])
+                    bar_t_e = float(beats_sec[i_hi]) if i_hi < n_b else (float(beats_sec[-1]) + 0.5)
+                    bar_w_locks = {
+                        lw_id
+                        for w0, w1, lw_id in wts_spans
+                        if bar_t_e > w0 + 1e-6 and bar_t_s < w1 - 1e-6
+                    }
+                    if len(bar_w_locks) > 1 or any(lw_id != w_id for lw_id in bar_w_locks):
+                        raise ValueError(
+                            f"Written TS lock(s) {sorted(bar_w_locks)} incompatible with bar grouping {g_id}."
+                        )
             segments.append(
                 MetreSegment(
                     start_bar=s_bar,
@@ -2425,7 +2513,7 @@ def refine_grid_with_beat_metre(
                 if m1_bar.shape[0] == mlp.shape[0]:
                     mlp = bm_wts_weight * mlp + (1.0 - bm_wts_weight) * m1_bar
 
-            bar_t_s = float(beats_sec[i_lo])
+            bar_t_s = float(beats_sec[0]) if b_abs == 0 else float(beats_sec[i_lo])
             bar_t_e = float(beats_sec[i_hi]) if i_hi < n_b else (float(beats_sec[-1]) + 0.5)
             bar_w_locks = {
                 w_id
@@ -2587,7 +2675,7 @@ def refine_grid_with_beat_metre(
 
     ibis = np.diff(np.asarray(beats_sec, dtype=np.float64))
     bpm = 60.0 / max(float(np.median(ibis)), 1e-3)
-    return BeatGridV2(
+    out_grid = BeatGridV2(
         beats_sec=beats_sec,
         downbeat_indices=downbeat_indices,
         metre_segments=segments,
@@ -2597,6 +2685,13 @@ def refine_grid_with_beat_metre(
         locks=list(eff_locks),
         debug=new_debug,
     )
+    if eff_locks:
+        from .reconciler import _respects_user_locks
+
+        non_tempo_locks = [lk for lk in eff_locks if lk.kind != "tempo_scale"]
+        if non_tempo_locks and not _respects_user_locks(out_grid, non_tempo_locks):
+            raise ValueError("Refined BeatMetre grid failed user lock verification.")
+    return out_grid
 
 
 # ---------------------------------------------------------------------------
@@ -3440,6 +3535,8 @@ def _build_augmented_bm_example(
 
     if feats_jit is not None:
         feats_jit[:, 32:48] = feats[:, 32:48]
+        if feats.shape[1] >= 96:
+            feats_jit[:, 90:96] = feats[:, 90:96]
 
     ln = len(b_jit)
     x_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
@@ -3600,6 +3697,8 @@ def _build_real_grid_bm_example(
         _fill_m1_summary_features(feats, b_use, m1_preds)
     if feats_jit is not None:
         feats_jit[:, 32:48] = feats[:, 32:48]
+        if feats.shape[1] >= 96:
+            feats_jit[:, 90:96] = feats[:, 90:96]
 
     ln = len(b_jit)
     x_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)

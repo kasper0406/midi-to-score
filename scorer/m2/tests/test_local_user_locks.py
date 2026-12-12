@@ -34,7 +34,7 @@ from scorer.m2.vocab import (
     ibi_sec_to_soft_target,
     written_ts_quarters_per_beat,
 )
-from scorer.types import NoteEvent
+from scorer.types import NoteEvent, TimeSignature
 
 
 def _make_emissions(
@@ -684,3 +684,237 @@ def test_9_heterogeneous_tempo_gap_wts_24_16_unmatched_anchors_and_earlier_lock(
     assert len(eff_late.beats_sec) > len(g_late.beats_sec)
     assert eff_late.beats_sec[0] <= 2.5 + 0.01 and eff_late.beats_sec[0] >= 1.0
     assert res_late.notes[0].onset_beat >= 0.0
+
+
+def test_10_pickup_metre_locks_and_verification(monkeypatch):
+    """Pickup beats share segment 0 with bar 1 and are enforced/verified across BM, reconciler, and production."""
+    g_4sim = PULSE_GROUPING_TO_ID["4-sim"]
+    g_3sim = PULSE_GROUPING_TO_ID["3-sim"]
+    w_4_4 = WRITTEN_TS_TO_ID["4/4"]
+    w_4_8 = WRITTEN_TS_TO_ID["4/8"]
+
+    # 1. Pickup-only written_ts lock [0.0, 0.4) with first downbeat at beat index 2 (1.0s)
+    beats = [0.5 * i for i in range(16)]
+    dbs = [2, 6, 10, 14]
+    grid = _make_grid(beats, dbs, g_4sim, w_4_4)
+    bm = _make_bm_preds(len(beats), db_indices=set(dbs), grouping_id=g_4sim, written_ts_id=w_4_4)
+    em = _make_emissions(beats, set(dbs), grouping_id=g_4sim, written_ts_id=w_4_4)
+    notes = [NoteEvent(t, t + 0.3, 60, 80, f"n_{i}") for i, t in enumerate(beats)]
+
+    pickup_wts_locks = [UserOverrideLock(kind="written_ts", time_sec=0.0, end_time_sec=0.4, value=w_4_8)]
+    assert _respects_user_locks(grid, pickup_wts_locks) is False
+
+    bm_refined = beat_metre_nnx.refine_grid_with_beat_metre(grid, bm, m1_preds=em, locks=pickup_wts_locks)
+    assert bm_refined.segment_at_beat(0).written_ts_id == w_4_8
+    assert _respects_user_locks(bm_refined, pickup_wts_locks) is True
+
+    rust_modes = [False] + ([True] if reconciler._reconcile_dp_rust is not None else [])
+    for use_rust in rust_modes:
+        rec_pick = reconcile_beats_semi_markov(em, locks=pickup_wts_locks, use_rust=use_rust)
+        assert rec_pick.segment_at_beat(0).written_ts_id == w_4_8
+        assert _respects_user_locks(rec_pick, pickup_wts_locks, emissions=em) is True
+
+    # 2. Pickup-only grouping lock [0.0, 0.9) on dbs=[2, 6, 10, 14] must NOT be discarded by bar-1 switch
+    pickup_grp_locks = [UserOverrideLock(kind="grouping", time_sec=0.0, end_time_sec=0.9, value=g_3sim)]
+    bm_grp = beat_metre_nnx.refine_grid_with_beat_metre(grid, bm, m1_preds=em, locks=pickup_grp_locks)
+    assert bm_grp.segment_at_beat(0).pulse_grouping_id == g_3sim
+    assert bm_grp.segment_at_beat(1).pulse_grouping_id == g_3sim
+    assert _respects_user_locks(bm_grp, pickup_grp_locks) is True
+
+    # 3. Adjacent pickup/bar-1 written_ts locks: resolved cleanly by starting bar 0 at beat 0, or fails closed if forced into one bar
+    adj_locks = [
+        UserOverrideLock(kind="written_ts", time_sec=0.0, end_time_sec=0.4, value=w_4_8),
+        UserOverrideLock(kind="written_ts", time_sec=1.0, end_time_sec=3.0, value=w_4_4),
+    ]
+    assert _respects_user_locks(_make_grid(beats, dbs, g_4sim, w_4_4), adj_locks) is False
+    assert _respects_user_locks(_make_grid(beats, dbs, g_4sim, w_4_8), adj_locks) is False
+    adj_resolved = beat_metre_nnx.refine_grid_with_beat_metre(grid, bm, m1_preds=em, locks=adj_locks)
+    assert adj_resolved.segment_at_beat(0).written_ts_id == w_4_8
+    assert adj_resolved.segment_at_beat(2).written_ts_id == w_4_4
+    assert _respects_user_locks(adj_resolved, adj_locks) is True
+
+    # Conflicting locks sharing beat 0 [0.0, 0.5) must fail closed even in single-bar-compatible paths
+    incomp_cell_locks = [
+        UserOverrideLock(kind="written_ts", time_sec=0.0, end_time_sec=0.25, value=w_4_8),
+        UserOverrideLock(kind="written_ts", time_sec=0.26, end_time_sec=0.45, value=w_4_4),
+    ]
+    with pytest.raises(ValueError):
+        beat_metre_nnx.refine_grid_with_beat_metre(grid, bm, m1_preds=em, locks=incomp_cell_locks)
+
+    # 4. Restored-coordinate pickup written_ts lock through infer_production_beatgrid
+    lead_trim = 2.4
+    lead_margin = 0.35
+    work_beats = [lead_margin + 0.5 * i for i in range(16)]
+    work_dbs = {2, 6, 10, 14}
+    work_em = _make_emissions(work_beats, work_dbs, grouping_id=g_4sim, written_ts_id=w_4_4)
+    orig_notes = [NoteEvent(lead_trim + 0.5 * i, lead_trim + 0.5 * i + 0.3, 60, 80, f"r_{i}") for i in range(16)]
+    monkeypatch.setattr(eval_m2, "encode_piece_frames", lambda *a, **kw: np.zeros((len(work_em["event_probs"]), 10), np.float32))
+    monkeypatch.setattr(eval_m2, "predict_piece_model1", lambda *a, **kw: work_em)
+    monkeypatch.setattr(
+        eval_m2,
+        "predict_beat_metre",
+        lambda _m, _n, _p, b_sec, **_kw: _make_bm_preds(
+            len(b_sec), db_indices={2, 6, 10, 14}, grouping_id=g_4sim, written_ts_id=w_4_4
+        ),
+    )
+    pickup_orig_lock = [
+        UserOverrideLock(
+            kind="written_ts",
+            time_sec=lead_trim - lead_margin,
+            end_time_sec=lead_trim - lead_margin + 0.4,
+            value=w_4_8,
+        )
+    ]
+    for use_rust in rust_modes:
+        prod_pick = eval_m2.infer_production_beatgrid(
+            orig_notes,
+            [],
+            model1=None,
+            model1_extra={},
+            beat_metre_model=object(),
+            locks=pickup_orig_lock,
+            use_rust=use_rust,
+        )
+        assert prod_pick.segment_at_beat(0).written_ts_id == w_4_8
+        assert _respects_user_locks(prod_pick, pickup_orig_lock) is True
+
+
+def test_11_tempo_scale_fail_closed_and_bm_jitter_channels(monkeypatch):
+    """Fail closed on degenerate/unmoved tempo_scale locks and preserve channels 90..95 under BM jitter."""
+    g_4sim = PULSE_GROUPING_TO_ID["4-sim"]
+    w_4_4 = WRITTEN_TS_TO_ID["4/4"]
+
+    # 1. Direct verifier fails closed on singleton grid, missing lock-interval coverage, and unit-scale drift
+    singleton_grid = _make_grid([5.0], [0], g_4sim, w_4_4)
+    assert _respects_user_locks(
+        singleton_grid,
+        [UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=8.0, value=2.0)],
+    ) is False
+
+    ref_grid = _make_grid([0.5 * i for i in range(16)], [0, 4, 8, 12], g_4sim, w_4_4)
+    halved_grid = _make_grid([1.0 * i for i in range(8)], [0, 4], g_4sim, w_4_4)
+    assert _respects_user_locks(
+        halved_grid,
+        [UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=8.0, value=1.0)],
+        reference_grid=ref_grid,
+    ) is False
+    sparse_gap_grid = _make_grid([0.0, 0.5, 6.0, 6.5, 7.0], [0, 4], g_4sim, w_4_4)
+    assert _respects_user_locks(
+        sparse_gap_grid,
+        [UserOverrideLock(kind="tempo_scale", time_sec=1.0, end_time_sec=5.5, value=1.0)],
+        reference_grid=ref_grid,
+    ) is False
+
+    # 2. End-to-end infer_production_beatgrid fails closed on uniform IBI (both 2.0 and 0.5) & singleton collapse
+    beats_16 = [0.5 * i for i in range(16)]
+    notes_16 = [NoteEvent(t, t + 0.3, 60, 80, f"t_{i}") for i, t in enumerate(beats_16)]
+    em_05 = _make_emissions(beats_16, {0, 4, 8, 12}, grouping_id=g_4sim, written_ts_id=w_4_4)
+    em_flat = _make_emissions(beats_16, {0, 4, 8, 12}, grouping_id=g_4sim, written_ts_id=w_4_4)
+    em_flat["ibi_probs"][:, :] = 1.0 / float(NUM_IBI_BINS)
+
+    monkeypatch.setattr(eval_m2, "trim_performance_silence", lambda n, p, **_kw: (n, p, 0.0))
+    monkeypatch.setattr(eval_m2, "encode_piece_frames", lambda *a, **kw: np.zeros((len(em_05["event_probs"]), 10), np.float32))
+
+    rust_modes = [False] + ([True] if reconciler._reconcile_dp_rust is not None else [])
+    for use_rust in rust_modes:
+        monkeypatch.setattr(eval_m2, "predict_piece_model1", lambda *a, **kw: em_flat)
+        for bad_sc in (2.0, 0.5):
+            with pytest.raises(ValueError, match="user lock verification"):
+                eval_m2.infer_production_beatgrid(
+                    notes_16,
+                    [],
+                    model1=None,
+                    model1_extra={},
+                    locks=[UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=7.5, value=bad_sc)],
+                    use_rust=use_rust,
+                )
+
+        # Singleton/non-doubled 2.0x against 0.5s IBI without half-beat support fails closed
+        monkeypatch.setattr(eval_m2, "predict_piece_model1", lambda *a, **kw: em_05)
+        with pytest.raises(ValueError, match="user lock verification"):
+            eval_m2.infer_production_beatgrid(
+                notes_16,
+                [],
+                model1=None,
+                model1_extra={},
+                locks=[UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=7.5, value=2.0)],
+                use_rust=use_rust,
+            )
+
+    # Realizable tempo_scale=2.0 (with 0.25s beat events + 0.5s M1 IBI) succeeds with reference_grid verification
+    beats_sub = [0.25 * i for i in range(16)] + [4.0 + 0.5 * i for i in range(12)]
+    notes_sub = [NoteEvent(t, t + 0.2, 60, 80, f"s_{i}") for i, t in enumerate(beats_sub)]
+    em_sub = _make_emissions(beats_sub, {0, 8, 16, 20, 24}, grouping_id=g_4sim, written_ts_id=w_4_4)
+    soft_half = ibi_sec_to_soft_target(0.5, sigma_bins=0.8)
+    for k, t_sec in enumerate(beats_sub):
+        f = int(round(t_sec * FRAME_RATE_HZ))
+        if 0 <= f < len(em_sub["ibi_probs"]):
+            em_sub["ibi_probs"][f] = soft_half
+            if t_sec < 4.0 and (k % 2 == 1):
+                em_sub["event_probs"][f] = [0.15, 0.78, 0.07]
+    monkeypatch.setattr(eval_m2, "encode_piece_frames", lambda *a, **kw: np.zeros((len(em_sub["event_probs"]), 10), np.float32))
+    monkeypatch.setattr(eval_m2, "predict_piece_model1", lambda *a, **kw: em_sub)
+    valid_ts_lock = [UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=4.0, value=2.0)]
+    for use_rust in rust_modes:
+        ok_grid = eval_m2.infer_production_beatgrid(
+            notes_sub,
+            [],
+            model1=None,
+            model1_extra={},
+            locks=valid_ts_lock,
+            use_rust=use_rust,
+        )
+        assert len(ok_grid.beats_sec) >= 12
+        assert ok_grid.locks == valid_ts_lock
+
+    # 3. BM jitter consistency copies M1 subbeat/IBI channels 90..95 alongside 32..47 when m1_dropout=0.0
+    m1_full = dict(em_05)
+    m1_full["subbeat_probs"] = np.full((len(em_05["event_probs"]),), 0.37, dtype=np.float32)
+    ts_list = [(0.0, TimeSignature(4, 4), 4)]
+    aug_ex = beat_metre_nnx._build_augmented_bm_example(
+        notes_16,
+        [],
+        beats_16,
+        [0.0, 2.0, 4.0, 6.0],
+        ts_list,
+        np.random.default_rng(7),
+        m1_preds=m1_full,
+        m1_dropout=0.0,
+        max_beats=32,
+        feature_dim=96,
+        augment=False,
+        emit_jitter_pair=True,
+    )
+    n_valid = int(np.sum(aug_ex["valid_mask"] > 0.5))
+    assert n_valid == len(beats_16)
+    assert np.any(np.abs(aug_ex["x_beats"][:n_valid, 90:96]) > 1e-4)
+    assert np.allclose(
+        aug_ex["x_beats_jitter"][:n_valid, 90:96],
+        aug_ex["x_beats"][:n_valid, 90:96],
+        atol=1e-6,
+    )
+
+    real_item = {
+        "notes": notes_16,
+        "pedals": [],
+        "beats_sec": beats_16,
+        "downbeats_sec": [0.0, 2.0, 4.0, 6.0],
+        "time_signatures": ts_list,
+        "pred_grid": ref_grid,
+        "m1_preds": m1_full,
+    }
+    real_ex = beat_metre_nnx._build_real_grid_bm_example(
+        real_item,
+        np.random.default_rng(11),
+        max_beats=32,
+        feature_dim=96,
+        m1_dropout=0.0,
+        emit_jitter_pair=True,
+    )
+    n_r = int(np.sum(real_ex["valid_mask"] > 0.5))
+    assert np.any(np.abs(real_ex["x_beats"][:n_r, 90:96]) > 1e-4)
+    assert np.allclose(
+        real_ex["x_beats_jitter"][:n_r, 90:96],
+        real_ex["x_beats"][:n_r, 90:96],
+        atol=1e-6,
+    )

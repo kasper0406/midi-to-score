@@ -944,3 +944,23 @@ def test_cpu_fast_paths_numerical_parity() -> None:
     assert isinstance(vp_mv_w, memoryview)
     assert lb_w == 511
     assert vp_mv_w[1, 0] == pytest.approx(math.exp(-0.2), rel=1e-6)
+
+
+def test_hoisted_pass1_jit_thread_safe_cold_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent cold calls to `_get_hoisted_pass1_jit` return one initialized JIT callable."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from scorer.m2 import rerank as rerank_mod
+
+    monkeypatch.setattr(rerank_mod, "_HOISTED_PASS1_JIT_FN", None)
+    barrier = threading.Barrier(8)
+
+    def _fetch() -> object:
+        barrier.wait(timeout=10.0)
+        return rerank_mod._get_hoisted_pass1_jit()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fns = list(pool.map(lambda _i: _fetch(), range(8)))
+
+    assert all(fn is not None for fn in fns)
+    assert len({id(fn) for fn in fns}) == 1
