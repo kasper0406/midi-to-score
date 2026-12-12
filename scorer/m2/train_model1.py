@@ -971,13 +971,11 @@ def _sample_window_from_cached(
     """Sample a 30.72 s training window (plus optional ~123 s centered global context) with online augmentations."""
     win_sec = M1_WINDOW_FRAMES * FRAME_HOP_SEC  # 30.72 s
 
-    # Optional 1C continuous piece-level expressive tempo-curve warping before window slicing
+    # Piece-level synthetic trajectory replacement is reserved for synthetic PDMX scores;
+    # cached human ASAP/external performances preserve their real expressive timing.
     warp_fn = None
     inv_warp_fn = None
     eff_duration_sec = float(item.duration_sec)
-    if rubato_aug_prob > 0.0 and rng.random() < float(rubato_aug_prob) and len(item.beats_sec) >= 6:
-        _b_new, warp_fn, inv_warp_fn = _build_piece_rubato_warp_map(item.beats_sec, item.downbeats_sec, rng)
-        eff_duration_sec = max(0.5, float(warp_fn(item.duration_sec)))
 
     # 80% time-stretch in [0.78x, 1.30x], 20% exact 1.0x
     if rng.random() < 0.80:
@@ -1143,8 +1141,14 @@ def _sample_window_from_cached(
             if lead_sec - 3.0 <= dbt <= lead_sec + win_sec + 3.0:
                 w_dbs.append(dbt)
 
-    if sparse_opening_prob > 0.0 and rng.random() < float(sparse_opening_prob):
-        w_notes = apply_sparse_opening_thinning(w_notes, w_beats, rng, window_start_sec=lead_sec)
+    if sparse_opening_prob > 0.0 and t_lo <= 1e-6 and rng.random() < float(sparse_opening_prob):
+        w_notes = apply_sparse_opening_thinning(
+            w_notes,
+            w_beats,
+            rng,
+            window_start_sec=lead_sec,
+            max_sparse_beats=1,
+        )
 
     # Preserve active time signature at local window start (lead_sec) plus any mid-window TS changes
     w_ts: List[Tuple[float, TimeSignature, int]] = []
@@ -1210,6 +1214,12 @@ def _sample_window_from_pdmx(
     else:
         idx = int(rng.integers(0, len(pdmx_scores)))
     bars, notes, _is_rare = pdmx_scores[idx]
+    orig_n_bars = len(bars)
+    orig_n_beats = 0
+    if sparse_opening_prob > 0.0:
+        from .synth import _build_score_beat_grid
+
+        orig_n_beats = len(_build_score_beat_grid(bars)[0])
     tgt_sec = (global_tokens * M1_GLOBAL_STRIDE * FRAME_HOP_SEC + 2.0) if global_tokens > 0 else (M1_WINDOW_FRAMES * FRAME_HOP_SEC)
     use_b_crop = bool(boundary_crop_prob > 0.0 and rng.random() < float(boundary_crop_prob))
     eff_tgt_sec: Optional[float] = tgt_sec
@@ -1251,9 +1261,16 @@ def _sample_window_from_pdmx(
         start = int(rng.integers(0, total_f - M1_WINDOW_FRAMES + 1))
     start = start - (start % M1_STRIDE)
     p_notes = list(perf.notes)
-    if sparse_opening_prob > 0.0 and rng.random() < float(sparse_opening_prob):
+    is_uncropped_opening = (
+        start == 0 and len(bars) == orig_n_bars and len(perf.beats_sec) == orig_n_beats
+    )
+    if sparse_opening_prob > 0.0 and is_uncropped_opening and rng.random() < float(sparse_opening_prob):
         p_notes = apply_sparse_opening_thinning(
-            p_notes, perf.beats_sec, rng, window_start_sec=float(start) * FRAME_HOP_SEC
+            p_notes,
+            perf.beats_sec,
+            rng,
+            window_start_sec=float(start) * FRAME_HOP_SEC,
+            max_sparse_beats=1,
         )
     return _encode_and_slice_model1_window(
         p_notes,
@@ -1278,29 +1295,12 @@ def _group_pool_by_work(items: Sequence[CachedPieceData]) -> List[List[CachedPie
     return list(by_w.values())
 
 
-def sample_training_batch(
+def _resolve_source_mix_probs(
     pools: Dict[str, List[CachedPieceData]],
     pdmx_scores: Sequence[Tuple[List[ScoreBar], List[ScoreNote], bool]],
-    batch_size: int,
-    rng: np.random.Generator,
-    *,
-    mix_weights: Sequence[float] = (0.45, 0.25, 0.23, 0.07),
-    work_buckets: Optional[Dict[str, List[List[CachedPieceData]]]] = None,
-    rubato_bank: Optional[Sequence[np.ndarray]] = None,
-    global_tokens: int = 0,
-    global_dropout_prob: float = 0.40,
-    pdmx_rare_indices: Optional[Sequence[int]] = None,
-    pdmx_common_indices: Optional[Sequence[int]] = None,
-    rare_metre_prob: float = 0.48,
-    include_cluster_periodicity: bool = False,
-    boundary_crop_prob: float = 0.0,
-    rubato_aug_prob: float = 0.0,
-    sparse_opening_prob: float = 0.0,
-) -> Dict[str, np.ndarray]:
-    """Sample a work-balanced batch of `[B, 1536, 272/284]` windows (plus optional global context with 40% dropout)."""
-    if pdmx_scores and (pdmx_rare_indices is None or pdmx_common_indices is None):
-        pdmx_rare_indices = [i for i, sc in enumerate(pdmx_scores) if sc[2]]
-        pdmx_common_indices = [i for i, sc in enumerate(pdmx_scores) if not sc[2]]
+    mix_weights: Sequence[float],
+) -> Tuple[List[str], List[float]]:
+    """Compute normalized per-source sampling probabilities matching `sample_training_batch`."""
     if len(mix_weights) >= 5:
         w_pdmx, w_clean, w_audio, w_deg, w_ext = (
             float(mix_weights[0]),
@@ -1341,8 +1341,39 @@ def sample_training_batch(
     else:
         avail = base_avail + [("train_external", ext_w)]
     tot_w = sum(w for _, w in avail)
+    if tot_w <= 0.0:
+        raise ValueError(
+            f"No eligible training source pool has positive weight for mix_weights={list(mix_weights)}: avail={avail}"
+        )
     probs = [w / tot_w for _, w in avail]
     names = [n for n, _ in avail]
+    return names, probs
+
+
+def sample_training_batch(
+    pools: Dict[str, List[CachedPieceData]],
+    pdmx_scores: Sequence[Tuple[List[ScoreBar], List[ScoreNote], bool]],
+    batch_size: int,
+    rng: np.random.Generator,
+    *,
+    mix_weights: Sequence[float] = (0.45, 0.25, 0.23, 0.07),
+    work_buckets: Optional[Dict[str, List[List[CachedPieceData]]]] = None,
+    rubato_bank: Optional[Sequence[np.ndarray]] = None,
+    global_tokens: int = 0,
+    global_dropout_prob: float = 0.40,
+    pdmx_rare_indices: Optional[Sequence[int]] = None,
+    pdmx_common_indices: Optional[Sequence[int]] = None,
+    rare_metre_prob: float = 0.48,
+    include_cluster_periodicity: bool = False,
+    boundary_crop_prob: float = 0.0,
+    rubato_aug_prob: float = 0.0,
+    sparse_opening_prob: float = 0.0,
+) -> Dict[str, np.ndarray]:
+    """Sample a work-balanced batch of `[B, 1536, 272/284]` windows (plus optional global context with 40% dropout)."""
+    if pdmx_scores and (pdmx_rare_indices is None or pdmx_common_indices is None):
+        pdmx_rare_indices = [i for i, sc in enumerate(pdmx_scores) if sc[2]]
+        pdmx_common_indices = [i for i, sc in enumerate(pdmx_scores) if not sc[2]]
+    names, probs = _resolve_source_mix_probs(pools, pdmx_scores, mix_weights)
 
     xs, masks, xgs, gms = [], [], [], []
     t_lists: Dict[str, List[np.ndarray]] = {}
@@ -1846,6 +1877,67 @@ def fit_event_calibration(
     return temp, bias
 
 
+def _model1_work_obj(m: Dict[str, float]) -> float:
+    """Compute balanced work-macro selection objective from `evaluate_model1_dev` metrics."""
+    return (
+        0.35 * float(m["dev_work_beat_f1"])
+        + 0.30 * float(m["dev_work_db_f1"])
+        + 0.15 * float(m.get("dev_work_cmlt", m["dev_cmlt"]))
+        + 0.20 * float(m["dev_work_grp"])
+    )
+
+
+def _select_work_stratified_items(
+    items: Sequence[CachedPieceData],
+    max_items: int,
+) -> List[CachedPieceData]:
+    """Deterministically select up to `max_items` pieces round-robin across canonical works."""
+    if max_items <= 0 or not items:
+        return []
+    if len(items) <= max_items:
+        return list(items)
+    by_work: Dict[str, List[CachedPieceData]] = {}
+    for it in sorted(items, key=lambda x: (str(x.canonical_work_id), str(x.piece_id))):
+        by_work.setdefault(str(it.canonical_work_id), []).append(it)
+    work_keys = sorted(by_work.keys())
+    out: List[CachedPieceData] = []
+    layer = 0
+    while len(out) < max_items:
+        added = False
+        for wk in work_keys:
+            bucket = by_work[wk]
+            if layer < len(bucket):
+                out.append(bucket[layer])
+                added = True
+                if len(out) >= max_items:
+                    break
+        if not added:
+            break
+        layer += 1
+    return out
+
+
+def _parse_calibration_spec(
+    cal: Optional[dict],
+) -> Tuple[float, Optional[List[float]], "ReconcilerConfig"]:
+    """Extract `(event_temp, event_bias, ReconcilerConfig)` from serialized calibration metadata."""
+    from .reconciler import ReconcilerConfig
+
+    if not isinstance(cal, dict):
+        return 1.0, None, ReconcilerConfig()
+    raw_t = cal.get("event_temp", 1.0)
+    temp = float(raw_t if raw_t is not None else 1.0)
+    raw_b = cal.get("event_bias")
+    bias = [float(x) for x in raw_b] if raw_b is not None else None
+    raw_rc = cal.get("reconciler_config")
+    if isinstance(raw_rc, dict):
+        valid_fields = set(ReconcilerConfig.__dataclass_fields__.keys())
+        rc = ReconcilerConfig(**{k: v for k, v in raw_rc.items() if k in valid_fields})
+    else:
+        rc = ReconcilerConfig()
+    return temp, bias, rc
+
+
 def evaluate_model1_dev(
     model: SymbolicBeatTrackerNNX,
     dev_items: Sequence[CachedPieceData],
@@ -1895,19 +1987,20 @@ def evaluate_model1_dev(
         results = list(ex.map(_eval_one, zip(items_slice, preds)))
 
     bf1s, dbf1s, cmlts, grp_accs, wts_accs = [], [], [], [], []
-    by_work: Dict[str, List[Tuple[float, float, float, float]]] = {}
+    by_work: Dict[str, List[Tuple[float, float, float, float, float]]] = {}
     for wid, bf1, dbf1, cmlt, gacc, wacc in results:
         bf1s.append(bf1)
         dbf1s.append(dbf1)
         cmlts.append(cmlt)
         grp_accs.append(gacc)
         wts_accs.append(wacc)
-        by_work.setdefault(wid, []).append((bf1, dbf1, gacc, wacc))
+        by_work.setdefault(wid, []).append((bf1, dbf1, cmlt, gacc, wacc))
 
     w_bf1 = float(np.mean([np.mean([v[0] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
     w_dbf1 = float(np.mean([np.mean([v[1] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
-    w_grp = float(np.mean([np.mean([v[2] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
-    w_wts = float(np.mean([np.mean([v[3] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
+    w_cmlt = float(np.mean([np.mean([v[2] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
+    w_grp = float(np.mean([np.mean([v[3] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
+    w_wts = float(np.mean([np.mean([v[4] for v in vs]) for vs in by_work.values()])) if by_work else 0.0
     return {
         "dev_beat_f1": float(np.mean(bf1s)) if bf1s else 0.0,
         "dev_db_f1": float(np.mean(dbf1s)) if dbf1s else 0.0,
@@ -1916,6 +2009,7 @@ def evaluate_model1_dev(
         "dev_written_ts_acc": float(np.mean(wts_accs)) if wts_accs else 0.0,
         "dev_work_beat_f1": w_bf1,
         "dev_work_db_f1": w_dbf1,
+        "dev_work_cmlt": w_cmlt,
         "dev_work_grp": w_grp,
         "dev_work_wts": w_wts,
     }
@@ -1926,31 +2020,69 @@ def fit_reconciler_calibration(
     dev_items: Sequence[CachedPieceData],
     *,
     max_items: int = 84,
+    clean_dev_items: Optional[Sequence[CachedPieceData]] = None,
+    clean_max_items: Optional[int] = None,
+    inherited_calibration: Optional[dict] = None,
 ) -> Tuple[float, List[float], Dict[str, float]]:
-    """Tune split `(beat_bias, db_bias)` + `ReconcilerConfig` on `internal_dev` with balanced work-level objective."""
+    """Tune split `(beat_bias, db_bias)` + `ReconcilerConfig` on `internal_dev` with dual-domain joint search."""
     from concurrent.futures import ThreadPoolExecutor
     import mir_eval
     from .diagnostics import compute_metre_diagnostics
     from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
 
-    cached = []
     use_cp = int(model.config.input_dim) >= M1_INPUT_DIM_V7
-    for item in dev_items[:max_items]:
-        x_in = item.x if (item.x is not None and item.x.shape[1] >= int(model.config.input_dim)) else encode_piece_frames(
-            item.notes,
-            item.pedals,
-            offset_semantics=item.offset_semantics,
-            total_duration_sec=item.duration_sec,
-            include_cluster_periodicity=use_cp,
-        )
-        em = predict_piece_model1(model, x_in, batch_size=2)
-        cached.append((item, em))
 
-    best_obj = -1.0
-    best_bias = [0.0, 0.0, 0.0]
-    best_cfg_dict = asdict(ReconcilerConfig())
+    def _cache_raw(items_seq: Sequence[CachedPieceData]) -> List[Tuple[CachedPieceData, Dict[str, np.ndarray]]]:
+        out_c: List[Tuple[CachedPieceData, Dict[str, np.ndarray]]] = []
+        for item in items_seq:
+            x_in = (
+                item.x
+                if (item.x is not None and item.x.shape[1] >= int(model.config.input_dim))
+                else encode_piece_frames(
+                    item.notes,
+                    item.pedals,
+                    offset_semantics=item.offset_semantics,
+                    total_duration_sec=item.duration_sec,
+                    include_cluster_periodicity=use_cp,
+                )
+            )
+            out_c.append((item, predict_piece_model1(model, x_in, batch_size=2)))
+        return out_c
 
-    def _eval_cfg(shifted_pairs, cfg_obj):
+    cached_primary = _cache_raw(dev_items[:max_items])
+    if clean_dev_items:
+        clean_slice = clean_dev_items if clean_max_items is None else clean_dev_items[:clean_max_items]
+        cached_clean = _cache_raw(clean_slice)
+    else:
+        cached_clean = []
+
+    if not cached_primary:
+        return 1.0, [0.0, 0.0, 0.0], asdict(ReconcilerConfig())
+
+    def _shift_emissions(
+        cached_pairs: Sequence[Tuple[CachedPieceData, Dict[str, np.ndarray]]],
+        temp: float,
+        bias_3: Sequence[float],
+    ) -> List[Tuple[CachedPieceData, Dict[str, np.ndarray]]]:
+        t_val = float(temp)
+        b0, b1, b2 = float(bias_3[0]), float(bias_3[1]), float(bias_3[2])
+        shifted: List[Tuple[CachedPieceData, Dict[str, np.ndarray]]] = []
+        for item, em in cached_pairs:
+            lg = em["event_logits"].astype(np.float64).copy()
+            if t_val != 1.0:
+                lg = lg / t_val
+            lg[:, 0] += b0
+            lg[:, 1] += b1
+            lg[:, 2] += b2
+            lg_shift = lg - np.max(lg, axis=-1, keepdims=True)
+            ex_l = np.exp(lg_shift)
+            em_u = dict(em)
+            em_u["event_logits"] = lg.astype(np.float32)
+            em_u["event_probs"] = (ex_l / np.sum(ex_l, axis=-1, keepdims=True)).astype(np.float32)
+            shifted.append((item, em_u))
+        return shifted
+
+    def _eval_domain(ex: ThreadPoolExecutor, shifted_pairs, cfg_obj: ReconcilerConfig) -> Tuple[float, float, float, float, float, float]:
         def _score_one(pair, _cfg=cfg_obj):
             it, em_u = pair
             grid = reconcile_beats_semi_markov(em_u, config=_cfg, use_rust=True)
@@ -1960,42 +2092,104 @@ def fit_reconciler_calibration(
             rdb = np.asarray(it.downbeats_sec, dtype=np.float64)
             bf1 = float(mir_eval.beat.f_measure(rb, eb)) if len(eb) >= 2 else 0.0
             dbf1 = float(mir_eval.beat.f_measure(rdb, edb)) if len(edb) >= 1 and len(rdb) >= 1 else 0.0
-            _, cmlt, _, _ = mir_eval.beat.continuity(rb, eb) if len(eb) >= 2 else (0.0, 0.0, 0.0, 0.0)
-            gacc = compute_metre_diagnostics(rb, it.time_signatures, grid).pulse_grouping_acc
-            return it.canonical_work_id, (0.35 * bf1 + 0.30 * dbf1 + 0.15 * float(cmlt) + 0.20 * gacc)
+            cmlt = float(mir_eval.beat.continuity(rb, eb)[1]) if len(eb) >= 2 else 0.0
+            md = compute_metre_diagnostics(rb, it.time_signatures, grid)
+            return it.canonical_work_id, bf1, dbf1, cmlt, md.pulse_grouping_acc, md.written_ts_acc
 
-        by_w: Dict[str, List[float]] = {}
-        for wid, sc in ex.map(_score_one, shifted_pairs):
-            by_w.setdefault(wid, []).append(sc)
-        return float(np.mean([np.mean(v) for v in by_w.values()])) if by_w else 0.0
+        by_w: Dict[str, List[Tuple[float, float, float, float, float]]] = {}
+        for wid, bf1, dbf1, cmlt, gacc, wacc in ex.map(_score_one, shifted_pairs):
+            by_w.setdefault(wid, []).append((bf1, dbf1, cmlt, gacc, wacc))
+        if not by_w:
+            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        w_bf1 = float(np.mean([np.mean([v[0] for v in vs]) for vs in by_w.values()]))
+        w_db = float(np.mean([np.mean([v[1] for v in vs]) for vs in by_w.values()]))
+        w_cm = float(np.mean([np.mean([v[2] for v in vs]) for vs in by_w.values()]))
+        w_grp = float(np.mean([np.mean([v[3] for v in vs]) for vs in by_w.values()]))
+        w_wts = float(np.mean([np.mean([v[4] for v in vs]) for vs in by_w.values()]))
+        obj = 0.35 * w_bf1 + 0.30 * w_db + 0.15 * w_cm + 0.20 * w_grp
+        return w_bf1, w_db, w_cm, w_grp, w_wts, obj
 
-    best_shifted = None
+    bias_pairs = ((-0.2, 0.0), (0.0, 0.0), (0.2, 0.1), (0.4, 0.2), (0.6, 0.3), (0.8, 0.4))
+
     with ThreadPoolExecutor(max_workers=12) as ex:
-        for b_bt, b_db in ((-0.2, 0.0), (0.0, 0.0), (0.4, 0.2), (0.8, 0.4), (1.2, 0.6), (1.6, 0.8)):
-            shifted = []
-            for item, em in cached:
-                lg = em["event_logits"].astype(np.float64).copy()
-                lg[:, 1] += b_bt
-                lg[:, 2] += b_db
-                lg -= np.max(lg, axis=-1, keepdims=True)
-                ex_l = np.exp(lg)
-                em_u = dict(em)
-                em_u["event_probs"] = (ex_l / np.sum(ex_l, axis=-1, keepdims=True)).astype(np.float32)
-                shifted.append((item, em_u))
+        if isinstance(inherited_calibration, dict):
+            inh_temp, inh_bias_opt, inh_rc = _parse_calibration_spec(inherited_calibration)
+            inh_bias = inh_bias_opt if inh_bias_opt is not None else [0.0, 0.0, 0.0]
+            inh_p_m = _eval_domain(ex, _shift_emissions(cached_primary, inh_temp, inh_bias), inh_rc)
+            inh_p_db = inh_p_m[1]
+            if cached_clean:
+                inh_c_m = _eval_domain(ex, _shift_emissions(cached_clean, inh_temp, inh_bias), inh_rc)
+                inh_c_obj = inh_c_m[5]
+                inh_blended = 0.65 * inh_p_m[5] + 0.35 * inh_c_obj
+            else:
+                inh_c_obj = 0.0
+                inh_blended = inh_p_m[5]
 
+            base_kw = asdict(inh_rc)
+            search_groups: List[Tuple[float, List[float], List[ReconcilerConfig]]] = []
+            for b_bt, b_db in bias_pairs:
+                rc_list: List[ReconcilerConfig] = []
+                for anch in (False, True):
+                    for miss_w in (0.0, 0.25, 0.50):
+                        kw = dict(base_kw)
+                        kw["anchor_tempo"] = anch
+                        kw["missed_beat_weight"] = miss_w
+                        rc_list.append(ReconcilerConfig(**kw))
+                search_groups.append((inh_temp, [0.0, float(b_bt), float(b_db)], rc_list))
+            search_groups.append((1.0, [0.0, 0.0, 0.0], [ReconcilerConfig()]))
+
+            best_adm_blended = -1.0
+            best_adm: Optional[Tuple[float, List[float], Dict[str, float]]] = None
+            for cand_temp, cand_bias, rc_list in search_groups:
+                sh_p = _shift_emissions(cached_primary, cand_temp, cand_bias)
+                sh_c = _shift_emissions(cached_clean, cand_temp, cand_bias) if cached_clean else None
+                for cand_rc in rc_list:
+                    p_m = _eval_domain(ex, sh_p, cand_rc)
+                    if p_m[1] < inh_p_db - 0.0025:
+                        continue
+                    if sh_c is not None:
+                        c_m = _eval_domain(ex, sh_c, cand_rc)
+                        if c_m[5] < inh_c_obj - 0.0025:
+                            continue
+                        cand_blended = 0.65 * p_m[5] + 0.35 * c_m[5]
+                    else:
+                        cand_blended = p_m[5]
+                    if cand_blended > best_adm_blended:
+                        best_adm_blended = cand_blended
+                        best_adm = (cand_temp, list(cand_bias), asdict(cand_rc))
+
+            if best_adm is not None and best_adm_blended >= inh_blended + 0.0010:
+                return best_adm
+            return float(inh_temp), list(inh_bias), asdict(inh_rc)
+
+        best_obj = -1.0
+        best_bias = [0.0, 0.0, 0.0]
+        best_cfg_dict = asdict(ReconcilerConfig())
+        best_shifted_p = None
+        best_shifted_c = None
+        for b_bt, b_db in ((-0.2, 0.0), (0.0, 0.0), (0.4, 0.2), (0.8, 0.4), (1.2, 0.6), (1.6, 0.8)):
+            bias_3 = [0.0, float(b_bt), float(b_db)]
+            sh_p = _shift_emissions(cached_primary, 1.0, bias_3)
+            sh_c = _shift_emissions(cached_clean, 1.0, bias_3) if cached_clean else None
             for hw in (0.5, 0.75):
                 for gw in (0.8, 1.2):
                     for pw in (0.8, 1.2):
                         cfg = ReconcilerConfig(huber_weight=hw, grouping_weight=gw, phase_weight=pw)
-                        obj = _eval_cfg(shifted, cfg)
+                        p_m = _eval_domain(ex, sh_p, cfg)
+                        if sh_c is not None:
+                            c_m = _eval_domain(ex, sh_c, cfg)
+                            obj = 0.65 * p_m[5] + 0.35 * c_m[5]
+                        else:
+                            obj = p_m[5]
                         if obj > best_obj:
                             best_obj = obj
-                            best_bias = [0.0, float(b_bt), float(b_db)]
+                            best_bias = bias_3
                             best_cfg_dict = asdict(cfg)
-                            best_shifted = shifted
+                            best_shifted_p = sh_p
+                            best_shifted_c = sh_c
 
         # Stage-2 refinement: test Wave-3 duration-normalized / missed-beat / anchor-tempo DP modes
-        if best_shifted is not None:
+        if best_shifted_p is not None:
             base_hw = float(best_cfg_dict["huber_weight"])
             base_gw = float(best_cfg_dict["grouping_weight"])
             base_pw = float(best_cfg_dict["phase_weight"])
@@ -2012,7 +2206,12 @@ def fit_reconciler_calibration(
                             missed_beat_weight=miss_w,
                             anchor_tempo=anch,
                         )
-                        obj2 = _eval_cfg(best_shifted, cfg2)
+                        p_m2 = _eval_domain(ex, best_shifted_p, cfg2)
+                        if best_shifted_c is not None:
+                            c_m2 = _eval_domain(ex, best_shifted_c, cfg2)
+                            obj2 = 0.65 * p_m2[5] + 0.35 * c_m2[5]
+                        else:
+                            obj2 = p_m2[5]
                         if obj2 > best_obj:
                             best_obj = obj2
                             best_cfg_dict = asdict(cfg2)
@@ -2292,11 +2491,15 @@ def train_model1(
     eff_ext = float(max(0.0, min(0.80, external_mix))) if has_ext else 0.0
     eff_pdmx = float(max(0.0, min(0.95 - eff_ext, pdmx_mix)))
     rem = max(0.05, 1.0 - eff_pdmx - eff_ext)
-    main_mix = (eff_pdmx, rem * 0.44, rem * 0.42, rem * 0.14, eff_ext)
+    main_mix = (eff_pdmx, rem * 0.30, rem * 0.55, rem * 0.15, eff_ext)
     warm_ext = eff_ext * 0.50 if has_ext else 0.0
     warm_pdmx = max(0.0, 0.65 - warm_ext * 0.5)
     warm_rem = max(0.05, 1.0 - warm_pdmx - warm_ext)
     warmup_mix = (warm_pdmx, warm_rem * 0.51, warm_rem * 0.37, warm_rem * 0.12, warm_ext)
+
+    mix_names, mix_probs = _resolve_source_mix_probs(pools, pdmx_scores, main_mix)
+    mix_desc = ", ".join(f"{n}={p * 100.0:.2f}%" for n, p in zip(mix_names, mix_probs))
+    print(f"Realized main source mix: {mix_desc}", flush=True)
 
     task_args = [
         (
@@ -2350,7 +2553,78 @@ def train_model1(
     eval_model_tmpl = SymbolicBeatTrackerNNX(eval_cfg, rngs=nnx.Rngs(0))
     eval_gd, _, eval_rest = nnx.split(eval_model_tmpl, nnx.Param, ...)
 
+    primary_dev_pool = (
+        pools["dev_v050"]
+        if pools["dev_v050"]
+        else (pools["dev_v040"] if pools["dev_v040"] else pools["dev_clean"])
+    )
+    primary_tag = "v050" if pools["dev_v050"] else ("v040" if pools["dev_v040"] else "clean")
+    dev_clean_strat = (
+        _select_work_stratified_items(pools["dev_clean"], 84)
+        if (pools["dev_clean"] and primary_tag != "clean")
+        else []
+    )
+    inh_cal = (
+        init_payload.get("extra", {}).get("calibration")
+        if (init_payload is not None and isinstance(init_payload.get("extra"), dict))
+        else None
+    )
+    if not isinstance(inh_cal, dict):
+        inh_cal = None
+    eval_temp, eval_bias, eval_rec_cfg = _parse_calibration_spec(inh_cal)
+
+    def _eval_dev_dual(m: SymbolicBeatTrackerNNX) -> Tuple[Dict[str, float], Optional[Dict[str, float]], float]:
+        m_prim = evaluate_model1_dev(
+            m,
+            primary_dev_pool,
+            max_items=84,
+            event_temp=eval_temp,
+            event_bias=eval_bias,
+            reconciler_cfg=eval_rec_cfg,
+        )
+        s_prim = _model1_work_obj(m_prim)
+        if dev_clean_strat:
+            m_cln = evaluate_model1_dev(
+                m,
+                dev_clean_strat,
+                max_items=len(dev_clean_strat),
+                event_temp=eval_temp,
+                event_bias=eval_bias,
+                reconciler_cfg=eval_rec_cfg,
+            )
+            blended = 0.65 * s_prim + 0.35 * _model1_work_obj(m_cln)
+            return m_prim, m_cln, blended
+        return m_prim, None, s_prim
+
+    def _format_dev_log(
+        step_label: str,
+        m_prim: Dict[str, float],
+        m_cln: Optional[Dict[str, float]],
+        blended: float,
+    ) -> str:
+        msg = (
+            f"  [DEV {step_label}] {primary_tag} BF1={m_prim['dev_beat_f1']:.3f}(w={m_prim['dev_work_beat_f1']:.3f}) "
+            f"DBF1={m_prim['dev_db_f1']:.3f}(w={m_prim['dev_work_db_f1']:.3f}) "
+            f"CMLt={m_prim['dev_work_cmlt']:.3f} grp={m_prim['dev_grouping_acc']:.3f}(w={m_prim['dev_work_grp']:.3f}) "
+            f"wts={m_prim['dev_written_ts_acc']:.3f}(w={m_prim['dev_work_wts']:.3f})"
+        )
+        if m_cln is not None:
+            msg += (
+                f" | clean wBF1={m_cln['dev_work_beat_f1']:.3f} wDB={m_cln['dev_work_db_f1']:.3f} "
+                f"wCMLt={m_cln['dev_work_cmlt']:.3f} wGrp={m_cln['dev_work_grp']:.3f}"
+            )
+        return msg + f" | blend={blended:.4f}"
+
     try:
+        if init_payload is not None:
+            init_ema_model = nnx.merge(eval_gd, ema_state, eval_rest)
+            m_prim0, m_cln0, sc0 = _eval_dev_dual(init_ema_model)
+            rec0: Dict[str, object] = {"step": 0, "dev_tag": primary_tag, "dev_v040": m_prim0, "score": sc0}
+            if m_cln0 is not None:
+                rec0["dev_clean"] = m_cln0
+            history.append(rec0)
+            print(_format_dev_log("step 0 (init)", m_prim0, m_cln0, sc0), flush=True)
+
         for step in range(1, num_steps + 1):
             batch_np, worker_err = cpu_q.get()
             if worker_err is not None:
@@ -2376,31 +2650,23 @@ def train_model1(
 
             if step % eval_every == 0 or step == num_steps:
                 ema_model = nnx.merge(eval_gd, ema_state, eval_rest)
-                primary_dev_pool = (
-                    pools["dev_v050"]
-                    if pools["dev_v050"]
-                    else (pools["dev_v040"] if pools["dev_v040"] else pools["dev_clean"])
-                )
-                primary_tag = "v050" if pools["dev_v050"] else ("v040" if pools["dev_v040"] else "clean")
-                dev_v040_m = evaluate_model1_dev(ema_model, primary_dev_pool, max_items=84)
-                score = (
-                    0.35 * dev_v040_m["dev_work_beat_f1"]
-                    + 0.30 * dev_v040_m["dev_work_db_f1"]
-                    + 0.15 * dev_v040_m["dev_cmlt"]
-                    + 0.20 * dev_v040_m["dev_work_grp"]
-                )
-                rec = {"step": step, "dev_tag": primary_tag, "dev_v040": dev_v040_m, "score": score}
+                dev_v040_m, dev_cln_m, score = _eval_dev_dual(ema_model)
+                rec: Dict[str, object] = {"step": step, "dev_tag": primary_tag, "dev_v040": dev_v040_m, "score": score}
+                if dev_cln_m is not None:
+                    rec["dev_clean"] = dev_cln_m
                 history.append(rec)
-                print(
-                    f"  [DEV step {step}] {primary_tag} BF1={dev_v040_m['dev_beat_f1']:.3f}(w={dev_v040_m['dev_work_beat_f1']:.3f}) "
-                    f"DBF1={dev_v040_m['dev_db_f1']:.3f}(w={dev_v040_m['dev_work_db_f1']:.3f}) "
-                    f"CMLt={dev_v040_m['dev_cmlt']:.3f} grp={dev_v040_m['dev_grouping_acc']:.3f}(w={dev_v040_m['dev_work_grp']:.3f}) "
-                    f"wts={dev_v040_m['dev_written_ts_acc']:.3f}(w={dev_v040_m['dev_work_wts']:.3f})",
-                    flush=True,
-                )
+                print(_format_dev_log(f"step {step}", dev_v040_m, dev_cln_m, score), flush=True)
                 if score > best_score:
                     best_score = score
-                    save_nnx_checkpoint(best_path, ema_model, eval_cfg, {"step": step, "dev_tag": primary_tag, "dev_v040": dev_v040_m, "score": score})
+                    ckpt_extra: Dict[str, object] = {
+                        "step": step,
+                        "dev_tag": primary_tag,
+                        "dev_v040": dev_v040_m,
+                        "score": score,
+                    }
+                    if dev_cln_m is not None:
+                        ckpt_extra["dev_clean"] = dev_cln_m
+                    save_nnx_checkpoint(best_path, ema_model, eval_cfg, ckpt_extra)
                     saved_this_run = True
                 (output_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     finally:
@@ -2415,31 +2681,74 @@ def train_model1(
 
     best_model, extra = load_model1_checkpoint(best_path)
     cal_pool = pools["dev_v050"] if pools["dev_v050"] else (pools["dev_v040"] if pools["dev_v040"] else pools["dev_clean"])
-    temp, bias, rec_cfg_dict = fit_reconciler_calibration(best_model, cal_pool, max_items=84)
-    cal_dev = evaluate_model1_dev(
+    clean_cal_pool = pools["dev_clean"] if (pools["dev_clean"] and primary_tag != "clean") else None
+    if inh_cal is not None:
+        dev_selection = extra.get("dev_v040")
+        dev_uncalibrated_full = evaluate_model1_dev(best_model, cal_pool, max_items=len(cal_pool))
+    else:
+        dev_selection = None
+        dev_uncalibrated_full = extra.get("dev_v040")
+    temp, bias, rec_cfg_dict = fit_reconciler_calibration(
         best_model,
         cal_pool,
         max_items=84,
+        clean_dev_items=clean_cal_pool,
+        inherited_calibration=inh_cal,
+    )
+    valid_rc = set(ReconcilerConfig.__dataclass_fields__.keys())
+    tuned_rc = ReconcilerConfig(**{k: v for k, v in rec_cfg_dict.items() if k in valid_rc})
+    cal_dev = evaluate_model1_dev(
+        best_model,
+        cal_pool,
+        max_items=len(cal_pool),
         event_temp=temp,
         event_bias=bias,
-        reconciler_cfg=ReconcilerConfig(**rec_cfg_dict),
+        reconciler_cfg=tuned_rc,
     )
-    extra["calibration"] = {
+    cal_info: Dict[str, object] = {
         "event_temp": temp,
         "event_bias": bias,
         "reconciler_config": rec_cfg_dict,
         "dev_calibrated": cal_dev,
     }
+    if clean_cal_pool:
+        cal_dev_clean = evaluate_model1_dev(
+            best_model,
+            clean_cal_pool,
+            max_items=len(clean_cal_pool),
+            event_temp=temp,
+            event_bias=bias,
+            reconciler_cfg=tuned_rc,
+        )
+        cal_info["dev_calibrated_clean"] = cal_dev_clean
+        cal_info["blended_score"] = 0.65 * _model1_work_obj(cal_dev) + 0.35 * _model1_work_obj(cal_dev_clean)
+    else:
+        cal_info["blended_score"] = _model1_work_obj(cal_dev)
+
+    extra["dev_uncalibrated"] = dev_uncalibrated_full
+    if dev_selection is not None:
+        extra["dev_selection"] = dev_selection
+    extra["calibration"] = cal_info
     save_nnx_checkpoint(best_path, best_model, eval_cfg, extra)
     (output_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     val_summary = {
         "best_step": extra.get("step"),
         "best_score": extra.get("score"),
-        "dev_uncalibrated": extra.get("dev_v040"),
+        "selection_calibration": {
+            "event_temp": eval_temp,
+            "event_bias": eval_bias,
+            "anchor_tempo": eval_rec_cfg.anchor_tempo,
+            "missed_beat_weight": eval_rec_cfg.missed_beat_weight,
+        },
+        "dev_uncalibrated": dev_uncalibrated_full,
         "calibration": extra.get("calibration"),
     }
+    if dev_selection is not None:
+        val_summary["dev_selection"] = dev_selection
+    if "dev_clean" in extra:
+        val_summary["dev_selection_clean"] = extra.get("dev_clean")
     (output_dir / "val_metrics.json").write_text(json.dumps(val_summary, indent=2), encoding="utf-8")
-    print(f"Tuned reconciler on internal_dev: bias={bias}, cfg={rec_cfg_dict}, dev={cal_dev}", flush=True)
+    print(f"Tuned reconciler on internal_dev: bias={bias}, cfg={rec_cfg_dict}, cal={cal_info}", flush=True)
     return best_path
 
 

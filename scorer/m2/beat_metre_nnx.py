@@ -3274,7 +3274,9 @@ def _sample_bm_batch(
                 feature_dim=feature_dim,
                 augment=True,
                 boundary_crop_prob=boundary_crop_prob,
-                rubato_aug_prob=rubato_aug_prob,
+                # Keep real ASAP/external human timing intact and preserve exact 30% M1-dropout rate;
+                # synthetic 1C trajectory rubato is applied only on PDMX scores above.
+                rubato_aug_prob=0.0,
                 emit_jitter_pair=emit_jitter,
                 jitter_onset_ms=jitter_onset_ms,
             )

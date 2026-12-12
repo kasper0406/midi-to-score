@@ -933,3 +933,292 @@ def test_oof_checkpoint_backed_inference_builder(tmp_path: Path, monkeypatch: py
     assert train_it_v5["m1_preds"] is None
     assert isinstance(dev_it_v5["pred_grid"], BeatGridV2)
 
+
+def test_cached_sampler_ignores_piece_rubato_and_guards_sparse_opening(monkeypatch: pytest.MonkeyPatch):
+    """Cached real-performance sampling skips synthetic piece rubato replacement and mid-piece thinning."""
+    import scorer.m2.train_model1 as tm1
+
+    beats = 0.5 + np.arange(80, dtype=np.float64) * 0.5
+    notes, pedals, b_list, dbs, ts_list = _make_perf_from_beats(
+        beats, [(0, TimeSignature(4, 4), 4)]
+    )
+    item = CachedPieceData(
+        piece_id="cached_real_1",
+        canonical_work_id="chopin::etude_test",
+        split="train",
+        source_kind="asap_v050_fr",
+        steadiness="high_rubato",
+        has_ts_change=False,
+        is_rare_metre=False,
+        offset_semantics=0.0,
+        duration_sec=float(b_list[-1]) + 1.0,
+        notes=notes,
+        pedals=pedals,
+        x=None,
+        targets=None,
+        beats_sec=b_list,
+        downbeats_sec=dbs,
+        beat_types=["b"] * len(b_list),
+        time_signatures=ts_list,
+    )
+
+    warp_calls = []
+    thin_calls = []
+
+    def _forbid_warp(*_args, **_kwargs):
+        warp_calls.append(1)
+        raise AssertionError("Synthetic piece rubato warp must not run on cached real pieces")
+
+    def _record_thin(in_notes, *_args, **kwargs):
+        thin_calls.append(kwargs.get("max_sparse_beats"))
+        return list(in_notes)
+
+    monkeypatch.setattr(tm1, "_build_piece_rubato_warp_map", _forbid_warp)
+    monkeypatch.setattr(tm1, "apply_sparse_opening_thinning", _record_thin)
+
+    # Long piece with random window crop -> t_lo > 0 -> sparse thinning must NOT fire even with prob=1.0
+    for s in range(5):
+        xw, mw, _tw, _xg, _gm = _sample_window_from_cached(
+            item,
+            np.random.default_rng(100 + s),
+            global_tokens=0,
+            rubato_aug_prob=1.0,
+            sparse_opening_prob=1.0,
+        )
+        assert xw.shape == (M1_WINDOW_FRAMES, M1_INPUT_DIM)
+        assert float(np.sum(mw)) > 100.0
+    assert warp_calls == []
+    assert thin_calls == []
+
+    # Short piece whose window starts at t_lo == 0.0 -> sparse thinning fires with max_sparse_beats=1
+    short_beats = 0.5 + np.arange(20, dtype=np.float64) * 0.5
+    s_notes, s_pedals, s_blist, s_dbs, s_tslist = _make_perf_from_beats(
+        short_beats, [(0, TimeSignature(4, 4), 4)]
+    )
+    short_item = CachedPieceData(
+        piece_id="cached_short_1",
+        canonical_work_id="chopin::prelude_short",
+        split="train",
+        source_kind="asap_v050_fr",
+        steadiness="normal",
+        has_ts_change=False,
+        is_rare_metre=False,
+        offset_semantics=0.0,
+        duration_sec=float(s_blist[-1]) + 0.5,
+        notes=s_notes,
+        pedals=s_pedals,
+        x=None,
+        targets=None,
+        beats_sec=s_blist,
+        downbeats_sec=s_dbs,
+        beat_types=["b"] * len(s_blist),
+        time_signatures=s_tslist,
+    )
+    _sample_window_from_cached(
+        short_item,
+        np.random.default_rng(42),
+        global_tokens=0,
+        rubato_aug_prob=1.0,
+        sparse_opening_prob=1.0,
+    )
+    assert thin_calls == [1]
+
+
+def test_fit_reconciler_calibration_conservative_inherited_guardrail(monkeypatch: pytest.MonkeyPatch):
+    """Joint inherited-calibration search retains inherited config on marginal gains and switches when guardrails pass."""
+    from types import SimpleNamespace
+    import mir_eval
+    import scorer.m2.reconciler as rec_mod
+    import scorer.m2.diagnostics as diag_mod
+    import scorer.m2.train_model1 as tm1
+
+    def _mk_item(pid: str, wid: str) -> CachedPieceData:
+        beats = 0.5 + np.arange(16, dtype=np.float64) * 0.5
+        notes, pedals, b_list, dbs, ts_list = _make_perf_from_beats(beats, [(0, TimeSignature(4, 4), 4)])
+        x_stub = np.zeros((100, M1_INPUT_DIM), dtype=np.float16)
+        return CachedPieceData(
+            piece_id=pid,
+            canonical_work_id=wid,
+            split="internal_dev",
+            source_kind="asap_v050_fr",
+            steadiness="normal",
+            has_ts_change=False,
+            is_rare_metre=False,
+            offset_semantics=0.0,
+            duration_sec=8.5,
+            notes=notes,
+            pedals=pedals,
+            x=x_stub,
+            targets=None,
+            beats_sec=b_list,
+            downbeats_sec=dbs,
+            beat_types=["b"] * len(b_list),
+            time_signatures=ts_list,
+        )
+
+    dev_audio = [_mk_item("p_a", "work_a")]
+    dev_clean = [_mk_item("p_c", "work_c")]
+    dummy_model = SimpleNamespace(config=SimpleNamespace(input_dim=M1_INPUT_DIM))
+
+    monkeypatch.setattr(
+        tm1,
+        "predict_piece_model1",
+        lambda _m, _x, batch_size=2: {"event_logits": np.zeros((100, 3), dtype=np.float32)},
+    )
+
+    def _fake_reconcile(em_u, config=None, use_rust=True):
+        # Encode b_bt, anch, and domain marker via beats_sec / downbeats_sec
+        b_bt = round(float(em_u["event_logits"][0, 1]), 2)
+        is_clean = float(em_u["event_logits"][0, 0]) > 5.0
+        anch = 1.0 if bool(getattr(config, "anchor_tempo", False)) else 0.0
+        return SimpleNamespace(beats_sec=[b_bt, 1.0 if is_clean else 0.0], downbeats_sec=[b_bt, anch])
+
+    # Mark clean item logits so fake_reconcile can distinguish primary audio vs clean domain
+    dev_clean[0].x = None
+    monkeypatch.setattr(
+        tm1,
+        "encode_piece_frames",
+        lambda notes, *_a, **_kw: np.zeros((99, M1_INPUT_DIM), dtype=np.float32),
+    )
+
+    def _fake_predict(_m, x_in, batch_size=2):
+        logits = np.zeros((100, 3), dtype=np.float32)
+        if x_in.shape[0] == 99:
+            logits[:, 0] = 10.0  # clean sentinel
+        return {"event_logits": logits}
+
+    monkeypatch.setattr(tm1, "predict_piece_model1", _fake_predict)
+    monkeypatch.setattr(rec_mod, "reconcile_beats_semi_markov", _fake_reconcile)
+    monkeypatch.setattr(mir_eval.beat, "continuity", lambda _r, _e: (0.0, 0.80, 0.0, 0.0))
+    monkeypatch.setattr(
+        diag_mod,
+        "compute_metre_diagnostics",
+        lambda _rb, _ts, _g: SimpleNamespace(pulse_grouping_acc=0.80, written_ts_acc=0.80),
+    )
+
+    inherited = {
+        "event_temp": 1.0,
+        "event_bias": [0.0, 0.4, 0.2],
+        "reconciler_config": {
+            "huber_weight": 0.5,
+            "grouping_weight": 0.8,
+            "phase_weight": 0.8,
+            "missed_beat_weight": 0.5,
+            "anchor_tempo": True,
+        },
+    }
+
+    # Case 1: candidate b_bt=0.2 gives +0.05 pp blended gain -> below +0.10 pp threshold -> keep inherited
+    def _f1_marginal(ref, est):
+        if len(ref) == 16:  # beat check
+            return 0.8014 if abs(est[0] - 0.2) < 1e-3 else 0.80  # 0.35 * 0.0014 = +0.00049 (< +0.0010)
+        return 0.60 if est[1] > 0.5 else 0.50
+
+    monkeypatch.setattr(mir_eval.beat, "f_measure", _f1_marginal)
+    t1, b1, rc1 = tm1.fit_reconciler_calibration(
+        dummy_model, dev_audio, clean_dev_items=dev_clean, inherited_calibration=inherited
+    )
+    assert t1 == 1.0
+    assert b1 == [0.0, 0.4, 0.2]
+    assert rc1["anchor_tempo"] is True
+    assert rc1["missed_beat_weight"] == 0.5
+
+    # Case 2: candidate b_bt=0.6 gains hugely on clean (+10 pp) EXCEPT drops audio DB_F1 by -0.5 pp -> rejected;
+    # candidate b_bt=0.2 gains +2.0 pp BeatF1 with 0 DB drop -> accepted!
+    def _f1_guarded(ref, est):
+        b_bt = est[0]
+        if len(ref) == 16:  # beat check (est[1] == 1.0 iff clean domain)
+            if est[1] > 0.5 and abs(b_bt - 0.6) < 1e-3:
+                return 0.90
+            return 0.82 if abs(b_bt - 0.2) < 1e-3 else 0.80
+        # downbeat check
+        if abs(b_bt - 0.6) < 1e-3:
+            return 0.595 if est[1] > 0.5 else 0.50  # -0.005 > 0.0025 audio DB guardrail!
+        return 0.60 if est[1] > 0.5 else 0.50
+
+    monkeypatch.setattr(mir_eval.beat, "f_measure", _f1_guarded)
+    t2, b2, rc2 = tm1.fit_reconciler_calibration(
+        dummy_model, dev_audio, clean_dev_items=dev_clean, inherited_calibration=inherited
+    )
+    assert t2 == 1.0
+    assert b2 == [0.0, 0.2, 0.1]
+    assert rc2["anchor_tempo"] is True
+
+
+def test_beat_metre_oracle_branch_skips_synthetic_rubato_warp(monkeypatch: pytest.MonkeyPatch):
+    """BeatMetre `_sample_bm_batch` disables synthetic rubato replacement on real oracle items while preserving PDMX."""
+    import scorer.m2.synth as synth_mod
+    import scorer.m2.train_model1 as tm1
+
+    rng = np.random.default_rng(123)
+    beats = 0.5 + np.arange(40, dtype=np.float64) * 0.5
+    notes, pedals, b_list, dbs, ts_list = _make_perf_from_beats(
+        beats, [(0, TimeSignature(4, 4), 4)]
+    )
+
+    warp_calls = []
+
+    def _forbid_warp(*_args, **_kwargs):
+        warp_calls.append(1)
+        raise AssertionError("Real oracle branch must not replace trajectory with warp_performance_with_rubato_curve")
+
+    monkeypatch.setattr(tm1, "warp_performance_with_rubato_curve", _forbid_warp)
+
+    batch = _sample_bm_batch(
+        [[{"notes": notes, "pedals": pedals, "beats_sec": b_list, "downbeats_sec": dbs, "time_signatures": ts_list}]],
+        [],
+        [],
+        None,
+        batch_size=4,
+        rng=rng,
+        mix_weights=(0.0, 1.0, 0.0),
+        feature_dim=BM_FEATURE_DIM_V4,
+        rubato_aug_prob=1.0,
+    )
+    assert batch["x_beats"].shape == (4, 1024, BM_FEATURE_DIM_V4)
+    assert warp_calls == []
+
+    # PDMX branch still uses RubatoTrajectoryConfig(mode="mixed") when rubato_aug_prob=1.0
+    pdmx_bars, pdmx_notes = _make_score_bars_and_notes([(12, 4, 4)])
+    synth_cfgs = []
+    real_synth = synth_mod.synthesize_expressive_performance
+
+    def _spy_synth(*args, **kwargs):
+        synth_cfgs.append(kwargs.get("rubato_aug_config"))
+        return real_synth(*args, **kwargs)
+
+    monkeypatch.setattr(synth_mod, "synthesize_expressive_performance", _spy_synth)
+    _sample_bm_batch(
+        [],
+        [],
+        [(pdmx_bars, pdmx_notes, True)],
+        None,
+        batch_size=2,
+        rng=np.random.default_rng(456),
+        mix_weights=(0.0, 0.0, 1.0),
+        feature_dim=BM_FEATURE_DIM_V4,
+        rubato_aug_prob=1.0,
+    )
+    assert len(synth_cfgs) == 2 and all(cfg is not None and cfg.mode == "mixed" for cfg in synth_cfgs)
+
+
+def test_source_mix_and_pdmx_cropped_opening_guards(monkeypatch: pytest.MonkeyPatch):
+    """Source mix rejects empty/zero-weight configs and PDMX skips sparse thinning on mid-score crops."""
+    import scorer.m2.train_model1 as tm1
+
+    empty_pools = {k: [] for k in ("train_clean", "train_v050", "train_v040", "train_degraded", "train_external")}
+    with pytest.raises(ValueError, match="No eligible training source pool"):
+        tm1._resolve_source_mix_probs(empty_pools, [], (0.5, 0.3, 0.2, 0.0, 0.0))
+
+    long_bars, long_notes = _make_score_bars_and_notes([(80, 4, 4), (40, 3, 4)])
+    thin_calls = []
+    monkeypatch.setattr(tm1, "apply_sparse_opening_thinning", lambda ns, *_a, **_kw: (thin_calls.append(1), list(ns))[1])
+    _sample_window_from_pdmx(
+        [(long_bars, long_notes, True)],
+        np.random.default_rng(77),
+        global_tokens=0,
+        boundary_crop_prob=1.0,
+        sparse_opening_prob=1.0,
+    )
+    assert thin_calls == []
+
