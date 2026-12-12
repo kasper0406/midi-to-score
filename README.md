@@ -47,7 +47,7 @@ flowchart LR
 ```
 
 - **Model 1 v8 — `SymbolicBeatTrackerNNX` (`4,259,797` params):** `25 Hz` (`768` tokens) local RoPE Transformer over `284` channels (piano roll + 49-lag comb periodicity + 12-lag rubato-invariant onset-cluster periodicity + sub-harmonic ratios + bass/mid/treble register-separated IOI salience + tempo-adaptive chroma self-similarity) fused with a centered `122.88 s` (`192 × 64` max+mean) position-aware global phrase branch, trained on `1,057` real canonical works + `48%` rare-metre-balanced PDMX synthesis.
-- **Shared Rust Semi-Markov Reconciler (`scorer/rust_reconciler/`):** Candidate-thinned DP (`block_size=4`, `beam_width=32`) with anchor-tempo drift control, interior missed-beat penalty, confidence-gated `±5`-bin rubato transitions, `subbeat_probs` interior scoring, `0.5×` subdivision-rejecting phase scoring, global bar-phase Viterbi alignment, Top-K diverse hypothesis extraction, and full `UserOverrideLock` support (`scorer_reconcile_v5` C ABI, backward-compatible with `v4`).
+- **Shared Rust Semi-Markov Reconciler (`scorer/rust_reconciler/`):** Candidate-thinned DP (`block_size=4`, `beam_width=32`) with anchor-tempo drift control, interior missed-beat penalty, built-in trailing-silence tail-stop, confidence-gated `±5`-bin rubato transitions, `subbeat_probs` interior scoring, `0.5×` subdivision-rejecting phase scoring, global bar-phase Viterbi alignment, Top-K diverse hypothesis extraction, and full `UserOverrideLock` support (`scorer_reconcile` C ABI v7).
 - **Global Metre & Phase — `BeatMetreTransformerNNX` v4 (`695,072` params):** 4-layer beat-synchronous RoPE Transformer over up to `1024` beats (`96` per-beat rhythmic/harmonic/accompaniment-contour/rhythm-histogram lag `1..16`, `V→I` bass arrival, pickup, and Model 1 posterior features), trained on real Model 1 v8 predicted grids across `1,057` works, driving a dwell-constrained (`min_dwell_bars=6`) & Model 1 `ts_change_probs` boundary-gated whole-piece downbeat, pulse-grouping, and written time-signature (`18` classes) Viterbi refiner.
 - **Two-Pass Model 2 v2 — `TwoPassNoteRefinerNNX` (`1,218,997` params, `d=144`, `FFN 2×`):**
   - **Pass 1 (`0.52M`):** 3-layer RoPE Transformer on `512`-note windows `[1, 512, 64]` → quantized onset (`29` classes, incl. `±1/12`), LH/RH staff, and `0.5×/1×/2×` written-scale check, decoded via chord-clustered beat-subdivision DP & physical hand-span Viterbi.
@@ -133,7 +133,7 @@ JAX_PLATFORMS=cpu python -m scorer.m2.export_nnx \
 
 ### Rust Reconciler C ABI (Swift / iOS)
 
-`scorer/rust_reconciler/src/ffi.rs` exports `scorer_reconcile_v5` (C ABI v5, exposing `anchor_tempo`, `missed_beat_weight`, and `duration_normalize`, plus backward-compatible `scorer_reconcile_v4`) via `extern "C"` for building an iOS static library / `xcframework` (`aarch64-apple-ios`) with zero Python runtime dependency. Run Rust unit tests with:
+`scorer/rust_reconciler/src/ffi.rs` exports `scorer_reconcile` (C ABI v7, exposing `anchor_tempo`, `missed_beat_weight`, `duration_normalize`, and built-in trailing-silence tail-stop) via `extern "C"` for building an iOS static library / `xcframework` (`aarch64-apple-ios`) with zero Python runtime dependency. Run Rust unit tests with:
 
 ```bash
 cd scorer/rust_reconciler && cargo test --no-default-features
