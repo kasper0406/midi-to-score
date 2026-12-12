@@ -3,6 +3,8 @@
 pub mod dynamics;
 pub mod ornaments;
 pub mod ottava;
+pub mod repeats;
+pub mod simplify;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,6 +17,8 @@ pub const DIVISIONS_PER_QUARTER: i32 = 24;
 pub enum EngravingError {
     #[error("invalid measure layout: {0}")]
     InvalidLayout(String),
+    #[error("{0}")]
+    InvalidSimplifyMode(String),
 }
 
 /// Contiguous per-measure global division bounds and metrical beat lengths.
