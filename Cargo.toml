@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/score-domain",
+    "crates/score-features",
+    "crates/score-rhythm",
+    "crates/score-decode",
+    "crates/score-engraving",
+    "crates/score-engine",
+    "crates/score-baseline",
+    "crates/score-python",
+    "crates/score-ffi",
+]
+exclude = [
+    "scorer/rust_reconciler",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+quick-xml = "0.37"
+pyo3 = "0.23"
+numpy = "0.23"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

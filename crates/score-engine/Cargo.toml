@@ -1,0 +1,15 @@
+[package]
+name = "score-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+score-domain = { path = "../score-domain" }
+score-features = { path = "../score-features" }
+score-rhythm = { path = "../score-rhythm" }
+score-decode = { path = "../score-decode" }
+score-engraving = { path = "../score-engraving" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

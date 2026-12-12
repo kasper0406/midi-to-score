@@ -1,0 +1,26 @@
+[package]
+name = "score-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+test = false
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+score-domain = { path = "../score-domain" }
+score-features = { path = "../score-features" }
+score-rhythm = { path = "../score-rhythm" }
+score-decode = { path = "../score-decode" }
+score-engraving = { path = "../score-engraving" }
+score-engine = { path = "../score-engine" }
+score-baseline = { path = "../score-baseline" }
+pyo3.workspace = true
+numpy.workspace = true
+serde_json.workspace = true

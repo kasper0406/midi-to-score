@@ -17,6 +17,7 @@ import copy
 import math
 from typing import List, Mapping, Sequence, Tuple
 
+from . import _native
 from .ottava import clone_note_ottava_probs
 from .types import NoteEvent, PedalInterval, ScoreResult
 
@@ -32,45 +33,19 @@ def sanitize_note_events(
     default_fallback_dur_sec: float = _DEFAULT_FALLBACK_NOTE_DUR_SEC,
 ) -> List[NoteEvent]:
     """Drop notes with non-finite onsets and sanitize non-finite or inverted note offsets."""
-    out: List[NoteEvent] = []
-    for n in notes:
-        if not math.isfinite(n.onset_sec):
-            continue
-        if not math.isfinite(n.offset_sec):
-            out.append(
-                NoteEvent(
-                    onset_sec=float(n.onset_sec),
-                    offset_sec=float(n.onset_sec + default_fallback_dur_sec),
-                    pitch=n.pitch,
-                    velocity=n.velocity,
-                    note_id=n.note_id,
-                )
-            )
-        elif n.offset_sec < n.onset_sec:
-            out.append(
-                NoteEvent(
-                    onset_sec=float(n.onset_sec),
-                    offset_sec=float(n.onset_sec),
-                    pitch=n.pitch,
-                    velocity=n.velocity,
-                    note_id=n.note_id,
-                )
-            )
-        else:
-            out.append(n)
-    return out
+    rows = _native.sanitize_note_events(
+        notes, default_fallback_dur_sec=float(default_fallback_dur_sec)
+    )
+    return [
+        NoteEvent(onset_sec=on, offset_sec=off, pitch=pitch, velocity=vel, note_id=nid)
+        for on, off, pitch, vel, nid in rows
+    ]
 
 
 def sanitize_pedal_intervals(pedals: Sequence[PedalInterval]) -> List[PedalInterval]:
     """Drop non-finite, inverted, or near-zero-length sustain pedal intervals."""
-    out: List[PedalInterval] = []
-    for p in pedals:
-        if not (math.isfinite(p.onset_sec) and math.isfinite(p.offset_sec)):
-            continue
-        if p.offset_sec <= p.onset_sec + _MIN_CLIPPED_PEDAL_DUR_SEC:
-            continue
-        out.append(p)
-    return out
+    rows = _native.sanitize_pedal_intervals(pedals)
+    return [PedalInterval(onset_sec=on, offset_sec=off, value=val) for on, off, val in rows]
 
 
 def trim_performance_silence(
@@ -93,61 +68,21 @@ def trim_performance_silence(
         `(trimmed_notes, trimmed_pedals, trim_offset_sec)` where `trim_offset_sec >= 0.0`.
         For an empty note list (or no finite note onsets), returns `([], [], 0.0)`.
     """
-    lead_m = float(lead_margin_sec)
-    tail_m = float(tail_margin_sec)
-    if not (math.isfinite(lead_m) and lead_m >= 0.0):
-        raise ValueError(f"lead_margin_sec must be finite and >= 0, got {lead_margin_sec!r}")
-    if not (math.isfinite(tail_m) and tail_m >= 0.0):
-        raise ValueError(f"tail_margin_sec must be finite and >= 0, got {tail_margin_sec!r}")
-
-    if not notes:
-        return [], [], 0.0
-
-    clean_notes = sanitize_note_events(notes)
-    if not clean_notes:
-        return [], [], 0.0
-
-    first_onset = min(n.onset_sec for n in clean_notes)
-    last_offset = max(max(n.onset_sec, n.offset_sec) for n in clean_notes)
-
-    raw_trim = first_onset - lead_m
-    trim_offset_sec = float(round(raw_trim, 12)) if raw_trim > 1e-12 else 0.0
-
-    if trim_offset_sec == 0.0:
-        trimmed_notes = clean_notes
-    else:
-        trimmed_notes = [
-            NoteEvent(
-                onset_sec=float(round(n.onset_sec - trim_offset_sec, 12)),
-                offset_sec=float(round(n.offset_sec - trim_offset_sec, 12)),
-                pitch=n.pitch,
-                velocity=n.velocity,
-                note_id=n.note_id,
-            )
-            for n in clean_notes
-        ]
-
-    span_start = trim_offset_sec
-    span_end = last_offset + tail_m
-    active_dur = max(0.0, float(round(span_end - span_start, 12)))
-
-    trimmed_pedals: List[PedalInterval] = []
-    for p in pedals:
-        if not (math.isfinite(p.onset_sec) and math.isfinite(p.offset_sec)):
-            continue
-        if p.offset_sec <= span_start or p.onset_sec >= span_end:
-            continue
-        if trim_offset_sec == 0.0:
-            c_on = max(0.0, float(p.onset_sec))
-            c_off = min(active_dur, float(p.offset_sec))
-        else:
-            c_on = max(0.0, float(round(p.onset_sec - trim_offset_sec, 12)))
-            c_off = min(active_dur, float(round(p.offset_sec - trim_offset_sec, 12)))
-        if c_off <= c_on + _MIN_CLIPPED_PEDAL_DUR_SEC:
-            continue
-        trimmed_pedals.append(PedalInterval(onset_sec=c_on, offset_sec=c_off, value=p.value))
-
-    return trimmed_notes, trimmed_pedals, trim_offset_sec
+    note_rows, pedal_rows, trim_off = _native.trim_performance_silence(
+        notes,
+        pedals,
+        lead_margin_sec=float(lead_margin_sec),
+        tail_margin_sec=float(tail_margin_sec),
+    )
+    trimmed_notes = [
+        NoteEvent(onset_sec=on, offset_sec=off, pitch=pitch, velocity=vel, note_id=nid)
+        for on, off, pitch, vel, nid in note_rows
+    ]
+    trimmed_pedals = [
+        PedalInterval(onset_sec=on, offset_sec=off, value=val)
+        for on, off, val in pedal_rows
+    ]
+    return trimmed_notes, trimmed_pedals, float(trim_off)
 
 
 def restore_score_timestamps(result: ScoreResult, trim_offset_sec: float) -> ScoreResult:

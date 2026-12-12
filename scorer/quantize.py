@@ -8,6 +8,7 @@ from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
+from . import _native
 from .types import BeatGrid, NoteEvent, PedalInterval, PedalLine, QuantizedNote
 
 # Divisions per quarter note used throughout quantization and MusicXML export.
@@ -153,60 +154,17 @@ def simplify_pedals(
     """Merge short pedal gaps, drop blips, and quantize pedal lines onto the beat grid."""
     if not pedals:
         return []
-    ordered = sorted(
-        (p for p in pedals if p.offset_sec > p.onset_sec),
-        key=lambda p: (p.onset_sec, p.offset_sec),
+    grid_v2 = beat_grid._ensure_native() if hasattr(beat_grid, "_ensure_native") else None
+    rows = _native.simplify_pedals(
+        pedals,
+        beats_sec=beat_grid.beats_sec,
+        tempo_bpm_median=float(beat_grid.tempo_bpm_median),
+        fallback_qpb=float(beat_grid.time_signature.quarters_per_beat),
+        grid_v2=grid_v2,
+        min_duration_sec=float(min_duration_sec),
+        merge_gap_sec=float(merge_gap_sec),
     )
-    if not ordered:
-        return []
-
-    merged: List[Tuple[float, float]] = [(ordered[0].onset_sec, ordered[0].offset_sec)]
-    for p in ordered[1:]:
-        prev_on, prev_off = merged[-1]
-        if p.onset_sec - prev_off <= merge_gap_sec:
-            merged[-1] = (prev_on, max(prev_off, p.offset_sec))
-        else:
-            merged.append((p.onset_sec, p.offset_sec))
-
-    qpb = beat_grid.time_signature.quarters_per_beat
-    has_b2q = callable(getattr(beat_grid, "beat_to_quarter", None))
-    snapped: List[Tuple[float, float]] = []
-    for on_s, off_s in merged:
-        if off_s - on_s < min_duration_sec:
-            continue
-        raw_on_b = beat_grid.sec_to_beat(on_s)
-        raw_off_b = beat_grid.sec_to_beat(off_s)
-        if raw_off_b - raw_on_b < 0.25:
-            continue
-        on_b = max(0.0, round(raw_on_b * 2.0) / 2.0)
-        off_b = round(raw_off_b * 2.0) / 2.0
-        if off_b - on_b < 0.25:
-            continue
-        snapped.append((float(on_b), float(off_b)))
-
-    snapped.sort(key=lambda x: (x[0], x[1]))
-    norm_beats: List[Tuple[float, float]] = []
-    for on_b, off_b in snapped:
-        if norm_beats and on_b <= norm_beats[-1][1] + 1e-6:
-            norm_beats[-1] = (norm_beats[-1][0], max(norm_beats[-1][1], off_b))
-        else:
-            norm_beats.append((on_b, off_b))
-
-    lines: List[PedalLine] = []
-    for on_b, off_b in norm_beats:
-        on_q = float(beat_grid.beat_to_quarter(on_b)) if has_b2q else float(on_b * qpb)
-        off_q = float(beat_grid.beat_to_quarter(off_b)) if has_b2q else float(off_b * qpb)
-        if off_q <= on_q + 1e-6:
-            continue
-        lines.append(
-            PedalLine(
-                onset_beat=float(on_b),
-                offset_beat=float(off_b),
-                onset_quarter=on_q,
-                offset_quarter=off_q,
-            )
-        )
-    return lines
+    return [PedalLine(*t) for t in rows]
 
 
 def quantize_notes(

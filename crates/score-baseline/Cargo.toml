@@ -1,0 +1,11 @@
+[package]
+name = "score-baseline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+score-domain = { path = "../score-domain" }
+score-decode = { path = "../score-decode" }
+score-engraving = { path = "../score-engraving" }
+thiserror.workspace = true

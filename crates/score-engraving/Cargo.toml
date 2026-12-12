@@ -1,0 +1,11 @@
+[package]
+name = "score-engraving"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+score-domain = { path = "../score-domain" }
+quick-xml.workspace = true
+serde.workspace = true
+thiserror.workspace = true

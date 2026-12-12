@@ -85,8 +85,9 @@ This creates:
 pip install jax
 pip install -r requirements.txt
 
-# 2. Build the Rust semi-Markov reconciler (requires Rust + maturin)
+# 2. Build the unified Rust extension (`scorer._native`) and semi-Markov reconciler (requires Rust + maturin)
 pip install maturin
+maturin develop --release
 cd scorer/rust_reconciler && maturin develop --release
 ```
 
