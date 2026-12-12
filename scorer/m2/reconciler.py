@@ -61,12 +61,15 @@ try:
             _reconcile_dp_rust_candidate if "max_ibi_delta_bins" in _sig_params else None
         )
         _rust_supports_v4_next = "anchor_tempo" in _sig_params
+        _rust_supports_v6 = "enable_local_rubato_gate" in _sig_params
     except (TypeError, ValueError):
         _reconcile_dp_rust = _reconcile_dp_rust_candidate
         _rust_supports_v4_next = False
+        _rust_supports_v6 = False
 except ImportError:
     _reconcile_dp_rust = None
     _rust_supports_v4_next = False
+    _rust_supports_v6 = False
 
 # Active pulse groupings explored in the main semi-Markov DP (covers >99% of piano repertoire)
 DP_GROUPINGS: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 7)  # 2-sim, 3-sim, 4-sim, 2-cmp, 3-cmp, 4-cmp, 5-sim
@@ -116,6 +119,143 @@ class ReconcilerConfig:
     anchor_tempo: bool = False
     anchor_max_drift_bins: int = 1
     anchor_barline_drift_bins: int = 2
+    enable_local_rubato_gate: bool = False
+    flex_max_ibi_delta_bins: int = 7
+    flex_rubato_extra_cost: float = 0.0
+    flex_huber_weight: float = 0.25
+    flex_peak_thresh: float = 0.35
+    flex_enter_thresh: float = 0.65
+    flex_exit_thresh: float = 0.40
+    enable_fermata_gate: bool = False
+    fermata_max_interior_peak: float = 0.45
+    fermata_max_interior_density: float = 0.20
+    fermata_min_dest_ev_lo: float = -0.25
+    fermata_min_dest_ibi_mass: float = 0.08
+    enable_tail_stop: bool = False
+    tail_stop_silent_mass: float = 0.35
+    tail_stop_bonus_per_sec: float = 2.80
+    tail_stop_miss_weight: float = 3.50
+    prepend_require_attack_support: bool = False
+
+
+def _quantile_sorted(vals: Sequence[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    pos = min(1.0, max(0.0, q)) * float(len(vals) - 1)
+    lo = min(len(vals) - 1, int(math.floor(pos)))
+    hi = min(len(vals) - 1, lo + 1)
+    frac = pos - float(lo)
+    return float(vals[lo]) * (1.0 - frac) + float(vals[hi]) * frac
+
+
+def _compute_local_flex_flags(
+    p_ev: np.ndarray,
+    ibi_probs: np.ndarray,
+    n_frames: int,
+    config: ReconcilerConfig,
+) -> List[bool]:
+    flags = [False] * n_frames
+    if n_frames < 8:
+        return flags
+
+    peaks: List[int] = []
+    peak_thresh = float(config.flex_peak_thresh)
+    for f in range(1, n_frames - 1):
+        pv = float(p_ev[f])
+        if pv >= peak_thresh and pv >= float(p_ev[f - 1]) and pv > float(p_ev[f + 1]):
+            if peaks and (f - peaks[-1]) < 4:
+                if pv > float(p_ev[peaks[-1]]):
+                    peaks[-1] = f
+                continue
+            peaks.append(f)
+    if len(peaks) < 4:
+        return flags
+
+    inv_ln49 = 1.0 / math.log(float(NUM_IBI_BINS))
+    peak_k1: List[float] = []
+    peak_ent: List[float] = []
+    for f in peaks:
+        row = np.clip(ibi_probs[f].astype(np.float64), 1e-6, 1.0)
+        best_k = 0
+        best_q = -1.0
+        sum_q = 0.0
+        for b in range(NUM_IBI_BINS):
+            q = float(row[b])
+            sum_q += q
+            if q > best_q:
+                best_q = q
+                best_k = b
+        inv_s = 1.0 / max(1e-12, sum_q)
+        h = 0.0
+        for b in range(NUM_IBI_BINS):
+            p = float(row[b]) * inv_s
+            if p > 0.0:
+                h -= p * math.log(p)
+        peak_k1.append(float(best_k))
+        peak_ent.append(min(1.0, max(0.0, h * inv_ln49)))
+
+    raw_scores: List[float] = [0.0] * len(peaks)
+    for i, f_i in enumerate(peaks):
+        lo = i
+        while lo > 0 and (i - lo) < 4 and (f_i - peaks[lo - 1] <= 110 or (i - lo) < 2):
+            lo -= 1
+        hi = i
+        while hi + 1 < len(peaks) and (hi - i) < 4 and (peaks[hi + 1] - f_i <= 110 or (hi - i) < 2):
+            hi += 1
+        w = hi - lo + 1
+        win_sorted = sorted(peak_k1[lo : hi + 1])
+        spread_k = max(0.0, _quantile_sorted(win_sorted, 0.83) - _quantile_sorted(win_sorted, 0.17))
+
+        if w >= 4:
+            mid = lo + w // 2
+            half_a = sorted(peak_k1[lo:mid])
+            half_b = sorted(peak_k1[mid : hi + 1])
+            trend_k = abs(_quantile_sorted(half_b, 0.5) - _quantile_sorted(half_a, 0.5))
+        else:
+            trend_k = 0.0
+
+        mean_ent = sum(peak_ent[lo : hi + 1]) / float(w)
+        disp_term = max(0.0, spread_k - 1.0) / 1.4
+        trend_term = max(0.0, trend_k - 1.0) / 1.8
+        ent_term = max(0.0, mean_ent - 0.50) / 0.25
+        raw_scores[i] = 0.60 * disp_term + 0.50 * trend_term + 0.30 * ent_term
+
+    enter_thresh = max(1e-6, float(config.flex_enter_thresh))
+    exit_thresh = min(enter_thresh, float(config.flex_exit_thresh))
+    active = [False] * len(peaks)
+    in_flex = False
+    consec_hi = 0
+    consec_lo = 0
+    for i, s in enumerate(raw_scores):
+        if not in_flex:
+            if s >= enter_thresh:
+                consec_hi += 1
+                if consec_hi >= 2:
+                    in_flex = True
+                    active[i - 1] = True
+                    active[i] = True
+                    consec_lo = 0
+            else:
+                consec_hi = 0
+        elif s < exit_thresh:
+            consec_lo += 1
+            if consec_lo >= 3:
+                in_flex = False
+                consec_hi = 0
+            else:
+                active[i] = True
+        else:
+            consec_lo = 0
+            active[i] = True
+
+    for i, is_act in enumerate(active):
+        if not is_act:
+            continue
+        l_f = 0 if i == 0 else (peaks[i - 1] + peaks[i]) // 2
+        r_f = n_frames if i + 1 >= len(peaks) else (peaks[i] + peaks[i + 1]) // 2
+        for f in range(l_f, r_f):
+            flags[f] = True
+    return flags
 
 
 def _huber(x: float, delta: float) -> float:
@@ -664,6 +804,17 @@ def _build_beat_grid_v2(
     bpm = 60.0 / max(float(np.median(ibis)), 1e-3)
     n_b = len(beats_sec)
 
+    debug_dict = {
+        "dp_score": float(best_end_sc),
+        "dp_score_per_beat": float(best_end_sc / max(1, n_b)),
+        "num_candidates": float(num_c),
+        "num_beats": float(n_b),
+        "num_bars": float(len(downbeat_indices)),
+        "num_segments": float(len(segments)),
+    }
+    if config.prepend_require_attack_support:
+        debug_dict["prepend_require_attack_support"] = 1.0
+
     return BeatGridV2(
         beats_sec=beats_sec,
         downbeat_indices=downbeat_indices,
@@ -672,14 +823,7 @@ def _build_beat_grid_v2(
         tempo_bpm_median=float(bpm),
         beat_confidences=beat_confs,
         locks=list(locks),
-        debug={
-            "dp_score": float(best_end_sc),
-            "dp_score_per_beat": float(best_end_sc / max(1, n_b)),
-            "num_candidates": float(num_c),
-            "num_beats": float(n_b),
-            "num_bars": float(len(downbeat_indices)),
-            "num_segments": float(len(segments)),
-        },
+        debug=debug_dict,
     )
 
 
@@ -836,16 +980,49 @@ def _reconcile_beats_semi_markov_core(
         or config.anchor_tempo
         or has_non_unit_tempo_lock
     )
-    if use_rust and _reconcile_dp_rust is not None and (not needs_v4_next or _rust_supports_v4_next):
+    needs_v6 = bool(
+        config.enable_local_rubato_gate
+        or config.enable_fermata_gate
+        or config.enable_tail_stop
+    )
+    if (
+        use_rust
+        and _reconcile_dp_rust is not None
+        and (not needs_v4_next or _rust_supports_v4_next)
+        and (not needs_v6 or _rust_supports_v6)
+    ):
         extra_kwargs = {}
         if _rust_supports_v4_next:
-            extra_kwargs = {
-                "duration_normalize": config.duration_normalize,
-                "missed_beat_weight": config.missed_beat_weight,
-                "anchor_tempo": config.anchor_tempo,
-                "anchor_max_drift_bins": max(0, int(config.anchor_max_drift_bins)),
-                "anchor_barline_drift_bins": max(0, int(config.anchor_barline_drift_bins)),
-            }
+            extra_kwargs.update(
+                {
+                    "duration_normalize": config.duration_normalize,
+                    "missed_beat_weight": config.missed_beat_weight,
+                    "anchor_tempo": config.anchor_tempo,
+                    "anchor_max_drift_bins": max(0, int(config.anchor_max_drift_bins)),
+                    "anchor_barline_drift_bins": max(0, int(config.anchor_barline_drift_bins)),
+                }
+            )
+        if _rust_supports_v6:
+            extra_kwargs.update(
+                {
+                    "enable_local_rubato_gate": bool(config.enable_local_rubato_gate),
+                    "flex_max_ibi_delta_bins": max(1, min(NUM_IBI_BINS - 1, int(config.flex_max_ibi_delta_bins))),
+                    "flex_rubato_extra_cost": float(config.flex_rubato_extra_cost),
+                    "flex_huber_weight": float(config.flex_huber_weight),
+                    "flex_peak_thresh": float(config.flex_peak_thresh),
+                    "flex_enter_thresh": float(config.flex_enter_thresh),
+                    "flex_exit_thresh": float(config.flex_exit_thresh),
+                    "enable_fermata_gate": bool(config.enable_fermata_gate),
+                    "fermata_max_interior_peak": float(config.fermata_max_interior_peak),
+                    "fermata_max_interior_density": float(config.fermata_max_interior_density),
+                    "fermata_min_dest_ev_lo": float(config.fermata_min_dest_ev_lo),
+                    "fermata_min_dest_ibi_mass": float(config.fermata_min_dest_ibi_mass),
+                    "enable_tail_stop": bool(config.enable_tail_stop),
+                    "tail_stop_silent_mass": float(config.tail_stop_silent_mass),
+                    "tail_stop_bonus_per_sec": float(config.tail_stop_bonus_per_sec),
+                    "tail_stop_miss_weight": float(config.tail_stop_miss_weight),
+                }
+            )
         beats_sec, downbeat_indices, bar_groupings, beat_confs, best_end_sc, num_c = _reconcile_dp_rust(
             np.ascontiguousarray(emissions["event_probs"]),
             np.ascontiguousarray(emissions["ibi_probs"]),
@@ -996,6 +1173,104 @@ def _reconcile_beats_semi_markov_core(
     )
     anchor_max_drift = min(max_delta, max(0, int(config.anchor_max_drift_bins)))
     anchor_barline_drift = max(anchor_max_drift, min(max_delta, max(0, int(config.anchor_barline_drift_bins))))
+
+    # v0.7.0 optional gated intervention precomputations (matching Rust core identically)
+    flex_max_delta = (
+        max(1, min(NUM_IBI_BINS - 1, int(config.flex_max_ibi_delta_bins)))
+        if config.enable_local_rubato_gate
+        else max_delta
+    )
+    union_max_delta = max(max_delta, flex_max_delta)
+    flex_smooth_lut = (
+        [float(config.flex_huber_weight) * _huber(float(dk), config.huber_delta_bins) for dk in range(NUM_IBI_BINS)]
+        if config.enable_local_rubato_gate
+        else []
+    )
+    flex_cand_rubato_scale: List[float] = []
+    if config.enable_local_rubato_gate and float(config.flex_rubato_extra_cost) > 0.0 and flex_max_delta > 3:
+        flex_cand_rubato_scale = [
+            float(config.flex_rubato_extra_cost) * (1.0 - min(1.0, max(0.0, cand_p_ev[ci_r])))
+            for ci_r in range(num_c)
+        ]
+
+    cand_is_flex: List[bool] = []
+    cand_any_flex_reach: List[bool] = []
+    if config.enable_local_rubato_gate:
+        p_ev_arr = event_probs[:, 1] + event_probs[:, 2]
+        flex_flags = _compute_local_flex_flags(p_ev_arr, ibi_probs, n_frames, config)
+        cand_is_flex = [flex_flags[int(f)] for f in cand_frames]
+        cand_any_flex_reach = [False] * num_c
+        next_flex_f = -1
+        for ci_rev in range(num_c - 1, -1, -1):
+            f_rev = int(cand_frames[ci_rev])
+            if cand_is_flex[ci_rev]:
+                next_flex_f = f_rev
+                cand_any_flex_reach[ci_rev] = True
+            elif next_flex_f >= 0 and (next_flex_f - f_rev) <= MAX_IBI_FRAMES:
+                cand_any_flex_reach[ci_rev] = True
+
+    cs_ferm_high_peak: List[int] = []
+    cs_ferm_active: List[int] = []
+    if config.enable_fermata_gate:
+        p_ev_arr = event_probs[:, 1] + event_probs[:, 2]
+        cs_ferm_high_peak = [0] * (n_frames + 1)
+        cs_ferm_active = [0] * (n_frames + 1)
+        h_acc = 0
+        a_acc = 0
+        for f in range(n_frames):
+            pv = float(p_ev_arr[f])
+            if pv >= float(config.fermata_max_interior_peak):
+                h_acc += 1
+            if pv >= 0.25:
+                a_acc += 1
+            cs_ferm_high_peak[f + 1] = h_acc
+            cs_ferm_active[f + 1] = a_acc
+
+    def _fermata_pre_ok(f_s_in: int, f_t_in: int, cj_in: int) -> bool:
+        if not config.enable_fermata_gate:
+            return True
+        if cand_is_locked_db[cj_in] or cand_is_locked_beat[cj_in]:
+            return True
+        if max(lo_beat_cand[cj_in], lo_db_cand[cj_in]) < float(config.fermata_min_dest_ev_lo):
+            return False
+        d_in = max(0, f_t_in - f_s_in)
+        margin = min(4, d_in // 4)
+        lo = f_s_in + margin
+        hi = max(0, f_t_in - margin)
+        if hi >= lo:
+            if cs_ferm_high_peak[hi + 1] > cs_ferm_high_peak[lo]:
+                return False
+            n_int = float(hi - lo + 1)
+            active_cnt = float(cs_ferm_active[hi + 1] - cs_ferm_active[lo])
+            if (active_cnt / n_int) > float(config.fermata_max_interior_density):
+                return False
+        return True
+
+    def _fermata_dest_ibi_ok(cj_in: int, k_f_st: int) -> bool:
+        if not config.enable_fermata_gate:
+            return True
+        if cand_is_locked_db[cj_in] or cand_is_locked_beat[cj_in]:
+            return True
+        f_t_in = int(cand_frames[cj_in])
+        t_sc_in = tempo_scale_at(f_t_in)
+        if abs(t_sc_in - 1.0) > 1e-12 and t_sc_in > 0.0:
+            sh = int(round(IBI_BINS_PER_OCTAVE * math.log2(t_sc_in)))
+            k_center = max(0, min(NUM_IBI_BINS - 1, k_f_st + sh))
+        else:
+            k_center = k_f_st
+        lo_b = max(0, k_center - 3)
+        hi_b = min(NUM_IBI_BINS - 1, k_center + 3)
+        mass = float(np.sum(ibi_probs[f_t_in, lo_b : hi_b + 1]))
+        return mass >= float(config.fermata_min_dest_ibi_mass)
+
+    cs_ev_excess: List[float] = []
+    if config.enable_tail_stop:
+        p_ev_arr = event_probs[:, 1] + event_probs[:, 2]
+        cs_ev_excess = [0.0] * (n_frames + 1)
+        ex_acc = 0.0
+        for f in range(n_frames):
+            ex_acc += max(0.0, float(p_ev_arr[f]) - 0.35)
+            cs_ev_excess[f + 1] = ex_acc
 
     def allowed_groupings_at(frame_idx: int) -> List[int]:
         for lo_f, hi_f, g_id in grouping_locks:
@@ -1251,8 +1526,9 @@ def _reconcile_beats_semi_markov_core(
                     lst = dest_by_bin.setdefault(kp, [])
                     lst.append((rank_sc, cj, d, ibi_sc, ph_term, sb_sim_term, sb_cmp_term, miss_pen))
                 else:
-                    ev_max = max(lo_beat_cand[cj], lo_db_cand[cj]) - miss_pen
-                    fermata_dests.append((ev_max, cj, d, miss_pen))
+                    if _fermata_pre_ok(f_s, f_t, cj):
+                        ev_max = max(lo_beat_cand[cj], lo_db_cand[cj]) - miss_pen
+                        fermata_dests.append((ev_max, cj, d, miss_pen))
             cj += 1
 
         # Keep top-2 destinations per neighbor bin (plus always keep mandatory lock if in range)
@@ -1276,20 +1552,34 @@ def _reconcile_beats_semi_markov_core(
                         break
             fermata_dests = top_f
 
+        use_step_flex = bool(config.enable_local_rubato_gate and cand_any_flex_reach[ci])
+        step_max_delta = union_max_delta if use_step_flex else max_delta
+
         for st, (cur_sc, _, _) in states_ci.items():
             k, m, phi, fermata_flag = st
             bpb = PULSE_GROUPING_BEATS_PER_BAR[m]
             next_phi = (phi + 1) % bpb
             is_cmp_m = PULSE_GROUPING_IS_COMPOUND[m]
 
-            # Normal transitions: k' in [k - max_delta, k + max_delta]
-            for kp in range(max(0, k - max_delta), min(NUM_IBI_BINS, k + max_delta + 1)):
+            # Normal transitions: k' in [k - step_max_delta, k + step_max_delta]
+            for kp in range(max(0, k - step_max_delta), min(NUM_IBI_BINS, k + step_max_delta + 1)):
                 dests = dest_by_bin.get(kp)
                 if not dests:
                     continue
                 dk = abs(kp - k)
                 norm_sc = cur_sc - smooth_lut[dk]
                 for _rank, cj_idx, d, ibi_sc, ph_term, sb_sim_term, sb_cmp_term, miss_pen in dests:
+                    edge_is_flex = bool(use_step_flex and (cand_is_flex[ci] or cand_is_flex[cj_idx]))
+                    if use_step_flex:
+                        edge_max_delta = flex_max_delta if edge_is_flex else max_delta
+                        if dk > edge_max_delta:
+                            continue
+                    edge_norm_sc = (cur_sc - flex_smooth_lut[dk]) if edge_is_flex else norm_sc
+                    edge_rub_scale = (
+                        (flex_cand_rubato_scale[cj_idx] if flex_cand_rubato_scale else 0.0)
+                        if edge_is_flex
+                        else cand_rubato_scale[cj_idx]
+                    )
                     f_t = int(cand_frames[cj_idx])
                     t_scale_t = tempo_scale_at(f_t)
                     k_rebase_shift = (
@@ -1308,9 +1598,9 @@ def _reconcile_beats_semi_markov_core(
                     d_sec = float(d) * FRAME_HOP_SEC
                     ibi_plus_ph = ibi_sc + ph_term - miss_pen
                     d_sec_grp = config.grouping_weight * d_sec
-                    rub_pen = cand_rubato_scale[cj_idx] * float(dk - 3) if dk > 3 else 0.0
+                    rub_pen = edge_rub_scale * float(dk - 3) if dk > 3 else 0.0
                     sb_term = sb_cmp_term if is_cmp_m else sb_sim_term
-                    base_sc = (norm_sc - rub_pen) + ibi_plus_ph + sb_term
+                    base_sc = (edge_norm_sc - rub_pen) + ibi_plus_ph + sb_term
 
                     if config.anchor_tempo:
                         def _drift_for(max_step: int) -> Tuple[int, ...]:
@@ -1397,6 +1687,10 @@ def _reconcile_beats_semi_markov_core(
                             k_f_st = max(0, min(NUM_IBI_BINS - 1, k + sh))
                         else:
                             k_f_st = k
+                        if config.enable_fermata_gate and not (
+                            _fermata_pre_ok(f_s, f_t, cj_idx) and _fermata_dest_ibi_ok(cj_idx, k_f_st)
+                        ):
+                            continue
                         m_next_f = m
                         if next_phi == 0 and grouping_locks:
                             for lo_f, hi_f, lg in grouping_locks:
@@ -1421,6 +1715,10 @@ def _reconcile_beats_semi_markov_core(
                         k_f_st = max(0, min(NUM_IBI_BINS - 1, k + sh))
                     else:
                         k_f_st = k
+                    if config.enable_fermata_gate and not (
+                        _fermata_pre_ok(f_s, f_t, cj_idx) and _fermata_dest_ibi_ok(cj_idx, k_f_st)
+                    ):
+                        continue
                     m_next_f = m
                     if next_phi == 0 and grouping_locks:
                         for lo_f, hi_f, lg in grouping_locks:
@@ -1436,17 +1734,37 @@ def _reconcile_beats_semi_markov_core(
 
     # Pick best terminal state across trailing candidates (must be >= last user lock!)
     last_lock_ci = locked_cand_positions[-1] if locked_cand_positions else 0
-    end_min_frame = max(0, n_frames - int(4.0 * FRAME_RATE_HZ))
+    end_min_frame = max(0, n_frames - int((10.0 if config.enable_tail_stop else 4.0) * FRAME_RATE_HZ))
     best_end_sc = -1e18
     best_end_ci = -1
     best_end_st = None
 
     for ci in range(num_c - 1, last_lock_ci - 1, -1):
-        if int(cand_frames[ci]) < end_min_frame and ci > last_lock_ci and best_end_ci >= 0:
+        f_s_end = int(cand_frames[ci])
+        if config.enable_tail_stop:
+            f_after = min(n_frames, f_s_end + 4)
+            rem_excess = cs_ev_excess[n_frames] - cs_ev_excess[f_after]
+        else:
+            rem_excess = 0.0
+        if (
+            f_s_end < end_min_frame
+            and ci > last_lock_ci
+            and best_end_ci >= 0
+            and (not config.enable_tail_stop or rem_excess > float(config.tail_stop_silent_mass))
+        ):
             break
-        tail_pen = 0.02 * ((n_frames - int(cand_frames[ci])) / FRAME_RATE_HZ)
+        if config.enable_tail_stop:
+            rem_sec = float(n_frames - f_s_end) / FRAME_RATE_HZ
+            if rem_excess <= float(config.tail_stop_silent_mass):
+                tail_term = float(config.tail_stop_bonus_per_sec) * rem_sec
+            else:
+                tail_term = -float(config.tail_stop_miss_weight) * (
+                    rem_excess - float(config.tail_stop_silent_mass)
+                )
+        else:
+            tail_term = -0.02 * ((n_frames - f_s_end) / FRAME_RATE_HZ)
         for st, (sc, _, _) in dp[ci].items():
-            tot = sc - tail_pen
+            tot = sc + tail_term
             if tot > best_end_sc:
                 best_end_sc = tot
                 best_end_ci = ci
@@ -1621,6 +1939,90 @@ def score_beatgrid_under_emissions(
     # Fixed-beat DP over `(k_state, fermata_flag)` so anchor-tempo & fermata transitions score consistently
     anchor_max_drift = min(max_delta, max(0, int(config.anchor_max_drift_bins)))
     anchor_barline_drift = max(anchor_max_drift, min(max_delta, max(0, int(config.anchor_barline_drift_bins))))
+
+    flex_max_delta = (
+        max(1, min(NUM_IBI_BINS - 1, int(config.flex_max_ibi_delta_bins)))
+        if config.enable_local_rubato_gate
+        else max_delta
+    )
+    flex_flags = (
+        _compute_local_flex_flags(p_ev_all, ibi_probs, n_frames, config)
+        if config.enable_local_rubato_gate
+        else []
+    )
+    flex_smooth_lut = (
+        [float(config.flex_huber_weight) * _huber(float(dk), config.huber_delta_bins) for dk in range(NUM_IBI_BINS)]
+        if config.enable_local_rubato_gate
+        else []
+    )
+    cs_ev_excess: List[float] = []
+    if config.enable_tail_stop:
+        cs_ev_excess = [0.0] * (n_frames + 1)
+        ex_acc = 0.0
+        for f in range(n_frames):
+            ex_acc += max(0.0, float(p_ev_all[f]) - 0.35)
+            cs_ev_excess[f + 1] = ex_acc
+    cs_ferm_high_peak_sg: List[int] = []
+    cs_ferm_active_sg: List[int] = []
+    locked_frames_sg: set[int] = set()
+    tempo_scale_locks_sg: List[Tuple[int, int, float]] = []
+    if config.enable_fermata_gate:
+        cs_ferm_high_peak_sg = [0] * (n_frames + 1)
+        cs_ferm_active_sg = [0] * (n_frames + 1)
+        h_acc_sg = 0
+        a_acc_sg = 0
+        for f in range(n_frames):
+            pv = float(p_ev_all[f])
+            if pv >= float(config.fermata_max_interior_peak):
+                h_acc_sg += 1
+            if pv >= 0.25:
+                a_acc_sg += 1
+            cs_ferm_high_peak_sg[f + 1] = h_acc_sg
+            cs_ferm_active_sg[f + 1] = a_acc_sg
+        for lk in getattr(grid, "locks", ()) or ():
+            if lk.kind in ("beat", "downbeat") and math.isfinite(lk.time_sec):
+                locked_frames_sg.add(max(0, min(n_frames - 1, int(round(float(lk.time_sec) * FRAME_RATE_HZ)))))
+            elif lk.kind == "tempo_scale" and lk.value is not None and math.isfinite(lk.time_sec):
+                lo_f = max(0, int(round(float(lk.time_sec) * FRAME_RATE_HZ)))
+                hi_f = (
+                    max(lo_f + 1, int(round(float(lk.end_time_sec) * FRAME_RATE_HZ)))
+                    if (lk.end_time_sec is not None and math.isfinite(lk.end_time_sec))
+                    else n_frames
+                )
+                tempo_scale_locks_sg.append((lo_f, hi_f, float(lk.value)))
+
+    def _fermata_allowed_sg(f_s_in: int, f_t_in: int, k_f_st: int) -> bool:
+        if not config.enable_fermata_gate:
+            return True
+        if f_t_in in locked_frames_sg:
+            return True
+        if max(float(lo_beat[f_t_in]), float(lo_db[f_t_in])) < float(config.fermata_min_dest_ev_lo):
+            return False
+        d_in = max(0, f_t_in - f_s_in)
+        margin = min(4, d_in // 4)
+        lo_i = f_s_in + margin
+        hi_i = max(0, f_t_in - margin)
+        if hi_i >= lo_i:
+            if cs_ferm_high_peak_sg[hi_i + 1] > cs_ferm_high_peak_sg[lo_i]:
+                return False
+            n_int = float(hi_i - lo_i + 1)
+            active_cnt = float(cs_ferm_active_sg[hi_i + 1] - cs_ferm_active_sg[lo_i])
+            if (active_cnt / n_int) > float(config.fermata_max_interior_density):
+                return False
+        t_sc_in = 1.0
+        for lo_f, hi_f, sc_v in tempo_scale_locks_sg:
+            if lo_f <= f_t_in < hi_f:
+                t_sc_in = sc_v
+                break
+        if abs(t_sc_in - 1.0) > 1e-12 and t_sc_in > 0.0:
+            sh = int(round(IBI_BINS_PER_OCTAVE * math.log2(t_sc_in)))
+            k_center = max(0, min(NUM_IBI_BINS - 1, k_f_st + sh))
+        else:
+            k_center = k_f_st
+        lo_b = max(0, k_center - 3)
+        hi_b = min(NUM_IBI_BINS - 1, k_center + 3)
+        return float(np.sum(ibi_probs[f_t_in, lo_b : hi_b + 1])) >= float(config.fermata_min_dest_ibi_mass)
+
     smooth_lut = [config.huber_weight * _huber(float(dk), config.huber_delta_bins) for dk in range(NUM_IBI_BINS)]
     d0 = max(1, beat_frames[1] - beat_frames[0]) if n_beats >= 2 else 25
     k_init = _frames_to_coarse_bin(min(d0, MAX_IBI_FRAMES))
@@ -1702,7 +2104,14 @@ def score_beatgrid_under_emissions(
 
         edge_emit_base = ev_term + ibi_term + grp_term + ph_term + sb_term - miss_pen - bar_pen
         ferm_emit = ev_term - config.fermata_cost - miss_pen - bar_pen
-        rub_scale_t = config.rubato_extra_cost * (1.0 - float(p_ev_all[f_t])) if config.rubato_extra_cost > 0.0 else 0.0
+        edge_is_flex = bool(config.enable_local_rubato_gate and (flex_flags[f_s] or flex_flags[f_t]))
+        edge_max_delta = flex_max_delta if edge_is_flex else max_delta
+        edge_smooth_lut = flex_smooth_lut if edge_is_flex else smooth_lut
+        rub_scale_t = (
+            (float(config.flex_rubato_extra_cost) * (1.0 - float(p_ev_all[f_t])) if float(config.flex_rubato_extra_cost) > 0.0 else 0.0)
+            if edge_is_flex
+            else (config.rubato_extra_cost * (1.0 - float(p_ev_all[f_t])) if config.rubato_extra_cost > 0.0 else 0.0)
+        )
         in_norm_range = MIN_IBI_FRAMES <= d <= MAX_IBI_FRAMES
         in_ferm_range = (not is_resync) and (MIN_IBI_FRAMES <= d <= MAX_FERMATA_FRAMES)
         chg_p_t = float(chg_probs[tok_t])
@@ -1710,9 +2119,9 @@ def score_beatgrid_under_emissions(
         next_dp: Dict[Tuple[int, int], float] = {}
         for (k_prev, ff_prev), cur_sc in dp_st.items():
             dk = abs(kp - k_prev)
-            if in_norm_range and dk <= max_delta:
+            if in_norm_range and dk <= edge_max_delta:
                 rub_pen = rub_scale_t * float(dk - 3) if dk > 3 else 0.0
-                n_sc = cur_sc + edge_emit_base - smooth_lut[dk] - rub_pen
+                n_sc = cur_sc + edge_emit_base - edge_smooth_lut[dk] - rub_pen
                 if config.anchor_tempo:
                     is_cad = (
                         is_db
@@ -1733,7 +2142,7 @@ def score_beatgrid_under_emissions(
 
             if ff_prev == 0 and in_ferm_range:
                 nom_d = float(IBI_BIN_CENTERS_SEC[k_prev]) * FRAME_RATE_HZ
-                if 1.25 * nom_d <= d <= 2.55 * nom_d:
+                if 1.25 * nom_d <= d <= 2.55 * nom_d and _fermata_allowed_sg(f_s, f_t, k_prev):
                     f_sc = cur_sc + ferm_emit
                     prev_v = next_dp.get((k_prev, 1))
                     if prev_v is None or f_sc > prev_v:
@@ -1741,11 +2150,12 @@ def score_beatgrid_under_emissions(
 
         if not next_dp:
             # Smooth out-of-band fallback (never returns -inf for perturbed / external grids)
+            disallowed_ferm_pen = config.fermata_cost if (config.enable_fermata_gate and in_ferm_range) else 0.0
             best_sc_fb = -1e18
             for (k_prev, _ff_prev), cur_sc in dp_st.items():
                 dk = abs(kp - k_prev)
                 rub_pen = rub_scale_t * float(dk - 3) if dk > 3 else 0.0
-                cand_fb = cur_sc + edge_emit_base - smooth_lut[dk] - rub_pen
+                cand_fb = cur_sc + edge_emit_base - edge_smooth_lut[dk] - rub_pen - disallowed_ferm_pen
                 if cand_fb > best_sc_fb:
                     best_sc_fb = cand_fb
             next_dp[(kp, 0)] = best_sc_fb
@@ -1753,8 +2163,18 @@ def score_beatgrid_under_emissions(
 
     total = max(dp_st.values()) if dp_st else seed_sc
 
-    # Tail penalty
-    total -= 0.02 * ((n_frames - beat_frames[-1]) / FRAME_RATE_HZ)
+    # Tail stop or legacy tail penalty
+    if config.enable_tail_stop:
+        f_end_last = beat_frames[-1]
+        f_after = min(n_frames, f_end_last + 4)
+        rem_excess = cs_ev_excess[n_frames] - cs_ev_excess[f_after]
+        rem_sec = float(n_frames - f_end_last) / FRAME_RATE_HZ
+        if rem_excess <= float(config.tail_stop_silent_mass):
+            total += float(config.tail_stop_bonus_per_sec) * rem_sec
+        else:
+            total -= float(config.tail_stop_miss_weight) * (rem_excess - float(config.tail_stop_silent_mass))
+    else:
+        total -= 0.02 * ((n_frames - beat_frames[-1]) / FRAME_RATE_HZ)
 
     # Bar-level written-TS emission score (matches `_resolve_written_ts_per_segment`)
     wts_raw = emissions.get("written_ts_logits")
@@ -2644,6 +3064,8 @@ def prepend_opening_beats_for_notes(
     max_prepend: int = 8,
     reference_grid: Optional[BeatGridV2] = None,
     require_tempo_evidence: bool = False,
+    require_attack_support: Optional[bool] = None,
+    config: Optional[ReconcilerConfig] = None,
 ) -> BeatGridV2:
     """Backward-extrapolate opening beat(s) when real opening attacks precede `grid.beats_sec[0]`.
 
@@ -2718,6 +3140,81 @@ def prepend_opening_beats_for_notes(
     if not prep:
         return grid
     prep.reverse()
+
+    if require_attack_support is not None:
+        use_attack_support = bool(require_attack_support)
+    elif config is not None:
+        use_attack_support = bool(config.prepend_require_attack_support)
+    else:
+        use_attack_support = bool(grid.debug.get("prepend_require_attack_support", 0.0) > 0.5)
+
+    if use_attack_support:
+        win_lo = prep[0] - 0.25 * ibi0
+        win_hi = b0 - 0.12 * ibi0
+        opening_notes: List[Tuple[float, float]] = []
+        for n in notes:
+            if not math.isfinite(n.onset_sec):
+                continue
+            on_s = float(n.onset_sec)
+            if win_lo <= on_s < win_hi:
+                raw_off = getattr(n, "offset_sec", None)
+                if raw_off is not None and math.isfinite(raw_off):
+                    dur_s = max(0.01, float(raw_off) - on_s)
+                else:
+                    dur_s = max(0.05, 0.20 * ibi0)
+                opening_notes.append((on_s, dur_s))
+        if not opening_notes:
+            return grid
+        opening_notes.sort(key=lambda x: x[0])
+        clusters: List[Tuple[float, float, int]] = []
+        c_on, c_dur, c_cnt = opening_notes[0][0], opening_notes[0][1], 1
+        c_sum_t = c_on
+        for on_s, dur_s in opening_notes[1:]:
+            if on_s - c_on <= 0.030:
+                c_sum_t += on_s
+                c_cnt += 1
+                c_dur = max(c_dur, dur_s)
+            else:
+                clusters.append((c_sum_t / float(c_cnt), c_dur, c_cnt))
+                c_on = on_s
+                c_sum_t = on_s
+                c_dur = dur_s
+                c_cnt = 1
+        clusters.append((c_sum_t / float(c_cnt), c_dur, c_cnt))
+
+        sub_fracs = (0.0, 0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75, 1.0)
+        supported_times: List[float] = []
+        for t_c, c_dur, c_size in clusters:
+            beats_back = (b0 - t_c) / ibi0
+            frac = beats_back - math.floor(beats_back)
+            d_beat = min(frac, 1.0 - frac)
+            d_sub = min(abs(frac - sf) for sf in sub_fracs)
+            aligned = (d_beat <= 0.16) or (d_sub <= 0.07)
+            substantive = (c_dur >= max(0.05, 0.10 * ibi0)) or (c_size >= 2)
+            is_pre_db_grace = (
+                len(clusters) == 1
+                and c_size == 1
+                and c_dur < max(0.06, 0.15 * ibi0)
+                and (b0 - t_c) < 0.40 * ibi0
+            )
+            if aligned and substantive and not is_pre_db_grace:
+                supported_times.append(t_c)
+        if not supported_times:
+            return grid
+        t_sup_first = min(supported_times)
+        sup_stop_thresh = max(t_sup_first + float(stop_tol_beats) * ibi0, min_allowed_t)
+        prep_sup: List[float] = []
+        cur_s = b0
+        while cur_s > sup_stop_thresh and len(prep_sup) < int(max_prepend):
+            nxt_s = cur_s - ibi0
+            if nxt_s < min_allowed_t:
+                break
+            cur_s = nxt_s
+            prep_sup.append(cur_s)
+        if not prep_sup:
+            return grid
+        prep_sup.reverse()
+        prep = prep_sup
 
     def _build_prepended(prep_slice: Sequence[float]) -> BeatGridV2:
         n_add = len(prep_slice)

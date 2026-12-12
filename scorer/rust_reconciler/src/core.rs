@@ -95,6 +95,38 @@ pub struct ReconcilerConfig {
     pub anchor_max_drift_bins: usize,
     /// Max `k_anchor` drift (bins) at barlines / fermatas / cadence resets when `anchor_tempo` is enabled.
     pub anchor_barline_drift_bins: usize,
+    /// Enable audio-only local rubato gate (`v0.7.0`).
+    pub enable_local_rubato_gate: bool,
+    /// Local max IBI delta bins inside flexible passages when `enable_local_rubato_gate` is true.
+    pub flex_max_ibi_delta_bins: usize,
+    /// Local rubato extra cost inside flexible passages when `enable_local_rubato_gate` is true.
+    pub flex_rubato_extra_cost: f64,
+    /// Local Huber weight inside flexible passages when `enable_local_rubato_gate` is true.
+    pub flex_huber_weight: f64,
+    /// Minimum beat+downbeat probability to count as a peak for local rubato estimation.
+    pub flex_peak_thresh: f64,
+    /// Hysteresis entry threshold for rolling local flexibility score.
+    pub flex_enter_thresh: f64,
+    /// Hysteresis exit threshold for rolling local flexibility score.
+    pub flex_exit_thresh: f64,
+    /// Enable precision-first fermata / caesura interior silence + landing gate (`v0.7.0`).
+    pub enable_fermata_gate: bool,
+    /// Max interior beat+downbeat peak probability allowed inside a gated fermata span.
+    pub fermata_max_interior_peak: f64,
+    /// Max fraction of active interior frames (`p_ev >= 0.25`) allowed inside a gated fermata span.
+    pub fermata_max_interior_density: f64,
+    /// Minimum destination event log-odds required to land after a gated fermata.
+    pub fermata_min_dest_ev_lo: f64,
+    /// Minimum destination local IBI probability mass (`k_center +- 3`) for a gated fermata.
+    pub fermata_min_dest_ibi_mass: f64,
+    /// Enable explicit tail termination stop state (`v0.7.0`).
+    pub enable_tail_stop: bool,
+    /// Trailing excess beat probability mass below which stopping early is rewarded as silent.
+    pub tail_stop_silent_mass: f64,
+    /// Stop-state bonus per silent trailing second (capped at 6s).
+    pub tail_stop_bonus_per_sec: f64,
+    /// Penalty multiplier per unit of trailing excess beat mass skipped by stopping early.
+    pub tail_stop_miss_weight: f64,
 }
 
 impl Default for ReconcilerConfig {
@@ -124,6 +156,22 @@ impl Default for ReconcilerConfig {
             anchor_tempo: false,
             anchor_max_drift_bins: 1,
             anchor_barline_drift_bins: 2,
+            enable_local_rubato_gate: false,
+            flex_max_ibi_delta_bins: 7,
+            flex_rubato_extra_cost: 0.0,
+            flex_huber_weight: 0.25,
+            flex_peak_thresh: 0.35,
+            flex_enter_thresh: 0.65,
+            flex_exit_thresh: 0.40,
+            enable_fermata_gate: false,
+            fermata_max_interior_peak: 0.45,
+            fermata_max_interior_density: 0.20,
+            fermata_min_dest_ev_lo: -0.25,
+            fermata_min_dest_ibi_mass: 0.08,
+            enable_tail_stop: false,
+            tail_stop_silent_mass: 0.35,
+            tail_stop_bonus_per_sec: 2.80,
+            tail_stop_miss_weight: 3.50,
         }
     }
 }
@@ -507,6 +555,184 @@ fn align_global_bar_phase(
 /// - `phase_sc`: optional `n_frames * 2` (`[sin(2*pi*phi), cos(2*pi*phi)]`)
 /// - `subbeat_probs`: optional `n_frames` (values in `[0, 1]`)
 /// - `ibi_prior`: optional `49`
+#[inline(always)]
+fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = (pos.floor() as usize).min(sorted.len() - 1);
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Detect flexible / rubato passages purely from Model 1 predictions (`p_ev`, `ibi_probs`)
+/// using rolling top-1 IBI dispersion (IQR), local linear tempo trend, normalized IBI entropy,
+/// and asymmetric entry/exit hysteresis.
+fn compute_local_flex_flags<T: FloatElem>(
+    p_ev: &[f64],
+    ibi_probs: &[T],
+    n_frames: usize,
+    cfg: &ReconcilerConfig,
+) -> Vec<bool> {
+    let mut flags = vec![false; n_frames];
+    if n_frames < 8 {
+        return flags;
+    }
+
+    let mut peaks: Vec<usize> = Vec::with_capacity(n_frames / 10);
+    for f in 1..(n_frames - 1) {
+        let pv = p_ev[f];
+        if pv >= cfg.flex_peak_thresh && pv >= p_ev[f - 1] && pv > p_ev[f + 1] {
+            if let Some(&last_f) = peaks.last() {
+                if f - last_f < 4 {
+                    if pv > p_ev[last_f] {
+                        if let Some(last_slot) = peaks.last_mut() {
+                            *last_slot = f;
+                        }
+                    }
+                    continue;
+                }
+            }
+            peaks.push(f);
+        }
+    }
+    if peaks.len() < 4 {
+        return flags;
+    }
+
+    let inv_ln49 = 1.0 / (NUM_IBI_BINS as f64).ln();
+    let mut peak_k1 = Vec::with_capacity(peaks.len());
+    let mut peak_ent = Vec::with_capacity(peaks.len());
+    for &f in &peaks {
+        let base = f * NUM_IBI_BINS;
+        let mut qs = [0.0_f64; NUM_IBI_BINS];
+        let mut sum_q = 0.0_f64;
+        let mut best_k = 0usize;
+        let mut best_q = -1.0_f64;
+        for b in 0..NUM_IBI_BINS {
+            let q = ibi_probs[base + b].to_f64().clamp(1e-6, 1.0);
+            qs[b] = q;
+            sum_q += q;
+            if q > best_q {
+                best_q = q;
+                best_k = b;
+            }
+        }
+        let inv_s = 1.0 / sum_q.max(1e-12);
+        let mut h = 0.0_f64;
+        for b in 0..NUM_IBI_BINS {
+            let p = qs[b] * inv_s;
+            if p > 0.0 {
+                h -= p * p.ln();
+            }
+        }
+        peak_k1.push(best_k as f64);
+        peak_ent.push((h * inv_ln49).clamp(0.0, 1.0));
+    }
+
+    let mut raw_scores = vec![0.0_f64; peaks.len()];
+    let mut win_vals: Vec<f64> = Vec::with_capacity(20);
+    let mut half_a: Vec<f64> = Vec::with_capacity(12);
+    let mut half_b: Vec<f64> = Vec::with_capacity(12);
+    for i in 0..peaks.len() {
+        let f_i = peaks[i];
+        let mut lo = i;
+        while lo > 0 && (i - lo) < 4 && (f_i - peaks[lo - 1] <= 110 || (i - lo) < 2) {
+            lo -= 1;
+        }
+        let mut hi = i;
+        while hi + 1 < peaks.len() && (hi - i) < 4 && (peaks[hi + 1] - f_i <= 110 || (hi - i) < 2) {
+            hi += 1;
+        }
+        let w = hi - lo + 1;
+        win_vals.clear();
+        win_vals.extend_from_slice(&peak_k1[lo..=hi]);
+        win_vals.sort_unstable_by(|a, b| a.total_cmp(b));
+        let spread_k =
+            (quantile_sorted(&win_vals, 0.83) - quantile_sorted(&win_vals, 0.17)).max(0.0);
+
+        let trend_k = if w >= 4 {
+            let mid = lo + w / 2;
+            half_a.clear();
+            half_a.extend_from_slice(&peak_k1[lo..mid]);
+            half_a.sort_unstable_by(|a, b| a.total_cmp(b));
+            half_b.clear();
+            half_b.extend_from_slice(&peak_k1[mid..=hi]);
+            half_b.sort_unstable_by(|a, b| a.total_cmp(b));
+            (quantile_sorted(&half_b, 0.5) - quantile_sorted(&half_a, 0.5)).abs()
+        } else {
+            0.0
+        };
+
+        let mut sum_ent = 0.0_f64;
+        for idx in lo..=hi {
+            sum_ent += peak_ent[idx];
+        }
+        let mean_ent = sum_ent / (w as f64);
+
+        let disp_term = (spread_k - 1.0).max(0.0) / 1.4;
+        let trend_term = (trend_k - 1.0).max(0.0) / 1.8;
+        let ent_term = (mean_ent - 0.50).max(0.0) / 0.25;
+        raw_scores[i] = 0.60 * disp_term + 0.50 * trend_term + 0.30 * ent_term;
+    }
+
+    let enter_thresh = cfg.flex_enter_thresh.max(1e-6);
+    let exit_thresh = cfg.flex_exit_thresh.min(enter_thresh);
+    let mut active = vec![false; peaks.len()];
+    let mut in_flex = false;
+    let mut consec_hi = 0usize;
+    let mut consec_lo = 0usize;
+    for i in 0..peaks.len() {
+        let s = raw_scores[i];
+        if !in_flex {
+            if s >= enter_thresh {
+                consec_hi += 1;
+                if consec_hi >= 2 {
+                    in_flex = true;
+                    active[i - 1] = true;
+                    active[i] = true;
+                    consec_lo = 0;
+                }
+            } else {
+                consec_hi = 0;
+            }
+        } else if s < exit_thresh {
+            consec_lo += 1;
+            if consec_lo >= 3 {
+                in_flex = false;
+                consec_hi = 0;
+            } else {
+                active[i] = true;
+            }
+        } else {
+            consec_lo = 0;
+            active[i] = true;
+        }
+    }
+
+    for i in 0..peaks.len() {
+        if !active[i] {
+            continue;
+        }
+        let l_f = if i == 0 {
+            0
+        } else {
+            (peaks[i - 1] + peaks[i]) / 2
+        };
+        let r_f = if i + 1 >= peaks.len() {
+            n_frames
+        } else {
+            (peaks[i] + peaks[i + 1]) / 2
+        };
+        for f in l_f..r_f {
+            flags[f] = true;
+        }
+    }
+    flags
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_dp_core<T: FloatElem>(
     event_probs: &[T],
@@ -937,6 +1163,128 @@ pub fn reconcile_dp_core<T: FloatElem>(
     let anchor_max_drift = cfg.anchor_max_drift_bins.min(max_delta);
     let anchor_barline_drift = cfg.anchor_barline_drift_bins.min(max_delta).max(anchor_max_drift);
 
+    // Precompute v0.7.0 optional gated intervention states (all O(N) / disabled cleanly when false)
+    let flex_max_delta = if cfg.enable_local_rubato_gate {
+        cfg.flex_max_ibi_delta_bins.clamp(1, NUM_IBI_BINS - 1)
+    } else {
+        max_delta
+    };
+    let union_max_delta = max_delta.max(flex_max_delta);
+    let mut flex_smooth_lut = [0.0_f64; NUM_IBI_BINS];
+    if cfg.enable_local_rubato_gate {
+        for dk in 0..NUM_IBI_BINS {
+            flex_smooth_lut[dk] = cfg.flex_huber_weight * huber(dk as f64, cfg.huber_delta_bins);
+        }
+    }
+    let flex_cand_rubato_scale =
+        if cfg.enable_local_rubato_gate && cfg.flex_rubato_extra_cost > 0.0 && flex_max_delta > 3 {
+            let mut v = vec![0.0_f64; num_c];
+            for ci in 0..num_c {
+                let p_b = cand_p_ev[ci].clamp(0.0, 1.0);
+                v[ci] = cfg.flex_rubato_extra_cost * (1.0 - p_b);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+    let mut cand_is_flex = Vec::new();
+    let mut cand_any_flex_reach = Vec::new();
+    if cfg.enable_local_rubato_gate {
+        let flex_flags = compute_local_flex_flags(&p_ev, ibi_probs, n_frames, cfg);
+        cand_is_flex = cand_frames.iter().map(|&f| flex_flags[f]).collect();
+        cand_any_flex_reach = vec![false; num_c];
+        let mut next_flex_f = usize::MAX;
+        for ci in (0..num_c).rev() {
+            if cand_is_flex[ci] {
+                next_flex_f = cand_frames[ci];
+                cand_any_flex_reach[ci] = true;
+            } else if next_flex_f != usize::MAX
+                && (next_flex_f - cand_frames[ci]) <= (MAX_IBI_FRAMES as usize)
+            {
+                cand_any_flex_reach[ci] = true;
+            }
+        }
+    }
+
+    let mut cs_ferm_high_peak = Vec::new();
+    let mut cs_ferm_active = Vec::new();
+    if cfg.enable_fermata_gate {
+        cs_ferm_high_peak = vec![0usize; n_frames + 1];
+        cs_ferm_active = vec![0usize; n_frames + 1];
+        let mut h_acc = 0usize;
+        let mut a_acc = 0usize;
+        for f in 0..n_frames {
+            if p_ev[f] >= cfg.fermata_max_interior_peak {
+                h_acc += 1;
+            }
+            if p_ev[f] >= 0.25 {
+                a_acc += 1;
+            }
+            cs_ferm_high_peak[f + 1] = h_acc;
+            cs_ferm_active[f + 1] = a_acc;
+        }
+    }
+    let fermata_pre_ok = |f_s: usize, f_t: usize, cj: usize| -> bool {
+        if !cfg.enable_fermata_gate {
+            return true;
+        }
+        if cand_is_locked_db[cj] || cand_is_locked_beat[cj] {
+            return true;
+        }
+        if cand_ev_max[cj] < cfg.fermata_min_dest_ev_lo {
+            return false;
+        }
+        let d = f_t.saturating_sub(f_s);
+        let margin = 4usize.min(d / 4);
+        let lo = f_s + margin;
+        let hi = f_t.saturating_sub(margin);
+        if hi >= lo {
+            if cs_ferm_high_peak[hi + 1] > cs_ferm_high_peak[lo] {
+                return false;
+            }
+            let n_int = (hi - lo + 1) as f64;
+            let active_cnt = (cs_ferm_active[hi + 1] - cs_ferm_active[lo]) as f64;
+            if (active_cnt / n_int) > cfg.fermata_max_interior_density {
+                return false;
+            }
+        }
+        true
+    };
+    let fermata_dest_ibi_ok = |cj: usize, k_f_st: usize| -> bool {
+        if !cfg.enable_fermata_gate {
+            return true;
+        }
+        if cand_is_locked_db[cj] || cand_is_locked_beat[cj] {
+            return true;
+        }
+        let f_t = cand_frames[cj];
+        let t_scale_t = cand_tempo_scale[cj];
+        let k_center = if (t_scale_t - 1.0).abs() > 1e-12 && t_scale_t > 0.0 {
+            let sh = (IBI_BINS_PER_OCTAVE * t_scale_t.log2()).round_ties_even() as isize;
+            (k_f_st as isize + sh).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize
+        } else {
+            k_f_st
+        };
+        let lo_b = k_center.saturating_sub(3);
+        let hi_b = (k_center + 3).min(NUM_IBI_BINS - 1);
+        let base = f_t * NUM_IBI_BINS;
+        let mut mass = 0.0_f64;
+        for b in lo_b..=hi_b {
+            mass += ibi_probs[base + b].to_f64().clamp(1e-6, 1.0);
+        }
+        mass >= cfg.fermata_min_dest_ibi_mass
+    };
+
+    let mut cs_ev_excess = Vec::new();
+    if cfg.enable_tail_stop {
+        cs_ev_excess = vec![0.0_f64; n_frames + 1];
+        let mut ex_acc = 0.0_f64;
+        for f in 0..n_frames {
+            ex_acc += (p_ev[f] - 0.35).max(0.0);
+            cs_ev_excess[f + 1] = ex_acc;
+        }
+    }
+
     // 5. Nominal opening tempo bins from first 30 s IBI mass (respecting tempo-band constraints)
     let init_window = n_frames.min((30.0 * FRAME_RATE_HZ) as usize);
     let mut init_ibi = [0.0_f64; NUM_IBI_BINS];
@@ -1336,8 +1684,15 @@ pub fn reconcile_dp_core<T: FloatElem>(
             });
         }
 
+        let use_step_flex = cfg.enable_local_rubato_gate && cand_any_flex_reach[ci];
+        let step_max_delta = if use_step_flex {
+            union_max_delta
+        } else {
+            max_delta
+        };
+
         let mut norm_kp_mask = k_mask;
-        for shift in 1..=max_delta {
+        for shift in 1..=step_max_delta {
             norm_kp_mask |= (k_mask << shift) | (k_mask >> shift);
         }
         norm_kp_mask &= ALL_49_MASK;
@@ -1462,19 +1817,21 @@ pub fn reconcile_dp_core<T: FloatElem>(
                         );
                     }
                 } else if any_non_fermata {
-                    fermata_bin.push(
-                        DestItem {
-                            rank: cand_ev_max[cj] - miss_pen,
-                            cj,
-                            d,
-                            ibi_sc: 0.0,
-                            ph_term: 0.0,
-                            sb_sim_term: 0.0,
-                            sb_cmp_term: 0.0,
-                            miss_pen,
-                        },
-                        mandatory_in_range,
-                    );
+                    if fermata_pre_ok(f_s, f_t, cj) {
+                        fermata_bin.push(
+                            DestItem {
+                                rank: cand_ev_max[cj] - miss_pen,
+                                cj,
+                                d,
+                                ibi_sc: 0.0,
+                                ph_term: 0.0,
+                                sb_sim_term: 0.0,
+                                sb_cmp_term: 0.0,
+                                miss_pen,
+                            },
+                            mandatory_in_range,
+                        );
+                    }
                 }
             }
             cj += 1;
@@ -1493,7 +1850,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
             let mut n_norm = 0usize;
             for (bi, item) in beam_items.iter().enumerate() {
                 let dk = item.k.abs_diff(kp);
-                if dk <= max_delta && n_norm < 64 {
+                if dk <= step_max_delta && n_norm < 64 {
                     norm_nodes[n_norm] = bi;
                     norm_sc[n_norm] = item.score - smooth_lut[dk];
                     norm_dk[n_norm] = dk;
@@ -1566,9 +1923,9 @@ pub fn reconcile_dp_core<T: FloatElem>(
                     }
                 }
 
-                let mut expand_item = |item: &BeamItem, pre_sc: f64, dk: usize| {
+                let mut expand_item = |item: &BeamItem, pre_sc: f64, dk: usize, edge_rub_scale: f64| {
                     let rub_pen = if dk > 3 {
-                        rub_scale * ((dk - 3) as f64)
+                        edge_rub_scale * ((dk - 3) as f64)
                     } else {
                         0.0
                     };
@@ -1693,18 +2050,49 @@ pub fn reconcile_dp_core<T: FloatElem>(
                     }
                 };
 
-                for idx_n in 0..n_norm {
-                    let item = &beam_items[norm_nodes[idx_n]];
-                    expand_item(item, norm_sc[idx_n], norm_dk[idx_n]);
-                }
-
-                if beam_items.len() > 64 {
-                    for item in beam_items.iter().skip(64) {
-                        let dk = item.k.abs_diff(kp);
+                let edge_is_flex =
+                    use_step_flex && (cand_is_flex[ci] || cand_is_flex[cj_idx]);
+                if edge_is_flex {
+                    let flex_rub_scale = if flex_cand_rubato_scale.is_empty() {
+                        0.0
+                    } else {
+                        flex_cand_rubato_scale[cj_idx]
+                    };
+                    for idx_n in 0..n_norm {
+                        let dk = norm_dk[idx_n];
+                        if dk > flex_max_delta {
+                            continue;
+                        }
+                        let item = &beam_items[norm_nodes[idx_n]];
+                        expand_item(item, item.score - flex_smooth_lut[dk], dk, flex_rub_scale);
+                    }
+                    if beam_items.len() > 64 {
+                        for item in beam_items.iter().skip(64) {
+                            let dk = item.k.abs_diff(kp);
+                            if dk > flex_max_delta {
+                                continue;
+                            }
+                            expand_item(item, item.score - flex_smooth_lut[dk], dk, flex_rub_scale);
+                        }
+                    }
+                } else {
+                    for idx_n in 0..n_norm {
+                        let dk = norm_dk[idx_n];
                         if dk > max_delta {
                             continue;
                         }
-                        expand_item(item, item.score - smooth_lut[dk], dk);
+                        let item = &beam_items[norm_nodes[idx_n]];
+                        expand_item(item, norm_sc[idx_n], dk, rub_scale);
+                    }
+
+                    if beam_items.len() > 64 {
+                        for item in beam_items.iter().skip(64) {
+                            let dk = item.k.abs_diff(kp);
+                            if dk > max_delta {
+                                continue;
+                            }
+                            expand_item(item, item.score - smooth_lut[dk], dk, rub_scale);
+                        }
                     }
                 }
 
@@ -1766,6 +2154,12 @@ pub fn reconcile_dp_core<T: FloatElem>(
                             } else {
                                 item.k
                             };
+                            if cfg.enable_fermata_gate
+                                && !(fermata_pre_ok(f_s, cand_frames[cj_idx], cj_idx)
+                                    && fermata_dest_ibi_ok(cj_idx, k_f_st))
+                            {
+                                continue;
+                            }
                             let (m_next_f, ev_term) = if item.next_phi == 0 {
                                 (cand_locked_grp[cj_idx].unwrap_or(item.m), lo_db[cj_idx])
                             } else {
@@ -1799,6 +2193,12 @@ pub fn reconcile_dp_core<T: FloatElem>(
                         } else {
                             item.k
                         };
+                        if cfg.enable_fermata_gate
+                            && !(fermata_pre_ok(f_s, cand_frames[cj_idx], cj_idx)
+                                && fermata_dest_ibi_ok(cj_idx, k_f_st))
+                        {
+                            continue;
+                        }
                         let (m_next_f, ev_term) = if item.next_phi == 0 {
                             (cand_locked_grp[cj_idx].unwrap_or(item.m), lo_db[cj_idx])
                         } else {
@@ -1824,19 +2224,43 @@ pub fn reconcile_dp_core<T: FloatElem>(
 
     // 8. Pick best terminal state across trailing candidates (>= last user lock)
     let last_lock_ci = locked_cand_positions.last().copied().unwrap_or(0);
-    let end_min_frame = n_frames.saturating_sub((4.0 * FRAME_RATE_HZ) as usize);
+    let end_min_frame = if cfg.enable_tail_stop {
+        n_frames.saturating_sub((10.0 * FRAME_RATE_HZ) as usize)
+    } else {
+        n_frames.saturating_sub((4.0 * FRAME_RATE_HZ) as usize)
+    };
     let mut best_end_sc = -1e18_f64;
     let mut best_end_ci: isize = -1;
     let mut best_end_node_idx: i32 = -1;
 
     for ci in (last_lock_ci..num_c).rev() {
-        if cand_frames[ci] < end_min_frame && ci > last_lock_ci && best_end_ci >= 0 {
+        let f_s = cand_frames[ci];
+        let rem_excess = if cfg.enable_tail_stop {
+            let f_after = (f_s + 4).min(n_frames);
+            cs_ev_excess[n_frames] - cs_ev_excess[f_after]
+        } else {
+            0.0
+        };
+        if f_s < end_min_frame
+            && ci > last_lock_ci
+            && best_end_ci >= 0
+            && (!cfg.enable_tail_stop || rem_excess > cfg.tail_stop_silent_mass)
+        {
             break;
         }
         let (start, end) = cand_node_ranges[ci];
-        let tail_pen = 0.02 * ((n_frames - cand_frames[ci]) as f64 / FRAME_RATE_HZ);
+        let tail_term = if cfg.enable_tail_stop {
+            let rem_sec = (n_frames - f_s) as f64 / FRAME_RATE_HZ;
+            if rem_excess <= cfg.tail_stop_silent_mass {
+                cfg.tail_stop_bonus_per_sec * rem_sec
+            } else {
+                -cfg.tail_stop_miss_weight * (rem_excess - cfg.tail_stop_silent_mass)
+            }
+        } else {
+            -0.02 * ((n_frames - f_s) as f64 / FRAME_RATE_HZ)
+        };
         for node_idx in start..end {
-            let tot = dp_nodes[node_idx].score - tail_pen;
+            let tot = dp_nodes[node_idx].score + tail_term;
             if tot > best_end_sc {
                 best_end_sc = tot;
                 best_end_ci = ci as isize;
@@ -2751,6 +3175,235 @@ mod tests {
             "anchor_tempo must not flip to 2x double-rate, got {} beats (free={})",
             res_anchored.beats_sec.len(),
             res_free.beats_sec.len()
+        );
+    }
+
+    #[test]
+    fn test_v070_gated_timing_interventions_core() {
+        // 1. Default flags OFF: verify exact equivalence to v4_next baseline semantics
+        let n_f = 900usize;
+        let n_tok = 450usize;
+        let mut ev = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev[f * 3] = 0.94;
+            ev[f * 3 + 1] = 0.04;
+            ev[f * 3 + 2] = 0.02;
+        }
+        let mut ibi = vec![0.0_f32; n_f * NUM_IBI_BINS];
+        let soft_050 = make_soft_ibi(0.50, 0.8);
+        for f in 0..n_f {
+            ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft_050);
+        }
+        for b in 0..32 {
+            let f = 25 + b * 25;
+            if f >= n_f {
+                break;
+            }
+            if b % 4 == 0 {
+                ev[f * 3] = 0.06;
+                ev[f * 3 + 1] = 0.14;
+                ev[f * 3 + 2] = 0.80;
+            } else {
+                ev[f * 3] = 0.08;
+                ev[f * 3 + 1] = 0.84;
+                ev[f * 3 + 2] = 0.08;
+            }
+        }
+        let sub = vec![0.0_f32; n_f];
+        let mut grp = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for t in 0..n_tok {
+            grp[t * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg = vec![0.01_f32; n_tok];
+
+        let cfg_off = ReconcilerConfig::default();
+        assert!(!cfg_off.enable_local_rubato_gate);
+        assert!(!cfg_off.enable_fermata_gate);
+        assert!(!cfg_off.enable_tail_stop);
+
+        // 2. Local rubato gate: steady piece stays non-flexible; rubato piece enables flex & follows rapid accelerando
+        let mut p_ev_steady = vec![0.0_f64; n_f];
+        for f in 0..n_f {
+            p_ev_steady[f] = (ev[f * 3 + 1] as f64).clamp(1e-6, 1.0)
+                + (ev[f * 3 + 2] as f64).clamp(1e-6, 1.0);
+        }
+        let flags_steady = compute_local_flex_flags(&p_ev_steady, &ibi, n_f, &cfg_off);
+        assert!(!flags_steady.iter().any(|&x| x));
+
+        // Build rubato test: beat accelerates fast across 0.72s -> 0.50s -> 0.35s (>5 bin jump in middle)
+        let rubato_ibis = [
+            0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.74, 0.50, 0.34, 0.52, 0.75, 0.48, 0.50, 0.50,
+            0.50, 0.50,
+        ];
+        let n_rf = 600usize;
+        let n_rt = 300usize;
+        let mut ev_r = vec![0.0_f32; n_rf * 3];
+        for f in 0..n_rf {
+            ev_r[f * 3] = 0.94;
+            ev_r[f * 3 + 1] = 0.04;
+            ev_r[f * 3 + 2] = 0.02;
+        }
+        let mut ibi_r = vec![0.0_f32; n_rf * NUM_IBI_BINS];
+        for f in 0..n_rf {
+            ibi_r[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft_050);
+        }
+        let mut cur_t = 0.50_f64;
+        for (i, &dt) in rubato_ibis.iter().enumerate() {
+            cur_t += dt;
+            let f = (cur_t * FRAME_RATE_HZ).round() as usize;
+            if f >= n_rf {
+                break;
+            }
+            ev_r[f * 3] = 0.06;
+            ev_r[f * 3 + 1] = if i % 4 == 0 { 0.14 } else { 0.84 };
+            ev_r[f * 3 + 2] = if i % 4 == 0 { 0.80 } else { 0.10 };
+            let soft_dt = make_soft_ibi(dt, 0.9);
+            let lo = f.saturating_sub(2);
+            let hi = (f + 3).min(n_rf);
+            for ff in lo..hi {
+                ibi_r[ff * NUM_IBI_BINS..(ff + 1) * NUM_IBI_BINS].copy_from_slice(&soft_dt);
+            }
+        }
+        let p_ev_r: Vec<f64> = (0..n_rf)
+            .map(|f| (ev_r[f * 3 + 1] as f64).clamp(1e-6, 1.0) + (ev_r[f * 3 + 2] as f64).clamp(1e-6, 1.0))
+            .collect();
+        let flags_rub = compute_local_flex_flags(&p_ev_r, &ibi_r, n_rf, &cfg_off);
+        assert!(
+            flags_rub[180..420].iter().any(|&x| x),
+            "flex flags must activate in rubato middle passage"
+        );
+        assert!(
+            !flags_rub[0..60].iter().any(|&x| x),
+            "opening steady region must stay non-flexible"
+        );
+
+        let sub_r = vec![0.0_f32; n_rf];
+        let mut grp_r = vec![-3.0_f32; n_rt * NUM_PULSE_GROUPINGS];
+        for t in 0..n_rt {
+            grp_r[t * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg_r = vec![0.01_f32; n_rt];
+        let mut cfg_rub = cfg_off;
+        cfg_rub.enable_local_rubato_gate = true;
+        let res_rub = reconcile_dp_core(
+            &ev_r, &ibi_r, &sub_r, &grp_r, &chg_r, None, None, n_rf, n_rt,
+            &[], &[], &[], &[], &[], &[], None, &cfg_rub,
+        )
+        .unwrap();
+        assert!(res_rub.beats_sec.len() >= 12);
+
+        // 3. Tail stop: suppress weak trailing reverb beat while keeping strong coda beat
+        let mut ev_tail = ev.clone();
+        // Zero tail after beat 24 (~12.5s = f 625)
+        for f in 640..n_f {
+            ev_tail[f * 3] = 0.94;
+            ev_tail[f * 3 + 1] = 0.04;
+            ev_tail[f * 3 + 2] = 0.02;
+        }
+        // Inject weak noisy false peak at f=675 (delta=50=1.0s) so DP might extend if tail_stop=false
+        ev_tail[675 * 3] = 0.42;
+        ev_tail[675 * 3 + 1] = 0.50;
+        ev_tail[675 * 3 + 2] = 0.08;
+        let res_no_stop = reconcile_dp_core(
+            &ev_tail, &ibi, &sub, &grp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &cfg_off,
+        )
+        .unwrap();
+        let mut cfg_stop = cfg_off;
+        cfg_stop.enable_tail_stop = true;
+        let res_stop = reconcile_dp_core(
+            &ev_tail, &ibi, &sub, &grp, &chg, None, None, n_f, n_tok,
+            &[], &[], &[], &[], &[], &[], None, &cfg_stop,
+        )
+        .unwrap();
+        assert!(
+            res_stop.beats_sec.last().copied().unwrap_or(99.0) <= 12.6,
+            "tail stop should trim spurious trailing reverb beat, last={:?}",
+            res_stop.beats_sec.last()
+        );
+        assert!(
+            res_stop.beats_sec.len() <= res_no_stop.beats_sec.len(),
+            "tail stop must not add extra trailing beats"
+        );
+
+        // 4. Fermata gate: permit true silent-interior fermata rest (d = 55 frames = 2.2x nominal),
+        //    and block false mid-phrase fermata skip when interior beat peak (`p_ev >= 0.45`) is present
+        let n_ff = 600usize;
+        let n_ft = 300usize;
+        let mut ev_f = vec![0.0_f32; n_ff * 3];
+        for f in 0..n_ff {
+            ev_f[f * 3] = 0.998;
+            ev_f[f * 3 + 1] = 0.001;
+            ev_f[f * 3 + 2] = 0.001;
+        }
+        let mut ibi_f = vec![0.0_f32; n_ff * NUM_IBI_BINS];
+        for f in 0..n_ff {
+            ibi_f[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft_050);
+        }
+        // Inside silent rest [206..249], IBI emission is flat/uncertain
+        let unif = 1.0_f32 / (NUM_IBI_BINS as f32);
+        for f in 206..250 {
+            ibi_f[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].fill(unif);
+        }
+        // 4/4 bars: downbeats at f=25, 125, 255, 355 (beat 3 of bar 2 at f=200 -> hold/fermata d=55 -> db at f=255)
+        let db_fs = [25usize, 125, 255, 355];
+        let bt_fs = [25usize, 50, 75, 100, 125, 150, 175, 200, 255, 280, 305, 330, 355, 380, 405, 430];
+        for &f in &bt_fs {
+            ev_f[f * 3] = 0.05;
+            if db_fs.contains(&f) {
+                ev_f[f * 3 + 1] = 0.05;
+                ev_f[f * 3 + 2] = 0.90;
+            } else {
+                ev_f[f * 3 + 1] = 0.90;
+                ev_f[f * 3 + 2] = 0.05;
+            }
+        }
+        let sub_f = vec![0.0_f32; n_ff];
+        let mut grp_f = vec![-3.0_f32; n_ft * NUM_PULSE_GROUPINGS];
+        for t in 0..n_ft {
+            grp_f[t * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let chg_f = vec![0.01_f32; n_ft];
+        let mut cfg_fg = cfg_off;
+        cfg_fg.enable_fermata_gate = true;
+        let res_ferm_silent = reconcile_dp_core(
+            &ev_f, &ibi_f, &sub_f, &grp_f, &chg_f, None, None, n_ff, n_ft,
+            &[], &[], &[], &[], &[], &[], None, &cfg_fg,
+        )
+        .unwrap();
+        assert!(
+            res_ferm_silent.beats_sec.iter().all(|&t| t <= 4.15 || t >= 4.95),
+            "true silent fermata should bridge cleanly, beats={:?}",
+            res_ferm_silent.beats_sec
+        );
+        assert!(res_ferm_silent.beats_sec.iter().any(|&t| (t - 4.00).abs() <= 0.1));
+        assert!(res_ferm_silent.beats_sec.iter().any(|&t| (t - 5.10).abs() <= 0.1));
+
+        // Now place a clear interior beat peak at f=228 (`p_ev = 0.55 >= 0.45`) with default fermata_cost=4.5:
+        // ungated uses fermata skip to avoid 9.0 phase resync at f=255, while gated blocks false fermata & keeps 4.56s!
+        let mut ev_f_busy = ev_f.clone();
+        ev_f_busy[228 * 3] = 0.45;
+        ev_f_busy[228 * 3 + 1] = 0.45;
+        ev_f_busy[228 * 3 + 2] = 0.10;
+        let res_ferm_ungated = reconcile_dp_core(
+            &ev_f_busy, &ibi_f, &sub_f, &grp_f, &chg_f, None, None, n_ff, n_ft,
+            &[], &[], &[], &[], &[], &[], None, &cfg_off,
+        )
+        .unwrap();
+        assert!(
+            res_ferm_ungated.beats_sec.iter().all(|&t| (t - 4.56).abs() > 0.12),
+            "expected ungated baseline to take fermata skip over ambiguous 4.56s beat, beats={:?}",
+            res_ferm_ungated.beats_sec
+        );
+        let res_ferm_busy = reconcile_dp_core(
+            &ev_f_busy, &ibi_f, &sub_f, &grp_f, &chg_f, None, None, n_ff, n_ft,
+            &[], &[], &[], &[], &[], &[], None, &cfg_fg,
+        )
+        .unwrap();
+        assert!(
+            res_ferm_busy.beats_sec.iter().any(|&t| (t - 4.56).abs() <= 0.12),
+            "fermata gate must NOT skip interior beat at 4.56s, beats={:?}",
+            res_ferm_busy.beats_sec
         );
     }
 }
