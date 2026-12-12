@@ -43,8 +43,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--beat-metre-ckpt",
         type=Path,
-        default=root / "checkpoints" / "beat_metre_transformer.pkl",
-        help="Optional path to BeatMetreTransformerNNX checkpoint .pkl (auto-used if present).",
+        default=None,
+        help=(
+            "Optional path to BeatMetreTransformerNNX checkpoint .pkl "
+            f"(auto-uses {root / 'checkpoints' / 'beat_metre_transformer.pkl'} if omitted and present)."
+        ),
     )
     p.add_argument(
         "--topk-rerank",
@@ -93,6 +96,14 @@ def main() -> None:
             "Download and unpack MidiToScore_v0.4.0.tgz from GitHub Releases first."
         )
 
+    default_bm_ckpt = Path(__file__).resolve().parent / "checkpoints" / "beat_metre_transformer.pkl"
+    if args.beat_metre_ckpt is not None:
+        if not args.beat_metre_ckpt.is_file():
+            raise FileNotFoundError(f"BeatMetre checkpoint not found: {args.beat_metre_ckpt}")
+        bm_ckpt_path: Optional[Path] = args.beat_metre_ckpt
+    else:
+        bm_ckpt_path = default_bm_ckpt if default_bm_ckpt.is_file() else None
+
     out_path = args.output if args.output is not None else midi_path.with_suffix(".musicxml")
     title = args.title if args.title is not None else midi_path.stem
 
@@ -100,8 +111,8 @@ def main() -> None:
     model1, m1_extra = load_model1_checkpoint(args.model1_ckpt)
     model2, _ = load_model2_checkpoint(args.model2_ckpt)
     beat_metre_model = None
-    if args.beat_metre_ckpt is not None and args.beat_metre_ckpt.is_file():
-        beat_metre_model, _ = load_beat_metre_checkpoint(args.beat_metre_ckpt)
+    if bm_ckpt_path is not None:
+        beat_metre_model, _ = load_beat_metre_checkpoint(bm_ckpt_path)
 
     t0 = time.perf_counter()
     score_result, grid_v2 = score_piece_m2(
@@ -115,6 +126,7 @@ def main() -> None:
         offset_semantics=1.0 if args.sustain_extended else 0.0,
         title=title,
         composer=args.composer,
+        use_rust=True,
     )
     elapsed = time.perf_counter() - t0
 

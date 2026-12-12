@@ -26,7 +26,7 @@ import pickle
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -589,6 +589,42 @@ def extract_beat_sync_features(
     return feats
 
 
+def _m1_timeline_origin_sec(m1_preds: Optional[Mapping[str, Any]]) -> float:
+    """Return optional native-timeline origin offset encoded inside an `m1_preds` dict."""
+    if not isinstance(m1_preds, Mapping):
+        return 0.0
+    raw = m1_preds.get("timeline_origin_sec", m1_preds.get("trim_offset_sec", 0.0))
+    if raw is None:
+        return 0.0
+    try:
+        val = float(np.asarray(raw).reshape(-1)[0])
+    except Exception:
+        return 0.0
+    return val if (math.isfinite(val) and val > 0.0) else 0.0
+
+
+def _compact_m1_predictions(
+    emissions: Mapping[str, np.ndarray],
+    *,
+    timeline_origin_sec: float = 0.0,
+) -> Dict[str, np.ndarray]:
+    """Pack compact float16 Model 1 emissions preserving exact `timeline_origin_sec`."""
+    compact: Dict[str, np.ndarray] = {
+        "event_probs": np.asarray(emissions["event_probs"]).astype(np.float16),
+        "grouping_logits": np.asarray(emissions["grouping_logits"]).astype(np.float16),
+        "written_ts_logits": np.asarray(emissions["written_ts_logits"]).astype(np.float16),
+        "ts_change_probs": np.asarray(emissions["ts_change_probs"]).astype(np.float16),
+    }
+    for opt_k in ("subframe", "subbeat_probs", "ibi_probs", "phase_sc"):
+        if opt_k in emissions and emissions[opt_k] is not None:
+            compact[opt_k] = np.asarray(emissions[opt_k]).astype(np.float16)
+    d = float(timeline_origin_sec)
+    if not math.isfinite(d) or d < 0.0:
+        d = 0.0
+    compact["timeline_origin_sec"] = np.asarray(d, dtype=np.float64)
+    return compact
+
+
 def _fill_m1_summary_features(
     feats: np.ndarray,
     beats_sec: np.ndarray,
@@ -599,6 +635,8 @@ def _fill_m1_summary_features(
     if n_b == 0:
         return
     b_arr = np.asarray(beats_sec, dtype=np.float64)
+    m1_origin = _m1_timeline_origin_sec(m1_preds)
+    b_m1 = np.round(np.maximum(0.0, b_arr - m1_origin), 12)
     if n_b >= 2:
         raw_ibis = np.maximum(0.08, np.diff(b_arr))
         ibis = np.concatenate((raw_ibis, [raw_ibis[-1]]))
@@ -609,7 +647,7 @@ def _fill_m1_summary_features(
     ev_p = m1_preds.get("event_probs")
     n_f = len(ev_p) if (ev_p is not None and len(ev_p) > 0) else 0
     if n_f > 0:
-        f_idx = np.clip(np.rint(b_arr * FRAME_RATE_HZ).astype(np.int32), 0, n_f - 1)
+        f_idx = np.clip(np.rint(np.round(b_m1 * FRAME_RATE_HZ, 9)).astype(np.int32), 0, n_f - 1)
         for i in range(n_b):
             c = int(f_idx[i])
             lo = max(0, c - 2)
@@ -623,8 +661,8 @@ def _fill_m1_summary_features(
         n_t = len(grp_p)
         tok_stride = max(1, int(round(n_f / n_t))) if n_f > 0 else M1_STRIDE
         for i in range(n_b):
-            t_lo = max(0, min(n_t - 1, int(math.floor(b_arr[i] * FRAME_RATE_HZ / tok_stride))))
-            t_hi = max(t_lo + 1, min(n_t, int(math.ceil((b_arr[i] + ibis[i]) * FRAME_RATE_HZ / tok_stride))))
+            t_lo = max(0, min(n_t - 1, int(math.floor(round(b_m1[i] * FRAME_RATE_HZ / tok_stride, 9)))))
+            t_hi = max(t_lo + 1, min(n_t, int(math.ceil(round((b_m1[i] + ibis[i]) * FRAME_RATE_HZ / tok_stride, 9)))))
             feats[i, 35:45] = np.mean(grp_p[t_lo:t_hi], axis=0)
 
     wts_lg = m1_preds.get("written_ts_logits")
@@ -634,8 +672,8 @@ def _fill_m1_summary_features(
         n_c = wts_p.shape[-1]
         tok_stride = max(1, int(round(n_f / n_t))) if n_f > 0 else M1_STRIDE
         for i in range(n_b):
-            t_lo = max(0, min(n_t - 1, int(math.floor(b_arr[i] * FRAME_RATE_HZ / tok_stride))))
-            t_hi = max(t_lo + 1, min(n_t, int(math.ceil((b_arr[i] + ibis[i]) * FRAME_RATE_HZ / tok_stride))))
+            t_lo = max(0, min(n_t - 1, int(math.floor(round(b_m1[i] * FRAME_RATE_HZ / tok_stride, 9)))))
+            t_hi = max(t_lo + 1, min(n_t, int(math.ceil(round((b_m1[i] + ibis[i]) * FRAME_RATE_HZ / tok_stride, 9)))))
             mp = np.mean(wts_p[t_lo:t_hi], axis=0)
             for b_i, bucket in enumerate(_WTS_DENOM_BUCKETS):
                 valid_ids = [idx for idx in bucket if idx < n_c]
@@ -647,12 +685,12 @@ def _fill_m1_summary_features(
         if sb_p is not None and len(sb_p) > 0:
             n_sb = len(sb_p)
             for i in range(n_b):
-                bt = float(b_arr[i])
+                bt = float(b_m1[i])
                 d_s = float(ibis[i])
-                f_on = max(0, min(n_sb - 1, int(round(bt * FRAME_RATE_HZ))))
-                f_mid = max(0, min(n_sb - 1, int(round((bt + 0.5 * d_s) * FRAME_RATE_HZ))))
-                f_13 = max(0, min(n_sb - 1, int(round((bt + d_s / 3.0) * FRAME_RATE_HZ))))
-                f_23 = max(0, min(n_sb - 1, int(round((bt + 2.0 * d_s / 3.0) * FRAME_RATE_HZ))))
+                f_on = max(0, min(n_sb - 1, int(round(round(bt * FRAME_RATE_HZ, 9)))))
+                f_mid = max(0, min(n_sb - 1, int(round(round((bt + 0.5 * d_s) * FRAME_RATE_HZ, 9)))))
+                f_13 = max(0, min(n_sb - 1, int(round(round((bt + d_s / 3.0) * FRAME_RATE_HZ, 9)))))
+                f_23 = max(0, min(n_sb - 1, int(round(round((bt + 2.0 * d_s / 3.0) * FRAME_RATE_HZ, 9)))))
                 feats[i, 90] = float(np.clip(sb_p[f_mid], 0.0, 1.0))
                 feats[i, 91] = float(0.5 * (np.clip(sb_p[f_13], 0.0, 1.0) + np.clip(sb_p[f_23], 0.0, 1.0)))
                 feats[i, 92] = float(np.clip(sb_p[f_on], 0.0, 1.0))
@@ -663,7 +701,7 @@ def _fill_m1_summary_features(
             # Model 1 `ibi_probs[f_i]` predicts the IBI *ending* at beat `i` (incoming interval);
             # beat 0 has no incoming interval and explicitly stays 0.0 (missing-evidence convention).
             for i in range(1, n_b):
-                f_c = max(0, min(n_ib - 1, int(round(float(b_arr[i]) * FRAME_RATE_HZ))))
+                f_c = max(0, min(n_ib - 1, int(round(round(float(b_m1[i]) * FRAME_RATE_HZ, 9)))))
                 row_p = ibi_p[f_c]
                 in_ibi = float(raw_ibis[i - 1])
                 k_1x = ibi_sec_to_bin(in_ibi)
@@ -890,10 +928,12 @@ def _extract_beat_ts_change_peaks(
     tok_stride = max(1, int(round(len(ev_p) / n_tok))) if (ev_p is not None and len(ev_p) > 0) else M1_STRIDE
     tok_hop = float(tok_stride) / FRAME_RATE_HZ
     rad = max(2, int(round(0.20 / max(1e-4, tok_hop))))
+    m1_origin = _m1_timeline_origin_sec(m1_preds)
 
     peaks = np.empty((n_b,), dtype=np.float64)
     for i, bt in enumerate(beats_sec):
-        c = int(round(float(bt) / tok_hop))
+        bt_m1 = round(max(0.0, float(bt) - m1_origin), 12)
+        c = int(round(round(bt_m1 / tok_hop, 9)))
         lo = max(0, c - rad)
         hi = min(n_tok, c + rad + 1)
         if hi > lo:
@@ -1758,6 +1798,7 @@ def refine_grid_with_beat_metre(
 
     m1_wts_lp: Optional[np.ndarray] = None
     m1_tok_stride = M1_STRIDE
+    m1_origin = _m1_timeline_origin_sec(m1_preds)
     if m1_preds is not None and "written_ts_logits" in m1_preds and len(m1_preds["written_ts_logits"]) > 0:
         mw = m1_preds["written_ts_logits"].astype(np.float64)
         mw = mw - np.max(mw, axis=-1, keepdims=True)
@@ -1808,10 +1849,10 @@ def refine_grid_with_beat_metre(
             mlp = np.mean(bm_wts_lp[i_lo : max(i_lo + 1, i_hi)], axis=0)
             if m1_wts_lp is not None:
                 n_tok = len(m1_wts_lp)
-                tb_s = beats_sec[i_lo]
-                tb_e = beats_sec[i_hi] if i_hi < n_b else (beats_sec[-1] + 0.5)
-                t_lo = max(0, min(n_tok - 1, int(round(tb_s * FRAME_RATE_HZ / m1_tok_stride))))
-                t_hi = max(t_lo + 1, min(n_tok, int(round(tb_e * FRAME_RATE_HZ / m1_tok_stride))))
+                tb_s = round(max(0.0, float(beats_sec[i_lo]) - m1_origin), 12)
+                tb_e = round(max(tb_s, (float(beats_sec[i_hi]) if i_hi < n_b else (float(beats_sec[-1]) + 0.5)) - m1_origin), 12)
+                t_lo = max(0, min(n_tok - 1, int(round(round(tb_s * FRAME_RATE_HZ / m1_tok_stride, 9)))))
+                t_hi = max(t_lo + 1, min(n_tok, int(round(round(tb_e * FRAME_RATE_HZ / m1_tok_stride, 9)))))
                 m1_bar = np.mean(m1_wts_lp[t_lo:t_hi], axis=0)
                 if m1_bar.shape[0] == mlp.shape[0]:
                     mlp = bm_wts_weight * mlp + (1.0 - bm_wts_weight) * m1_bar
@@ -1938,6 +1979,7 @@ def refine_grid_with_beat_metre(
     new_debug["bm_incoming_score"] = float(inc_sc) if inc_valid else float("nan")
     new_debug["bm_dp_score"] = float(dp_sc)
     new_debug["bm_num_segments"] = float(len(segments))
+    new_debug["beat_metre_refined"] = 1.0
 
     ibis = np.diff(np.asarray(beats_sec, dtype=np.float64))
     bpm = 60.0 / max(float(np.median(ibis)), 1e-3)
@@ -2994,24 +3036,25 @@ def _precompute_m1_subprocess(model1_ckpt_str: str, in_path_str: str, out_path_s
     """Spawn-isolated GPU worker that precomputes Model 1 emissions + Rust BeatGridV2s before main-process fork()."""
     from concurrent.futures import ThreadPoolExecutor
 
+    from ..silence import sanitize_note_events, sanitize_pedal_intervals, trim_performance_silence
+    from .eval_m2 import _resolve_reconciler_config, infer_production_beatgrid
     from .features import encode_piece_frames
-    from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
     from .train_model1 import load_model1_checkpoint, predict_piece_model1
+    from .vocab import M1_INPUT_DIM_V7
 
     with Path(in_path_str).open("rb") as f:
         specs: List[Tuple[Tuple[str, str], List[NoteEvent], List[PedalInterval], float]] = pickle.load(f)
 
     model1, m1_extra = load_model1_checkpoint(Path(model1_ckpt_str))
     cal = m1_extra.get("calibration", {}) if isinstance(m1_extra, dict) else {}
-    ev_temp = float(cal.get("event_temp", 1.0))
-    ev_bias_raw = cal.get("event_bias", None)
-    ev_bias = np.asarray(ev_bias_raw, dtype=np.float32) if ev_bias_raw is not None else None
-    rc_dict = cal.get("reconciler_config")
-    if isinstance(rc_dict, dict):
-        valid_fields = set(ReconcilerConfig.__dataclass_fields__.keys())
-        rec_cfg = ReconcilerConfig(**{k: v for k, v in rc_dict.items() if k in valid_fields})
-    else:
-        rec_cfg = ReconcilerConfig()
+    ev_temp = float(cal.get("event_temp", 1.0)) if isinstance(cal, dict) else 1.0
+    ev_bias_raw = cal.get("event_bias", None) if isinstance(cal, dict) else None
+    ev_bias = (
+        np.asarray(ev_bias_raw, dtype=np.float32)
+        if (ev_bias_raw is not None and len(ev_bias_raw) > 0)
+        else None
+    )
+    rec_cfg = _resolve_reconciler_config(None, m1_extra)
 
     print(
         f"[M1 precompute] Running Model 1 + Rust reconciler on {len(specs)} pieces "
@@ -3019,33 +3062,43 @@ def _precompute_m1_subprocess(model1_ckpt_str: str, in_path_str: str, out_path_s
         flush=True,
     )
     t0 = time.perf_counter()
-    use_cp = int(model1.config.input_dim) >= 284
-    raw_results: List[Tuple[Tuple[str, str], Dict[str, np.ndarray]]] = []
+    use_cp = bool(int(getattr(getattr(model1, "config", None), "input_dim", 0)) >= M1_INPUT_DIM_V7)
+    raw_results: List[Tuple[Tuple[str, str], List[NoteEvent], List[PedalInterval], float, float, Dict[str, np.ndarray]]] = []
     for idx, (key, notes, pedals, offset_sem) in enumerate(specs, start=1):
-        if not notes:
+        ordered = sorted(sanitize_note_events(notes), key=lambda n: (n.onset_sec, n.pitch, n.note_id))
+        ordered_p = sorted(sanitize_pedal_intervals(pedals), key=lambda p: (p.onset_sec, p.offset_sec))
+        work_notes, work_pedals, _trim_off = trim_performance_silence(ordered, ordered_p)
+        if not work_notes:
             continue
-        x_full = encode_piece_frames(notes, pedals, offset_semantics=offset_sem, include_cluster_periodicity=use_cp)
+        x_full = encode_piece_frames(
+            work_notes, work_pedals, offset_semantics=offset_sem, include_cluster_periodicity=use_cp
+        )
         em = predict_piece_model1(model1, x_full, batch_size=8, event_temp=ev_temp, event_bias=ev_bias)
-        raw_results.append((key, em))
+        raw_results.append((key, ordered, ordered_p, offset_sem, float(_trim_off), em))
         if idx % 200 == 0 or idx == len(specs):
             print(
                 f"[M1 precompute] Forward {idx}/{len(specs)} ({time.perf_counter() - t0:.1f}s)",
                 flush=True,
             )
 
-    def _reconcile_one(pair: Tuple[Tuple[str, str], Dict[str, np.ndarray]]):
-        key, em = pair
-        grid = reconcile_beats_semi_markov(em, config=rec_cfg, use_rust=True)
-        compact = {
-            "event_probs": em["event_probs"].astype(np.float16),
-            "grouping_logits": em["grouping_logits"].astype(np.float16),
-            "written_ts_logits": em["written_ts_logits"].astype(np.float16),
-            "ts_change_probs": em["ts_change_probs"].astype(np.float16),
-        }
-        if "subbeat_probs" in em:
-            compact["subbeat_probs"] = em["subbeat_probs"].astype(np.float16)
-        if "ibi_probs" in em:
-            compact["ibi_probs"] = em["ibi_probs"].astype(np.float16)
+    def _reconcile_one(
+        row: Tuple[Tuple[str, str], List[NoteEvent], List[PedalInterval], float, float, Dict[str, np.ndarray]]
+    ):
+        key, ordered, ordered_p, offset_sem, trim_off, em = row
+        em_with_origin = dict(em)
+        em_with_origin["timeline_origin_sec"] = np.asarray(float(trim_off), dtype=np.float64)
+        grid, aux = infer_production_beatgrid(
+            ordered,
+            ordered_p,
+            model1=None,
+            model1_extra=m1_extra,
+            reconciler_cfg=rec_cfg,
+            offset_semantics=offset_sem,
+            use_rust=True,
+            precomputed_emissions=em_with_origin,
+            return_aux=True,
+        )
+        compact = _compact_m1_predictions(em, timeline_origin_sec=float(aux["trim_offset_sec"]))
         return key, {"m1_preds": compact, "pred_grid": grid}
 
     out_map: Dict[Tuple[str, str], dict] = {}
@@ -3074,7 +3127,7 @@ def _precompute_or_load_m1_cache(
     model1_ckpt = Path(model1_ckpt).resolve()
     st = model1_ckpt.stat()
     fingerprint = {
-        "schema_version": 2,
+        "schema_version": 4,
         "ckpt": str(model1_ckpt),
         "mtime": float(st.st_mtime),
         "size": int(st.st_size),
@@ -3106,7 +3159,13 @@ def _precompute_or_load_m1_cache(
         sig = _item_input_sig(it)
         key_sigs[key] = sig
         existing = cached_items.get(key)
-        if (existing is not None and existing.get("input_sig") == sig) or key in seen_keys:
+        existing_m1 = existing.get("m1_preds") if isinstance(existing, dict) else None
+        if (
+            existing is not None
+            and existing.get("input_sig") == sig
+            and isinstance(existing_m1, dict)
+            and "timeline_origin_sec" in existing_m1
+        ) or key in seen_keys:
             continue
         seen_keys.add(key)
         missing_specs.append((key, it["notes"], it["pedals"], float(it.get("offset_semantics", 0.0))))
@@ -3306,16 +3365,37 @@ def _bm_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float],
     )
 
 
+VALID_OOF_ARTIFACT_KINDS: Tuple[str, ...] = (
+    "true_oof",
+    "frozen_teacher_prediction",
+    "production_dev_prediction",
+    "oracle_or_perturbed",
+)
 REQUIRED_OOF_PROVENANCE_KEYS = (
     "split_manifest_sha256",
     "fold_id",
     "m1_ckpt_hash",
     "bm_ckpt_hash",
+    "m2_ckpt_hash",
     "reconciler_config_hash",
+    "rerank_config_hash",
     "alignment_version",
     "offset_semantics",
+    "artifact_kind",
 )
 FORBIDDEN_OOF_SPLITS = ("heldout_eval", "excluded_overlap")
+_VALID_OOF_EVIDENCE_KEYS: Tuple[str, ...] = (
+    "train_piece_ids",
+    "seen_piece_ids",
+    "train_work_ids",
+    "seen_work_ids",
+    "oof_piece_ids",
+    "oof_work_ids",
+)
+
+
+def _is_valid_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdefABCDEF" for c in val)
 
 
 def _sha256_file(path: Path) -> str:
@@ -3376,13 +3456,24 @@ def validate_oof_production_grid_cache(
     manifest_path: Path,
     expected_m1_ckpt_hash: Optional[str] = None,
     expected_bm_ckpt_hash: Optional[str] = None,
+    expected_m2_ckpt_hash: Optional[str] = None,
     expected_reconciler_config_hash: Optional[str] = None,
+    expected_rerank_config_hash: Optional[str] = None,
+    expected_topk_rerank: Optional[int] = None,
+    expected_use_rust: Optional[bool] = None,
+    model1_ckpt: Optional[Path] = None,
+    bm_ckpt: Optional[Path] = None,
+    model2_ckpt: Optional[Path] = None,
+    reject_ckpt_hash_overrides: bool = False,
     expected_fold_id: Optional[str] = None,
     expected_alignment_version: str = ALIGNMENT_VERSION,
     expected_offset_semantics: str = DEFAULT_OFFSET_SEMANTICS,
+    expected_artifact_kind: Optional[str] = None,
+    allowed_artifact_kinds: Optional[Sequence[str]] = None,
+    expected_split_policy_sha256: Optional[str] = None,
     allowed_splits: Tuple[str, ...] = ("train", "internal_dev"),
 ) -> dict:
-    """Validate OOF production grid cache provenance hashes and anti-leakage boundaries."""
+    """Validate OOF production grid cache provenance hashes, artifact_kind, and anti-leakage boundaries."""
     if any(s in FORBIDDEN_OOF_SPLITS for s in allowed_splits):
         raise ValueError(f"allowed_splits must never include {FORBIDDEN_OOF_SPLITS}; got {allowed_splits}")
 
@@ -3400,6 +3491,46 @@ def validate_oof_production_grid_cache(
         val = prov.get(req_k)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"OOF grid cache provenance missing or empty required field '{req_k}'.")
+
+    eff_k_val = prov.get("effective_topk_rerank")
+    if isinstance(eff_k_val, bool) or not isinstance(eff_k_val, int) or eff_k_val < 1:
+        raise ValueError(
+            f"OOF grid cache provenance missing or invalid 'effective_topk_rerank': {eff_k_val!r}."
+        )
+    use_rust_val = prov.get("use_rust")
+    if not isinstance(use_rust_val, bool):
+        raise ValueError(f"OOF grid cache provenance missing or invalid boolean 'use_rust': {use_rust_val!r}.")
+
+    art_kind = prov["artifact_kind"]
+    if art_kind not in VALID_OOF_ARTIFACT_KINDS:
+        raise ValueError(
+            f"Invalid OOF artifact_kind={art_kind!r}; must be one of {VALID_OOF_ARTIFACT_KINDS}."
+        )
+    if allowed_artifact_kinds is not None:
+        allowed_ak = tuple(str(k) for k in allowed_artifact_kinds)
+        invalid_ak = [k for k in allowed_ak if k not in VALID_OOF_ARTIFACT_KINDS]
+        if not allowed_ak or invalid_ak:
+            raise ValueError(f"Invalid allowed_artifact_kinds={allowed_artifact_kinds!r}.")
+        if art_kind not in allowed_ak:
+            raise ValueError(
+                f"OOF artifact_kind {art_kind!r} not in allowed_artifact_kinds={allowed_ak}."
+            )
+    if expected_artifact_kind is not None:
+        exp_ak = str(expected_artifact_kind)
+        if exp_ak not in VALID_OOF_ARTIFACT_KINDS:
+            raise ValueError(f"Invalid expected_artifact_kind={expected_artifact_kind!r}.")
+        if art_kind != exp_ak:
+            raise ValueError(
+                f"OOF artifact_kind mismatch: expected {exp_ak!r}, got {art_kind!r}."
+            )
+
+    sp_sha = prov.get("split_policy_sha256")
+    if sp_sha is not None and (not isinstance(sp_sha, str) or not sp_sha.strip()):
+        raise ValueError("OOF grid cache provenance field 'split_policy_sha256' must be a non-empty string or None.")
+    if expected_split_policy_sha256 is not None and sp_sha != str(expected_split_policy_sha256):
+        raise ValueError(
+            f"OOF split_policy_sha256 mismatch: expected {expected_split_policy_sha256!r}, got {sp_sha!r}."
+        )
 
     manifest_sha256, rows_by_id, forbidden_pieces, forbidden_works = _load_manifest_anti_leakage_index(Path(manifest_path))
     if prov["split_manifest_sha256"] != manifest_sha256:
@@ -3425,11 +3556,87 @@ def validate_oof_production_grid_cache(
         raise ValueError(
             f"OOF bm_ckpt_hash mismatch: expected {expected_bm_ckpt_hash!r}, got {prov['bm_ckpt_hash']!r}."
         )
+    if expected_m2_ckpt_hash is not None and prov["m2_ckpt_hash"] != str(expected_m2_ckpt_hash):
+        raise ValueError(
+            f"OOF m2_ckpt_hash mismatch: expected {expected_m2_ckpt_hash!r}, got {prov['m2_ckpt_hash']!r}."
+        )
     if expected_reconciler_config_hash is not None and prov["reconciler_config_hash"] != str(expected_reconciler_config_hash):
         raise ValueError(
             f"OOF reconciler_config_hash mismatch: expected {expected_reconciler_config_hash!r}, "
             f"got {prov['reconciler_config_hash']!r}."
         )
+    if expected_rerank_config_hash is not None and prov["rerank_config_hash"] != str(expected_rerank_config_hash):
+        raise ValueError(
+            f"OOF rerank_config_hash mismatch: expected {expected_rerank_config_hash!r}, "
+            f"got {prov['rerank_config_hash']!r}."
+        )
+    prov_k_vals = prov.get("effective_topk_rerank_values")
+    if prov_k_vals is not None:
+        if (
+            not isinstance(prov_k_vals, (list, tuple))
+            or len(prov_k_vals) == 0
+            or any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in prov_k_vals)
+        ):
+            raise ValueError(
+                f"OOF grid cache provenance invalid 'effective_topk_rerank_values': {prov_k_vals!r}."
+            )
+        if sorted(set(prov_k_vals)) != list(prov_k_vals) or eff_k_val != min(prov_k_vals):
+            raise ValueError(
+                f"OOF provenance effective_topk_rerank={eff_k_val!r} inconsistent with effective_topk_rerank_values={prov_k_vals!r}."
+            )
+    if prov.get("rerank_executed") is False and (eff_k_val != 1 or (prov_k_vals is not None and list(prov_k_vals) != [1])):
+        raise ValueError(
+            f"OOF provenance claims rerank_executed=False with non-unit effective_topk_rerank={eff_k_val!r}."
+        )
+    if prov.get("grid_inference_executed") is False and (prov.get("rerank_executed") is True or eff_k_val != 1):
+        raise ValueError(
+            "OOF provenance claims grid_inference_executed=False alongside reranking/top-K > 1."
+        )
+    if expected_topk_rerank is not None:
+        exp_k = int(expected_topk_rerank)
+        if eff_k_val != exp_k:
+            raise ValueError(
+                f"OOF effective_topk_rerank mismatch: expected {exp_k!r}, got {eff_k_val!r}."
+            )
+        if prov_k_vals is not None and [int(v) for v in prov_k_vals] != [exp_k]:
+            raise ValueError(
+                f"OOF effective_topk_rerank_values {prov_k_vals!r} is not uniformly [{exp_k}]."
+            )
+        if exp_k > 1 and prov.get("rerank_executed") is False:
+            raise ValueError(
+                f"OOF cache claims effective_topk_rerank={exp_k}, but provenance records rerank_executed=False."
+            )
+    if expected_use_rust is not None and use_rust_val is not bool(expected_use_rust):
+        raise ValueError(
+            f"OOF use_rust mismatch: expected {bool(expected_use_rust)!r}, got {use_rust_val!r}."
+        )
+    if reject_ckpt_hash_overrides and prov.get("ckpt_hash_overridden"):
+        raise ValueError(
+            f"OOF cache provenance used symbolic checkpoint hash overrides: {prov.get('ckpt_hash_overrides')!r}."
+        )
+
+    for label, ckpt_path_opt, exp_hash_opt, hash_key, fsha_key in (
+        ("model1_ckpt", model1_ckpt, expected_m1_ckpt_hash, "m1_ckpt_hash", "m1_ckpt_file_sha256"),
+        ("bm_ckpt", bm_ckpt, expected_bm_ckpt_hash, "bm_ckpt_hash", "bm_ckpt_file_sha256"),
+        ("model2_ckpt", model2_ckpt, expected_m2_ckpt_hash, "m2_ckpt_hash", "m2_ckpt_file_sha256"),
+    ):
+        if ckpt_path_opt is not None:
+            cp = Path(ckpt_path_opt)
+            if not cp.is_file():
+                raise FileNotFoundError(f"Checkpoint file not found for {label}: {cp}")
+            actual_sha = _sha256_file(cp)
+            if exp_hash_opt is not None and str(exp_hash_opt) != actual_sha:
+                raise ValueError(
+                    f"Supplied {label} SHA256 ({actual_sha}) mismatches expected {hash_key} ({exp_hash_opt})."
+                )
+            if prov.get(fsha_key) is not None and str(prov[fsha_key]) != actual_sha:
+                raise ValueError(
+                    f"OOF {fsha_key} mismatch against supplied {label}: expected {actual_sha}, got {prov[fsha_key]!r}."
+                )
+            if str(prov.get(hash_key)) != actual_sha:
+                raise ValueError(
+                    f"OOF {hash_key} mismatch against supplied {label}: expected {actual_sha}, got {prov.get(hash_key)!r}."
+                )
 
     for pid in prov.get("piece_ids", []):
         pid_s = str(pid)
@@ -3445,6 +3652,12 @@ def validate_oof_production_grid_cache(
     prov_fold_pieces = {str(p) for p in prov.get("fold_piece_ids", [])} if prov.get("fold_piece_ids") else None
     prov_fold_works = {str(w) for w in prov.get("fold_work_ids", [])} if prov.get("fold_work_ids") else None
     has_train_items = False
+    has_item_exec_fields = False
+    missing_item_exec_fields = False
+    item_eff_ks: List[int] = []
+    item_reranked_flags: List[bool] = []
+    item_inferred_flags: List[bool] = []
+    item_rerank_methods: List[str] = []
 
     for idx, it in enumerate(items):
         pid = str(it.get("piece_id", ""))
@@ -3497,10 +3710,222 @@ def validate_oof_production_grid_cache(
         if str(it.get("fold_id", prov["fold_id"])) != prov["fold_id"]:
             raise ValueError(f"OOF item {idx} fold_id mismatch.")
 
-    if has_train_items and not bool(prov.get("oof_membership_verified", False)):
-        raise ValueError("OOF cache contains 'train' split items without verified out-of-fold fold membership.")
+        has_exec_any = any(
+            k in it for k in ("effective_topk_rerank", "rerank_executed", "grid_inference_executed")
+        )
+        if has_exec_any:
+            if not all(k in it for k in ("effective_topk_rerank", "rerank_executed", "grid_inference_executed")):
+                raise ValueError(
+                    f"OOF item {idx} has partial execution tracking keys; expected all or none."
+                )
+            has_item_exec_fields = True
+            it_k = it["effective_topk_rerank"]
+            it_rr = it["rerank_executed"]
+            it_inf = it["grid_inference_executed"]
+            if isinstance(it_k, bool) or not isinstance(it_k, int) or it_k < 1:
+                raise ValueError(f"OOF item {idx} invalid effective_topk_rerank={it_k!r}.")
+            if not isinstance(it_rr, bool) or not isinstance(it_inf, bool):
+                raise ValueError(f"OOF item {idx} invalid boolean rerank_executed/grid_inference_executed.")
+            if (not it_inf) and (it_rr or it_k != 1):
+                raise ValueError(
+                    f"OOF item {idx} claims rerank_executed={it_rr!r}, effective_topk_rerank={it_k!r} with grid_inference_executed=False."
+                )
+            if (not it_rr) and it_k != 1:
+                raise ValueError(f"OOF item {idx} claims effective_topk_rerank={it_k!r} with rerank_executed=False.")
+            if it_rr and it_k <= 1:
+                raise ValueError(f"OOF item {idx} claims rerank_executed=True with effective_topk_rerank={it_k!r}.")
+            item_eff_ks.append(int(it_k))
+            item_reranked_flags.append(bool(it_rr))
+            item_inferred_flags.append(bool(it_inf))
+            if "rerank_method" in it:
+                item_rerank_methods.append(str(it["rerank_method"]))
+        elif has_item_exec_fields:
+            missing_item_exec_fields = True
+
+    if missing_item_exec_fields:
+        raise ValueError("OOF cache items are inconsistent in execution tracking provenance fields.")
+    if has_item_exec_fields:
+        calc_k_vals = sorted(set(item_eff_ks))
+        if eff_k_val != min(calc_k_vals):
+            raise ValueError(
+                f"OOF provenance effective_topk_rerank={eff_k_val!r} mismatches per-item minimum {min(calc_k_vals)!r}."
+            )
+        if prov_k_vals is not None and [int(v) for v in prov_k_vals] != calc_k_vals:
+            raise ValueError(
+                f"OOF provenance effective_topk_rerank_values={prov_k_vals!r} mismatches per-item values {calc_k_vals!r}."
+            )
+        calc_any_rr = any(item_reranked_flags)
+        calc_all_rr = bool(items) and all(item_reranked_flags)
+        calc_any_inf = any(item_inferred_flags)
+        calc_all_inf = bool(items) and all(item_inferred_flags)
+        if "rerank_executed" in prov and prov["rerank_executed"] is not calc_any_rr:
+            raise ValueError(
+                f"OOF provenance rerank_executed={prov['rerank_executed']!r} mismatches per-item flags ({calc_any_rr!r})."
+            )
+        if "all_reranked" in prov and prov["all_reranked"] is not calc_all_rr:
+            raise ValueError(
+                f"OOF provenance all_reranked={prov['all_reranked']!r} mismatches per-item flags ({calc_all_rr!r})."
+            )
+        if "grid_inference_executed" in prov and prov["grid_inference_executed"] is not calc_any_inf:
+            raise ValueError(
+                f"OOF provenance grid_inference_executed={prov['grid_inference_executed']!r} mismatches per-item flags ({calc_any_inf!r})."
+            )
+        if "all_grids_inferred" in prov and prov["all_grids_inferred"] is not calc_all_inf:
+            raise ValueError(
+                f"OOF provenance all_grids_inferred={prov['all_grids_inferred']!r} mismatches per-item flags ({calc_all_inf!r})."
+            )
+        if item_rerank_methods and "rerank_methods" in prov:
+            if list(prov["rerank_methods"]) != sorted(set(item_rerank_methods)):
+                raise ValueError(
+                    f"OOF provenance rerank_methods={prov['rerank_methods']!r} mismatches per-item methods."
+                )
+
+    if has_train_items and art_kind == "production_dev_prediction":
+        raise ValueError(
+            "OOF cache with artifact_kind='production_dev_prediction' cannot contain 'train' split items."
+        )
+    if (
+        has_train_items
+        and allowed_artifact_kinds is None
+        and expected_artifact_kind is None
+        and art_kind != "true_oof"
+    ):
+        raise ValueError(
+            f"OOF cache containing 'train' split items requires artifact_kind='true_oof' unless explicitly allowed; got {art_kind!r}."
+        )
+    if has_train_items and art_kind == "true_oof":
+        if prov.get("oof_membership_verified") is not True:
+            raise ValueError("OOF cache contains 'train' split items without verified out-of-fold fold membership.")
+        ev_map = prov.get("checkpoint_oof_evidence")
+        if not isinstance(ev_map, dict):
+            raise ValueError("OOF cache with artifact_kind='true_oof' missing checkpoint_oof_evidence dict.")
+        recognized_specs = (
+            ("model1_ckpt", "m1_ckpt_file_sha256"),
+            ("bm_ckpt", "bm_ckpt_file_sha256"),
+            ("model2_ckpt", "m2_ckpt_file_sha256"),
+        )
+        extra_lbls = set(ev_map.keys()) - {lbl for lbl, _ in recognized_specs}
+        if extra_lbls:
+            raise ValueError(
+                f"OOF cache checkpoint_oof_evidence contains unrecognized checkpoint key(s): {sorted(extra_lbls)!r}."
+            )
+        verified_ckpts = 0
+        for lbl, fsha_key in recognized_specs:
+            fsha_val = prov.get(fsha_key)
+            ev_lbl = ev_map.get(lbl)
+            if ev_lbl is not None:
+                if not isinstance(ev_lbl, (list, tuple)) or len(ev_lbl) == 0:
+                    raise ValueError(
+                        f"OOF cache with artifact_kind='true_oof' has empty checkpoint_oof_evidence for '{lbl}'."
+                    )
+                invalid_ev = [ek for ek in ev_lbl if ek not in _VALID_OOF_EVIDENCE_KEYS]
+                if invalid_ev:
+                    raise ValueError(
+                        f"OOF cache checkpoint_oof_evidence for '{lbl}' has unrecognized evidence key(s): {invalid_ev!r}."
+                    )
+                if not _is_valid_sha256_hex(fsha_val):
+                    raise ValueError(
+                        f"OOF cache with artifact_kind='true_oof' has evidence for '{lbl}' without valid 64-hex {fsha_key}."
+                    )
+                verified_ckpts += 1
+            elif fsha_val is not None:
+                if not _is_valid_sha256_hex(fsha_val):
+                    raise ValueError(
+                        f"OOF cache provenance {fsha_key} must be a valid 64-hex SHA256 digest, got {fsha_val!r}."
+                    )
+                raise ValueError(
+                    f"OOF cache with artifact_kind='true_oof' missing checkpoint OOF evidence for '{lbl}'."
+                )
+        if verified_ckpts == 0:
+            raise ValueError(
+                "OOF cache with artifact_kind='true_oof' containing 'train' split items requires "
+                "at least one recognized checkpoint with both valid 64-hex *_ckpt_file_sha256 and recognized evidence."
+            )
 
     return prov
+
+
+def load_oof_production_grid_cache(
+    cache_path: Path,
+    *,
+    manifest_path: Path,
+    expected_m1_ckpt_hash: Optional[str] = None,
+    expected_bm_ckpt_hash: Optional[str] = None,
+    expected_m2_ckpt_hash: Optional[str] = None,
+    expected_reconciler_config_hash: Optional[str] = None,
+    expected_rerank_config_hash: Optional[str] = None,
+    expected_topk_rerank: Optional[int] = None,
+    expected_use_rust: Optional[bool] = None,
+    model1_ckpt: Optional[Path] = None,
+    bm_ckpt: Optional[Path] = None,
+    model2_ckpt: Optional[Path] = None,
+    reject_ckpt_hash_overrides: bool = False,
+    expected_fold_id: Optional[str] = None,
+    expected_alignment_version: str = ALIGNMENT_VERSION,
+    expected_offset_semantics: str = DEFAULT_OFFSET_SEMANTICS,
+    expected_artifact_kind: Optional[str] = None,
+    allowed_artifact_kinds: Optional[Sequence[str]] = None,
+    expected_split_policy_sha256: Optional[str] = None,
+    allowed_splits: Tuple[str, ...] = ("train", "internal_dev"),
+) -> dict:
+    """Load and validate an OOF production grid cache pickle payload."""
+    cache_path = Path(cache_path)
+    if not cache_path.is_file():
+        raise FileNotFoundError(f"OOF grid cache not found: {cache_path}")
+    payload = pickle.loads(cache_path.read_bytes())
+    validate_oof_production_grid_cache(
+        payload,
+        manifest_path=manifest_path,
+        expected_m1_ckpt_hash=expected_m1_ckpt_hash,
+        expected_bm_ckpt_hash=expected_bm_ckpt_hash,
+        expected_m2_ckpt_hash=expected_m2_ckpt_hash,
+        expected_reconciler_config_hash=expected_reconciler_config_hash,
+        expected_rerank_config_hash=expected_rerank_config_hash,
+        expected_topk_rerank=expected_topk_rerank,
+        expected_use_rust=expected_use_rust,
+        model1_ckpt=model1_ckpt,
+        bm_ckpt=bm_ckpt,
+        model2_ckpt=model2_ckpt,
+        reject_ckpt_hash_overrides=reject_ckpt_hash_overrides,
+        expected_fold_id=expected_fold_id,
+        expected_alignment_version=expected_alignment_version,
+        expected_offset_semantics=expected_offset_semantics,
+        expected_artifact_kind=expected_artifact_kind,
+        allowed_artifact_kinds=allowed_artifact_kinds,
+        expected_split_policy_sha256=expected_split_policy_sha256,
+        allowed_splits=allowed_splits,
+    )
+    return payload
+
+
+def _extract_checkpoint_membership(
+    extra: Optional[Mapping[str, Any]],
+) -> Tuple[set[str], set[str], Optional[set[str]], Optional[set[str]], Tuple[str, ...]]:
+    """Extract training-exclusion and OOF membership evidence from a single checkpoint's `extra` dict."""
+    train_p: set[str] = set()
+    train_w: set[str] = set()
+    oof_p: Optional[set[str]] = None
+    oof_w: Optional[set[str]] = None
+    ev_keys: List[str] = []
+    if not isinstance(extra, Mapping):
+        return train_p, train_w, oof_p, oof_w, ()
+    for k in ("train_piece_ids", "seen_piece_ids"):
+        val = extra.get(k)
+        if isinstance(val, (list, tuple, set)) and len(val) > 0:
+            train_p.update(str(x) for x in val)
+            ev_keys.append(k)
+    for k in ("train_work_ids", "seen_work_ids"):
+        val = extra.get(k)
+        if isinstance(val, (list, tuple, set)) and len(val) > 0:
+            train_w.update(str(x) for x in val)
+            ev_keys.append(k)
+    if isinstance(extra.get("oof_piece_ids"), (list, tuple, set)):
+        oof_p = {str(x) for x in extra["oof_piece_ids"]}
+        ev_keys.append("oof_piece_ids")
+    if isinstance(extra.get("oof_work_ids"), (list, tuple, set)):
+        oof_w = {str(x) for x in extra["oof_work_ids"]}
+        ev_keys.append("oof_work_ids")
+    return train_p, train_w, oof_p, oof_w, tuple(ev_keys)
 
 
 def _resolve_fold_membership(
@@ -3510,6 +3935,7 @@ def _resolve_fold_membership(
     fold_spec_path: Optional[Path],
     m1_extra: dict,
     bm_extra: dict,
+    m2_extra: Optional[dict] = None,
 ) -> Tuple[Optional[set[str]], Optional[set[str]], set[str], set[str]]:
     """Resolve and intersect fold OOF targets and checkpoint training-exclusion sets."""
     explicit_pieces: Optional[set[str]] = {str(p) for p in fold_piece_ids} if fold_piece_ids is not None else None
@@ -3537,21 +3963,14 @@ def _resolve_fold_membership(
     ckpt_oof_pieces: Optional[set[str]] = None
     ckpt_oof_works: Optional[set[str]] = None
 
-    for extra in (m1_extra, bm_extra):
-        if not isinstance(extra, dict):
-            continue
-        for k in ("train_piece_ids", "seen_piece_ids"):
-            if isinstance(extra.get(k), (list, tuple, set)):
-                ckpt_train_pieces.update(str(x) for x in extra[k])
-        for k in ("train_work_ids", "seen_work_ids"):
-            if isinstance(extra.get(k), (list, tuple, set)):
-                ckpt_train_works.update(str(x) for x in extra[k])
-        if isinstance(extra.get("oof_piece_ids"), (list, tuple, set)):
-            cur_p = {str(x) for x in extra["oof_piece_ids"]}
-            ckpt_oof_pieces = cur_p if ckpt_oof_pieces is None else (ckpt_oof_pieces & cur_p)
-        if isinstance(extra.get("oof_work_ids"), (list, tuple, set)):
-            cur_w = {str(x) for x in extra["oof_work_ids"]}
-            ckpt_oof_works = cur_w if ckpt_oof_works is None else (ckpt_oof_works & cur_w)
+    for extra in (m1_extra, bm_extra, m2_extra):
+        tp, tw, op, ow, _ = _extract_checkpoint_membership(extra)
+        ckpt_train_pieces.update(tp)
+        ckpt_train_works.update(tw)
+        if op is not None:
+            ckpt_oof_pieces = op if ckpt_oof_pieces is None else (ckpt_oof_pieces & op)
+        if ow is not None:
+            ckpt_oof_works = ow if ckpt_oof_works is None else (ckpt_oof_works & ow)
 
     if explicit_pieces is not None and ckpt_oof_pieces is not None:
         outside_p = explicit_pieces - ckpt_oof_pieces
@@ -3588,6 +4007,7 @@ def build_oof_production_grid_cache(
     maestro_dir: Optional[Path] = None,
     model1_ckpt: Optional[Path] = None,
     bm_ckpt: Optional[Path] = None,
+    model2_ckpt: Optional[Path] = None,
     v050_cache_dir: Optional[Path] = None,
     v050_checkpoint_dir: Optional[Path] = None,
     v040_cache_dir: Optional[Path] = None,
@@ -3596,20 +4016,56 @@ def build_oof_production_grid_cache(
     reconciler_config: Optional[object] = None,
     m1_ckpt_hash: Optional[str] = None,
     bm_ckpt_hash: Optional[str] = None,
+    model2_ckpt_hash: Optional[str] = None,
     allowed_splits: Tuple[str, ...] = ("train", "internal_dev"),
     fold_piece_ids: Optional[Sequence[str]] = None,
     fold_work_ids: Optional[Sequence[str]] = None,
     fold_spec_path: Optional[Path] = None,
     offset_semantics: str = DEFAULT_OFFSET_SEMANTICS,
     max_items: Optional[int] = None,
+    artifact_kind: Optional[str] = None,
+    split_policy_sha256: Optional[str] = None,
+    split_policy_path: Optional[Path] = None,
+    topk_rerank: int = 1,
+    rerank_cfg: Optional[object] = None,
+    use_rust: bool = True,
 ) -> Path:
     """Build and validate a manifest-provenance OOF production beat-grid cache."""
     import dataclasses
 
-    from .reconciler import ReconcilerConfig, reconcile_beats_semi_markov
+    from .eval_m2 import _resolve_reconciler_config, _resolve_rerank_config, infer_production_beatgrid
 
     if any(s in FORBIDDEN_OOF_SPLITS for s in allowed_splits):
         raise ValueError(f"allowed_splits cannot include {FORBIDDEN_OOF_SPLITS}; got {allowed_splits}")
+
+    if artifact_kind is None:
+        eff_artifact_kind = (
+            "production_dev_prediction"
+            if set(allowed_splits).issubset({"internal_dev"})
+            else "true_oof"
+        )
+    else:
+        eff_artifact_kind = str(artifact_kind)
+    if eff_artifact_kind not in VALID_OOF_ARTIFACT_KINDS:
+        raise ValueError(
+            f"Invalid artifact_kind={eff_artifact_kind!r}; must be one of {VALID_OOF_ARTIFACT_KINDS}."
+        )
+
+    resolved_split_policy_sha256: Optional[str] = None
+    if split_policy_path is not None:
+        sp_p = Path(split_policy_path)
+        if not sp_p.is_file():
+            raise FileNotFoundError(f"Split policy file not found: {sp_p}")
+        resolved_split_policy_sha256 = _sha256_file(sp_p)
+    if split_policy_sha256 is not None:
+        sp_s = str(split_policy_sha256).strip()
+        if not sp_s:
+            raise ValueError("split_policy_sha256 must be non-empty when provided.")
+        if resolved_split_policy_sha256 is not None and sp_s != resolved_split_policy_sha256:
+            raise ValueError(
+                f"split_policy_sha256 ({sp_s!r}) mismatches split_policy_path SHA256 ({resolved_split_policy_sha256!r})."
+            )
+        resolved_split_policy_sha256 = sp_s
 
     manifest_path = Path(manifest_path)
     output_path = Path(output_path)
@@ -3617,11 +4073,13 @@ def build_oof_production_grid_cache(
 
     m1_model = None
     m1_extra: dict = {}
+    m1_file_sha: Optional[str] = None
     if model1_ckpt is not None:
         m1_path = Path(model1_ckpt)
         if not m1_path.is_file():
             raise FileNotFoundError(f"Model 1 checkpoint not found: {m1_path}")
-        resolved_m1_hash = str(m1_ckpt_hash) if m1_ckpt_hash else _sha256_file(m1_path)
+        m1_file_sha = _sha256_file(m1_path)
+        resolved_m1_hash = str(m1_ckpt_hash) if m1_ckpt_hash else m1_file_sha
         if items is None:
             from .train_model1 import load_model1_checkpoint
 
@@ -3634,14 +4092,31 @@ def build_oof_production_grid_cache(
 
     bm_model = None
     bm_extra: dict = {}
+    bm_file_sha: Optional[str] = None
     if bm_ckpt is not None:
         bm_path = Path(bm_ckpt)
         if not bm_path.is_file():
             raise FileNotFoundError(f"BeatMetre checkpoint not found: {bm_path}")
-        resolved_bm_hash = str(bm_ckpt_hash) if bm_ckpt_hash else _sha256_file(bm_path)
+        bm_file_sha = _sha256_file(bm_path)
+        resolved_bm_hash = str(bm_ckpt_hash) if bm_ckpt_hash else bm_file_sha
         bm_model, bm_extra = load_beat_metre_checkpoint(bm_path)
     else:
         resolved_bm_hash = str(bm_ckpt_hash or "none")
+
+    m2_model = None
+    m2_extra: dict = {}
+    m2_file_sha: Optional[str] = None
+    if model2_ckpt is not None:
+        m2_path = Path(model2_ckpt)
+        if not m2_path.is_file():
+            raise FileNotFoundError(f"Model 2 checkpoint not found: {m2_path}")
+        m2_file_sha = _sha256_file(m2_path)
+        resolved_m2_hash = str(model2_ckpt_hash) if model2_ckpt_hash else m2_file_sha
+        from .train_model2 import load_model2_checkpoint
+
+        m2_model, m2_extra = load_model2_checkpoint(m2_path)
+    else:
+        resolved_m2_hash = str(model2_ckpt_hash or "none")
 
     fold_pieces, fold_works, ckpt_train_pieces, ckpt_train_works = _resolve_fold_membership(
         str(fold_id),
@@ -3650,45 +4125,54 @@ def build_oof_production_grid_cache(
         fold_spec_path,
         m1_extra,
         bm_extra,
+        m2_extra,
+    )
+    # Propagate piece-level exclusions to canonical work level across the manifest
+    for tp_pid in list(ckpt_train_pieces):
+        tp_row = rows_by_id.get(tp_pid)
+        if tp_row is not None:
+            tp_wid = str(tp_row.get("canonical_work_id", ""))
+            if tp_wid:
+                ckpt_train_works.add(tp_wid)
+
+    ckpt_specs = (
+        ("model1_ckpt", model1_ckpt is not None, _extract_checkpoint_membership(m1_extra)[4]),
+        ("bm_ckpt", bm_ckpt is not None, _extract_checkpoint_membership(bm_extra)[4]),
+        ("model2_ckpt", model2_ckpt is not None, _extract_checkpoint_membership(m2_extra)[4]),
+    )
+    checkpoint_oof_evidence = {lbl: (list(ev) if sup else None) for lbl, sup, ev in ckpt_specs}
+    has_any_ckpt_evidence = any(bool(ev) for _lbl, sup, ev in ckpt_specs if sup)
+    all_ckpts_have_evidence = bool(has_any_ckpt_evidence) and all(
+        bool(ev) for _lbl, sup, ev in ckpt_specs if sup
     )
 
     if "train" in allowed_splits:
-        if fold_pieces is None and fold_works is None and not ckpt_train_pieces and not ckpt_train_works:
-            raise ValueError(
-                "Building an OOF cache over 'train' split requires explicit fold membership "
-                "(fold_piece_ids, fold_work_ids, or --oof-fold-spec) or checkpoint training-exclusion metadata."
-            )
+        if eff_artifact_kind == "true_oof":
+            if fold_pieces is None and fold_works is None and not ckpt_train_pieces and not ckpt_train_works:
+                raise ValueError(
+                    "Building an OOF cache over 'train' split requires explicit fold membership "
+                    "(fold_piece_ids, fold_work_ids, or --oof-fold-spec) or checkpoint training-exclusion metadata."
+                )
+            for lbl, sup, ev in ckpt_specs:
+                if sup and not ev:
+                    raise ValueError(
+                        f"Building 'true_oof' cache over 'train' split requires training-exclusion or OOF membership "
+                        f"metadata on contributing checkpoint '{lbl}'."
+                    )
 
-    if isinstance(reconciler_config, ReconcilerConfig):
-        rec_cfg = reconciler_config
-    elif isinstance(reconciler_config, dict):
-        valid_fields = set(ReconcilerConfig.__dataclass_fields__.keys())
-        rec_cfg = ReconcilerConfig(**{k: v for k, v in reconciler_config.items() if k in valid_fields})
-    else:
-        cal = m1_extra.get("calibration", {}) if isinstance(m1_extra, dict) else {}
-        rc_dict = cal.get("reconciler_config") if isinstance(cal, dict) else None
-        if isinstance(rc_dict, dict):
-            valid_fields = set(ReconcilerConfig.__dataclass_fields__.keys())
-            rec_cfg = ReconcilerConfig(**{k: v for k, v in rc_dict.items() if k in valid_fields})
-        else:
-            rec_cfg = ReconcilerConfig()
+    rec_cfg = _resolve_reconciler_config(reconciler_config, m1_extra)
+    eff_rerank_cfg = _resolve_rerank_config(rerank_cfg)
     rec_hash = compute_reconciler_config_hash(dataclasses.asdict(rec_cfg))
+    rerank_hash = compute_reconciler_config_hash(dataclasses.asdict(eff_rerank_cfg))
 
-    cal_info = m1_extra.get("calibration", {}) if isinstance(m1_extra, dict) else {}
-    ev_temp = float(cal_info.get("event_temp", 1.0)) if isinstance(cal_info, dict) else 1.0
-    ev_bias_raw = cal_info.get("event_bias", None) if isinstance(cal_info, dict) else None
-    ev_bias = np.asarray(ev_bias_raw, dtype=np.float32) if ev_bias_raw is not None else None
-
-    raw_items: List[dict] = []
+    raw_entries: List[Tuple[dict, Optional[dict]]] = []
     if items is not None:
-        raw_items = [dict(it) for it in items]
+        raw_entries = [(dict(it), None) for it in items]
     else:
         if asap_dir is None or maestro_dir is None or m1_model is None:
             raise ValueError("asap_dir, maestro_dir, and model1_ckpt are required when items=None.")
         from ..asap_loader import list_asap_entries, load_annotations_json, load_asap_piece
         from ..transcribe import AudioTranscriber, load_cached_transcription
-        from .features import encode_piece_frames
-        from .train_model1 import predict_piece_model1
 
         anns = load_annotations_json(Path(asap_dir))
         v050_probe = (
@@ -3713,8 +4197,6 @@ def build_oof_production_grid_cache(
             else None
         )
 
-        in_dim = int(m1_model.config.input_dim)
-        include_cp = in_dim >= 284
         for e in list_asap_entries(Path(asap_dir), Path(maestro_dir), annotations=anns):
             if e.piece_id in forbidden_pieces:
                 continue
@@ -3755,60 +4237,95 @@ def build_oof_production_grid_cache(
                         source_views.append(("asap_v040", 1.0, tx4_notes, tx4_peds))
 
             for skind, off_sem, use_notes, use_pedals in source_views:
-                x_full = encode_piece_frames(
+                pg, aux = infer_production_beatgrid(
                     use_notes,
                     use_pedals,
-                    total_duration_sec=piece.duration_sec,
+                    model1=m1_model,
+                    model1_extra=m1_extra,
+                    model2=m2_model,
+                    beat_metre_model=bm_model,
+                    topk_rerank=int(topk_rerank),
+                    rerank_cfg=eff_rerank_cfg,
                     offset_semantics=off_sem,
-                    include_cluster_periodicity=include_cp,
+                    reconciler_cfg=rec_cfg,
+                    use_rust=bool(use_rust),
+                    return_aux=True,
                 )
-                m1_preds = predict_piece_model1(
-                    m1_model,
-                    x_full,
-                    batch_size=8,
-                    event_temp=ev_temp,
-                    event_bias=ev_bias,
+                em_trim = aux.get("emissions")
+                trim_off = float(aux.get("trim_offset_sec", 0.0))
+                m1_preds_native = (
+                    _compact_m1_predictions(em_trim, timeline_origin_sec=trim_off)
+                    if em_trim is not None
+                    else None
                 )
-                pg = reconcile_beats_semi_markov(m1_preds, config=rec_cfg, use_rust=True)
-                raw_items.append(
-                    {
-                        "piece_id": piece.piece_id,
-                        "work_id": wid_e,
-                        "split": str(row["split"]),
-                        "source_kind": skind,
-                        "source_offset_semantics": float(off_sem),
-                        "notes": use_notes,
-                        "pedals": use_pedals,
-                        "beats_sec": piece.beats_sec,
-                        "downbeats_sec": piece.downbeats_sec,
-                        "beat_types": piece.beat_types,
-                        "time_signatures": piece.time_signatures,
-                        "m1_preds": m1_preds,
-                        "pred_grid": pg,
-                    }
+                raw_entries.append(
+                    (
+                        {
+                            "piece_id": piece.piece_id,
+                            "work_id": wid_e,
+                            "split": str(row["split"]),
+                            "source_kind": skind,
+                            "source_offset_semantics": float(off_sem),
+                            "notes": use_notes,
+                            "pedals": use_pedals,
+                            "beats_sec": piece.beats_sec,
+                            "downbeats_sec": piece.downbeats_sec,
+                            "beat_types": piece.beat_types,
+                            "time_signatures": piece.time_signatures,
+                            "m1_preds": m1_preds_native,
+                            "pred_grid": pg,
+                            "trim_offset_sec": trim_off,
+                        },
+                        {
+                            "rerank_executed": bool(aux["rerank_executed"]),
+                            "effective_topk_rerank": int(aux["effective_topk_rerank"]),
+                            "rerank_method": str(aux["rerank_method"]),
+                        },
+                    )
                 )
-                if max_items is not None and len(raw_items) >= int(max_items):
+                if max_items is not None and len(raw_entries) >= int(max_items):
                     break
-            if max_items is not None and len(raw_items) >= int(max_items):
+            if max_items is not None and len(raw_entries) >= int(max_items):
                 break
 
     records: List[dict] = []
     seen_keys: set[Tuple[str, str]] = set()
-    for it in raw_items:
-        pid = str(it.get("piece_id", ""))
+    for it, builder_aux in raw_entries:
+        rec_in = dict(it)
+        for spoof_k in (
+            "_grid_finalized",
+            "_grid_inference_executed",
+            "_rerank_executed",
+            "_effective_topk_rerank",
+            "_rerank_method",
+        ):
+            rec_in.pop(spoof_k, None)
+        if builder_aux is not None:
+            grid_finalized = True
+            item_grid_inferred = True
+            item_rerank_executed = bool(builder_aux["rerank_executed"])
+            item_eff_k = int(builder_aux["effective_topk_rerank"])
+            item_rerank_method = str(builder_aux["rerank_method"])
+        else:
+            grid_finalized = False
+            item_grid_inferred = False
+            item_rerank_executed = False
+            item_eff_k = 1
+            item_rerank_method = "none"
+        pid = str(rec_in.get("piece_id", ""))
         row = rows_by_id.get(pid)
         if pid in forbidden_pieces or row is None:
             raise ValueError(f"Rejected piece_id={pid!r}: forbidden or absent from manifest {manifest_path}.")
         row_split = str(row.get("split", ""))
         manifest_wid = str(row.get("canonical_work_id", ""))
-        supplied_wid = str(it.get("work_id") or "")
+        supplied_wid = str(rec_in.get("work_id") or "")
         if supplied_wid and manifest_wid and supplied_wid != manifest_wid:
             raise ValueError(
                 f"Rejected piece_id={pid!r}: work_id={supplied_wid!r} mismatches manifest canonical_work_id={manifest_wid!r}."
             )
         wid = manifest_wid or supplied_wid
-        spl = str(it.get("split") or row_split)
-        skind = str(it.get("source_kind", "asap_clean")).strip() or "asap_clean"
+        spl = str(rec_in.get("split") or row_split)
+        skind = str(rec_in.get("source_kind", "asap_clean")).strip() or "asap_clean"
         if row_split in FORBIDDEN_OOF_SPLITS or spl in FORBIDDEN_OOF_SPLITS or wid in forbidden_works:
             raise ValueError(f"Rejected piece_id={pid!r} (work_id={wid!r}, split={spl!r}): heldout/excluded overlap.")
         if spl != row_split or row_split not in allowed_splits:
@@ -3825,32 +4342,72 @@ def build_oof_production_grid_cache(
             raise ValueError(f"Duplicate OOF item for (piece_id, source_kind)={(pid, skind)!r}.")
         seen_keys.add((pid, skind))
 
-        pg = it.get("pred_grid")
-        m1_p = it.get("m1_preds")
-        if pg is None:
-            if m1_p is None:
-                raise ValueError(f"Item {pid!r} must include either 'pred_grid' or 'm1_preds'.")
-            pg = reconcile_beats_semi_markov(m1_p, config=rec_cfg, use_rust=True)
-        if bm_model is not None and pg is not None and len(pg.beats_sec) >= 4:
-            f_pg = extract_beat_sync_features(
-                it.get("notes", ()),
-                it.get("pedals", ()),
-                pg.beats_sec,
-                m1_preds=m1_p,
-                feature_dim=int(bm_model.config.feature_dim),
-            )
-            bm_p = _predict_beat_metre_from_feats(bm_model, f_pg, batch_size=4)
-            pg = refine_grid_with_beat_metre(pg, bm_p, m1_preds=m1_p, notes=it.get("notes"))
+        pg = rec_in.get("pred_grid")
+        m1_p = rec_in.get("m1_preds")
+        item_locks = tuple(rec_in.get("locks", ()))
+        if not grid_finalized:
+            if pg is None:
+                if m1_p is None:
+                    raise ValueError(f"Item {pid!r} must include either 'pred_grid' or 'm1_preds'.")
+                pg, item_aux = infer_production_beatgrid(
+                    rec_in.get("notes", ()),
+                    rec_in.get("pedals", ()),
+                    model1=None,
+                    model1_extra=m1_extra,
+                    model2=m2_model,
+                    beat_metre_model=bm_model,
+                    topk_rerank=int(topk_rerank),
+                    rerank_cfg=eff_rerank_cfg,
+                    offset_semantics=float(rec_in.get("source_offset_semantics", 0.0)),
+                    reconciler_cfg=rec_cfg,
+                    locks=item_locks,
+                    use_rust=bool(use_rust),
+                    precomputed_emissions=m1_p,
+                    trim_silence=False,
+                    return_aux=True,
+                )
+                item_grid_inferred = True
+                item_rerank_executed = bool(item_aux["rerank_executed"])
+                item_eff_k = int(item_aux["effective_topk_rerank"])
+                item_rerank_method = str(item_aux["rerank_method"])
+            elif bm_model is not None and len(pg.beats_sec) >= 2:
+                pg_debug = dict(getattr(pg, "debug", {}) or {})
+                pg_locks = tuple(getattr(pg, "locks", ()) or ())
+                all_item_locks = item_locks + pg_locks
+                has_metre_or_phase_lock = any(
+                    getattr(lk, "kind", None) in ("downbeat", "beat", "grouping", "written_ts")
+                    for lk in all_item_locks
+                )
+                hyp = str(pg_debug.get("hypothesis_kind", pg_debug.get("hypothesis", "primary")))
+                already_refined = (
+                    bool(rec_in.get("grid_is_production_finalized", False))
+                    or bool(pg_debug.get("beat_metre_refined"))
+                    or ("bm_dp_score" in pg_debug and "bm_num_segments" in pg_debug)
+                )
+                if (
+                    not has_metre_or_phase_lock
+                    and not already_refined
+                    and not hyp.startswith("written_ts_")
+                    and not hyp.startswith("grouping_")
+                ):
+                    bm_p = predict_beat_metre(
+                        bm_model,
+                        rec_in.get("notes", ()),
+                        rec_in.get("pedals", ()),
+                        pg.beats_sec,
+                        m1_preds=m1_p,
+                    )
+                    pg = refine_grid_with_beat_metre(pg, bm_p, m1_preds=m1_p, notes=rec_in.get("notes"))
 
         db_t, grp_t, wts_t, m_t, oct_t, o_t, details = _align_predicted_grid_targets(
             pg.beats_sec,
-            it["beats_sec"],
-            it["downbeats_sec"],
-            it["time_signatures"],
-            ref_beat_types=it.get("beat_types"),
+            rec_in["beats_sec"],
+            rec_in["downbeats_sec"],
+            rec_in["time_signatures"],
+            ref_beat_types=rec_in.get("beat_types"),
             return_details=True,
         )
-        rec = dict(it)
+        rec = dict(rec_in)
         rec.update(
             {
                 "piece_id": pid,
@@ -3859,6 +4416,10 @@ def build_oof_production_grid_cache(
                 "source_kind": skind,
                 "fold_id": str(fold_id),
                 "pred_grid": pg,
+                "grid_inference_executed": bool(item_grid_inferred),
+                "rerank_executed": bool(item_rerank_executed),
+                "effective_topk_rerank": int(item_eff_k),
+                "rerank_method": item_rerank_method,
                 "aligned_targets": {
                     "downbeat": db_t,
                     "grouping": grp_t,
@@ -3876,9 +4437,46 @@ def build_oof_production_grid_cache(
         if max_items is not None and len(records) >= int(max_items):
             break
 
+    has_train_records = any(r["split"] == "train" for r in records)
+    if has_train_records and eff_artifact_kind == "true_oof":
+        if not has_any_ckpt_evidence:
+            raise ValueError(
+                "Building 'true_oof' cache with 'train' split records requires verifiable OOF/exclusion "
+                "metadata from at least one contributing checkpoint (none were supplied with evidence)."
+            )
+        for lbl, sup, ev in ckpt_specs:
+            if sup and not ev:
+                raise ValueError(
+                    f"Building 'true_oof' cache with 'train' split records requires training-exclusion or OOF membership "
+                    f"metadata on contributing checkpoint '{lbl}'."
+                )
+        if fold_pieces is None and fold_works is None and not ckpt_train_pieces and not ckpt_train_works:
+            raise ValueError(
+                "Building an OOF cache with 'train' split records requires explicit fold membership or checkpoint exclusion metadata."
+            )
+    any_grid_inferred = any(bool(r["grid_inference_executed"]) for r in records)
+    all_grids_inferred = bool(records) and all(bool(r["grid_inference_executed"]) for r in records)
+    any_reranked = any(bool(r["rerank_executed"]) for r in records)
+    all_reranked = bool(records) and all(bool(r["rerank_executed"]) for r in records)
+    eff_k_values = sorted({int(r["effective_topk_rerank"]) for r in records}) if records else [1]
+    rerank_methods = sorted({str(r["rerank_method"]) for r in records}) if records else ["none"]
+    eff_topk_rerank = eff_k_values[0] if len(eff_k_values) == 1 else min(eff_k_values)
+    ckpt_hash_overrides = [
+        lbl
+        for lbl, fsha, rhash in (
+            ("model1_ckpt", m1_file_sha, resolved_m1_hash),
+            ("bm_ckpt", bm_file_sha, resolved_bm_hash),
+            ("model2_ckpt", m2_file_sha, resolved_m2_hash),
+        )
+        if fsha is not None and rhash != fsha
+    ]
     oof_verified = bool(
-        (fold_pieces is not None or fold_works is not None or ckpt_train_pieces or ckpt_train_works)
-        or (not any(r["split"] == "train" for r in records))
+        (not has_train_records)
+        or (
+            eff_artifact_kind == "true_oof"
+            and all_ckpts_have_evidence
+            and (fold_pieces is not None or fold_works is not None or ckpt_train_pieces or ckpt_train_works)
+        )
     )
     payload = {
         "provenance": {
@@ -3886,9 +4484,28 @@ def build_oof_production_grid_cache(
             "fold_id": str(fold_id),
             "m1_ckpt_hash": resolved_m1_hash,
             "bm_ckpt_hash": resolved_bm_hash,
+            "m2_ckpt_hash": resolved_m2_hash,
+            "m1_ckpt_file_sha256": m1_file_sha,
+            "bm_ckpt_file_sha256": bm_file_sha,
+            "m2_ckpt_file_sha256": m2_file_sha,
+            "ckpt_hash_overrides": ckpt_hash_overrides,
+            "ckpt_hash_overridden": bool(ckpt_hash_overrides),
             "reconciler_config_hash": rec_hash,
+            "rerank_config_hash": rerank_hash,
+            "topk_rerank": int(topk_rerank),
+            "effective_topk_rerank": int(eff_topk_rerank),
+            "effective_topk_rerank_values": eff_k_values,
+            "grid_inference_executed": bool(any_grid_inferred),
+            "all_grids_inferred": bool(all_grids_inferred),
+            "rerank_executed": bool(any_reranked),
+            "all_reranked": bool(all_reranked),
+            "rerank_methods": rerank_methods,
+            "use_rust": bool(use_rust),
+            "checkpoint_oof_evidence": checkpoint_oof_evidence,
             "alignment_version": ALIGNMENT_VERSION,
             "offset_semantics": str(offset_semantics),
+            "artifact_kind": eff_artifact_kind,
+            "split_policy_sha256": resolved_split_policy_sha256,
             "allowed_splits": list(allowed_splits),
             "num_items": len(records),
             "piece_ids": [r["piece_id"] for r in records],
@@ -3900,19 +4517,27 @@ def build_oof_production_grid_cache(
         },
         "items": records,
     }
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("wb") as f:
-        pickle.dump(payload, f)
     validate_oof_production_grid_cache(
-        output_path,
+        payload,
         manifest_path=manifest_path,
         expected_m1_ckpt_hash=resolved_m1_hash,
         expected_bm_ckpt_hash=resolved_bm_hash,
+        expected_m2_ckpt_hash=resolved_m2_hash,
         expected_reconciler_config_hash=rec_hash,
+        expected_rerank_config_hash=rerank_hash,
+        expected_topk_rerank=int(eff_topk_rerank) if len(eff_k_values) == 1 else None,
+        expected_use_rust=bool(use_rust),
         expected_fold_id=str(fold_id),
         expected_offset_semantics=str(offset_semantics),
+        expected_artifact_kind=eff_artifact_kind,
+        expected_split_policy_sha256=resolved_split_policy_sha256,
         allowed_splits=allowed_splits,
     )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = output_path.with_name(f".{output_path.name}.tmp")
+    with tmp_out.open("wb") as f:
+        pickle.dump(payload, f)
+    tmp_out.replace(output_path)
     return output_path
 
 
@@ -3921,14 +4546,22 @@ def _apply_oof_cache_to_items(
     manifest_path: Path,
     train_items: Sequence[dict],
     dev_items: Sequence[dict],
+    *,
+    allowed_artifact_kinds: Optional[Sequence[str]] = None,
 ) -> dict:
     """Validate OOF grid cache, scrub non-OOF train predictions, and apply cached grids/emissions to train & dev."""
-    oof_prov = validate_oof_production_grid_cache(
+    eff_allowed = (
+        tuple(allowed_artifact_kinds)
+        if allowed_artifact_kinds is not None
+        else ("true_oof", "production_dev_prediction")
+    )
+    oof_payload = load_oof_production_grid_cache(
         oof_grid_cache,
         manifest_path=manifest_path,
+        allowed_artifact_kinds=eff_allowed,
         allowed_splits=("train", "internal_dev"),
     )
-    oof_payload = pickle.loads(Path(oof_grid_cache).read_bytes())
+    oof_prov = oof_payload["provenance"]
     oof_by_key = {
         (str(r["piece_id"]), str(r.get("source_kind", "asap_clean"))): r
         for r in oof_payload.get("items", [])
@@ -4000,6 +4633,7 @@ def train_beat_metre(
     filter_pdmx_multi_ts: bool = False,
     min_segment_bars: int = 2,
     oof_grid_cache: Optional[Path] = None,
+    oof_allowed_artifact_kinds: Optional[Sequence[str]] = None,
     seed: int = 42,
 ) -> Path:
     """Fast GPU training for `BeatMetreTransformerNNX` on real Model 1 grids + `(n)ASAP` + PDMX.
@@ -4187,6 +4821,7 @@ def train_beat_metre(
             manifest_path,
             train_items,
             list(dev_clean_items) + list(dev_v050_items) + list(dev_v040_items),
+            allowed_artifact_kinds=oof_allowed_artifact_kinds,
         )
         oof_prov = oof_res["provenance"]
         print(
@@ -4735,10 +5370,28 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--oof-grid-cache-out", type=Path, default=Path("scorer/results/m2/oof_prod_grid_cache.pkl"), help="Output path when using --build-oof-grid-cache.")
     p.add_argument("--oof-fold-id", type=str, default="fold_0", help="Fold identifier recorded in OOF grid cache provenance.")
     p.add_argument("--oof-bm-ckpt", type=Path, default=None, help="Optional pass-1 BeatMetre checkpoint for OOF cache building.")
+    p.add_argument("--oof-model2-ckpt", type=Path, default=None, help="Optional Model 2 checkpoint for OOF cache reranking/effective-grid.")
+    p.add_argument("--oof-topk-rerank", type=int, default=1, help="Top-K hypotheses for OOF cache generation (1 = primary + BeatMetre).")
     p.add_argument("--oof-splits", nargs="+", default=["train"], choices=["train", "internal_dev"], help="Allowed non-heldout splits for OOF grid cache building.")
     p.add_argument("--oof-fold-spec", type=Path, default=None, help="Optional JSON mapping fold_id -> {piece_ids, work_ids} for strict OOF isolation.")
     p.add_argument("--oof-fold-pieces", nargs="+", default=None, help="Explicit piece_ids belonging to this OOF fold.")
     p.add_argument("--oof-fold-works", nargs="+", default=None, help="Explicit canonical_work_ids belonging to this OOF fold.")
+    p.add_argument(
+        "--oof-artifact-kind",
+        type=str,
+        default=None,
+        choices=list(VALID_OOF_ARTIFACT_KINDS),
+        help="Explicit provenance artifact_kind tag for the built OOF/production grid cache.",
+    )
+    p.add_argument(
+        "--oof-allowed-artifact-kinds",
+        nargs="+",
+        default=None,
+        choices=list(VALID_OOF_ARTIFACT_KINDS),
+        help="Optional explicit override of allowed OOF cache artifact_kind values during BeatMetre training.",
+    )
+    p.add_argument("--oof-split-policy", type=Path, default=None, help="Optional split policy file to SHA256-tag in OOF provenance.")
+    p.add_argument("--oof-split-policy-sha256", type=str, default=None, help="Optional explicit split policy SHA256 tag in OOF provenance.")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -4751,6 +5404,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             maestro_dir=args.maestro_dir,
             model1_ckpt=args.model1_ckpt,
             bm_ckpt=args.oof_bm_ckpt,
+            model2_ckpt=args.oof_model2_ckpt,
             v050_cache_dir=args.v050_cache,
             v050_checkpoint_dir=args.v050_checkpoint,
             v040_cache_dir=args.v040_cache,
@@ -4759,6 +5413,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             fold_piece_ids=args.oof_fold_pieces,
             fold_work_ids=args.oof_fold_works,
             fold_spec_path=args.oof_fold_spec,
+            artifact_kind=args.oof_artifact_kind,
+            split_policy_sha256=args.oof_split_policy_sha256,
+            split_policy_path=args.oof_split_policy,
+            topk_rerank=int(args.oof_topk_rerank),
         )
         print(f"Built and validated OOF production grid cache at {cache_path}", flush=True)
     elif args.train:
@@ -4794,6 +5452,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             filter_pdmx_multi_ts=bool(args.filter_pdmx_multi_ts),
             min_segment_bars=int(args.min_segment_bars),
             oof_grid_cache=args.oof_grid_cache,
+            oof_allowed_artifact_kinds=args.oof_allowed_artifact_kinds,
             seed=args.seed,
         )
         print(f"Saved best BeatMetreTransformerNNX checkpoint to {ckpt}", flush=True)
