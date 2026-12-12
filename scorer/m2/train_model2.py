@@ -2333,7 +2333,6 @@ def _precompute_m1_grids_worker(
                 model1_extra=m1_extra,
                 beat_metre_model=bm_model,
                 offset_semantics=float(sem),
-                use_rust=True,
             )
             if len(pg.beats_sec) >= 4:
                 out[(pid, skind)] = pg
