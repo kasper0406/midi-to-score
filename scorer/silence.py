@@ -13,8 +13,8 @@ engraved measures, pickups, durations, and MusicXML identical to an untrimmed cl
 
 from __future__ import annotations
 
+import copy
 import math
-from dataclasses import replace
 from typing import List, Mapping, Sequence, Tuple
 
 from .ottava import clone_note_ottava_probs
@@ -164,16 +164,16 @@ def restore_score_timestamps(result: ScoreResult, trim_offset_sec: float) -> Sco
 
     shifted_grid = result.beat_grid.shift_time(d)
     if d == 0.0:
-        shifted_notes = [replace(qn) for qn in result.notes]
+        shifted_notes = [copy.copy(qn) for qn in result.notes]
     else:
-        shifted_notes = [
-            replace(
-                qn,
-                onset_sec=float(qn.onset_sec + d) if math.isfinite(qn.onset_sec) else qn.onset_sec,
-                offset_sec=float(qn.offset_sec + d) if math.isfinite(qn.offset_sec) else qn.offset_sec,
-            )
-            for qn in result.notes
-        ]
+        shifted_notes = []
+        for qn in result.notes:
+            n_qn = copy.copy(qn)
+            if math.isfinite(qn.onset_sec):
+                n_qn.onset_sec = float(qn.onset_sec + d)
+            if math.isfinite(qn.offset_sec):
+                n_qn.offset_sec = float(qn.offset_sec + d)
+            shifted_notes.append(n_qn)
 
     meta = dict(result.metadata) if isinstance(result.metadata, dict) else {}
     raw_repeat_map = meta.get("repeat_map")

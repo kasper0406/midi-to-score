@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
@@ -150,11 +151,16 @@ def test_ambiguous_sparse_opening_emits_and_reserves_slot_at_k2_to_k4() -> None:
     notes = _make_notes_on_grid(np.arange(0.36, 20.5, 1.0), notes_per_beat=2, ibi_sec=1.0)
 
     for k in (2, 3, 4):
-        cands = reconcile_beats_topk(em, notes=notes, k=k)
+        cands = reconcile_beats_topk(em, notes=notes, k=k, gate_by_ambiguity=False)
         kinds = [c.debug.get("hypothesis_kind") for c in cands]
         assert len(cands) == k
         assert "opening_phase_half_shift" in kinds
         assert kinds[1] == "opening_phase_half_shift"
+
+        # With default ambiguity gating on, slot 1 is still reserved for opening_phase_half_shift cleanly
+        cands_gated = reconcile_beats_topk(em, notes=notes, k=k)
+        assert 2 <= len(cands_gated) <= k
+        assert cands_gated[1].debug.get("hypothesis_kind") == "opening_phase_half_shift"
 
         prim = cands[0]
         opp = cands[1]
@@ -839,7 +845,8 @@ def test_rerank_invalid_scale_cannot_benefit_and_midbar_or_oob_written_ts_locks(
         config=RerankConfig(scale_mismatch_weight=3.0),
     )
     assert best is g_valid
-    assert diags[0].scale_mismatch_penalty == 0.0 and diags[1].scale_mismatch_penalty == 0.0
+    assert diags[0].scale_mismatch_penalty == pytest.approx(-math.log(0.75), rel=1e-6)
+    assert diags[1].scale_mismatch_penalty >= diags[0].scale_mismatch_penalty > 0.0
 
     # 2. Mid-bar written_ts lock starting strictly between downbeats resolves bar grouping & passes lock check.
     em = _build_synthetic_emissions(duration_sec=24.0, ibi_sec=0.5, clear_phase=True)

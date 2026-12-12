@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import gzip
 import hashlib
 import json
@@ -1672,16 +1673,43 @@ def train_step(
     return metrics
 
 
-@nnx.jit
+@functools.partial(jax.jit, static_argnums=(0,))
+def _pure_predict_batch_model1(
+    gdef: nnx.GraphDef,
+    state: nnx.State,
+    x: jax.Array,
+    valid_mask: jax.Array,
+) -> Dict[str, jax.Array]:
+    return nnx.merge(gdef, state)(x.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
+def _pure_predict_batch_model1_global(
+    gdef: nnx.GraphDef,
+    state: nnx.State,
+    x: jax.Array,
+    valid_mask: jax.Array,
+    x_global: jax.Array,
+    global_mask: jax.Array,
+) -> Dict[str, jax.Array]:
+    return nnx.merge(gdef, state)(
+        x.astype(jnp.float32),
+        valid_mask.astype(jnp.float32),
+        x_global.astype(jnp.float32),
+        global_mask.astype(jnp.float32),
+        deterministic=True,
+    )
+
+
 def predict_batch_model1(
     model: SymbolicBeatTrackerNNX,
     x: jax.Array,
     valid_mask: jax.Array,
 ) -> Dict[str, jax.Array]:
-    return model(x.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+    gdef, state = nnx.split(model)
+    return _pure_predict_batch_model1(gdef, state, x, valid_mask)
 
 
-@nnx.jit
 def predict_batch_model1_global(
     model: SymbolicBeatTrackerNNX,
     x: jax.Array,
@@ -1689,13 +1717,8 @@ def predict_batch_model1_global(
     x_global: jax.Array,
     global_mask: jax.Array,
 ) -> Dict[str, jax.Array]:
-    return model(
-        x.astype(jnp.float32),
-        valid_mask.astype(jnp.float32),
-        x_global.astype(jnp.float32),
-        global_mask.astype(jnp.float32),
-        deterministic=True,
-    )
+    gdef, state = nnx.split(model)
+    return _pure_predict_batch_model1_global(gdef, state, x, valid_mask, x_global, global_mask)
 
 
 # ---------------------------------------------------------------------------
@@ -1747,6 +1770,7 @@ def predict_piece_model1(
     x_f32 = np.asarray(x_full, dtype=np.float32)
     g_tokens = int(getattr(model.config, "global_tokens", 0))
     g_full = extract_global_context_frames(x_f32) if g_tokens > 0 else None
+    m1_gdef, m1_state = nnx.split(model)
     for b_start in range(0, len(starts), batch_size):
         chunk_starts = starts[b_start : b_start + batch_size]
         real_n = len(chunk_starts)
@@ -1761,23 +1785,34 @@ def predict_piece_model1(
                 )
                 xgs.append(xg)
                 gms.append(gm)
-        # Pad final chunk to fixed `batch_size` so XLA compiles predict_batch_model1 exactly once!
-        while len(xs) < batch_size:
+        # Pad chunk to compact fixed bucket `(1, 2, 4, 6, 8, ...)` so XLA compiles once per bucket without dummy FLOPs.
+        pad_b = batch_size
+        for b_cap in (1, 2, 4, 6, 8):
+            if real_n <= b_cap <= batch_size:
+                pad_b = b_cap
+                break
+        while len(xs) < pad_b:
             xs.append(xs[-1])
             ms.append(ms[-1])
             if g_full is not None:
                 xgs.append(xgs[-1])
                 gms.append(gms[-1])
         if g_full is not None:
-            out = predict_batch_model1_global(
-                model,
+            out = _pure_predict_batch_model1_global(
+                m1_gdef,
+                m1_state,
                 jnp.asarray(np.stack(xs)),
                 jnp.asarray(np.stack(ms)),
                 jnp.asarray(np.stack(xgs)),
                 jnp.asarray(np.stack(gms)),
             )
         else:
-            out = predict_batch_model1(model, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
+            out = _pure_predict_batch_model1(
+                m1_gdef,
+                m1_state,
+                jnp.asarray(np.stack(xs)),
+                jnp.asarray(np.stack(ms)),
+            )
         ev_np = np.asarray(out["event_logits"], dtype=np.float32)[:real_n]
         ibi_lg = np.asarray(out["ibi_logits"], dtype=np.float32)[:real_n]
         ibi_lg = ibi_lg - np.max(ibi_lg, axis=-1, keepdims=True)

@@ -20,6 +20,7 @@ Usage (GPU training ~2-3 min):
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import pickle
@@ -48,6 +49,9 @@ from .vocab import (
     BM_FEATURE_DIM_V4,
     BM_MAX_BEATS,
     FRAME_RATE_HZ,
+    IBI_BASE_SEC,
+    IBI_BIN_CENTERS_SEC,
+    IBI_BINS_PER_OCTAVE,
     M1_STRIDE,
     NUM_IBI_BINS,
     NUM_PULSE_GROUPINGS,
@@ -310,127 +314,287 @@ def extract_beat_sync_features(
         ioi_bin_edges = np.array([-2.8, -2.3, -1.8, -1.3, -0.8, -0.35, 0.35], dtype=np.float64)
         max_off_prefix = np.maximum.accumulate(off_s) if want_v4 else None
 
+        on_l = on_s.tolist()
+        dur_l = dur_s.tolist()
+        pit_l = pit_s.tolist()
+        vel_l = vel_s.tolist()
+        pcs_l = (pit_s % 12).tolist()
+        b_l = b_arr.tolist()
+        ibi_l = ibis.tolist()
+        idx_lo_l = idx_lo.tolist()
+        idx_hi_l = idx_hi.tolist()
+
+        if want_v4 and pre_gap_sec is not None:
+            prev_idx = np.searchsorted(on_s, b_arr - 0.05 * ibis, side="left") - 1
+            has_prev = prev_idx >= 0
+            safe_p = np.maximum(0, prev_idx)
+            last_act = (
+                np.maximum(on_s[safe_p], max_off_prefix[safe_p])
+                if max_off_prefix is not None
+                else on_s[safe_p]
+            )
+            pre_gap_sec[:] = np.where(has_prev, np.maximum(0.0, b_arr - last_act), 2.0 * ibis)
+
+        _exp = math.exp
+        _log1p = math.log1p
+        _log2 = math.log2
+        _sqrt = math.sqrt
+        bin_centers_t = (0.0, 0.25, 0.5, 0.75)
+        ter_centers_t = (0.0, 1.0 / 3.0, 2.0 / 3.0)
+        inv_gauss = -0.5 / (0.065 * 0.065)
+        e0, e1, e2, e3, e4, e5, e6 = -2.8, -2.3, -1.8, -1.3, -0.8, -0.35, 0.35
+
         for i in range(n_b):
-            lo = int(idx_lo[i])
-            hi = int(idx_hi[i])
-            ibi_i = float(ibis[i])
-            bt_i = float(b_arr[i])
-            if want_v4 and pre_gap_sec is not None:
-                # Gap since latest note ending/onset strictly before this beat window
-                prev_idx = int(np.searchsorted(on_s, bt_i - 0.05 * ibi_i, side="left")) - 1
-                if prev_idx >= 0:
-                    last_act = max(float(on_s[prev_idx]), float(max_off_prefix[prev_idx])) if max_off_prefix is not None else float(on_s[prev_idx])
-                    pre_gap_sec[i] = max(0.0, bt_i - last_act)
-                else:
-                    pre_gap_sec[i] = 2.0 * ibi_i
+            lo = idx_lo_l[i]
+            hi = idx_hi_l[i]
             if hi <= lo:
                 feats[i, 31] = 0.5
                 continue
 
-            seg_on = on_s[lo:hi]
-            seg_dur = dur_s[lo:hi]
-            seg_pit = pit_s[lo:hi]
-            seg_vel = vel_s[lo:hi]
+            ibi_i = ibi_l[i]
+            bt_i = b_l[i]
             cnt = hi - lo
+            near_tol = 0.04 if 0.15 * ibi_i < 0.04 else 0.15 * ibi_i
 
-            bass_m = seg_pit < 55
-            mid_m = (seg_pit >= 55) & (seg_pit < 72)
-            treb_m = seg_pit >= 72
-            feats[i, 4] = math.log1p(cnt) / 3.0
-            feats[i, 5] = math.log1p(int(np.count_nonzero(bass_m))) / 2.5
-            feats[i, 6] = math.log1p(int(np.count_nonzero(mid_m))) / 2.5
-            feats[i, 7] = math.log1p(int(np.count_nonzero(treb_m))) / 2.5
+            bass_cnt = 0
+            mid_cnt = 0
+            treb_cnt = 0
+            near_cnt = 0
+            near_vel_max = -1.0
+            near_bass_max = -1.0
+            chord_cnt = 0
+            max_dur = 0.0
+            min_p = 1000
+            bass_min_p = 1000
+            bass_sum = 0
+            mid_sum = 0
+            treb_max_p = -1
 
-            near_tol = max(0.04, 0.15 * ibi_i)
-            near_m = np.abs(seg_on - bt_i) <= near_tol
-            if np.any(near_m):
-                feats[i, 9] = float(np.max(seg_vel[near_m]))
-                near_bass = near_m & bass_m
-                if np.any(near_bass):
-                    feats[i, 8] = float(np.max(seg_vel[near_bass]))
-            chord_m = np.abs(seg_on - bt_i) <= 0.045
-            feats[i, 10] = math.log1p(int(np.count_nonzero(chord_m))) / 2.5
+            distinct_iois: List[float] = []
+            prev_on = on_l[lo]
+            cur_gf = ((prev_on - bt_i) / ibi_i) % 1.0
+            cur_gw = vel_l[lo]
+            n_groups = 1
+            gf_list: List[float] = []
+            gw_list: List[float] = []
 
-            # Distinct onset times inside beat for min-IOI/IBI and median-IOI/IBI (key 2/2 vs 2/4 & 6/8 vs 3/4 cue!)
-            if cnt >= 2:
-                diffs = np.diff(seg_on)
-                distinct_iois = diffs[diffs > 0.032]
+            ch_row = [0.0] * 12
+
+            for j in range(lo, hi):
+                on_j = on_l[j]
+                dur_j = dur_l[j]
+                pit_j = pit_l[j]
+                vel_j = vel_l[j]
+
+                if j > lo:
+                    d_on = on_j - prev_on
+                    if d_on > 0.032:
+                        distinct_iois.append(d_on)
+                    if d_on > 0.030:
+                        gf_list.append(cur_gf)
+                        gw_list.append(cur_gw)
+                        cur_gf = ((on_j - bt_i) / ibi_i) % 1.0
+                        cur_gw = vel_j
+                        n_groups += 1
+                    elif vel_j > cur_gw:
+                        cur_gw = vel_j
+                    prev_on = on_j
+
+                if dur_j > max_dur:
+                    max_dur = dur_j
+                if pit_j < min_p:
+                    min_p = pit_j
+
+                is_bass = pit_j < 55
+                if is_bass:
+                    bass_cnt += 1
+                    bass_sum += pit_j
+                    if pit_j < bass_min_p:
+                        bass_min_p = pit_j
+                elif pit_j < 72:
+                    mid_cnt += 1
+                    mid_sum += pit_j
+                else:
+                    treb_cnt += 1
+                    if pit_j > treb_max_p:
+                        treb_max_p = pit_j
+
+                dt = on_j - bt_i
+                if dt < 0.0:
+                    dt = -dt
+                if dt <= near_tol:
+                    near_cnt += 1
+                    if vel_j > near_vel_max:
+                        near_vel_max = vel_j
+                    if is_bass and vel_j > near_bass_max:
+                        near_bass_max = vel_j
+                if dt <= 0.045:
+                    chord_cnt += 1
+
+                r_dur = _sqrt(dur_j / ibi_i)
+                if r_dur < 0.3:
+                    r_dur = 0.3
+                elif r_dur > 2.0:
+                    r_dur = 2.0
+                ch_row[pcs_l[j]] += vel_j * r_dur
+
+            gf_list.append(cur_gf)
+            gw_list.append(cur_gw)
+            chroma[i] = ch_row
+
+            feats[i, 4] = _log1p(cnt) / 3.0
+            feats[i, 5] = _log1p(bass_cnt) / 2.5
+            feats[i, 6] = _log1p(mid_cnt) / 2.5
+            feats[i, 7] = _log1p(treb_cnt) / 2.5
+            if near_bass_max >= 0.0:
+                feats[i, 8] = near_bass_max
+            if near_vel_max >= 0.0:
+                feats[i, 9] = near_vel_max
+            feats[i, 10] = _log1p(chord_cnt) / 2.5
+
+            if distinct_iois:
+                if len(distinct_iois) == 1:
+                    min_ioi = med_ioi = distinct_iois[0]
+                else:
+                    distinct_iois.sort()
+                    min_ioi = distinct_iois[0]
+                    mid_pos = len(distinct_iois) // 2
+                    med_ioi = (
+                        distinct_iois[mid_pos]
+                        if (len(distinct_iois) & 1)
+                        else 0.5 * (distinct_iois[mid_pos - 1] + distinct_iois[mid_pos])
+                    )
+                v11 = _log2(0.04 if (min_ioi / ibi_i) < 0.04 else (min_ioi / ibi_i)) / 3.0
+                v12 = _log2(0.04 if (med_ioi / ibi_i) < 0.04 else (med_ioi / ibi_i)) / 3.0
+                feats[i, 11] = -1.5 if v11 < -1.5 else (0.5 if v11 > 0.5 else v11)
+                feats[i, 12] = -1.5 if v12 < -1.5 else (0.5 if v12 > 0.5 else v12)
             else:
-                distinct_iois = np.empty((0,), dtype=np.float64)
-
-            if distinct_iois.size > 0:
-                min_ioi = float(np.min(distinct_iois))
-                med_ioi = float(np.median(distinct_iois))
-                feats[i, 11] = float(np.clip(math.log2(max(0.04, min_ioi / ibi_i)) / 3.0, -1.5, 0.5))
-                feats[i, 12] = float(np.clip(math.log2(max(0.04, med_ioi / ibi_i)) / 3.0, -1.5, 0.5))
-            else:
-                # Single onset group in beat -> IOI >= 1 beat
                 feats[i, 11] = 0.0
                 feats[i, 12] = 0.0
 
-            feats[i, 13] = float(np.clip(math.log2(max(0.08, float(np.max(seg_dur)) / ibi_i)) / 3.0, -1.0, 1.5))
+            v13 = _log2(0.08 if (max_dur / ibi_i) < 0.08 else (max_dur / ibi_i)) / 3.0
+            feats[i, 13] = -1.0 if v13 < -1.0 else (1.5 if v13 > 1.5 else v13)
 
-            # Sub-beat fractional phase histograms (binary [0, 1/4, 1/2, 3/4] vs ternary [0, 1/3, 2/3])
-            frac = np.mod((seg_on - bt_i) / ibi_i, 1.0)
-            # Deduplicate chords before binning so a 4-note chord at beat 0 doesn't overwhelm subdivisions
-            grp_s = np.concatenate(([0], np.nonzero(np.diff(seg_on) > 0.030)[0] + 1))
-            g_frac = frac[grp_s]
-            g_w = np.maximum.reduceat(seg_vel, grp_s)
-            w_tot = max(1e-4, float(np.sum(g_w)))
+            w_tot = sum(gw_list)
+            if w_tot < 1e-4:
+                w_tot = 1e-4
 
-            # Circular distance on [0, 1)
-            d_bin = np.abs(g_frac[:, None] - bin_centers[None, :])
-            d_bin = np.minimum(d_bin, 1.0 - d_bin)
-            h_bin = np.sum(np.exp(-0.5 * (d_bin / 0.065) ** 2) * g_w[:, None], axis=0) / w_tot
+            hb0 = hb1 = hb2 = hb3 = 0.0
+            ht0 = ht1 = ht2 = 0.0
+            for gf, gw in zip(gf_list, gw_list):
+                d0 = gf
+                if d0 > 0.5:
+                    d0 = 1.0 - d0
+                d1 = abs(gf - 0.25)
+                if d1 > 0.5:
+                    d1 = 1.0 - d1
+                d2 = abs(gf - 0.5)
+                if d2 > 0.5:
+                    d2 = 1.0 - d2
+                d3 = abs(gf - 0.75)
+                if d3 > 0.5:
+                    d3 = 1.0 - d3
+                hb0 += _exp(inv_gauss * d0 * d0) * gw
+                hb1 += _exp(inv_gauss * d1 * d1) * gw
+                hb2 += _exp(inv_gauss * d2 * d2) * gw
+                hb3 += _exp(inv_gauss * d3 * d3) * gw
 
-            d_ter = np.abs(g_frac[:, None] - ter_centers[None, :])
-            d_ter = np.minimum(d_ter, 1.0 - d_ter)
-            h_ter = np.sum(np.exp(-0.5 * (d_ter / 0.065) ** 2) * g_w[:, None], axis=0) / w_tot
+                dt1 = abs(gf - ter_centers_t[1])
+                if dt1 > 0.5:
+                    dt1 = 1.0 - dt1
+                dt2 = abs(gf - ter_centers_t[2])
+                if dt2 > 0.5:
+                    dt2 = 1.0 - dt2
+                ht0 += _exp(inv_gauss * d0 * d0) * gw
+                ht1 += _exp(inv_gauss * dt1 * dt1) * gw
+                ht2 += _exp(inv_gauss * dt2 * dt2) * gw
 
-            feats[i, 14:18] = np.clip(h_bin, 0.0, 1.0).astype(np.float32)
-            feats[i, 18:21] = np.clip(h_ter, 0.0, 1.0).astype(np.float32)
-            # Off-beat binary (1/4, 1/2, 3/4) minus off-beat ternary (1/3, 2/3)
-            feats[i, 21] = float(np.clip((h_bin[1] + h_bin[2] + h_bin[3]) - (h_ter[1] + h_ter[2]), -1.0, 1.0))
+            hb0 /= w_tot
+            hb1 /= w_tot
+            hb2 /= w_tot
+            hb3 /= w_tot
+            ht0 /= w_tot
+            ht1 /= w_tot
+            ht2 /= w_tot
+            if hb0 > 1.0:
+                hb0 = 1.0
+            if hb1 > 1.0:
+                hb1 = 1.0
+            if hb2 > 1.0:
+                hb2 = 1.0
+            if hb3 > 1.0:
+                hb3 = 1.0
+            if ht0 > 1.0:
+                ht0 = 1.0
+            if ht1 > 1.0:
+                ht1 = 1.0
+            if ht2 > 1.0:
+                ht2 = 1.0
 
-            # Chroma accumulation weighted by velocity * sqrt(duration/ibi) + lowest pitch & bass root PC
-            pcs = seg_pit % 12
-            cw = seg_vel * np.clip(np.sqrt(seg_dur / ibi_i), 0.3, 2.0)
-            np.add.at(chroma[i], pcs, cw)
-            min_p = int(np.min(seg_pit))
-            feats[i, 31] = float(np.clip((min_p - 21.0) / 87.0, 0.0, 1.0))
-            if np.any(bass_m):
-                bp_min = int(np.min(seg_pit[bass_m]))
-                bass_root_pc[i] = bp_min % 12
-                bass_min_pitch[i] = bp_min
-            if np.any(treb_m):
-                treb_max_pitch[i] = int(np.max(seg_pit[treb_m]))
+            feats[i, 14] = hb0
+            feats[i, 15] = hb1
+            feats[i, 16] = hb2
+            feats[i, 17] = hb3
+            feats[i, 18] = ht0
+            feats[i, 19] = ht1
+            feats[i, 20] = ht2
+            v21 = (feats[i, 15] + feats[i, 16] + feats[i, 17]) - (feats[i, 19] + feats[i, 20])
+            feats[i, 21] = -1.0 if v21 < -1.0 else (1.0 if v21 > 1.0 else v21)
+
+            v31 = (min_p - 21.0) / 87.0
+            feats[i, 31] = 0.0 if v31 < 0.0 else (1.0 if v31 > 1.0 else v31)
+            if bass_cnt > 0:
+                bass_root_pc[i] = bass_min_p % 12
+                bass_min_pitch[i] = bass_min_p
+            if treb_cnt > 0:
+                treb_max_pitch[i] = treb_max_p
 
             if want_v4:
                 assert accomp_vec is not None and rhythm_vec is not None and ioi_hist is not None
                 assert distinct_on_cnt is not None and offbeat_frac is not None
-                n_groups = len(grp_s)
                 distinct_on_cnt[i] = float(n_groups)
-                offbeat_frac[i] = float(1.0 - (np.count_nonzero(near_m) / max(1, cnt)))
-                b_mean = (float(np.mean(seg_pit[bass_m])) - 21.0) / 87.0 if np.any(bass_m) else 0.0
+                offbeat_frac[i] = float(1.0 - (near_cnt / cnt))
+                b_mean = ((bass_sum / bass_cnt) - 21.0) / 87.0 if bass_cnt > 0 else 0.0
                 b_min_n = (float(bass_min_pitch[i]) - 21.0) / 87.0 if bass_min_pitch[i] >= 0 else 0.0
-                m_mean = (float(np.mean(seg_pit[mid_m])) - 21.0) / 87.0 if np.any(mid_m) else 0.0
-                accomp_vec[i] = [
-                    b_mean,
-                    b_min_n,
-                    m_mean,
-                    float(feats[i, 5]),
-                    float(feats[i, 6]),
-                    float(feats[i, 7]),
-                    float(feats[i, 10]),
-                    float(feats[i, 9]),
-                ]
-                rhythm_vec[i, 0:4] = np.clip(h_bin, 0.0, 1.0)
-                rhythm_vec[i, 4:7] = np.clip(h_ter, 0.0, 1.0)
-                rhythm_vec[i, 7] = math.log1p(n_groups) / 2.5
-                if distinct_iois.size > 0:
-                    lratios = np.log2(np.maximum(0.03, distinct_iois / ibi_i))
-                    bins = np.searchsorted(ioi_bin_edges, lratios)
-                    np.add.at(ioi_hist[i], bins, 1.0)
+                m_mean = ((mid_sum / mid_cnt) - 21.0) / 87.0 if mid_cnt > 0 else 0.0
+                accomp_vec[i, 0] = b_mean
+                accomp_vec[i, 1] = b_min_n
+                accomp_vec[i, 2] = m_mean
+                accomp_vec[i, 3] = float(feats[i, 5])
+                accomp_vec[i, 4] = float(feats[i, 6])
+                accomp_vec[i, 5] = float(feats[i, 7])
+                accomp_vec[i, 6] = float(feats[i, 10])
+                accomp_vec[i, 7] = float(feats[i, 9])
+                rhythm_vec[i, 0] = hb0
+                rhythm_vec[i, 1] = hb1
+                rhythm_vec[i, 2] = hb2
+                rhythm_vec[i, 3] = hb3
+                rhythm_vec[i, 4] = ht0
+                rhythm_vec[i, 5] = ht1
+                rhythm_vec[i, 6] = ht2
+                rhythm_vec[i, 7] = _log1p(n_groups) / 2.5
+                if distinct_iois:
+                    ih_row = ioi_hist[i]
+                    for d_on in distinct_iois:
+                        r_ioi = d_on / ibi_i
+                        lr = _log2(0.03 if r_ioi < 0.03 else r_ioi)
+                        if lr <= e0:
+                            b_k = 0
+                        elif lr <= e1:
+                            b_k = 1
+                        elif lr <= e2:
+                            b_k = 2
+                        elif lr <= e3:
+                            b_k = 3
+                        elif lr <= e4:
+                            b_k = 4
+                        elif lr <= e5:
+                            b_k = 5
+                        elif lr <= e6:
+                            b_k = 6
+                        else:
+                            b_k = 7
+                        ih_row[b_k] += 1.0
                 else:
                     # Single onset group -> >= 1 beat IOI (bin 6)
                     ioi_hist[i, 6] += 1.0
@@ -441,16 +605,29 @@ def extract_beat_sync_features(
         if valid_p:
             p_on = np.array([p.onset_sec for p in valid_p], dtype=np.float64)
             p_off = np.array([p.offset_sec for p in valid_p], dtype=np.float64)
-            for i in range(n_b):
-                bt_i = float(b_arr[i])
-                ibi_i = float(ibis[i])
-                tol = max(0.05, 0.20 * ibi_i)
-                resets = int(np.count_nonzero(np.abs(p_on - bt_i) <= tol)) + int(
-                    np.count_nonzero(np.abs(p_off - bt_i) <= tol)
+            if len(valid_p) * n_b <= 500_000:
+                tols = np.maximum(0.05, 0.20 * ibis)[:, None]
+                b_col = b_arr[:, None]
+                resets = np.count_nonzero(np.abs(p_on[None, :] - b_col) <= tols, axis=1) + np.count_nonzero(
+                    np.abs(p_off[None, :] - b_col) <= tols, axis=1
                 )
-                feats[i, 22] = min(1.0, float(resets) / 2.0)
-                ov = np.maximum(0.0, np.minimum(bt_i + ibi_i, p_off) - np.maximum(bt_i, p_on))
-                feats[i, 23] = float(min(1.0, float(np.sum(ov)) / max(1e-4, ibi_i)))
+                feats[:, 22] = np.minimum(1.0, resets.astype(np.float64) / 2.0).astype(np.float32)
+                ov = np.maximum(
+                    0.0,
+                    np.minimum((b_arr + ibis)[:, None], p_off[None, :]) - np.maximum(b_col, p_on[None, :]),
+                )
+                feats[:, 23] = np.minimum(1.0, np.sum(ov, axis=1) / np.maximum(1e-4, ibis)).astype(np.float32)
+            else:
+                for i in range(n_b):
+                    bt_i = float(b_arr[i])
+                    ibi_i = float(ibis[i])
+                    tol = max(0.05, 0.20 * ibi_i)
+                    resets_i = int(np.count_nonzero(np.abs(p_on - bt_i) <= tol)) + int(
+                        np.count_nonzero(np.abs(p_off - bt_i) <= tol)
+                    )
+                    feats[i, 22] = min(1.0, float(resets_i) / 2.0)
+                    ov_i = np.maximum(0.0, np.minimum(bt_i + ibi_i, p_off) - np.maximum(bt_i, p_on))
+                    feats[i, 23] = float(min(1.0, float(np.sum(ov_i)) / max(1e-4, ibi_i)))
 
     # Beat-to-beat chroma cosine similarity at lags 1, 2, 3, 4, 6, 8 (channels 24..29)
     cnorm = np.linalg.norm(chroma, axis=1, keepdims=True)
@@ -647,23 +824,27 @@ def _fill_m1_summary_features(
     ev_p = m1_preds.get("event_probs")
     n_f = len(ev_p) if (ev_p is not None and len(ev_p) > 0) else 0
     if n_f > 0:
-        f_idx = np.clip(np.rint(np.round(b_m1 * FRAME_RATE_HZ, 9)).astype(np.int32), 0, n_f - 1)
-        for i in range(n_b):
-            c = int(f_idx[i])
-            lo = max(0, c - 2)
-            hi = min(n_f, c + 3)
-            feats[i, 33] = float(np.max(ev_p[lo:hi, 2]))
-            feats[i, 34] = float(np.max(ev_p[lo:hi, 1] + ev_p[lo:hi, 2]))
+        ev_arr = np.asarray(ev_p)
+        f_idx = np.clip(np.rint(np.round(b_m1 * FRAME_RATE_HZ, 9)).astype(np.int64), 0, n_f - 1)
+        offsets = np.array([-2, -1, 0, 1, 2], dtype=np.int64)
+        win_idx = np.clip(f_idx[:, None] + offsets[None, :], 0, n_f - 1)
+        feats[:, 33] = np.max(ev_arr[:, 2][win_idx], axis=1).astype(np.float32)
+        ev_12 = ev_arr[:, 1] + ev_arr[:, 2]
+        feats[:, 34] = np.max(ev_12[win_idx], axis=1).astype(np.float32)
 
     grp_lg = m1_preds.get("grouping_logits")
     if grp_lg is not None and len(grp_lg) > 0:
         grp_p = _softmax_np(grp_lg)
         n_t = len(grp_p)
         tok_stride = max(1, int(round(n_f / n_t))) if n_f > 0 else M1_STRIDE
-        for i in range(n_b):
-            t_lo = max(0, min(n_t - 1, int(math.floor(round(b_m1[i] * FRAME_RATE_HZ / tok_stride, 9)))))
-            t_hi = max(t_lo + 1, min(n_t, int(math.ceil(round((b_m1[i] + ibis[i]) * FRAME_RATE_HZ / tok_stride, 9)))))
-            feats[i, 35:45] = np.mean(grp_p[t_lo:t_hi], axis=0)
+        t_lo = np.clip(np.floor(np.round(b_m1 * FRAME_RATE_HZ / tok_stride, 9)).astype(np.int64), 0, n_t - 1)
+        t_hi = np.maximum(
+            t_lo + 1,
+            np.minimum(n_t, np.ceil(np.round((b_m1 + ibis) * FRAME_RATE_HZ / tok_stride, 9)).astype(np.int64)),
+        )
+        cs_g = np.zeros((n_t + 1, grp_p.shape[-1]), dtype=np.float64)
+        np.cumsum(grp_p, axis=0, dtype=np.float64, out=cs_g[1:])
+        feats[:, 35:45] = ((cs_g[t_hi] - cs_g[t_lo]) / (t_hi - t_lo)[:, None]).astype(np.float32)
 
     wts_lg = m1_preds.get("written_ts_logits")
     if wts_lg is not None and len(wts_lg) > 0:
@@ -671,58 +852,78 @@ def _fill_m1_summary_features(
         n_t = len(wts_p)
         n_c = wts_p.shape[-1]
         tok_stride = max(1, int(round(n_f / n_t))) if n_f > 0 else M1_STRIDE
-        for i in range(n_b):
-            t_lo = max(0, min(n_t - 1, int(math.floor(round(b_m1[i] * FRAME_RATE_HZ / tok_stride, 9)))))
-            t_hi = max(t_lo + 1, min(n_t, int(math.ceil(round((b_m1[i] + ibis[i]) * FRAME_RATE_HZ / tok_stride, 9)))))
-            mp = np.mean(wts_p[t_lo:t_hi], axis=0)
-            for b_i, bucket in enumerate(_WTS_DENOM_BUCKETS):
-                valid_ids = [idx for idx in bucket if idx < n_c]
-                feats[i, 45 + b_i] = float(np.sum(mp[valid_ids])) if valid_ids else 0.0
+        t_lo = np.clip(np.floor(np.round(b_m1 * FRAME_RATE_HZ / tok_stride, 9)).astype(np.int64), 0, n_t - 1)
+        t_hi = np.maximum(
+            t_lo + 1,
+            np.minimum(n_t, np.ceil(np.round((b_m1 + ibis) * FRAME_RATE_HZ / tok_stride, 9)).astype(np.int64)),
+        )
+        wts_b = np.zeros((n_t, len(_WTS_DENOM_BUCKETS)), dtype=np.float64)
+        for b_i, bucket in enumerate(_WTS_DENOM_BUCKETS):
+            valid_ids = [idx for idx in bucket if idx < n_c]
+            if valid_ids:
+                wts_b[:, b_i] = np.sum(wts_p[:, valid_ids], axis=1, dtype=np.float64)
+        cs_w = np.zeros((n_t + 1, len(_WTS_DENOM_BUCKETS)), dtype=np.float64)
+        np.cumsum(wts_b, axis=0, out=cs_w[1:])
+        feats[:, 45:48] = ((cs_w[t_hi] - cs_w[t_lo]) / (t_hi - t_lo)[:, None]).astype(np.float32)
 
     # Extended v4 Model 1 octave/subbeat cues (channels 90..95)
     if feats.shape[1] >= BM_FEATURE_DIM_V4:
         sb_p = m1_preds.get("subbeat_probs")
         if sb_p is not None and len(sb_p) > 0:
-            n_sb = len(sb_p)
-            for i in range(n_b):
-                bt = float(b_m1[i])
-                d_s = float(ibis[i])
-                f_on = max(0, min(n_sb - 1, int(round(round(bt * FRAME_RATE_HZ, 9)))))
-                f_mid = max(0, min(n_sb - 1, int(round(round((bt + 0.5 * d_s) * FRAME_RATE_HZ, 9)))))
-                f_13 = max(0, min(n_sb - 1, int(round(round((bt + d_s / 3.0) * FRAME_RATE_HZ, 9)))))
-                f_23 = max(0, min(n_sb - 1, int(round(round((bt + 2.0 * d_s / 3.0) * FRAME_RATE_HZ, 9)))))
-                feats[i, 90] = float(np.clip(sb_p[f_mid], 0.0, 1.0))
-                feats[i, 91] = float(0.5 * (np.clip(sb_p[f_13], 0.0, 1.0) + np.clip(sb_p[f_23], 0.0, 1.0)))
-                feats[i, 92] = float(np.clip(sb_p[f_on], 0.0, 1.0))
+            sb_arr = np.clip(np.asarray(sb_p, dtype=np.float64), 0.0, 1.0)
+            n_sb = len(sb_arr)
+            f_on = np.clip(np.rint(np.round(b_m1 * FRAME_RATE_HZ, 9)).astype(np.int64), 0, n_sb - 1)
+            f_mid = np.clip(np.rint(np.round((b_m1 + 0.5 * ibis) * FRAME_RATE_HZ, 9)).astype(np.int64), 0, n_sb - 1)
+            f_13 = np.clip(np.rint(np.round((b_m1 + ibis / 3.0) * FRAME_RATE_HZ, 9)).astype(np.int64), 0, n_sb - 1)
+            f_23 = np.clip(np.rint(np.round((b_m1 + 2.0 * ibis / 3.0) * FRAME_RATE_HZ, 9)).astype(np.int64), 0, n_sb - 1)
+            feats[:, 90] = sb_arr[f_mid].astype(np.float32)
+            feats[:, 91] = (0.5 * (sb_arr[f_13] + sb_arr[f_23])).astype(np.float32)
+            feats[:, 92] = sb_arr[f_on].astype(np.float32)
 
         ibi_p = m1_preds.get("ibi_probs")
         if ibi_p is not None and len(ibi_p) > 0 and ibi_p.shape[-1] == NUM_IBI_BINS and n_b >= 2:
             n_ib = len(ibi_p)
             # Model 1 `ibi_probs[f_i]` predicts the IBI *ending* at beat `i` (incoming interval);
             # beat 0 has no incoming interval and explicitly stays 0.0 (missing-evidence convention).
-            for i in range(1, n_b):
-                f_c = max(0, min(n_ib - 1, int(round(round(float(b_m1[i]) * FRAME_RATE_HZ, 9)))))
-                row_p = ibi_p[f_c]
-                in_ibi = float(raw_ibis[i - 1])
-                k_1x = ibi_sec_to_bin(in_ibi)
-                k_half = max(0, k_1x - 12)
-                k_dbl = min(NUM_IBI_BINS - 1, k_1x + 12)
-                for col_off, k_c in ((93, k_1x), (94, k_half), (95, k_dbl)):
-                    lo_k = max(0, k_c - 1)
-                    hi_k = min(NUM_IBI_BINS, k_c + 2)
-                    feats[i, col_off] = float(np.clip(np.sum(row_p[lo_k:hi_k]), 0.0, 1.0))
+            f_c = np.clip(np.rint(np.round(b_m1[1:] * FRAME_RATE_HZ, 9)).astype(np.int64), 0, n_ib - 1)
+            rows = np.asarray(ibi_p)[f_c]
+            cs_r = np.zeros((n_b - 1, NUM_IBI_BINS + 1), dtype=np.float64)
+            np.cumsum(rows, axis=1, dtype=np.float64, out=cs_r[:, 1:])
+            in_val = np.clip(raw_ibis, float(IBI_BIN_CENTERS_SEC[0]), float(IBI_BIN_CENTERS_SEC[-1]))
+            k_1x = np.clip(
+                np.rint(24.0 + IBI_BINS_PER_OCTAVE * np.log2(in_val / IBI_BASE_SEC)).astype(np.int64),
+                0,
+                NUM_IBI_BINS - 1,
+            )
+            k_half = np.maximum(0, k_1x - 12)
+            k_dbl = np.minimum(NUM_IBI_BINS - 1, k_1x + 12)
+            row_ar = np.arange(n_b - 1, dtype=np.int64)
+            for col_off, k_arr in ((93, k_1x), (94, k_half), (95, k_dbl)):
+                lo_k = np.maximum(0, k_arr - 1)
+                hi_k = np.minimum(NUM_IBI_BINS, k_arr + 2)
+                feats[1:, col_off] = np.clip(cs_r[row_ar, hi_k] - cs_r[row_ar, lo_k], 0.0, 1.0).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
 # Inference & Bar-Phase Viterbi Refinement
 # ---------------------------------------------------------------------------
-@nnx.jit
+@functools.partial(jax.jit, static_argnums=(0,))
+def _pure_predict_batch_beat_metre(
+    gdef: nnx.GraphDef,
+    state: nnx.State,
+    x_beats: jax.Array,
+    valid_mask: jax.Array,
+) -> Dict[str, jax.Array]:
+    return nnx.merge(gdef, state)(x_beats.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+
+
 def _predict_batch_beat_metre(
     model: BeatMetreTransformerNNX,
     x_beats: jax.Array,
     valid_mask: jax.Array,
 ) -> Dict[str, jax.Array]:
-    return model(x_beats.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+    gdef, state = nnx.split(model)
+    return _pure_predict_batch_beat_metre(gdef, state, x_beats, valid_mask)
 
 
 def _predict_beat_metre_from_feats(
@@ -767,6 +968,7 @@ def _predict_beat_metre_from_feats(
     acc_oct = np.zeros((n_b, 3), dtype=np.float64)
     acc_w = np.zeros((n_b,), dtype=np.float64)
 
+    bm_gdef, bm_state = nnx.split(model)
     for b_start in range(0, len(starts), batch_size):
         chunk = starts[b_start : b_start + batch_size]
         real_n = len(chunk)
@@ -780,10 +982,15 @@ def _predict_beat_metre_from_feats(
             mw[:ln] = 1.0
             xs.append(xw)
             ms.append(mw)
-        while len(xs) < batch_size:
+        pad_b = batch_size
+        for b_cap in (1, 2, 4):
+            if real_n <= b_cap <= batch_size:
+                pad_b = b_cap
+                break
+        while len(xs) < pad_b:
             xs.append(xs[-1])
             ms.append(ms[-1])
-        out = _predict_batch_beat_metre(model, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
+        out = _pure_predict_batch_beat_metre(bm_gdef, bm_state, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
         db_np = np.asarray(out["downbeat_logits"][:real_n], dtype=np.float64)
         grp_np = np.asarray(out["grouping_logits"][:real_n], dtype=np.float64)
         wts_np = np.asarray(out["written_ts_logits"][:real_n], dtype=np.float64)
@@ -881,13 +1088,21 @@ def score_candidate_grid_with_beat_metre(
     grp_p = bm_preds.get("grouping_probs")
     if grp_p is None and "grouping_logits" in bm_preds:
         grp_p = _softmax_np(np.asarray(bm_preds["grouping_logits"]))
+    has_seg_lut = bool(grid.metre_segments and len(grid._beat_seg) == n_b)
     if grp_p is not None and len(grp_p) == n_b:
         p_g = np.clip(np.asarray(grp_p, dtype=np.float64), 1e-4, 1.0)
         n_gc = p_g.shape[-1]
-        grid_grp = np.array(
-            [max(0, min(n_gc - 1, int(grid.segment_at_beat(i).pulse_grouping_id))) for i in range(n_b)],
-            dtype=np.int64,
-        )
+        if has_seg_lut:
+            seg_grp = np.array(
+                [max(0, min(n_gc - 1, int(s.pulse_grouping_id))) for s in grid.metre_segments],
+                dtype=np.int64,
+            )
+            grid_grp = seg_grp[np.asarray(grid._beat_seg, dtype=np.int64)]
+        else:
+            grid_grp = np.array(
+                [max(0, min(n_gc - 1, int(grid.segment_at_beat(i).pulse_grouping_id))) for i in range(n_b)],
+                dtype=np.int64,
+            )
         grp_ll = float(np.mean(np.log(p_g[idx, grid_grp])))
         total += float(grouping_weight) * grp_ll
 
@@ -898,10 +1113,17 @@ def score_candidate_grid_with_beat_metre(
     if wts_p is not None and len(wts_p) == n_b:
         p_w = np.clip(np.asarray(wts_p, dtype=np.float64), 1e-4, 1.0)
         n_wc = p_w.shape[-1]
-        grid_wts = np.array(
-            [max(0, min(n_wc - 1, int(grid.segment_at_beat(i).written_ts_id))) for i in range(n_b)],
-            dtype=np.int64,
-        )
+        if has_seg_lut:
+            seg_wts = np.array(
+                [max(0, min(n_wc - 1, int(s.written_ts_id))) for s in grid.metre_segments],
+                dtype=np.int64,
+            )
+            grid_wts = seg_wts[np.asarray(grid._beat_seg, dtype=np.int64)]
+        else:
+            grid_wts = np.array(
+                [max(0, min(n_wc - 1, int(grid.segment_at_beat(i).written_ts_id))) for i in range(n_b)],
+                dtype=np.int64,
+            )
         wts_ll = float(np.mean(np.log(p_w[idx, grid_wts])))
         total += float(written_ts_weight) * wts_ll
 

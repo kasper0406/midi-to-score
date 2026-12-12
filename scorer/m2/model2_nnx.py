@@ -808,17 +808,11 @@ def build_pass2_extra_features(
     f[:, 19] = km_val
 
     if use_v3_dur_features:
-        on_q = np.array([grid.beat_to_quarter(float(ob[i])) for i in range(n)], dtype=np.float64)
-        perf_dur_q = np.array(
-            [
-                max(
-                    1.0 / 64.0,
-                    grid.beat_to_quarter(grid.sec_to_beat(float(off_sec[i])))
-                    - grid.beat_to_quarter(grid.sec_to_beat(float(on_sec[i]))),
-                )
-                for i in range(n)
-            ],
-            dtype=np.float64,
+        on_q = grid.beats_to_quarters(ob)
+        perf_dur_q = np.maximum(
+            1.0 / 64.0,
+            grid.beats_to_quarters(grid.secs_to_beats(off_sec))
+            - grid.beats_to_quarters(grid.secs_to_beats(on_sec)),
         )
 
         # Local bar quarters_per_beat for remaining quarters in bar
@@ -853,10 +847,8 @@ def build_pass2_extra_features(
             ends = np.concatenate((split_pts, [m_s]))
             n_grp = starts.size
             grp_id = np.repeat(np.arange(n_grp, dtype=np.int64), ends - starts)
-            grp_q = np.array(
-                [grid.beat_to_quarter(float(np.mean(ob[s_idx[starts[g] : ends[g]]]))) for g in range(n_grp)],
-                dtype=np.float64,
-            )
+            grp_sizes = ends - starts
+            grp_q = grid.beats_to_quarters(np.add.reduceat(ob[s_idx], starts) / grp_sizes)
 
             if n_grp > 1:
                 g_gap_next = np.maximum(1.0 / 32.0, np.diff(grp_q))
@@ -867,24 +859,35 @@ def build_pass2_extra_features(
                 has_next_same[idx_next] = 1.0
 
                 # Nearest future pitch-proximate (|dp| <= 7 or octave) onset gap on same staff
-                grp_pitch_lists = [pitches[s_idx[starts[g] : ends[g]]] for g in range(n_grp)]
+                p_list = pitches.tolist()
+                s_idx_l = s_idx.tolist()
+                grp_q_l = grp_q.tolist()
+                grp_pitch_lists = [
+                    [p_list[s_idx_l[k]] for k in range(int(starts[g]), int(ends[g]))]
+                    for g in range(n_grp)
+                ]
                 for g in range(n_grp - 1):
-                    q_cur = grp_q[g]
+                    q_cur = grp_q_l[g]
                     a0, a1 = int(starts[g]), int(ends[g])
                     max_g2 = min(n_grp, g + 33)
                     for pos_s in range(a0, a1):
-                        ni = int(s_idx[pos_s])
-                        p_i = int(pitches[ni])
-                        found_q = next_same_staff_gap_q[ni]
+                        ni = s_idx_l[pos_s]
+                        p_i = p_list[ni]
+                        found_q = float(next_same_staff_gap_q[ni])
                         for g2 in range(g + 1, max_g2):
-                            dq_cand = grp_q[g2] - q_cur
+                            dq_cand = grp_q_l[g2] - q_cur
                             if dq_cand > 32.0:
                                 break
-                            p_cand = grp_pitch_lists[g2]
-                            dp_c = np.abs(p_cand - p_i)
-                            if np.any((dp_c <= 7) | ((dp_c > 0) & ((dp_c % 12) == 0))):
-                                found_q = max(1.0 / 32.0, dq_cand)
-                                break
+                            for p_c in grp_pitch_lists[g2]:
+                                dp_c = p_c - p_i
+                                if dp_c < 0:
+                                    dp_c = -dp_c
+                                if dp_c <= 7 or (dp_c > 0 and (dp_c % 12) == 0):
+                                    found_q = dq_cand if dq_cand > (1.0 / 32.0) else (1.0 / 32.0)
+                                    break
+                            else:
+                                continue
+                            break
                         next_prox_gap_q[ni] = found_q
 
         ped_ov = np.zeros(n, dtype=np.float64)

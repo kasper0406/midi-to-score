@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
@@ -826,22 +827,42 @@ def compute_model2_loss(
     }
 
 
-@nnx.jit
+@functools.partial(jax.jit, static_argnums=(0,))
+def _pure_predict_batch_pass1(
+    gdef: nnx.GraphDef,
+    state: nnx.State,
+    x1: jax.Array,
+    valid_mask: jax.Array,
+) -> Dict[str, jax.Array]:
+    return nnx.merge(gdef, state)(x1.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
+def _pure_predict_batch_pass2(
+    gdef: nnx.GraphDef,
+    state: nnx.State,
+    x2: jax.Array,
+    valid_mask: jax.Array,
+) -> Dict[str, jax.Array]:
+    return nnx.merge(gdef, state)(x2.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+
+
 def predict_batch_pass1(
     pass1: NoteRefinerPass1NNX,
     x1: jax.Array,
     valid_mask: jax.Array,
 ) -> Dict[str, jax.Array]:
-    return pass1(x1.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+    gdef, state = nnx.split(pass1)
+    return _pure_predict_batch_pass1(gdef, state, x1, valid_mask)
 
 
-@nnx.jit
 def predict_batch_pass2(
     pass2: NoteRefinerPass2NNX,
     x2: jax.Array,
     valid_mask: jax.Array,
 ) -> Dict[str, jax.Array]:
-    return pass2(x2.astype(jnp.float32), valid_mask.astype(jnp.float32), deterministic=True)
+    gdef, state = nnx.split(pass2)
+    return _pure_predict_batch_pass2(gdef, state, x2, valid_mask)
 
 
 def _finalize_stitched_voice_log_probs(
@@ -1166,15 +1187,21 @@ def predict_piece_model2(
     shared_enc = bool(getattr(model2.config, "shared_encoder", False))
     h1_windows: List[np.ndarray] = []
 
+    p1_gdef, p1_state = nnx.split(model2.pass1)
     for b0 in range(0, len(starts), batch_size):
         b1 = min(len(starts), b0 + batch_size)
         real_n = b1 - b0
         xs = list(x1_windows[b0:b1])
         ms = list(m_windows[b0:b1])
-        while len(xs) < batch_size:
+        pad_b = batch_size
+        for b_cap in (1, 2, 4, 8, 12):
+            if real_n <= b_cap <= batch_size:
+                pad_b = b_cap
+                break
+        while len(xs) < pad_b:
             xs.append(xs[-1])
             ms.append(ms[-1])
-        out1 = predict_batch_pass1(model2.pass1, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
+        out1 = _pure_predict_batch_pass1(p1_gdef, p1_state, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
         on_np = np.asarray(out1["onset_logits"][:real_n], dtype=np.float32)
         st_np = np.asarray(out1["staff_logits"][:real_n], dtype=np.float32)
         sc_np = np.asarray(out1["scale_logits"][:real_n], dtype=np.float32)
@@ -1308,6 +1335,7 @@ def predict_piece_model2(
             >= np.arange(1, v_lb_dim + 1, dtype=np.int32)[None, :]
         )
 
+    p2_gdef, p2_state = nnx.split(model2.pass2)
     for b0 in range(0, len(starts), batch_size):
         b1 = min(len(starts), b0 + batch_size)
         real_n = b1 - b0
@@ -1321,11 +1349,16 @@ def predict_piece_model2(
                 ex_pad[:cnt, 31] = np.clip(extra_full[s : s + cnt, 31] - extra_full[s, 31], 0.0, 8.0)
             base_w = h1_windows[b0 + loc_i] if shared_enc else x1_windows[b0 + loc_i]
             x2s.append(np.concatenate([base_w, ex_pad], axis=-1))
-        while len(x2s) < batch_size:
+        pad_b = batch_size
+        for b_cap in (1, 2, 4, 8, 12):
+            if real_n <= b_cap <= batch_size:
+                pad_b = b_cap
+                break
+        while len(x2s) < pad_b:
             x2s.append(x2s[-1])
             ms.append(ms[-1])
 
-        out2 = predict_batch_pass2(model2.pass2, jnp.asarray(np.stack(x2s)), jnp.asarray(np.stack(ms)))
+        out2 = _pure_predict_batch_pass2(p2_gdef, p2_state, jnp.asarray(np.stack(x2s)), jnp.asarray(np.stack(ms)))
         du_np = np.asarray(out2["duration_logits"][:real_n], dtype=np.float32)
         dl_np = np.asarray(out2["duration_log_q"][:real_n], dtype=np.float32)
         sp_np = np.asarray(out2["spelling_logits"][:real_n], dtype=np.float32)
@@ -1423,14 +1456,42 @@ def predict_piece_model2(
             seen_note_ids[raw_id] = 1
             eff_note_ids.append(raw_id)
 
+    meas_arr, bib_arr, _, _ = eff_grid.beats_to_bars_and_beats(onset_beats)
+    q_on_q_arr = eff_grid.beats_to_quarters(onset_beats)
+    on_b_list = onset_beats.tolist() if hasattr(onset_beats, "tolist") else [float(b) for b in onset_beats]
+    meas_list = meas_arr.tolist()
+    bib_list = bib_arr.tolist()
+    on_q_list = q_on_q_arr.tolist()
+
+    n_ord = len(ordered)
+    under_ped_arr = [False] * n_ord
+    if pedals:
+        ped_ivs = sorted(
+            (float(p.onset_sec) - 0.07, float(p.offset_sec) + 0.07)
+            for p in pedals
+            if float(p.onset_sec) - 0.07 <= float(p.offset_sec) + 0.07
+        )
+        if ped_ivs:
+            merged_p: List[Tuple[float, float]] = [ped_ivs[0]]
+            for ps, pe in ped_ivs[1:]:
+                if ps <= merged_p[-1][1]:
+                    if pe > merged_p[-1][1]:
+                        merged_p[-1] = (merged_p[-1][0], pe)
+                else:
+                    merged_p.append((ps, pe))
+            p_lo = np.array([iv[0] for iv in merged_p], dtype=np.float64)
+            p_hi = np.array([iv[1] for iv in merged_p], dtype=np.float64)
+            nt_off = np.array([float(nt.offset_sec) for nt in ordered], dtype=np.float64)
+            p_idx = np.searchsorted(p_lo, nt_off, side="right") - 1
+            under_ped_arr = (
+                (p_idx >= 0) & (nt_off <= p_hi[np.maximum(0, p_idx)])
+            ).tolist()
+
     qnotes: List[QuantizedNote] = []
     for i, nt in enumerate(ordered):
-        q_on_b = float(onset_beats[i])
-        meas, b_in_m, q_seg = eff_grid.beat_to_bar_and_beat(q_on_b)
-        q_on_q = eff_grid.beat_to_quarter(q_on_b)
+        q_on_b = float(on_b_list[i])
         b_mode = beat_modes.get(int(math.floor(q_on_b)), "binary")
         subdiv = 3 if b_mode == "ternary" else 4
-        under_ped = any(p.onset_sec - 0.07 <= nt.offset_sec <= p.offset_sec + 0.07 for p in pedals)
 
         qnotes.append(
             QuantizedNote(
@@ -1441,14 +1502,14 @@ def predict_piece_model2(
                 velocity=nt.velocity,
                 onset_beat=q_on_b,
                 duration_beat=1.0,
-                onset_quarter=float(q_on_q),
+                onset_quarter=float(on_q_list[i]),
                 duration_quarter=1.0,
-                measure=int(meas),
-                beat_in_measure=float(b_in_m),
+                measure=int(meas_list[i]),
+                beat_in_measure=float(bib_list[i]),
                 subdivision=subdiv,
                 staff=int(staff_ids[i]) + 1,  # 1 = treble (RH), 2 = bass (LH)
                 voice=1,
-                under_pedal=under_ped,
+                under_pedal=bool(under_ped_arr[i]),
                 is_grace=bool(is_grace_p1[i]),
             )
         )

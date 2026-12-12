@@ -2041,6 +2041,8 @@ def _run_reconcile_candidate(
     kind: str,
     ibi_prior: Optional[np.ndarray],
     use_rust: bool,
+    *,
+    score_config: Optional[ReconcilerConfig] = None,
 ) -> Optional[BeatGridV2]:
     try:
         g = reconcile_beats_semi_markov(
@@ -2059,7 +2061,12 @@ def _run_reconcile_candidate(
     if locks and not _respects_user_locks(g, locks):
         return None
     g.debug["hypothesis_kind"] = kind  # type: ignore[assignment]
-    return _attach_comparable_dp_score(g, emissions, cand_cfg, ibi_prior)
+    return _attach_comparable_dp_score(
+        g,
+        emissions,
+        score_config if score_config is not None else cand_cfg,
+        ibi_prior,
+    )
 
 
 def reconcile_beats_with_opening_parity(
@@ -2125,17 +2132,16 @@ def reconcile_beats_topk(
     config: ReconcilerConfig = ReconcilerConfig(),
     ibi_prior: Optional[np.ndarray] = None,
     use_rust: bool = True,
+    gate_by_ambiguity: bool = True,
 ) -> List[BeatGridV2]:
-    """Generate up to `k` genuinely distinct `BeatGridV2` hypotheses (always honoring `locks`).
+    """Generate up to `k` genuinely distinct `BeatGridV2` hypotheses lazily (always honoring `locks`).
 
-    Hypothesis families explored:
-      1. Primary unconstrained DP solution.
-      2. Alternative tempo-octave hypotheses (`2x` slower / `0.5x` faster IBI via tempo-band +
-         tempo_scale steering in Rust).
-      3. Top competing bar grouping(s) (combining repertoire confusable siblings and piece-mean
-         grouping posteriors).
-      4. Optional written-scale sibling (e.g., `2/2` vs `2/4`, `3/8` vs `3/4`) when the dominant
-         grouping has a runner-up written TS with non-trivial posterior mass.
+    Hypothesis families explored lazily with ambiguity gating & early-stop at `k`:
+      1. Primary unconstrained DP solution (returns immediately for `k <= 1`).
+      2. Zero-DP same-beat written-scale sibling (e.g., `2/2` vs `2/4`, `3/8` vs `3/4`) checked first.
+      3. Conditional opening half-beat phase hypothesis when `_analyze_opening_phase_context` triggers.
+      4. Ambiguity-gated tempo-octave hypotheses (`2x` slower / `0.5x` faster IBI).
+      5. Ambiguity-gated competing bar groupings.
     """
     def _attach_comparable_score(g: BeatGridV2) -> BeatGridV2:
         return _attach_comparable_dp_score(g, emissions, config, ibi_prior)
@@ -2148,9 +2154,10 @@ def reconcile_beats_topk(
         use_rust=use_rust,
     )
     primary.debug["hypothesis_kind"] = "primary"  # type: ignore[assignment]
-    _attach_comparable_score(primary)
     if k <= 1 or len(primary.beats_sec) < 2:
+        _attach_comparable_score(primary)
         return [primary]
+    _attach_comparable_score(primary)
 
     has_tempo_lock = any(lk.kind == "tempo_scale" for lk in locks)
     has_grouping_lock = any(lk.kind == "grouping" for lk in locks)
@@ -2162,32 +2169,81 @@ def reconcile_beats_topk(
     primary_ibi = 60.0 / max(primary.tempo_bpm_median, 1e-3)
     primary_bin = ibi_sec_to_bin(primary_ibi)
 
-    # Piece-mean emissions for prioritizing octave, grouping, and written-TS siblings
-    ibi_probs = np.asarray(emissions["ibi_probs"], dtype=np.float64)
-    mean_ibi = np.mean(np.clip(ibi_probs, 1e-6, 1.0), axis=0)
-
-    grp_logits = np.asarray(emissions["grouping_logits"], dtype=np.float64)
-    grp_shift = grp_logits - np.max(grp_logits, axis=-1, keepdims=True)
-    grp_lp = grp_shift - np.log(np.sum(np.exp(grp_shift), axis=-1, keepdims=True))
-    mean_grp_lp = np.mean(grp_lp, axis=0)
-
+    # Piece-mean emissions for prioritizing & gating written-TS, octave, and grouping candidates
     wts_logits = np.asarray(emissions["written_ts_logits"], dtype=np.float64)
     wts_shift = wts_logits - np.max(wts_logits, axis=-1, keepdims=True)
     wts_probs = np.exp(wts_shift - np.log(np.sum(np.exp(wts_shift), axis=-1, keepdims=True)))
     mean_wts_p = np.mean(wts_probs, axis=0)
     n_wts_classes = mean_wts_p.shape[-1]
 
+    # 1. Zero-DP same-beat written-scale sibling FIRST (before any extra Rust DP calls!)
+    written_cands: List[BeatGridV2] = []
+    if not has_written_ts_lock:
+        compat = tuple(w for w in compatible_written_ts_ids(primary_grp) if w < n_wts_classes)
+        alt_wts = [w for w in compat if w != primary_wts]
+        if alt_wts:
+            compat_mass = float(sum(mean_wts_p[w] for w in compat))
+            alt_wts.sort(key=lambda w: -float(mean_wts_p[w]))
+            best_alt_w = alt_wts[0]
+            rel_mass = float(mean_wts_p[best_alt_w]) / max(compat_mass, 1e-9)
+            if rel_mass >= 0.05 or (dom_seg.runner_up_ts_id == best_alt_w and dom_seg.ts_margin < 3.0):
+                sib_grid = primary
+                for seg in primary.metre_segments:
+                    if seg.pulse_grouping_id == primary_grp and seg.written_ts_id != best_alt_w:
+                        sib_grid = sib_grid.rescale_segment_denominator(
+                            seg.start_bar, seg.end_bar, best_alt_w
+                        )
+                sib_grid.locks = list(locks)
+                sib_grid.debug["hypothesis_kind"] = f"written_ts_{WRITTEN_TS_NAMES[best_alt_w]}"  # type: ignore[assignment]
+                if _is_distinct_grid(sib_grid, [primary]):
+                    written_cands.append(sib_grid)
+
     def _run_candidate(
         cand_locks: Sequence[UserOverrideLock],
         cand_cfg: ReconcilerConfig,
         kind: str,
     ) -> Optional[BeatGridV2]:
-        return _run_reconcile_candidate(emissions, locks, cand_locks, cand_cfg, kind, ibi_prior, use_rust)
+        return _run_reconcile_candidate(
+            emissions,
+            locks,
+            cand_locks,
+            cand_cfg,
+            kind,
+            ibi_prior,
+            use_rust,
+            score_config=config,
+        )
 
-    # 2. Alternative tempo-octave hypotheses (2x slower IBI & 0.5x faster IBI)
-    octave_cands: List[BeatGridV2] = []
+    # 2. Sparse/ambiguous opening opposite half-beat phase parity candidate (cheap pre-gate; slot 1 if triggered)
+    selected: List[BeatGridV2] = [primary]
+    phase_cands: List[BeatGridV2] = []
+    phase_ctx = _analyze_opening_phase_context(primary, emissions, notes, locks)
+    if phase_ctx is not None:
+        open_ref, ibi0, _m_lo, _m_pon, _m_cos, _skipped = phase_ctx
+        p_grid = _build_opening_phase_half_shift_candidate(
+            primary,
+            open_ref,
+            ibi0,
+            emissions,
+            locks,
+            config,
+            _run_candidate,
+        )
+        if p_grid is not None and _is_distinct_grid(p_grid, selected):
+            phase_cands.append(p_grid)
+            selected.append(p_grid)
+            if len(selected) >= k:
+                return selected[:k]
+
+    # 3. Prepare ambiguity-gated lazy queues for tempo-octave and bar-grouping DPs (0 DPs executed yet)
+    ibi_probs = np.asarray(emissions["ibi_probs"], dtype=np.float64)
+    mean_ibi = np.mean(np.clip(ibi_probs, 1e-6, 1.0), axis=0)
+    primary_ibi_mass = float(
+        np.sum(mean_ibi[max(0, primary_bin - 2) : min(NUM_IBI_BINS, primary_bin + 3)])
+    )
+
+    octave_specs: List[Tuple[float, str, float, int, int]] = []
     if not has_tempo_lock:
-        # Optional lightweight note-IOI cue for ordering slow vs fast octave exploration
         median_ioi: Optional[float] = None
         if notes is not None and len(notes) >= 8:
             onsets = sorted(float(getattr(n, "onset_sec", 0.0)) for n in notes)
@@ -2195,38 +2251,39 @@ def reconcile_beats_topk(
             if diffs:
                 median_ioi = float(np.median(diffs))
 
-        octave_specs: List[Tuple[float, str, float, int, int]] = []
         # 2x slower (double IBI, tempo_scale=0.5)
         if primary_ibi * 2.0 <= 2.35 and primary_bin + 6 <= NUM_IBI_BINS - 1:
             slow_center = min(NUM_IBI_BINS - 1, primary_bin + 12)
             slow_mass = float(np.sum(mean_ibi[max(0, slow_center - 2) : min(NUM_IBI_BINS, slow_center + 3)]))
-            if median_ioi is not None and primary_ibi < 1.3 * median_ioi:
-                slow_mass += 0.10
-            octave_specs.append(
-                (slow_mass, "octave_2x_slower", 0.5, min(NUM_IBI_BINS - 1, primary_bin + 6), NUM_IBI_BINS - 1)
-            )
+            slow_ratio = slow_mass / max(primary_ibi_mass, 1e-6)
+            ioi_slow = median_ioi is not None and primary_ibi < 0.85 * median_ioi
+            if (not gate_by_ambiguity) or slow_ratio >= 0.025 or slow_mass >= 0.015 or ioi_slow:
+                prio_slow = slow_mass + (0.10 if ioi_slow else 0.0)
+                octave_specs.append(
+                    (prio_slow, "octave_2x_slower", 0.5, min(NUM_IBI_BINS - 1, primary_bin + 6), NUM_IBI_BINS - 1)
+                )
+
         # 0.5x faster (half IBI, tempo_scale=2.0)
         if primary_ibi * 0.5 >= 0.16 and primary_bin >= 6:
             fast_center = max(0, primary_bin - 12)
             fast_mass = float(np.sum(mean_ibi[max(0, fast_center - 2) : min(NUM_IBI_BINS, fast_center + 3)]))
-            if median_ioi is not None and primary_ibi > 4.5 * median_ioi:
-                fast_mass += 0.10
-            octave_specs.append(
-                (fast_mass, "octave_0.5x_faster", 2.0, 0, max(0, primary_bin - 6))
-            )
-
+            fast_ratio = fast_mass / max(primary_ibi_mass, 1e-6)
+            ioi_fast = median_ioi is not None and primary_ibi > 4.5 * median_ioi
+            if (not gate_by_ambiguity) or fast_ratio >= 0.025 or fast_mass >= 0.015 or ioi_fast:
+                prio_fast = fast_mass + (0.10 if ioi_fast else 0.0)
+                octave_specs.append(
+                    (prio_fast, "octave_0.5x_faster", 2.0, 0, max(0, primary_bin - 6))
+                )
         octave_specs.sort(key=lambda x: -x[0])
-        for _prio, kind, t_scale, b_lo, b_hi in octave_specs:
-            cand_locks = list(locks) + [UserOverrideLock(kind="tempo_scale", time_sec=0.0, value=t_scale)]
-            cand_cfg = replace(config, tempo_band_min_bin=b_lo, tempo_band_max_bin=b_hi)
-            g = _run_candidate(cand_locks, cand_cfg, kind)
-            if g is not None and _is_distinct_grid(g, [primary] + octave_cands):
-                octave_cands.append(g)
 
-    # 3. Competing bar grouping hypotheses
-    grouping_cands: List[BeatGridV2] = []
+    grouping_specs: List[int] = []
     if not has_grouping_lock:
-        # Combine top posterior non-primary groupings with repertoire confusable siblings
+        grp_logits = np.asarray(emissions["grouping_logits"], dtype=np.float64)
+        grp_shift = grp_logits - np.max(grp_logits, axis=-1, keepdims=True)
+        grp_lp = grp_shift - np.log(np.sum(np.exp(grp_shift), axis=-1, keepdims=True))
+        mean_grp_lp = np.mean(grp_lp, axis=0)
+        prim_grp_lp = float(mean_grp_lp[primary_grp])
+
         posterior_ranked = sorted(
             (g for g in DP_GROUPINGS if g != primary_grp),
             key=lambda g: -float(mean_grp_lp[g]),
@@ -2246,89 +2303,87 @@ def reconcile_beats_topk(
             for lk in locks
             if lk.kind == "written_ts" and lk.value is not None
         }
-        # Evaluate up to 2 top competing groupings that can satisfy active written_ts locks
         compatible_alt_grps = [
             alt_g
             for alt_g in ordered_alt_grps
             if all(w in compatible_written_ts_ids(alt_g) for w in wts_lock_vals)
         ]
-        for alt_g in compatible_alt_grps[: max(2, k - 2)]:
+        max_grp_probe = max(2, k - 2)
+        for alt_g in compatible_alt_grps[:max_grp_probe]:
+            margin = prim_grp_lp - float(mean_grp_lp[alt_g])
+            if (not gate_by_ambiguity) or margin <= 3.5:
+                grouping_specs.append(alt_g)
+
+    # 4. Lazy round-robin DP execution: stop immediately once `len(selected) >= k`!
+    oct_cursor = 0
+    grp_cursor = 0
+    w_cursor = 0
+    octave_cands: List[BeatGridV2] = []
+    grouping_cands: List[BeatGridV2] = []
+
+    def _pull_next_octave() -> Optional[BeatGridV2]:
+        nonlocal oct_cursor
+        while oct_cursor < len(octave_specs):
+            _prio, kind, t_scale, b_lo, b_hi = octave_specs[oct_cursor]
+            oct_cursor += 1
+            cand_locks = list(locks) + [UserOverrideLock(kind="tempo_scale", time_sec=0.0, value=t_scale)]
+            cand_cfg = replace(config, tempo_band_min_bin=b_lo, tempo_band_max_bin=b_hi)
+            g = _run_candidate(cand_locks, cand_cfg, kind)
+            if g is not None and _is_distinct_grid(g, selected + octave_cands + grouping_cands):
+                octave_cands.append(g)
+                return g
+        return None
+
+    def _pull_next_grouping() -> Optional[BeatGridV2]:
+        nonlocal grp_cursor
+        while grp_cursor < len(grouping_specs):
+            alt_g = grouping_specs[grp_cursor]
+            grp_cursor += 1
             cand_locks = list(locks) + [UserOverrideLock(kind="grouping", time_sec=0.0, value=alt_g)]
             g = _run_candidate(cand_locks, config, f"grouping_{PULSE_GROUPING_NAMES[alt_g]}")
-            if g is not None and _is_distinct_grid(g, [primary] + octave_cands + grouping_cands):
+            if g is not None and _is_distinct_grid(g, selected + octave_cands + grouping_cands):
                 grouping_cands.append(g)
+                return g
+        return None
 
-    # 4. Optional written-scale sibling (instant, zero extra DP cost!)
-    written_cands: List[BeatGridV2] = []
-    if not has_written_ts_lock:
-        compat = tuple(w for w in compatible_written_ts_ids(primary_grp) if w < n_wts_classes)
-        alt_wts = [w for w in compat if w != primary_wts]
-        if alt_wts:
-            compat_mass = float(sum(mean_wts_p[w] for w in compat))
-            alt_wts.sort(key=lambda w: -float(mean_wts_p[w]))
-            best_alt_w = alt_wts[0]
-            rel_mass = float(mean_wts_p[best_alt_w]) / max(compat_mass, 1e-9)
-            if rel_mass >= 0.05 or (dom_seg.runner_up_ts_id == best_alt_w and dom_seg.ts_margin < 3.0):
-                sib_grid = primary
-                for seg in primary.metre_segments:
-                    if seg.pulse_grouping_id == primary_grp and seg.written_ts_id != best_alt_w:
-                        sib_grid = sib_grid.rescale_segment_denominator(
-                            seg.start_bar, seg.end_bar, best_alt_w
-                        )
-                sib_grid.locks = list(locks)
-                sib_grid.debug["hypothesis_kind"] = f"written_ts_{WRITTEN_TS_NAMES[best_alt_w]}"  # type: ignore[assignment]
-                _attach_comparable_score(sib_grid)
-                if _is_distinct_grid(sib_grid, [primary]):
-                    written_cands.append(sib_grid)
+    def _pull_next_written() -> Optional[BeatGridV2]:
+        nonlocal w_cursor
+        while w_cursor < len(written_cands):
+            sib_g = written_cands[w_cursor]
+            w_cursor += 1
+            if _is_distinct_grid(sib_g, selected):
+                _attach_comparable_score(sib_g)
+                return sib_g
+        return None
 
-    # 5. Sparse/ambiguous opening opposite half-beat phase parity candidate (when warranted)
-    phase_cands: List[BeatGridV2] = []
-    phase_ctx = _analyze_opening_phase_context(primary, emissions, notes, locks)
-    if phase_ctx is not None:
-        open_ref, ibi0, _m_lo, _m_pon, _m_cos, _skipped = phase_ctx
-        p_grid = _build_opening_phase_half_shift_candidate(
-            primary,
-            open_ref,
-            ibi0,
-            emissions,
-            locks,
-            config,
-            _run_candidate,
-        )
-        if p_grid is not None:
-            phase_cands.append(p_grid)
-
-    # Assemble diverse top-K list: reserve slot 1 for `phase_cands` when triggered, then octave, grouping, written sibling
-    selected: List[BeatGridV2] = [primary]
-    buckets: List[List[BeatGridV2]] = (
-        [phase_cands, octave_cands, grouping_cands, written_cands]
-        if phase_cands
-        else [octave_cands, grouping_cands, written_cands]
-    )
-
-    # Round 1: pick the #1 candidate from each diverse family first
-    for bucket in buckets:
-        if len(selected) >= k:
+    # Emit zero-DP compatible written-TS siblings FIRST (before running any extra DPs!)
+    while len(selected) < k:
+        w_cand = _pull_next_written()
+        if w_cand is None:
             break
-        for cand in bucket:
-            if _is_distinct_grid(cand, selected):
-                selected.append(cand)
-                break
+        selected.append(w_cand)
+        if len(selected) >= k:
+            return selected[:k]
 
-    # Round 2: fill any remaining slots up to `k` from remaining distinct candidates by comparable DP score
-    if len(selected) < k:
-        leftovers = [
-            c
-            for bucket in buckets
-            for c in bucket
-            if _is_distinct_grid(c, selected)
-        ]
-        leftovers.sort(key=lambda g: -float(g.debug.get("comparable_dp_score", g.debug.get("dp_score", -1e9))))
-        for cand in leftovers:
+    # Round 1: pick the #1 distinct candidate from each remaining DP family in priority order
+    for pull_fn in (_pull_next_octave, _pull_next_grouping):
+        if len(selected) >= k:
+            return selected[:k]
+        cand = pull_fn()
+        if cand is not None:
+            selected.append(cand)
             if len(selected) >= k:
+                return selected[:k]
+
+    # Round 2: pull remaining slots lazily up to `k` without evaluating unused trailing specs
+    for pull_fn in (_pull_next_octave, _pull_next_grouping):
+        while len(selected) < k:
+            cand = pull_fn()
+            if cand is None:
                 break
-            if _is_distinct_grid(cand, selected):
-                selected.append(cand)
+            selected.append(cand)
+        if len(selected) >= k:
+            return selected[:k]
 
     return selected[:k]
 
