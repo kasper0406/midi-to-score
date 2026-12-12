@@ -30,6 +30,7 @@ use score_domain::vocabulary;
 
 mod features;
 mod rhythm;
+mod pitch_baseline;
 
 const NATIVE_ABI_VERSION: u32 = 1;
 
@@ -706,5 +707,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(vocab_nearest_duration_class, m)?)?;
     features::register(m)?;
     rhythm::register(m)?;
+    pitch_baseline::register(m)?;
     Ok(())
 }
