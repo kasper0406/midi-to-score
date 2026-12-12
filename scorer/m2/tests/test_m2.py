@@ -940,23 +940,38 @@ def test_silence_trimming_m2_invariance_pickup_locks_and_empty(tmp_path, monkeyp
     assert any(n.find("pitch") is not None for n in ms[0].findall("note"))
     assert ms[1].attrib["number"] == "1"
 
-    # 4. Codex regressions: BeatMetre must never override user locks; trailing/NaN/horizon locks filtered
+    # 4. BeatMetre runs with local user-lock enforcement while trailing/NaN/horizon locks are filtered
     #    even when trim_offset_sec == 0; ultra-short 1-note piece preserves restored time origin!
     called_refine = {"count": 0}
+    seen_refine_locks = []
+    orig_refine = eval_m2.refine_grid_with_beat_metre
 
     def _fake_predict_bm(_model, _notes, _pedals, beats_sec, m1_preds=None):
         nb = max(1, len(beats_sec))
+        # Strongly pull toward 3/4 downbeat at index 0 to verify local lock enforcement keeps target_db_orig
+        db_p = np.full((nb,), 0.05, dtype=np.float32)
+        db_p[::3] = 0.90
+        db_lg = np.log(db_p / (1.0 - db_p)).astype(np.float32)
+        grp_lg = np.full((nb, 10), -2.0, dtype=np.float32)
+        grp_lg[:, 2] = 2.5
+        wts_lg = np.full((nb, 18), -2.0, dtype=np.float32)
+        wts_lg[:, 1] = 2.5
         return {
             "octave_probs": np.tile([0.05, 0.90, 0.05], (nb, 1)).astype(np.float32),
+            "downbeat_probs": db_p,
+            "downbeat_logits": db_lg,
+            "grouping_logits": grp_lg,
             "grouping_probs": np.tile([0.05, 0.05, 0.80] + [0.1 / 7.0] * 7, (nb, 1)).astype(np.float32),
+            "written_ts_logits": wts_lg,
         }
 
-    def _forbid_refine(*_args, **_kwargs):
+    def _spy_refine(grid_arg, bm_arg, **kwargs):
         called_refine["count"] += 1
-        raise AssertionError("refine_grid_with_beat_metre must not override user metre/downbeat locks")
+        seen_refine_locks.append(list(kwargs.get("locks", ())))
+        return orig_refine(grid_arg, bm_arg, **kwargs)
 
     monkeypatch.setattr(eval_m2, "predict_beat_metre", _fake_predict_bm)
-    monkeypatch.setattr(eval_m2, "refine_grid_with_beat_metre", _forbid_refine)
+    monkeypatch.setattr(eval_m2, "refine_grid_with_beat_metre", _spy_refine)
     res_bm_lock, g_bm_lock = score_piece_m2(
         pickup_notes,
         [],
@@ -969,7 +984,8 @@ def test_silence_trimming_m2_invariance_pickup_locks_and_empty(tmp_path, monkeyp
             UserOverrideLock(kind="downbeat", time_sec=99.0),
         ],
     )
-    assert called_refine["count"] == 0
+    assert called_refine["count"] == 1
+    assert len(seen_refine_locks) == 1 and len(seen_refine_locks[0]) == 1
     assert any(abs(t - target_db_orig) < 1e-6 for t in g_bm_lock.downbeats_sec)
     assert len(g_bm_lock.locks) == 1 and g_bm_lock.locks[0].time_sec == pytest.approx(target_db_orig)
 

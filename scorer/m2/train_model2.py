@@ -1208,15 +1208,31 @@ def predict_piece_model2(
     scale_probs = (scale_probs / np.maximum(1e-12, np.sum(scale_probs))).astype(np.float32)
 
     # Structured Pass-1 decoding: chord-clustered onsets + beat subdivision DP + Viterbi physical staff
-    has_beat_or_db_lock = any(lk.kind in ("beat", "downbeat") for lk in grid.locks)
+    from .reconciler import _respects_user_locks
+
+    def _locks_overlap_opening_window(win_lo: float, win_hi: float) -> bool:
+        for lk in grid.locks:
+            t0 = float(lk.time_sec)
+            if not math.isfinite(t0):
+                return True
+            if lk.kind in ("beat", "downbeat"):
+                if win_lo - 0.05 <= t0 <= win_hi:
+                    return True
+            elif lk.kind in ("grouping", "written_ts", "tempo_scale"):
+                t1 = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
+                if not math.isfinite(t1):
+                    return True
+                if t1 > t0 + 1e-9 and t0 <= win_hi and t1 > win_lo + 1e-6:
+                    return True
+        return False
+
     onset_beats, is_grace_p1, onset_classes, beat_modes = decode_onsets_structured(
-        ordered, b_pos, stitched_onset, grid, allow_negative_lead=(not has_beat_or_db_lock)
+        ordered, b_pos, stitched_onset, grid, allow_negative_lead=True
     )
     eff_grid = grid
     non_grace_on = onset_beats[~is_grace_p1]
     if (
-        (not has_beat_or_db_lock)
-        and non_grace_on.size > 0
+        non_grace_on.size > 0
         and float(np.min(non_grace_on)) < -1e-4
         and len(grid.beats_sec) >= 2
     ):
@@ -1231,36 +1247,43 @@ def predict_piece_model2(
             )
             b0 = float(grid.beats_sec[0])
             prep_beats = [b0 - ibi0 * (lead_shift - k) for k in range(lead_shift)]
-            new_dbs = [int(di) + lead_shift for di in grid.downbeat_indices]
-            bpb0 = max(1, int(grid.segment_at_beat(0).beats_per_bar))
-            extra_bars = 0
-            if new_dbs:
-                while new_dbs[0] >= bpb0:
-                    new_dbs.insert(0, new_dbs[0] - bpb0)
-                    extra_bars += 1
-            new_segs = list(grid.metre_segments)
-            if extra_bars > 0 and new_segs:
-                from dataclasses import replace as _dc_replace
+            if _locks_overlap_opening_window(float(prep_beats[0]), b0 + 0.05):
+                onset_beats = np.maximum(0.0, onset_beats)
+            else:
+                new_dbs = [int(di) + lead_shift for di in grid.downbeat_indices]
+                bpb0 = max(1, int(grid.segment_at_beat(0).beats_per_bar))
+                extra_bars = 0
+                if new_dbs:
+                    while new_dbs[0] >= bpb0:
+                        new_dbs.insert(0, new_dbs[0] - bpb0)
+                        extra_bars += 1
+                new_segs = list(grid.metre_segments)
+                if extra_bars > 0 and new_segs:
+                    from dataclasses import replace as _dc_replace
 
-                new_segs = [
-                    _dc_replace(seg, start_bar=0, end_bar=seg.end_bar + extra_bars)
-                    if idx_s == 0
-                    else _dc_replace(seg, start_bar=seg.start_bar + extra_bars, end_bar=seg.end_bar + extra_bars)
-                    for idx_s, seg in enumerate(new_segs)
-                ]
-            new_confs = ([0.5] * lead_shift + list(grid.beat_confidences)) if grid.beat_confidences else []
-            eff_grid = BeatGridV2(
-                beats_sec=prep_beats + list(grid.beats_sec),
-                downbeat_indices=new_dbs,
-                metre_segments=new_segs,
-                pickup_beats=new_dbs[0] if new_dbs else 0,
-                tempo_bpm_median=grid.tempo_bpm_median,
-                beat_confidences=new_confs,
-                locks=list(grid.locks),
-                debug=dict(grid.debug),
-            )
-            onset_beats = np.maximum(0.0, onset_beats + float(lead_shift))
-            beat_modes = {int(k) + lead_shift: v for k, v in beat_modes.items()}
+                    new_segs = [
+                        _dc_replace(seg, start_bar=0, end_bar=seg.end_bar + extra_bars)
+                        if idx_s == 0
+                        else _dc_replace(seg, start_bar=seg.start_bar + extra_bars, end_bar=seg.end_bar + extra_bars)
+                        for idx_s, seg in enumerate(new_segs)
+                    ]
+                new_confs = ([0.5] * lead_shift + list(grid.beat_confidences)) if grid.beat_confidences else []
+                cand_eff_grid = BeatGridV2(
+                    beats_sec=prep_beats + list(grid.beats_sec),
+                    downbeat_indices=new_dbs,
+                    metre_segments=new_segs,
+                    pickup_beats=new_dbs[0] if new_dbs else 0,
+                    tempo_bpm_median=grid.tempo_bpm_median,
+                    beat_confidences=new_confs,
+                    locks=list(grid.locks),
+                    debug=dict(grid.debug),
+                )
+                if (not grid.locks) or _respects_user_locks(cand_eff_grid, grid.locks):
+                    eff_grid = cand_eff_grid
+                    onset_beats = np.maximum(0.0, onset_beats + float(lead_shift))
+                    beat_modes = {int(k) + lead_shift: v for k, v in beat_modes.items()}
+                else:
+                    onset_beats = np.maximum(0.0, onset_beats)
         else:
             onset_beats = np.maximum(0.0, onset_beats)
     else:

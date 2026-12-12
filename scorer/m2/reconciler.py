@@ -492,6 +492,25 @@ def _extract_n_wts_classes(emissions: Dict[str, np.ndarray]) -> int:
     return len(WRITTEN_TS_NAMES)
 
 
+def _subtract_intervals(lo: float, hi: float, blocked: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """Return disjoint sub-intervals of `[lo, hi)` outside every `[b0, b1)` in `blocked`."""
+    spans: List[Tuple[float, float]] = [(lo, hi)]
+    for b0, b1 in blocked:
+        nxt: List[Tuple[float, float]] = []
+        for s0, s1 in spans:
+            if b1 <= s0 + 1e-9 or b0 >= s1 - 1e-9:
+                nxt.append((s0, s1))
+            else:
+                if b0 > s0 + 1e-9:
+                    nxt.append((s0, b0))
+                if b1 < s1 - 1e-9:
+                    nxt.append((b1, s1))
+        spans = nxt
+        if not spans:
+            break
+    return spans
+
+
 def _parse_user_locks(
     locks: Sequence[UserOverrideLock],
     n_frames: int,
@@ -513,30 +532,101 @@ def _parse_user_locks(
         if n_wts_classes is None
         else min(len(WRITTEN_TS_NAMES), max(0, int(n_wts_classes)))
     )
+    horizon_sec = float(n_frames) * FRAME_HOP_SEC
+
+    grp_spans: List[Tuple[float, float, int]] = []
+    wts_spans: List[Tuple[float, float, int]] = []
+    tempo_spans: List[Tuple[float, float, float]] = []
+    anchor_times: List[Tuple[float, bool]] = []
 
     for lk in locks:
-        f_exact = lk.time_sec * FRAME_RATE_HZ
-        f_idx = max(0, min(n_frames - 1, int(round(f_exact))))
+        t0 = float(lk.time_sec)
+        if not math.isfinite(t0):
+            raise ValueError(f"Non-finite lock time_sec={lk.time_sec!r} for {lk.kind}.")
+        if lk.end_time_sec is not None:
+            t1_raw = float(lk.end_time_sec)
+            if not math.isfinite(t1_raw):
+                raise ValueError(f"Non-finite lock end_time_sec={lk.end_time_sec!r} for {lk.kind}.")
+            if lk.kind not in ("downbeat", "beat") and t1_raw <= t0 + 1e-9:
+                continue
+            t1 = t1_raw
+        else:
+            t1 = max(horizon_sec, t0 + 1.0)
+
+        f_idx = max(0, min(n_frames - 1, int(round(t0 * FRAME_RATE_HZ))))
         f_end = (
-            max(f_idx + 1, min(n_frames, int(round(lk.end_time_sec * FRAME_RATE_HZ))))
+            max(f_idx + 1, min(n_frames, int(round(t1 * FRAME_RATE_HZ))))
             if lk.end_time_sec is not None
             else n_frames
         )
+
         if lk.kind == "downbeat":
-            locked_db_frames[f_idx] = lk.time_sec
+            locked_db_frames[f_idx] = t0
+            anchor_times.append((t0, True))
         elif lk.kind == "beat":
-            locked_beat_frames[f_idx] = lk.time_sec
+            locked_beat_frames[f_idx] = t0
+            anchor_times.append((t0, False))
         elif lk.kind == "grouping" and lk.value is not None:
-            grouping_locks.append((f_idx, f_end, int(lk.value)))
+            g_id = int(lk.value)
+            if not (0 <= g_id < NUM_PULSE_GROUPINGS):
+                raise ValueError(f"Invalid grouping lock value={lk.value!r}.")
+            grp_spans.append((t0, t1, g_id))
+            grouping_locks.append((f_idx, f_end, g_id))
         elif lk.kind == "written_ts" and lk.value is not None:
             w_id = int(lk.value)
-            if 0 <= w_id < wts_vocab_limit:
-                w_name = WRITTEN_TS_NAMES[w_id]
-                default_g_name = WRITTEN_TS_DEFAULT_GROUPING.get(w_name)
-                if w_name != "other" and default_g_name is not None and default_g_name in PULSE_GROUPING_TO_ID:
-                    implied_grouping_locks.append((f_idx, f_end, int(PULSE_GROUPING_TO_ID[default_g_name])))
+            if not (0 <= w_id < len(WRITTEN_TS_NAMES)):
+                raise ValueError(f"Invalid written_ts lock value={lk.value!r}.")
+            wts_spans.append((t0, t1, w_id))
         elif lk.kind == "tempo_scale" and lk.value is not None:
-            tempo_scale_locks.append((f_idx, f_end, float(lk.value)))
+            sc = float(lk.value)
+            if not math.isfinite(sc) or sc <= 0.0:
+                raise ValueError(f"Invalid tempo_scale lock value={lk.value!r}.")
+            tempo_spans.append((t0, t1, sc))
+            tempo_scale_locks.append((f_idx, f_end, sc))
+
+    # Fail closed on conflicting overlapping span locks
+    for i in range(len(grp_spans)):
+        a0, a1, ga = grp_spans[i]
+        for j in range(i + 1, len(grp_spans)):
+            b0, b1, gb = grp_spans[j]
+            if ga != gb and max(a0, b0) < min(a1, b1) - 1e-6:
+                raise ValueError(f"Conflicting overlapping grouping locks ({ga} vs {gb}).")
+    for i in range(len(wts_spans)):
+        a0, a1, wa = wts_spans[i]
+        for j in range(i + 1, len(wts_spans)):
+            b0, b1, wb = wts_spans[j]
+            if wa != wb and max(a0, b0) < min(a1, b1) - 1e-6:
+                raise ValueError(f"Conflicting overlapping written_ts locks ({WRITTEN_TS_NAMES[wa]} vs {WRITTEN_TS_NAMES[wb]}).")
+    for i in range(len(tempo_spans)):
+        a0, a1, sa = tempo_spans[i]
+        for j in range(i + 1, len(tempo_spans)):
+            b0, b1, sb = tempo_spans[j]
+            if abs(sa - sb) > 1e-6 and max(a0, b0) < min(a1, b1) - 1e-6:
+                raise ValueError(f"Conflicting overlapping tempo_scale locks ({sa} vs {sb}).")
+    for g0, g1, g_id in grp_spans:
+        compat = compatible_written_ts_ids(g_id)
+        for w0, w1, w_id in wts_spans:
+            if max(g0, w0) < min(g1, w1) - 1e-6 and w_id not in compat:
+                raise ValueError(
+                    f"Incompatible overlapping grouping={PULSE_GROUPING_NAMES[g_id]} "
+                    f"and written_ts={WRITTEN_TS_NAMES[w_id]} locks."
+                )
+
+    # Inject implied default grouping ONLY on sub-intervals not already covered by explicit compatible grouping locks
+    explicit_blocked = [(g0, g1) for g0, g1, _ in grp_spans]
+    for w0, w1, w_id in wts_spans:
+        if w_id >= wts_vocab_limit:
+            continue
+        w_name = WRITTEN_TS_NAMES[w_id]
+        default_g_name = WRITTEN_TS_DEFAULT_GROUPING.get(w_name)
+        if w_name == "other" or not default_g_name or default_g_name not in PULSE_GROUPING_TO_ID or default_g_name == "other":
+            continue
+        target_g = int(PULSE_GROUPING_TO_ID[default_g_name])
+        for u0, u1 in _subtract_intervals(w0, min(w1, horizon_sec) if w1 > w0 else w0, explicit_blocked):
+            uf_idx = max(0, min(n_frames - 1, int(round(u0 * FRAME_RATE_HZ))))
+            uf_end = max(uf_idx, min(n_frames, int(round(u1 * FRAME_RATE_HZ))))
+            if uf_end > uf_idx:
+                implied_grouping_locks.append((uf_idx, uf_end, target_g))
 
     grouping_locks.extend(implied_grouping_locks)
     return locked_db_frames, locked_beat_frames, grouping_locks, tempo_scale_locks
@@ -651,7 +741,7 @@ def reconcile_beats_semi_markov(
             w_id = int(lk.value)
             if grid.segment_at_beat(grid.downbeat_indices[b_idx]).written_ts_id == w_id:
                 continue
-            if any(lo <= tb_s + 1e-6 < hi for lo, hi in explicit_grp_ranges):
+            if any(tb_e > lo + 1e-6 and tb_s < hi - 1e-6 for lo, hi in explicit_grp_ranges):
                 continue
             default_g_name = WRITTEN_TS_DEFAULT_GROUPING.get(WRITTEN_TS_NAMES[w_id])
             if default_g_name is None or default_g_name not in PULSE_GROUPING_TO_ID:
@@ -1770,14 +1860,52 @@ def _is_distinct_grid(cand: BeatGridV2, existing: Sequence[BeatGridV2]) -> bool:
     return True
 
 
-def _respects_user_locks(grid: BeatGridV2, locks: Sequence[UserOverrideLock]) -> bool:
-    """Return True iff `grid` satisfies all user beat, downbeat, grouping, and written_ts locks."""
+def _respects_user_locks(
+    grid: BeatGridV2,
+    locks: Sequence[UserOverrideLock],
+    *,
+    emissions: Optional[Mapping[str, np.ndarray]] = None,
+    reference_grid: Optional[BeatGridV2] = None,
+) -> bool:
+    """Return True iff `grid` satisfies all user beat, downbeat, grouping, written_ts, and tempo_scale locks."""
     if not locks:
         return True
     beats = np.asarray(grid.beats_sec, dtype=np.float64)
     dbs = np.asarray(grid.downbeats_sec, dtype=np.float64)
+
+    tempo_intervals: List[Tuple[float, float, float]] = []
+    for lk in locks:
+        if lk.kind == "tempo_scale" and lk.value is not None:
+            t0 = float(lk.time_sec)
+            t1 = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
+            sc = float(lk.value)
+            if not (math.isfinite(t0) and math.isfinite(t1) and math.isfinite(sc) and sc > 0.0):
+                return False
+            tempo_intervals.append((t0, t1, sc))
+
+    # Reject conflicting tempo_scale intervals upfront cleanly
+    for i in range(len(tempo_intervals)):
+        a0, a1, sa = tempo_intervals[i]
+        for j in range(i + 1, len(tempo_intervals)):
+            b0, b1, sb = tempo_intervals[j]
+            if abs(sa - sb) > 1e-6 and max(a0, b0) < min(a1, b1) - 1e-6:
+                return False
+
+    ibi_probs_arr = (
+        np.asarray(emissions["ibi_probs"], dtype=np.float64)
+        if (emissions is not None and "ibi_probs" in emissions and len(emissions["ibi_probs"]) > 0)
+        else None
+    )
+    ref_beats = (
+        np.asarray(reference_grid.beats_sec, dtype=np.float64)
+        if (reference_grid is not None and len(reference_grid.beats_sec) >= 2)
+        else None
+    )
+
     for lk in locks:
         t = float(lk.time_sec)
+        if not math.isfinite(t):
+            return False
         if lk.kind == "beat":
             if beats.size == 0 or float(np.min(np.abs(beats - t))) > 0.05:
                 return False
@@ -1810,6 +1938,52 @@ def _respects_user_locks(grid: BeatGridV2, locks: Sequence[UserOverrideLock]) ->
                     if t - 0.03 <= bt < t_beat_end - 0.03:
                         if grid.segment_at_beat(bi).written_ts_id != int(lk.value):
                             return False
+        elif lk.kind == "tempo_scale" and lk.value is not None and beats.size >= 2:
+            sc = float(lk.value)
+            t_end = float(lk.end_time_sec) if lk.end_time_sec is not None else float(beats[-1]) + 1.0
+            if t_end <= t + 1e-9 or abs(sc - 1.0) <= 1e-6:
+                continue
+            in_ibis: List[float] = []
+            for bi in range(len(beats) - 1):
+                b_lo = float(beats[bi])
+                b_hi = float(beats[bi + 1])
+                dt = b_hi - b_lo
+                if not (math.isfinite(dt) and dt > 1e-4):
+                    return False
+                t_mid = 0.5 * (b_lo + b_hi)
+                if t <= t_mid < t_end:
+                    in_ibis.append(dt)
+            if not in_ibis:
+                continue
+            med_in = float(np.median(in_ibis))
+            if ref_beats is not None:
+                ref_in = [
+                    float(ref_beats[ri + 1] - ref_beats[ri])
+                    for ri in range(len(ref_beats) - 1)
+                    if t <= 0.5 * float(ref_beats[ri] + ref_beats[ri + 1]) < t_end
+                    and (ref_beats[ri + 1] - ref_beats[ri]) > 1e-4
+                ]
+                if ref_in:
+                    med_ref = max(1e-4, float(np.median(ref_in)))
+                    if abs(math.log2((med_in / med_ref) * sc)) > 0.60:
+                        return False
+            elif ibi_probs_arr is not None:
+                n_f_em = len(ibi_probs_arr)
+                f_lo = max(0, min(n_f_em - 1, int(round(t * FRAME_RATE_HZ))))
+                f_hi = max(f_lo + 1, min(n_f_em, int(round(min(t_end, n_f_em * FRAME_HOP_SEC) * FRAME_RATE_HZ))))
+                sub_ibi = ibi_probs_arr[f_lo:f_hi]
+                peaked = sub_ibi[np.max(sub_ibi, axis=1) >= (2.5 / float(NUM_IBI_BINS))]
+                mean_ibi = np.mean(peaked if len(peaked) > 0 else sub_ibi, axis=0)
+                max_mass = float(np.max(mean_ibi))
+                if max_mass >= (2.5 / float(NUM_IBI_BINS)):
+                    ok_bins = [
+                        b_i for b_i in range(len(mean_ibi)) if float(mean_ibi[b_i]) >= 0.5 * max_mass
+                    ]
+                    if not any(
+                        abs(math.log2((med_in / max(1e-4, float(IBI_BIN_CENTERS_SEC[b_i]))) * sc)) <= 0.75
+                        for b_i in ok_bins
+                    ):
+                        return False
     return True
 
 
@@ -2056,7 +2230,7 @@ def _run_reconcile_candidate(
         return None
     # Keep only actual user locks on the returned BeatGridV2 and verify every lock holds
     g.locks = list(locks)
-    if locks and not _respects_user_locks(g, locks):
+    if locks and not _respects_user_locks(g, locks, emissions=emissions):
         return None
     g.debug["hypothesis_kind"] = kind  # type: ignore[assignment]
     return _attach_comparable_dp_score(g, emissions, cand_cfg, ibi_prior)
@@ -2358,9 +2532,10 @@ def prepend_opening_beats_for_notes(
     t_first = min(finite_onsets)
     b0 = float(grid.beats_sec[0])
 
+    eff_locks: List[UserOverrideLock] = list(locks) if locks else list(getattr(grid, "locks", ()) or ())
     # Respect explicit user beat/downbeat locks at or before the opening beat
-    for lk in locks:
-        if lk.kind in ("beat", "downbeat") and float(lk.time_sec) <= b0 + 0.05:
+    for lk in eff_locks:
+        if lk.kind in ("beat", "downbeat") and math.isfinite(lk.time_sec) and float(lk.time_sec) <= b0 + 0.05:
             return grid
 
     open_ibis = np.diff(np.asarray(grid.beats_sec[: min(8, len(grid.beats_sec))], dtype=np.float64))
@@ -2374,49 +2549,88 @@ def prepend_opening_beats_for_notes(
     if t_first > b0 - trigger_gap:
         return grid
 
+    # Determine minimum safe timestamp permitted by active span locks touching [t_first - ibi0, b0 + 0.05)
+    seg0 = grid.segment_at_beat(0)
+    bpb0 = max(1, int(seg0.beats_per_bar))
+    open_end = float(grid.beats_sec[min(7, len(grid.beats_sec) - 1)])
+    min_allowed_t = t_first - ibi0 - 1e-3
+    for lk in eff_locks:
+        if lk.kind not in ("grouping", "written_ts", "tempo_scale") or lk.value is None:
+            continue
+        lk0 = float(lk.time_sec)
+        lk1 = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
+        if lk1 <= lk0 + 1e-9 or lk1 <= t_first - ibi0 or lk0 >= b0 + 0.05:
+            continue
+        if lk.kind == "grouping" and int(lk.value) != int(seg0.pulse_grouping_id):
+            if lk1 >= b0 - 0.03:
+                return grid
+            min_allowed_t = max(min_allowed_t, lk1 + 0.031)
+        elif lk.kind == "written_ts" and int(lk.value) != int(seg0.written_ts_id):
+            if lk1 >= b0 - 1e-6:
+                return grid
+            min_allowed_t = max(min_allowed_t, lk1 + 1e-4)
+        elif lk.kind == "tempo_scale":
+            sc = float(lk.value)
+            # Only safe if uniform across both the opening window and prepended span
+            is_uniform_opening = abs(sc - 1.0) <= 1e-6 or (lk0 <= min_allowed_t + 1e-3 and lk1 >= open_end - 1e-3)
+            if not is_uniform_opening:
+                if lk1 >= b0 - 1e-3:
+                    return grid
+                min_allowed_t = max(min_allowed_t, lk1 + 1e-4)
+
     prep: List[float] = []
     cur = b0
-    stop_thresh = t_first + float(stop_tol_beats) * ibi0
+    stop_thresh = max(t_first + float(stop_tol_beats) * ibi0, min_allowed_t)
     while cur > stop_thresh and len(prep) < int(max_prepend):
-        cur -= ibi0
+        nxt = cur - ibi0
+        if nxt < min_allowed_t:
+            break
+        cur = nxt
         prep.append(cur)
     if not prep:
         return grid
     prep.reverse()
 
-    n_add = len(prep)
-    new_beats = prep + list(grid.beats_sec)
-    new_dbs = [int(di) + n_add for di in grid.downbeat_indices]
-    seg0 = grid.segment_at_beat(0)
-    bpb0 = max(1, int(seg0.beats_per_bar))
-    extra_bars = 0
-    if new_dbs:
-        while new_dbs[0] >= bpb0:
-            new_dbs.insert(0, new_dbs[0] - bpb0)
-            extra_bars += 1
+    def _build_prepended(prep_slice: Sequence[float]) -> BeatGridV2:
+        n_add = len(prep_slice)
+        new_beats = list(prep_slice) + list(grid.beats_sec)
+        new_dbs = [int(di) + n_add for di in grid.downbeat_indices]
+        extra_bars = 0
+        if new_dbs:
+            while new_dbs[0] >= bpb0:
+                new_dbs.insert(0, new_dbs[0] - bpb0)
+                extra_bars += 1
 
-    new_segs = list(grid.metre_segments)
-    if extra_bars > 0 and new_segs:
-        shifted: List[MetreSegment] = []
-        for idx_s, seg in enumerate(new_segs):
-            if idx_s == 0:
-                shifted.append(replace(seg, start_bar=0, end_bar=seg.end_bar + extra_bars))
-            else:
-                shifted.append(
-                    replace(seg, start_bar=seg.start_bar + extra_bars, end_bar=seg.end_bar + extra_bars)
-                )
-        new_segs = shifted
+        new_segs = list(grid.metre_segments)
+        if extra_bars > 0 and new_segs:
+            shifted: List[MetreSegment] = []
+            for idx_s, seg in enumerate(new_segs):
+                if idx_s == 0:
+                    shifted.append(replace(seg, start_bar=0, end_bar=seg.end_bar + extra_bars))
+                else:
+                    shifted.append(
+                        replace(seg, start_bar=seg.start_bar + extra_bars, end_bar=seg.end_bar + extra_bars)
+                    )
+            new_segs = shifted
 
-    new_confs = ([0.5] * n_add + list(grid.beat_confidences)) if grid.beat_confidences else []
-    new_debug = dict(grid.debug)
-    new_debug["prepended_opening_beats"] = float(n_add)
-    return BeatGridV2(
-        beats_sec=new_beats,
-        downbeat_indices=new_dbs,
-        metre_segments=new_segs,
-        pickup_beats=new_dbs[0] if new_dbs else 0,
-        tempo_bpm_median=grid.tempo_bpm_median,
-        beat_confidences=new_confs,
-        locks=list(grid.locks),
-        debug=new_debug,
-    )
+        new_confs = ([0.5] * n_add + list(grid.beat_confidences)) if grid.beat_confidences else []
+        new_debug = dict(grid.debug)
+        new_debug["prepended_opening_beats"] = float(n_add)
+        return BeatGridV2(
+            beats_sec=new_beats,
+            downbeat_indices=new_dbs,
+            metre_segments=new_segs,
+            pickup_beats=new_dbs[0] if new_dbs else 0,
+            tempo_bpm_median=grid.tempo_bpm_median,
+            beat_confidences=new_confs,
+            locks=list(grid.locks),
+            debug=new_debug,
+        )
+
+    # Trim leading prepended beats if any span lock forbids earlier segment coverage
+    while prep:
+        cand = _build_prepended(prep)
+        if not eff_locks or _respects_user_locks(cand, eff_locks):
+            return cand
+        prep = prep[1:]
+    return grid

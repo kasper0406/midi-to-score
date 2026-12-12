@@ -1096,16 +1096,18 @@ def repair_grid_local_octaves_two_pass(
     """Closed-loop 2-pass local octave repair using BeatMetre `octave_logits` -> Rust DP `tempo_scale` locks."""
     from dataclasses import replace as _dc_replace
 
-    from .reconciler import prepend_opening_beats_for_notes, reconcile_beats_semi_markov
+    from .reconciler import (
+        _respects_user_locks,
+        _subtract_intervals,
+        prepend_opening_beats_for_notes,
+        reconcile_beats_semi_markov,
+    )
     from .vocab import NUM_IBI_BINS, ibi_sec_to_bin
 
     if not grid.beats_sec or "octave_logits" not in bm_preds:
         return grid, bm_preds, False
-    # Never interfere with explicit user tempo/beat/downbeat locks
-    if any(lk.kind in ("tempo_scale", "downbeat", "beat") for lk in locks):
-        return grid, bm_preds, False
 
-    _oct_path, local_locks = decode_octave_viterbi_and_locks(
+    _oct_path, raw_local_locks = decode_octave_viterbi_and_locks(
         grid.beats_sec,
         bm_preds["octave_logits"],
         min_dwell_beats=min_dwell_beats,
@@ -1113,12 +1115,62 @@ def repair_grid_local_octaves_two_pass(
         non_1x_prior_penalty=non_1x_prior_penalty,
         min_span_conf=min_span_conf,
     )
-    if not local_locks:
+    if not raw_local_locks:
         return grid, bm_preds, False
 
+    # Exclude/clip auto-octave intervals overlapping explicit user tempo_scale, downbeat, or beat locks
+    b_arr = np.asarray(grid.beats_sec, dtype=np.float64)
+    med_ibi = max(0.05, float(np.median(np.diff(b_arr)))) if len(b_arr) >= 2 else 0.5
+    t_horizon = float(b_arr[-1]) + max(1.0, med_ibi)
+    has_user_tempo_or_anchor_lock = any(lk.kind in ("tempo_scale", "downbeat", "beat") for lk in locks)
+    if has_user_tempo_or_anchor_lock:
+        pad_anchor = max(0.12, min(1.0, 0.6 * med_ibi))
+        blocked_spans: List[Tuple[float, float]] = []
+        for lk in locks:
+            t0 = float(lk.time_sec)
+            if not math.isfinite(t0):
+                continue
+            if lk.kind == "tempo_scale":
+                t1 = float(lk.end_time_sec) if lk.end_time_sec is not None else (t_horizon + 10.0)
+                if math.isfinite(t1) and t1 > t0 + 1e-9:
+                    blocked_spans.append((t0, t1))
+            elif lk.kind in ("downbeat", "beat"):
+                blocked_spans.append((max(0.0, t0 - pad_anchor), t0 + pad_anchor))
+        local_locks: List[UserOverrideLock] = []
+        min_beats_req = max(2, int(min_dwell_beats))
+        for lk in raw_local_locks:
+            was_open_end = lk.end_time_sec is None
+            lk_lo = float(lk.time_sec)
+            lk_hi = (t_horizon + 10.0) if was_open_end else float(lk.end_time_sec)
+            for s0, s1 in _subtract_intervals(lk_lo, lk_hi, blocked_spans):
+                if s1 <= s0 + 0.05:
+                    continue
+                n_in = int(np.count_nonzero((b_arr >= s0 - 1e-6) & (b_arr <= s1 + 1e-6)))
+                if n_in < min_beats_req:
+                    continue
+                end_v: Optional[float] = None if (was_open_end and s1 >= t_horizon + 9.5) else float(s1)
+                local_locks.append(
+                    UserOverrideLock(
+                        kind="tempo_scale",
+                        time_sec=float(s0),
+                        end_time_sec=end_v,
+                        value=lk.value,
+                    )
+                )
+        if not local_locks:
+            return grid, bm_preds, False
+    else:
+        local_locks = list(raw_local_locks)
+
     pass2_cfg = reconciler_cfg
-    # When a single lock covers the entire piece, also intersect the tempo band with caller's band
-    if len(local_locks) == 1 and local_locks[0].time_sec <= 0.01 and local_locks[0].end_time_sec is None:
+    # When a single lock covers the entire piece (and no user tempo/anchor lock exists),
+    # intersect the tempo band with caller's band
+    if (
+        (not has_user_tempo_or_anchor_lock)
+        and len(local_locks) == 1
+        and local_locks[0].time_sec <= 0.01
+        and local_locks[0].end_time_sec is None
+    ):
         primary_ibi = 60.0 / max(grid.tempo_bpm_median, 1e-3)
         primary_bin = ibi_sec_to_bin(primary_ibi)
         sc = float(local_locks[0].value or 1.0)
@@ -1160,6 +1212,8 @@ def repair_grid_local_octaves_two_pass(
 
     g2 = prepend_opening_beats_for_notes(g2, work_notes, locks=locks)
     g2.locks = list(locks)
+    if not _respects_user_locks(g2, locks, emissions=emissions):
+        return grid, bm_preds, False
     bm_preds2 = predict_beat_metre(beat_metre_model, work_notes, work_pedals, g2.beats_sec, m1_preds=emissions)
 
     # Strict acceptance on common time samples: require finite octave_probs, density move in requested
@@ -1345,6 +1399,10 @@ def _refine_metre_boundaries_locally(
     incomplete_bar_switch_cost: float = 9.0,
     max_shift_bars: int = 2,
     min_score_margin: float = 2.0,
+    locked_db_beats: Optional[Sequence[int]] = None,
+    beat_allowed_groupings: Optional[Sequence[Sequence[int]]] = None,
+    force_db_boundaries: Optional[Sequence[bool]] = None,
+    beat_locked_wts: Optional[Sequence[frozenset[int]]] = None,
 ) -> Tuple[List[int], List[int]]:
     """Locally refine compound<->simple grouping change boundaries using non-smeared note onsets."""
     dbs = [int(x) for x in downbeat_indices]
@@ -1480,9 +1538,47 @@ def _refine_metre_boundaries_locally(
                 r_dbs = list(range(cut_b, beat_w_hi, bpb_r))
                 candidates.append((l_dbs + r_dbs, [g_left] * len(l_dbs) + [g_right] * len(r_dbs), cut_b))
 
+        locked_db_win = (
+            {int(x) for x in locked_db_beats if beat_w_lo <= int(x) < beat_w_hi}
+            if locked_db_beats is not None
+            else set()
+        )
+        forced_db_win = (
+            {i for i in range(beat_w_lo, beat_w_hi) if force_db_boundaries[i]}
+            if force_db_boundaries is not None
+            else set()
+        )
+        req_dbs_win = locked_db_win | forced_db_win
+        allowed_g_sets = (
+            [set(beat_allowed_groupings[i]) for i in range(beat_w_lo, beat_w_hi)]
+            if beat_allowed_groupings is not None
+            else None
+        )
+
         for c_dbs, c_grps, c_cut in candidates:
             if not c_dbs or (c_dbs == base_dbs and c_grps == base_grps):
                 continue
+            if req_dbs_win and not req_dbs_win.issubset(c_dbs):
+                continue
+            if allowed_g_sets is not None or beat_locked_wts is not None:
+                valid_g = True
+                for j, db_s in enumerate(c_dbs):
+                    db_e = c_dbs[j + 1] if (j + 1 < len(c_dbs)) else beat_w_hi
+                    g_bar = c_grps[j]
+                    bar_wts: set[int] = set()
+                    for i in range(db_s, db_e):
+                        if allowed_g_sets is not None and g_bar not in allowed_g_sets[i - beat_w_lo]:
+                            valid_g = False
+                            break
+                        if beat_locked_wts is not None:
+                            bar_wts.update(beat_locked_wts[i])
+                            if len(bar_wts) > 1:
+                                valid_g = False
+                                break
+                    if not valid_g:
+                        break
+                if not valid_g:
+                    continue
             c_sc = _score_window(c_dbs, c_grps, c_cut)
             if c_sc > best_sc:
                 best_sc = c_sc
@@ -1501,6 +1597,7 @@ def refine_grid_with_beat_metre(
     bm_preds: Dict[str, np.ndarray],
     *,
     m1_preds: Optional[Dict[str, np.ndarray]] = None,
+    locks: Sequence[UserOverrideLock] = (),
     metre_change_cost: float = 120.0,
     boundary_bonus: float = 10.0,
     min_dwell_bars: int = 6,
@@ -1521,11 +1618,92 @@ def refine_grid_with_beat_metre(
       1. The best global constant-metre `(g_id, phase_0)` candidate across the entire piece.
       2. The incoming Rust `grid`'s bar-phase & metre sequence.
       3. The dwell- and `ts_change_probs`-boundary-gated multi-metre Viterbi path.
+    User locks (`downbeat`, `beat`, `grouping`, `written_ts`, `tempo_scale`) are enforced locally.
     """
+    eff_locks: List[UserOverrideLock] = list(locks) if locks else list(grid.locks)
     beats_sec = list(grid.beats_sec)
     n_b = len(beats_sec)
+
+    # Parse and validate user locks upfront (even on short grids so conflicts always fail closed)
+    n_gc_avail = int(bm_preds["grouping_logits"].shape[1]) if "grouping_logits" in bm_preds else NUM_PULSE_GROUPINGS
+    grp_spans: List[Tuple[float, float, int]] = []
+    wts_spans: List[Tuple[float, float, int]] = []
+    tempo_spans: List[Tuple[float, float, float]] = []
+    locked_db_beats: set[int] = set()
+    beat_end_horizon = (float(beats_sec[-1]) + 1.0) if n_b > 0 else 1e9
+
+    for lk in eff_locks:
+        t0 = float(lk.time_sec)
+        if not math.isfinite(t0):
+            raise ValueError(f"Non-finite lock time_sec={lk.time_sec!r} for {lk.kind}.")
+        if lk.end_time_sec is not None:
+            t1_raw = float(lk.end_time_sec)
+            if not math.isfinite(t1_raw):
+                raise ValueError(f"Non-finite lock end_time_sec={lk.end_time_sec!r} for {lk.kind}.")
+            if lk.kind not in ("downbeat", "beat") and t1_raw <= t0 + 1e-9:
+                continue
+            t1 = t1_raw
+        else:
+            t1 = max(beat_end_horizon, t0 + 1.0)
+
+        if lk.kind in ("downbeat", "beat") and n_b > 0:
+            best_bi = min(range(n_b), key=lambda k: abs(float(beats_sec[k]) - t0))
+            dist = abs(float(beats_sec[best_bi]) - t0)
+            if dist > 0.05:
+                raise ValueError(f"{lk.kind.capitalize()} lock at {t0:.3f}s has no matching beat within 50ms.")
+            if lk.kind == "downbeat":
+                locked_db_beats.add(int(best_bi))
+        elif lk.kind == "grouping" and lk.value is not None:
+            g_id = int(lk.value)
+            if not (0 <= g_id < min(NUM_PULSE_GROUPINGS, n_gc_avail)):
+                raise ValueError(f"Invalid grouping lock value={lk.value!r}.")
+            grp_spans.append((t0, t1, g_id))
+        elif lk.kind == "written_ts" and lk.value is not None:
+            w_id = int(lk.value)
+            if not (0 <= w_id < len(WRITTEN_TS_NAMES)):
+                raise ValueError(f"Invalid written_ts lock value={lk.value!r}.")
+            wts_spans.append((t0, t1, w_id))
+        elif lk.kind == "tempo_scale" and lk.value is not None:
+            sc = float(lk.value)
+            if not math.isfinite(sc) or sc <= 0.0:
+                raise ValueError(f"Invalid tempo_scale lock value={lk.value!r}.")
+            tempo_spans.append((t0, t1, sc))
+
+    for i in range(len(grp_spans)):
+        a0, a1, ga = grp_spans[i]
+        for j in range(i + 1, len(grp_spans)):
+            b0, b1, gb = grp_spans[j]
+            if ga != gb and max(a0, b0) < min(a1, b1) - 1e-6:
+                raise ValueError(f"Conflicting overlapping grouping locks ({ga} vs {gb}).")
+    for i in range(len(wts_spans)):
+        a0, a1, wa = wts_spans[i]
+        for j in range(i + 1, len(wts_spans)):
+            b0, b1, wb = wts_spans[j]
+            if wa != wb and max(a0, b0) < min(a1, b1) - 1e-6:
+                raise ValueError(f"Conflicting overlapping written_ts locks ({wa} vs {wb}).")
+    for i in range(len(tempo_spans)):
+        a0, a1, sa = tempo_spans[i]
+        for j in range(i + 1, len(tempo_spans)):
+            b0, b1, sb = tempo_spans[j]
+            if abs(sa - sb) > 1e-6 and max(a0, b0) < min(a1, b1) - 1e-6:
+                raise ValueError(f"Conflicting overlapping tempo_scale locks ({sa} vs {sb}).")
+    for g0, g1, g_id in grp_spans:
+        compat_g = compatible_written_ts_ids(g_id)
+        for w0, w1, w_id in wts_spans:
+            if max(g0, w0) < min(g1, w1) - 1e-6 and w_id not in compat_g:
+                raise ValueError(f"Incompatible overlapping grouping={g_id} and written_ts={w_id} locks.")
+
     if n_b < 2 or len(bm_preds.get("downbeat_logits", ())) != n_b:
-        return grid
+        return BeatGridV2(
+            beats_sec=list(grid.beats_sec),
+            downbeat_indices=list(grid.downbeat_indices),
+            metre_segments=list(grid.metre_segments),
+            pickup_beats=grid.pickup_beats,
+            tempo_bpm_median=float(grid.tempo_bpm_median),
+            beat_confidences=list(grid.beat_confidences),
+            locks=list(eff_locks),
+            debug=dict(grid.debug),
+        )
 
     db_p = np.clip(bm_preds["downbeat_probs"].astype(np.float64), 1e-5, 1.0 - 1e-5)
     log_db = np.log(db_p)
@@ -1543,12 +1721,84 @@ def refine_grid_with_beat_metre(
         float(metre_change_cost) - float(boundary_bonus) * np.log(np.maximum(ts_chg, 0.01) / 0.05),
     )
 
+    # Active groupings: BM_DP_GROUPINGS plus any groupings required/unlocked by explicit grouping or written_ts locks
+    active_groupings_list: List[int] = [g for g in BM_DP_GROUPINGS if g < grp_lp.shape[1]]
+    for _g0, _g1, g_locked in grp_spans:
+        if g_locked not in active_groupings_list and 0 <= g_locked < grp_lp.shape[1]:
+            active_groupings_list.append(g_locked)
+    for _w0, _w1, w_locked in wts_spans:
+        if WRITTEN_TS_NAMES[w_locked] == "other":
+            continue
+        for g_cand in range(min(NUM_PULSE_GROUPINGS - 1, grp_lp.shape[1])):
+            if g_cand not in active_groupings_list and w_locked in compatible_written_ts_ids(g_cand):
+                active_groupings_list.append(g_cand)
+    active_groupings: Tuple[int, ...] = tuple(active_groupings_list)
+
+    # Compute per-beat allowed groupings and boundary forcing from locks
+    beat_locked_g: List[Optional[int]] = [None] * n_b
+    beat_locked_wts: List[frozenset[int]] = [frozenset()] * n_b
+    beat_allowed_g: List[set[int]] = []
+    force_db_boundary: List[bool] = [False] * n_b
+    constraint_changed: List[bool] = [False] * n_b
+
+    for i in range(n_b):
+        bt = float(beats_sec[i])
+        next_bt = float(beats_sec[i + 1]) if (i + 1 < n_b) else (bt + 0.5)
+        g_req: Optional[int] = None
+        for g0, g1, g_id in grp_spans:
+            if g0 - 0.03 <= bt < g1 - 0.03:
+                g_req = g_id
+                break
+        w_reqs = {
+            w_id
+            for w0, w1, w_id in wts_spans
+            if next_bt > w0 + 1e-6 and bt < w1 - 1e-6
+        }
+        if len(w_reqs) > 1:
+            raise ValueError(f"Multiple conflicting written_ts locks intersect beat {i} ({bt:.3f}s).")
+        beat_locked_g[i] = g_req
+        beat_locked_wts[i] = frozenset(w_reqs)
+        allowed = set(active_groupings)
+        if g_req is not None:
+            allowed &= {g_req}
+        if w_reqs:
+            allowed = {g for g in allowed if all(w in compatible_written_ts_ids(g) for w in w_reqs)}
+        if not allowed:
+            raise ValueError(f"Conflicting grouping/written_ts locks leave no compatible grouping at beat {i} ({bt:.3f}s).")
+        beat_allowed_g.append(allowed)
+        if i > 0:
+            if beat_locked_g[i] != beat_locked_g[i - 1] or beat_locked_wts[i] != beat_locked_wts[i - 1]:
+                constraint_changed[i] = True
+            if beat_locked_wts[i - 1] and beat_locked_wts[i] and beat_locked_wts[i - 1] != beat_locked_wts[i]:
+                force_db_boundary[i] = True
+
+    in_wts_split_zone: List[bool] = [False] * n_b
+    prev_nonempty_wts: Optional[frozenset[int]] = None
+    prev_wts_idx = -1
+    for i in range(n_b):
+        if beat_locked_wts[i]:
+            if prev_nonempty_wts is not None and beat_locked_wts[i] != prev_nonempty_wts:
+                for k in range(prev_wts_idx + 1, i + 1):
+                    in_wts_split_zone[k] = True
+            prev_nonempty_wts = beat_locked_wts[i]
+            prev_wts_idx = i
+
+    is_beat_constrained = [
+        (beat_locked_g[i] is not None) or bool(beat_locked_wts[i]) or (i in locked_db_beats) or force_db_boundary[i]
+        for i in range(n_b)
+    ]
+    future_locked = [False] * n_b
+    seen_lock = False
+    for i in range(n_b - 1, -1, -1):
+        seen_lock = seen_lock or is_beat_constrained[i]
+        future_locked[i] = seen_lock
+
     # Build flat (g_id, phase) state table
     states: List[Tuple[int, int]] = []
     state_to_idx: Dict[Tuple[int, int], int] = {}
     db_state_of_g: Dict[int, int] = {}
     eob_state_of_g: Dict[int, int] = {}
-    for g_id in BM_DP_GROUPINGS:
+    for g_id in active_groupings:
         bpb = PULSE_GROUPING_BEATS_PER_BAR[g_id]
         for ph in range(bpb):
             s_idx = len(states)
@@ -1561,33 +1811,68 @@ def refine_grid_with_beat_metre(
 
     n_s = len(states)
     em_mat = np.empty((n_b, n_s), dtype=np.float64)
+    state_allowed = np.ones((n_b, n_s), dtype=bool)
     for s_idx, (g_id, ph) in enumerate(states):
         em_mat[:, s_idx] = grouping_weight * grp_lp[:, g_id] + downbeat_weight * (
             log_db if ph == 0 else log_not_db
         )
+        for i in range(n_b):
+            ok = g_id in beat_allowed_g[i]
+            if ok and (i in locked_db_beats or force_db_boundary[i]) and ph != 0:
+                ok = False
+            if ok and ph > 0 and wts_spans:
+                bar_wts = {w for k in range(max(0, i - ph), i + 1) for w in beat_locked_wts[k]}
+                if len(bar_wts) > 1:
+                    ok = False
+            if not ok:
+                state_allowed[i, s_idx] = False
+                em_mat[i, s_idx] = -1e12
 
-    # 1. Global constant-metre candidate (best single (g_id, phase_0) over entire piece, zero switch cost)
+    def _bars_separate_wts_locks(db_list: Sequence[int]) -> bool:
+        if not wts_spans or not db_list:
+            return True
+        if db_list[0] > 0:
+            if len({w for k in range(0, db_list[0]) for w in beat_locked_wts[k]}) > 1:
+                return False
+        for b_j, db_s in enumerate(db_list):
+            db_e = db_list[b_j + 1] if (b_j + 1 < len(db_list)) else n_b
+            if len({w for k in range(db_s, db_e) for w in beat_locked_wts[k]}) > 1:
+                return False
+        return True
+
+    # 1. Global constant-metre candidate (best single (g_id, phase_0) over entire piece that obeys all locks)
     beat_idx_arr = np.arange(n_b, dtype=np.int64)
     const_sc = -1e18
-    const_g = BM_DP_GROUPINGS[0]
+    const_g = active_groupings[0]
     const_ph0 = 0
-    for g_id in BM_DP_GROUPINGS:
+    const_valid = False
+    for g_id in active_groupings:
+        if not all(g_id in beat_allowed_g[i] for i in range(n_b)):
+            continue
         bpb = PULSE_GROUPING_BEATS_PER_BAR[g_id]
         g_sum = float(np.sum(grouping_weight * grp_lp[:, g_id]))
         for ph0 in range(bpb):
             is_db_c = ((beat_idx_arr + ph0) % bpb) == 0
+            if locked_db_beats and not all(bool(is_db_c[bi]) for bi in locked_db_beats):
+                continue
+            if any(force_db_boundary[bi] and not bool(is_db_c[bi]) for bi in range(n_b)):
+                continue
+            cand_dbs_c = [i for i in range(n_b) if bool(is_db_c[i])]
+            if not _bars_separate_wts_locks(cand_dbs_c):
+                continue
             sc = g_sum + float(np.sum(downbeat_weight * np.where(is_db_c, log_db, log_not_db)))
             if sc > const_sc:
                 const_sc = sc
                 const_g = g_id
                 const_ph0 = ph0
+                const_valid = True
     const_bpb = PULSE_GROUPING_BEATS_PER_BAR[const_g]
     const_db_indices = [i for i in range(n_b) if (i + const_ph0) % const_bpb == 0]
     if not const_db_indices:
         const_db_indices = [0]
     const_bar_groupings = [const_g] * len(const_db_indices)
 
-    # 2. Incoming Rust grid candidate evaluated under the exact same objective
+    # 2. Incoming Rust grid candidate evaluated under the exact same objective (if lock-compatible)
     inc_valid = False
     inc_sc = -1e18
     inc_dbs: List[int] = []
@@ -1595,31 +1880,39 @@ def refine_grid_with_beat_metre(
     if grid.downbeat_indices and grid.metre_segments:
         raw_inc_dbs = sorted({int(di) for di in grid.downbeat_indices if 0 <= int(di) < n_b})
         if raw_inc_dbs:
-            inc_valid = True
-            inc_dbs = raw_inc_dbs
-            db_set = set(inc_dbs)
+            db_set = set(raw_inc_dbs)
             n_gc = grp_lp.shape[1]
             inc_g = [
                 max(0, min(n_gc - 1, int(grid.segment_at_beat(i).pulse_grouping_id)))
                 for i in range(n_b)
             ]
-            inc_sc = 0.0
-            prev_db_i = -1
-            for i in range(n_b):
-                is_db = i in db_set
-                inc_sc += grouping_weight * float(grp_lp[i, inc_g[i]]) + downbeat_weight * float(
-                    log_db[i] if is_db else log_not_db[i]
-                )
-                if i > 0 and inc_g[i] != inc_g[i - 1]:
-                    inc_sc -= float(eff_switch_cost[i])
-                if is_db:
-                    if prev_db_i >= 0:
-                        prev_g = inc_g[prev_db_i]
-                        exp_bpb = PULSE_GROUPING_BEATS_PER_BAR[prev_g]
-                        if (i - prev_db_i) != exp_bpb:
-                            inc_sc -= float(incomplete_bar_switch_cost)
-                    prev_db_i = i
-            inc_bar_groupings = [inc_g[di] for di in inc_dbs]
+            inc_locks_ok = (
+                locked_db_beats.issubset(db_set)
+                and all((not force_db_boundary[i]) or (i in db_set) for i in range(n_b))
+                and all(inc_g[i] in beat_allowed_g[i] for i in range(n_b))
+                and _bars_separate_wts_locks(raw_inc_dbs)
+            )
+            if inc_locks_ok:
+                inc_valid = True
+                inc_dbs = raw_inc_dbs
+                inc_sc = 0.0
+                prev_db_i = -1
+                for i in range(n_b):
+                    is_db = i in db_set
+                    inc_sc += grouping_weight * float(grp_lp[i, inc_g[i]]) + downbeat_weight * float(
+                        log_db[i] if is_db else log_not_db[i]
+                    )
+                    if i > 0 and inc_g[i] != inc_g[i - 1]:
+                        sw_pen = 0.0 if constraint_changed[i] else float(eff_switch_cost[i])
+                        inc_sc -= sw_pen
+                    if is_db:
+                        if prev_db_i >= 0:
+                            prev_g = inc_g[prev_db_i]
+                            exp_bpb = PULSE_GROUPING_BEATS_PER_BAR[prev_g]
+                            if (i - prev_db_i) != exp_bpb and not (i in locked_db_beats or force_db_boundary[i]):
+                                inc_sc -= float(incomplete_bar_switch_cost)
+                        prev_db_i = i
+                inc_bar_groupings = [inc_g[di] for di in inc_dbs]
 
     # 3. Dwell- and boundary-gated bar-aligned Viterbi DP over (g_id, ph, dwell_bars in 0..D)
     dwell_cap = max(1, int(min_dwell_bars))
@@ -1629,6 +1922,8 @@ def refine_grid_with_beat_metre(
     d_arange = np.arange(n_d, dtype=np.int32)
 
     for s_idx, (_g_id, ph) in enumerate(states):
+        if not state_allowed[0, s_idx]:
+            continue
         d0 = 1 if ph == 0 else 0
         dp_prev[s_idx, d0] = em_mat[0, s_idx]
 
@@ -1640,15 +1935,26 @@ def refine_grid_with_beat_metre(
 
     for i in range(1, n_b):
         dp_cur = np.full((n_s, n_d), -1e18, dtype=np.float64)
+        relax_here = (
+            (i in locked_db_beats)
+            or constraint_changed[i]
+            or force_db_boundary[i]
+            or in_wts_split_zone[i]
+        )
+        allow_same_g_resync = (i in locked_db_beats) or force_db_boundary[i] or in_wts_split_zone[i]
 
-        # (a) Within-bar continuation (ph > 0): preserve dwell count
+        # (a) Within-bar continuation (ph > 0): preserve dwell count unless forbidden at beat i
         for s_idx, prev_s in non_db_pairs:
+            if not state_allowed[i, s_idx]:
+                continue
             dp_cur[s_idx, :] = dp_prev[prev_s, :] + em_mat[i, s_idx]
             bp[i, s_idx, :] = prev_s * n_d + d_arange
 
         # (b) Same-grouping next bar (ph == 0): increment dwell count up to dwell_cap
-        for g_id in BM_DP_GROUPINGS:
+        for g_id in active_groupings:
             db_s = db_state_of_g[g_id]
+            if not state_allowed[i, db_s]:
+                continue
             eob_s = eob_state_of_g[g_id]
             em_v = em_mat[i, db_s]
             if dwell_cap >= 2:
@@ -1664,10 +1970,10 @@ def refine_grid_with_beat_metre(
                 dp_cur[db_s, dwell_cap] = s_dm1 + em_v
                 bp[i, db_s, dwell_cap] = eob_s * n_d + (dwell_cap - 1)
 
-        # (c) Cross-grouping metre switch at bar boundary (ph == 0) into dwell=1
+        # (c) Cross-grouping metre switch (and lock-boundary / phase-resync) at bar boundary (ph == 0)
         strong_peak = bool(ts_chg[i] >= strong_boundary_thresh)
-        sw_cost = float(eff_switch_cost[i])
-        incomp_pen_val = float(incomplete_bar_switch_cost)
+        sw_cost = 0.0 if constraint_changed[i] else float(eff_switch_cost[i])
+        incomp_pen_val = 0.0 if relax_here else float(incomplete_bar_switch_cost)
         rem_beats = n_b - i
 
         e1_sc = -1e18
@@ -1680,11 +1986,17 @@ def refine_grid_with_beat_metre(
         a1_g = -1
         a2_sc = -1e18
         a2_flat = 0
-        min_d_incomp = min(dwell_cap, 2)
-        for g_prev in BM_DP_GROUPINGS:
+        min_d_incomp = 0 if relax_here else min(dwell_cap, 2)
+        same_g_resync: Dict[int, Tuple[float, int]] = {}
+        for g_prev in active_groupings:
             bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[g_prev]
             eob_s_p = eob_state_of_g[g_prev]
-            d_eob = (1 + int(np.argmax(dp_prev[eob_s_p, 1:]))) if strong_peak else dwell_cap
+            if relax_here:
+                d_eob = int(np.argmax(dp_prev[eob_s_p, :]))
+            elif strong_peak:
+                d_eob = 1 + int(np.argmax(dp_prev[eob_s_p, 1:]))
+            else:
+                d_eob = dwell_cap
             cand_eob = float(dp_prev[eob_s_p, d_eob]) - sw_cost
             flat_eob = eob_s_p * n_d + d_eob
             if cand_eob > e1_sc:
@@ -1695,18 +2007,26 @@ def refine_grid_with_beat_metre(
 
             best_g_sc = cand_eob
             best_g_flat = flat_eob
+            best_incomp_raw_sc = -1e18
+            best_incomp_raw_flat = 0
             if incomp_pen_val < 1e5:
+                min_d_req = 0 if relax_here else (min_d_incomp if strong_peak else dwell_cap)
                 for ph_prev in range(bpb_prev - 1):
                     prev_s = state_to_idx[(g_prev, ph_prev)]
-                    min_d_req = min_d_incomp if strong_peak else dwell_cap
                     if min_d_req < dwell_cap:
                         d_prev = min_d_req + int(np.argmax(dp_prev[prev_s, min_d_req:]))
                     else:
                         d_prev = dwell_cap
-                    cand_inc = float(dp_prev[prev_s, d_prev]) - sw_cost - incomp_pen_val
+                    raw_prev = float(dp_prev[prev_s, d_prev])
+                    cand_inc = raw_prev - sw_cost - incomp_pen_val
                     if cand_inc > best_g_sc:
                         best_g_sc = cand_inc
                         best_g_flat = prev_s * n_d + d_prev
+                    if raw_prev - incomp_pen_val > best_incomp_raw_sc:
+                        best_incomp_raw_sc = raw_prev - incomp_pen_val
+                        best_incomp_raw_flat = prev_s * n_d + d_prev
+            if allow_same_g_resync and best_incomp_raw_sc > -1e17:
+                same_g_resync[g_prev] = (best_incomp_raw_sc, best_incomp_raw_flat)
             if best_g_sc > a1_sc:
                 a2_sc, a2_flat = a1_sc, a1_flat
                 a1_sc, a1_flat, a1_g = best_g_sc, best_g_flat, g_prev
@@ -1714,20 +2034,26 @@ def refine_grid_with_beat_metre(
                 a2_sc, a2_flat = best_g_sc, best_g_flat
 
         db_p_i = float(db_p[i])
-        for g_new in BM_DP_GROUPINGS:
-            bpb_new = PULSE_GROUPING_BEATS_PER_BAR[g_new]
-            if (not strong_peak) and (rem_beats < dwell_cap * bpb_new):
+        for g_new in active_groupings:
+            db_s = db_state_of_g[g_new]
+            if not state_allowed[i, db_s]:
                 continue
-            allow_incomp = strong_peak or (db_p_i >= 0.90 and float(grp_p[i, g_new]) >= 0.85)
+            bpb_new = PULSE_GROUPING_BEATS_PER_BAR[g_new]
+            if (not strong_peak) and (not relax_here) and (not future_locked[i]) and (rem_beats < dwell_cap * bpb_new):
+                continue
+            allow_incomp = relax_here or strong_peak or (db_p_i >= 0.90 and float(grp_p[i, g_new]) >= 0.85)
             if allow_incomp:
                 best_sw_sc = a2_sc if g_new == a1_g else a1_sc
                 best_sw_flat = a2_flat if g_new == a1_g else a1_flat
             else:
                 best_sw_sc = e2_sc if g_new == e1_g else e1_sc
                 best_sw_flat = e2_flat if g_new == e1_g else e1_flat
+            if allow_same_g_resync and g_new in same_g_resync:
+                sg_sc, sg_flat = same_g_resync[g_new]
+                if sg_sc > best_sw_sc:
+                    best_sw_sc, best_sw_flat = sg_sc, sg_flat
             if best_sw_sc <= -1e17:
                 continue
-            db_s = db_state_of_g[g_new]
             total_cand = best_sw_sc + em_mat[i, db_s]
             if total_cand > float(dp_cur[db_s, 1]):
                 dp_cur[db_s, 1] = total_cand
@@ -1738,37 +2064,42 @@ def refine_grid_with_beat_metre(
     flat_last = dp_prev.reshape(-1)
     best_flat = int(np.argmax(flat_last))
     dp_sc = float(flat_last[best_flat])
-    dp_path = [0] * n_b
-    cur_flat = best_flat
-    for i in range(n_b - 1, -1, -1):
-        s_idx = cur_flat // n_d
-        dp_path[i] = s_idx
-        if i > 0:
-            cur_flat = int(bp[i, s_idx, cur_flat % n_d])
-
+    dp_valid = dp_sc > -1e11
     dp_db_indices: List[int] = []
     dp_bar_groupings: List[int] = []
-    for i, s_idx in enumerate(dp_path):
-        g_id, ph = states[s_idx]
-        if ph == 0:
-            dp_db_indices.append(i)
-            dp_bar_groupings.append(g_id)
-    if not dp_db_indices:
-        dp_db_indices = [0]
-        dp_bar_groupings = [states[dp_path[0]][0]]
+    if dp_valid:
+        dp_path = [0] * n_b
+        cur_flat = best_flat
+        for i in range(n_b - 1, -1, -1):
+            s_idx = cur_flat // n_d
+            dp_path[i] = s_idx
+            if i > 0:
+                cur_flat = int(bp[i, s_idx, cur_flat % n_d])
 
-    # Pick winner among constant-metre, incoming Rust grid, and dwell/boundary-gated DP
-    best_sc = const_sc
-    downbeat_indices = const_db_indices
-    bar_groupings = const_bar_groupings
+        for i, s_idx in enumerate(dp_path):
+            g_id, ph = states[s_idx]
+            if ph == 0:
+                dp_db_indices.append(i)
+                dp_bar_groupings.append(g_id)
+        if not dp_db_indices:
+            dp_db_indices = [0]
+            dp_bar_groupings = [states[dp_path[0]][0]]
+
+    # Pick winner among valid constant-metre, incoming Rust grid, and dwell/boundary-gated DP
+    best_sc = const_sc if const_valid else -1e18
+    downbeat_indices = const_db_indices if const_valid else []
+    bar_groupings = const_bar_groupings if const_valid else []
     if inc_valid and inc_sc > best_sc + 1e-6:
         best_sc = inc_sc
         downbeat_indices = inc_dbs
         bar_groupings = inc_bar_groupings
-    if dp_sc > best_sc + 1e-6:
+    if dp_valid and dp_sc > best_sc + 1e-6:
         best_sc = dp_sc
         downbeat_indices = dp_db_indices
         bar_groupings = dp_bar_groupings
+
+    if not downbeat_indices:
+        raise ValueError("No feasible downbeat/metre path satisfies user locks in refine_grid_with_beat_metre.")
 
     has_local_notes_or_stats = (notes is not None and len(notes) > 0) or (
         local_onset_stats is not None and len(local_onset_stats) == 4 and len(local_onset_stats[0]) == n_b
@@ -1788,10 +2119,14 @@ def refine_grid_with_beat_metre(
             downbeat_weight=float(downbeat_weight),
             incomplete_bar_switch_cost=float(incomplete_bar_switch_cost),
             max_shift_bars=int(local_boundary_max_shift_bars),
+            locked_db_beats=locked_db_beats,
+            beat_allowed_groupings=beat_allowed_g,
+            force_db_boundaries=force_db_boundary,
+            beat_locked_wts=beat_locked_wts,
         )
 
     # Bar-level written TS Viterbi over compatible written signatures per contiguous grouping run
-    # (with written-TS minimum dwell, ts_change boundary gating, and constant-TS contention!)
+    # (with written-TS minimum dwell, ts_change boundary gating, lock pinning, and constant-TS contention!)
     wts_lg = bm_preds["written_ts_logits"].astype(np.float64)
     wts_lg = wts_lg - np.max(wts_lg, axis=-1, keepdims=True)
     bm_wts_lp = wts_lg - np.log(np.sum(np.exp(wts_lg), axis=-1, keepdims=True))
@@ -1841,6 +2176,7 @@ def refine_grid_with_beat_metre(
         n_c = len(compat)
         bar_lp = np.zeros((n_run, n_c), dtype=np.float64)
         bar_chg = np.zeros((n_run,), dtype=np.float64)
+        bar_locked_ci: List[Optional[int]] = [None] * n_run
         for bi in range(n_run):
             b_abs = s_bar + bi
             i_lo = downbeat_indices[b_abs]
@@ -1856,13 +2192,36 @@ def refine_grid_with_beat_metre(
                 m1_bar = np.mean(m1_wts_lp[t_lo:t_hi], axis=0)
                 if m1_bar.shape[0] == mlp.shape[0]:
                     mlp = bm_wts_weight * mlp + (1.0 - bm_wts_weight) * m1_bar
-            for ci, w_id in enumerate(compat):
-                bar_lp[bi, ci] = float(mlp[w_id])
 
-        # Global constant written-TS score over the run
+            bar_t_s = float(beats_sec[i_lo])
+            bar_t_e = float(beats_sec[i_hi]) if i_hi < n_b else (float(beats_sec[-1]) + 0.5)
+            bar_w_locks = {
+                w_id
+                for w0, w1, w_id in wts_spans
+                if bar_t_e > w0 + 1e-6 and bar_t_s < w1 - 1e-6
+            }
+            if len(bar_w_locks) > 1:
+                raise ValueError(f"Conflicting written_ts locks {sorted(bar_w_locks)} intersect bar {b_abs}.")
+            if len(bar_w_locks) == 1:
+                req_w = next(iter(bar_w_locks))
+                if req_w not in compat:
+                    raise ValueError(f"Written TS lock {req_w} incompatible with bar grouping {g_id}.")
+                bar_locked_ci[bi] = compat.index(req_w)
+
+            for ci, w_id in enumerate(compat):
+                if bar_locked_ci[bi] is not None and ci != bar_locked_ci[bi]:
+                    bar_lp[bi, ci] = -1e12
+                else:
+                    bar_lp[bi, ci] = float(mlp[w_id]) if w_id < len(mlp) else -10.0
+
+        # Global constant written-TS score over the run (valid only if consistent with bar locks)
         const_w_scores = np.sum(bar_lp, axis=0)
         best_const_ci = int(np.argmax(const_w_scores))
         best_const_w_sc = float(const_w_scores[best_const_ci])
+        const_w_valid = all(
+            (bar_locked_ci[bi] is None or bar_locked_ci[bi] == best_const_ci)
+            for bi in range(n_run)
+        )
 
         # Dwell- and boundary-gated written-TS Viterbi DP: states (ci, d_idx in 0..w_dwell_cap-1)
         eff_w_cost = np.maximum(
@@ -1870,18 +2229,29 @@ def refine_grid_with_beat_metre(
             float(written_ts_change_cost)
             - 0.5 * float(boundary_bonus) * np.log(np.maximum(bar_chg, 0.01) / 0.05),
         )
+        future_w_locked = [False] * n_run
+        seen_w = False
+        for bi in range(n_run - 1, -1, -1):
+            seen_w = seen_w or (bar_locked_ci[bi] is not None)
+            future_w_locked[bi] = seen_w
+
         dp_w_prev = np.full((n_c, w_dwell_cap), -1e18, dtype=np.float64)
         bp_w = np.zeros((n_run, n_c, w_dwell_cap), dtype=np.int32)
-        dp_w_prev[:, 0] = bar_lp[0]
+        for ci in range(n_c):
+            if bar_locked_ci[0] is None or ci == bar_locked_ci[0]:
+                dp_w_prev[ci, 0] = bar_lp[0, ci]
 
         for bi in range(1, n_run):
             dp_w_cur = np.full((n_c, w_dwell_cap), -1e18, dtype=np.float64)
             strong_w_peak = bool(bar_chg[bi] >= strong_boundary_thresh)
-            w_pen = float(eff_w_cost[bi])
+            w_lock_boundary = bar_locked_ci[bi] != bar_locked_ci[bi - 1]
+            w_pen = 0.0 if w_lock_boundary else float(eff_w_cost[bi])
             rem_bars = n_run - bi
 
             # Continue same written TS
             for ci in range(n_c):
+                if bar_locked_ci[bi] is not None and ci != bar_locked_ci[bi]:
+                    continue
                 em_w = float(bar_lp[bi, ci])
                 if w_dwell_cap >= 2:
                     for d_i in range(1, w_dwell_cap - 1):
@@ -1900,15 +2270,17 @@ def refine_grid_with_beat_metre(
                     bp_w[bi, ci, 0] = ci
 
             # Switch written TS into d_i = 0
-            if strong_w_peak or rem_bars >= w_dwell_cap:
+            if strong_w_peak or w_lock_boundary or future_w_locked[bi] or rem_bars >= w_dwell_cap:
                 for ci in range(n_c):
+                    if bar_locked_ci[bi] is not None and ci != bar_locked_ci[bi]:
+                        continue
                     em_w = float(bar_lp[bi, ci])
                     best_sw_w = -1e18
                     best_sw_w_flat = 0
                     for pi in range(n_c):
                         if pi == ci:
                             continue
-                        if strong_w_peak:
+                        if strong_w_peak or w_lock_boundary:
                             p_di = int(np.argmax(dp_w_prev[pi]))
                             cand = float(dp_w_prev[pi, p_di]) - w_pen
                         else:
@@ -1928,7 +2300,7 @@ def refine_grid_with_beat_metre(
         best_w_flat = int(np.argmax(w_flat))
         best_dp_w_sc = float(w_flat[best_w_flat])
 
-        if best_dp_w_sc > best_const_w_sc + 1e-6:
+        if (not const_w_valid) or best_dp_w_sc > best_const_w_sc + 1e-6:
             dec = [0] * n_run
             cur_wf = best_w_flat
             for bi in range(n_run - 1, -1, -1):
@@ -1990,7 +2362,7 @@ def refine_grid_with_beat_metre(
         pickup_beats=downbeat_indices[0] if downbeat_indices else 0,
         tempo_bpm_median=float(bpm),
         beat_confidences=list(grid.beat_confidences),
-        locks=list(grid.locks),
+        locks=list(eff_locks),
         debug=new_debug,
     )
 

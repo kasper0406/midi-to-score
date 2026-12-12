@@ -78,6 +78,7 @@ from .diagnostics import (
 from .features import encode_piece_frames
 from .reconciler import (
     ReconcilerConfig,
+    _respects_user_locks,
     prepend_opening_beats_for_notes,
     reconcile_beats_semi_markov,
     reconcile_beats_topk,
@@ -616,7 +617,6 @@ def infer_production_beatgrid(
             offset_semantics=offset_semantics,
             include_cluster_periodicity=use_cluster_per,
         )
-        trimmed_horizon_sec = float(len(x_full)) * FRAME_HOP_SEC
         work_emissions = predict_piece_model1(
             model1,
             x_full,
@@ -624,6 +624,7 @@ def infer_production_beatgrid(
             event_temp=ev_temp,
             event_bias=ev_bias_arr,
         )
+        frame_horizon_sec = float(len(x_full)) * FRAME_HOP_SEC
     else:
         em_origin = _m1_timeline_origin_sec(precomputed_emissions)
         trim_offset_sec = float(em_origin)
@@ -639,11 +640,12 @@ def infer_production_beatgrid(
                 arr_em = arr_em.astype(np.float32)
             work_emissions[k_em] = arr_em
         ev_p = work_emissions.get("event_probs")
-        max_note_t = max((max(n.onset_sec, n.offset_sec) for n in work_notes), default=0.0)
-        max_ped_t = max((p.offset_sec for p in work_pedals), default=0.0)
-        content_horizon_sec = max(max_note_t, max_ped_t) + max(float(tail_margin_sec), 0.5)
         frame_horizon_sec = float(len(ev_p)) * FRAME_HOP_SEC if (ev_p is not None and len(ev_p) > 0) else 0.0
-        trimmed_horizon_sec = max(frame_horizon_sec, content_horizon_sec)
+
+    max_note_t = max((max(n.onset_sec, n.offset_sec) for n in work_notes), default=0.0)
+    max_ped_t = max((p.offset_sec for p in work_pedals), default=0.0)
+    content_horizon_sec = max(max_note_t, max_ped_t) + max(float(tail_margin_sec), 0.5)
+    trimmed_horizon_sec = max(frame_horizon_sec, content_horizon_sec)
 
     if locks:
         work_locks: Sequence[UserOverrideLock] = shift_user_locks(
@@ -676,9 +678,6 @@ def infer_production_beatgrid(
     # BEFORE BeatMetre and Model 2 so pickups/sparse intros never collapse onto beat 0.0.
     cand_grids = [prepend_opening_beats_for_notes(g, work_notes, locks=work_locks) for g in cand_grids]
 
-    has_metre_or_phase_lock = any(
-        lk.kind in ("downbeat", "beat", "grouping", "written_ts") for lk in work_locks
-    )
     bm_scores: Optional[List[float]] = None
     bm_cache: Dict[bytes, Dict[str, np.ndarray]] = {}
     if beat_metre_model is not None:
@@ -693,11 +692,13 @@ def infer_production_beatgrid(
                     beat_metre_model, work_notes, work_pedals, g.beats_sec, m1_preds=work_emissions
                 )
                 bm_cache[bkey] = bm_preds
-            # Preserve explicit grouping/written-scale alternatives and user locks without overwriting them
-            if has_metre_or_phase_lock or hyp.startswith("written_ts_") or hyp.startswith("grouping_"):
+            # Preserve explicit grouping/written-scale alternatives while enforcing user locks locally inside BM
+            if hyp.startswith("written_ts_") or hyp.startswith("grouping_"):
                 g_ref = g
             else:
-                g_ref = refine_grid_with_beat_metre(g, bm_preds, m1_preds=work_emissions, notes=work_notes)
+                g_ref = refine_grid_with_beat_metre(
+                    g, bm_preds, m1_preds=work_emissions, notes=work_notes, locks=work_locks
+                )
                 g_ref.debug["dp_score"] = g.debug.get("dp_score", 0.0)
                 if "dp_score_per_beat" in g.debug:
                     g_ref.debug["dp_score_per_beat"] = g.debug["dp_score_per_beat"]
@@ -747,6 +748,11 @@ def infer_production_beatgrid(
             debug=work_grid_v2.debug,
         )
 
+    if work_locks and (work_grid_v2.beats_sec or work_notes) and not _respects_user_locks(
+        work_grid_v2, work_locks, emissions=work_emissions
+    ):
+        raise ValueError("Inferred beatgrid failed user lock verification.")
+
     model2_result: Optional[ScoreResult] = None
     if model2 is not None and work_notes:
         model2_result, work_grid_v2 = decode_piece_with_model2(
@@ -757,6 +763,10 @@ def infer_production_beatgrid(
             offset_semantics=offset_semantics,
             return_effective_grid=True,
         )
+        if work_locks and not _respects_user_locks(
+            work_grid_v2, work_locks, emissions=work_emissions
+        ):
+            raise ValueError("Model 2 effective beatgrid failed user lock verification.")
 
     final_bm: Optional[Dict[str, np.ndarray]] = None
     if beat_metre_model is not None and len(work_grid_v2.beats_sec) > 0:
@@ -773,6 +783,8 @@ def infer_production_beatgrid(
             bm_cache[final_bkey] = final_bm
 
     grid_v2 = work_grid_v2.shift_time(trim_offset_sec)
+    if grid_v2.locks and (grid_v2.beats_sec or notes) and not _respects_user_locks(grid_v2, grid_v2.locks):
+        raise ValueError("Restored beatgrid failed user lock verification.")
     if return_aux:
         aux_emissions = dict(work_emissions)
         aux_emissions["timeline_origin_sec"] = np.asarray(float(trim_offset_sec), dtype=np.float64)
