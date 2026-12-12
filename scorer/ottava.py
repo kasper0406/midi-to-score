@@ -5,17 +5,22 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 import math
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from .quantize import DIVISIONS_PER_QUARTER
-from .types import QuantizedNote
+from .types import QuantizedNote, ScoreResult
 
 __all__ = [
+    "DEFAULT_OTTAVA_NEURAL_WEIGHT",
     "OttavaSpan",
+    "clone_note_ottava_probs",
     "estimate_ottava_spans",
+    "resolve_note_ottava_probs",
 ]
+
+DEFAULT_OTTAVA_NEURAL_WEIGHT: float = 0.75
 
 _STEP_TO_DIATONIC: Dict[str, int] = {
     "C": 0,
@@ -56,6 +61,47 @@ _CLEF_LINE_BOUNDS: Dict[str, Tuple[int, int]] = {
     "treble": (30, 38),
     "bass": (18, 26),
 }
+
+
+def clone_note_ottava_probs(
+    raw_map: Optional[Mapping[str, object]],
+    *,
+    surviving_ids: Optional[Iterable[str]] = None,
+) -> Optional[Dict[str, Tuple[float, float, float]]]:
+    """Return a non-aliased `{note_id: (p_loco, p_8va, p_8vb)}` copy, optionally filtered to `surviving_ids`."""
+    if not isinstance(raw_map, Mapping):
+        return None
+    keep_ids = {str(nid) for nid in surviving_ids} if surviving_ids is not None else None
+    out: Dict[str, Tuple[float, float, float]] = {}
+    for nid, probs in raw_map.items():
+        nid_s = str(nid)
+        if keep_ids is not None and nid_s not in keep_ids:
+            continue
+        if isinstance(probs, (str, bytes, Mapping)):
+            continue
+        try:
+            if len(probs) < 3:  # type: ignore[arg-type]
+                continue
+            vals = (float(probs[0]), float(probs[1]), float(probs[2]))  # type: ignore[index]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if all(math.isfinite(x) for x in vals):
+            out[nid_s] = vals
+    return out
+
+
+def resolve_note_ottava_probs(
+    result: ScoreResult,
+) -> Optional[Dict[str, Tuple[float, float, float]]]:
+    """Resolve a non-aliased ottava probability map from `result.note_ottava_probs` or metadata fallback."""
+    if isinstance(result.note_ottava_probs, Mapping) and result.note_ottava_probs:
+        return clone_note_ottava_probs(result.note_ottava_probs)
+    meta = result.metadata if isinstance(result.metadata, Mapping) else None
+    if meta is not None:
+        meta_ott = meta.get("note_ottava_probs")
+        if isinstance(meta_ott, Mapping) and meta_ott:
+            return clone_note_ottava_probs(meta_ott)
+    return None
 
 
 @dataclass(frozen=True)
@@ -272,7 +318,7 @@ def estimate_ottava_spans(
     bass_low_trough: int = 31,
     switch_cost: float = 4.0,
     note_ottava_probs: Optional[Mapping[str, Tuple[float, float, float]]] = None,
-    neural_weight: float = 1.0,
+    neural_weight: float = DEFAULT_OTTAVA_NEURAL_WEIGHT,
 ) -> List[OttavaSpan]:
     """Estimate deterministic `8va` (`down` on treble) and `8vb` (`up` on bass) spans.
 

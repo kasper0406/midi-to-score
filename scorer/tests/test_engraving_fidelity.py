@@ -31,6 +31,7 @@ from scorer.m2.export_nnx import (
     RUNTIME_CONFIG_SCHEMA_VERSION,
     export_trained_checkpoints,
 )
+from scorer.ottava import DEFAULT_OTTAVA_NEURAL_WEIGHT
 from scorer.m2.model1_nnx import Model1Config, SymbolicBeatTrackerNNX
 from scorer.m2.model2_nnx import Model2Config, TwoPassNoteRefinerNNX
 from scorer.m2.train_model1 import save_nnx_checkpoint
@@ -636,7 +637,8 @@ def test_export_trained_checkpoints_writes_clean_runtime_config_json(tmp_path: P
 
     loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert loaded["schema_version"] == RUNTIME_CONFIG_SCHEMA_VERSION
-    assert loaded["model_version"] == RUNTIME_CONFIG_MODEL_VERSION
+    assert loaded["model_version"] == RUNTIME_CONFIG_MODEL_VERSION == "v0.5.0"
+    assert loaded["ottava"] == {"neural_weight": pytest.approx(DEFAULT_OTTAVA_NEURAL_WEIGHT)}
 
     m1_sec = loaded["model1"]
     assert m1_sec["event_calib"]["event_temp"] == pytest.approx(1.08, abs=1e-5)

@@ -15,6 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
+from ..ottava import DEFAULT_OTTAVA_NEURAL_WEIGHT
 from .beat_metre_nnx import BeatMetreConfig, BeatMetreTransformerNNX, refine_grid_with_beat_metre
 from .model1_nnx import Model1Config, SymbolicBeatTrackerNNX, count_parameters
 from .model2_nnx import Model2Config, TwoPassNoteRefinerNNX
@@ -36,7 +37,7 @@ from .vocab import (
 )
 
 RUNTIME_CONFIG_SCHEMA_VERSION = "1.0"
-RUNTIME_CONFIG_MODEL_VERSION = "v0.4.0"
+RUNTIME_CONFIG_MODEL_VERSION = "v0.5.0"
 
 
 def _to_jsonable(obj: Any) -> Any:
@@ -203,6 +204,9 @@ def build_ios_runtime_config(
             "reconciler_config": rec_cfg,
         },
         "beat_metre_refiner": bm_refiner_cfg,
+        "ottava": {
+            "neural_weight": float(DEFAULT_OTTAVA_NEURAL_WEIGHT),
+        },
         "models": models_meta,
     }
 

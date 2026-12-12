@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import pickle
 import time
 from collections import defaultdict
@@ -1603,9 +1604,11 @@ def save_model2_checkpoint(path: Path, model: TwoPassNoteRefinerNNX, config: Mod
         use_voice_rel_bias=bool(config.use_voice_rel_bias),
     )
     payload = {"config": asdict(export_cfg), "params": params_np, "extra": extra}
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     with tmp.open("wb") as f:
         pickle.dump(payload, f)
+        f.flush()
+        os.fsync(f.fileno())
     tmp.replace(path)
 
 
@@ -2294,13 +2297,448 @@ def _m2_fork_worker(args_tuple: Tuple[Any, ...]) -> Dict[str, np.ndarray]:
     return {k: np.stack([s[k] for s in samples], axis=0) for k in samples[0]}
 
 
-def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *, use_pred_grid: bool = False):
+def _atomic_write_text(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def _compute_ottava_confusion_metrics(cm: np.ndarray) -> Dict[str, Any]:
+    cm_arr = np.asarray(cm, dtype=np.int64)
+    sup_loco = int(np.sum(cm_arr[0, :]))
+    sup_8va = int(np.sum(cm_arr[1, :]))
+    sup_8vb = int(np.sum(cm_arr[2, :]))
+
+    def _cls_prf(c: int) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        sup = int(np.sum(cm_arr[c, :]))
+        if sup <= 0:
+            return None, None, None
+        tp = int(cm_arr[c, c])
+        pred_pos = int(np.sum(cm_arr[:, c]))
+        prec = float(tp / pred_pos) if pred_pos > 0 else 0.0
+        rec = float(tp / sup)
+        f1 = float((2.0 * tp) / (sup + pred_pos)) if (sup + pred_pos) > 0 else 0.0
+        return prec, rec, f1
+
+    p_8va, r_8va, f1_8va = _cls_prf(1)
+    p_8vb, r_8vb, f1_8vb = _cls_prf(2)
+    pos_f1s = [f for f in (f1_8va, f1_8vb) if f is not None]
+    ott_pos_macro_f1 = float(np.mean(pos_f1s)) if pos_f1s else None
+    tot_n = int(np.sum(cm_arr))
+    return {
+        "ott_loco_sup": sup_loco,
+        "ott_8va_sup": sup_8va,
+        "ott_8vb_sup": sup_8vb,
+        "ott_8va_prec": p_8va,
+        "ott_8va_rec": r_8va,
+        "ott_8va_f1": f1_8va,
+        "ott_8vb_prec": p_8vb,
+        "ott_8vb_rec": r_8vb,
+        "ott_8vb_f1": f1_8vb,
+        "ott_pos_macro_f1": ott_pos_macro_f1,
+        "ott_acc": float(np.trace(cm_arr) / tot_n) if tot_n > 0 else None,
+    }
+
+
+def _voice_pointer_accuracy_window(
+    vo_logits_c: np.ndarray,
+    vpos_c: np.ndarray,
+    st01_w: np.ndarray,
+    vvm_c: np.ndarray,
+    *,
+    full_window_voice_pointer: bool,
+    use_voice_rel_bias: bool,
+) -> Tuple[int, int]:
+    cnt = int(len(st01_w))
+    if cnt == 0 or not np.any(vvm_c):
+        return 0, 0
+    n_vcols = int(vo_logits_c.shape[1])
+    ptr_cols = n_vcols - 2
+    if full_window_voice_pointer:
+        st_pad = np.zeros(ptr_cols, dtype=np.int32)
+        st_pad[:cnt] = st01_w
+        i_idx = np.arange(cnt, dtype=np.int32)[:, None]
+        j_idx = np.arange(ptr_cols, dtype=np.int32)[None, :]
+        causal_valid = (i_idx > j_idx) & (j_idx < cnt)
+        same_st = causal_valid & (st01_w[:, None] == st_pad[None, :])
+    else:
+        causal_valid = np.zeros((cnt, ptr_cols), dtype=bool)
+        same_st = np.zeros((cnt, ptr_cols), dtype=bool)
+        for r in range(1, ptr_cols + 1):
+            if cnt > r:
+                causal_valid[r:, r - 1] = True
+                same_st[r:, r - 1] = st01_w[r:] == st01_w[:-r]
+
+    vo_eff = np.array(vo_logits_c, dtype=np.float32, copy=True)
+    vpos_eff = np.array(vpos_c, dtype=bool, copy=True)
+    if use_voice_rel_bias:
+        vo_eff[:, :ptr_cols] = np.where(same_st, vo_eff[:, :ptr_cols], -1e4)
+        vpos_eff[:, :ptr_cols] &= same_st
+    else:
+        vpos_eff[:, :ptr_cols] &= causal_valid
+
+    row_ok = vvm_c & np.any(vpos_eff, axis=-1)
+    if not np.any(row_ok):
+        return 0, 0
+    pred_idx = np.argmax(vo_eff[row_ok], axis=-1)
+    hits = vpos_eff[row_ok, pred_idx]
+    return int(np.sum(hits)), int(np.sum(row_ok))
+
+
+def _compute_m2_dev_selection_score(
+    d: Mapping[str, Any],
+    *,
+    freeze_pass1: bool,
+    enable_ottava_head: bool,
+) -> float:
+    dur_comb = 0.50 * float(d["dur_strict"]) + 0.35 * float(d["dur_pedal"]) + 0.15 * float(d["dur_dry"])
+    if freeze_pass1:
+        ott_f1 = d.get("ott_pos_macro_f1")
+        v_acc = float(d.get("voice_ptr_acc", 0.0))
+        sp_acc = float(d.get("spell", 0.0))
+        if enable_ottava_head and ott_f1 is not None:
+            return 0.75 * dur_comb + 0.15 * v_acc + 0.07 * float(ott_f1) + 0.03 * sp_acc
+        return (0.75 * dur_comb + 0.15 * v_acc + 0.03 * sp_acc) / 0.93
+    base_s = 0.45 * dur_comb + 0.30 * float(d["subbeat"]) + 0.25 * float(d["staff"])
+    if enable_ottava_head and d.get("ott_pos_macro_f1") is not None:
+        return 0.90 * base_s + 0.05 * float(d.get("voice_ptr_acc", 0.0)) + 0.05 * float(d["ott_pos_macro_f1"])
+    return base_s
+
+
+def _combine_m2_dev_scores(
+    dv_sel: Mapping[str, Any],
+    dp_aud: Optional[Mapping[str, Any]],
+    dp_cln: Optional[Mapping[str, Any]],
+    *,
+    freeze_pass1: bool,
+    enable_ottava_head: bool,
+) -> float:
+    def _s(d: Mapping[str, Any]) -> float:
+        return _compute_m2_dev_selection_score(d, freeze_pass1=freeze_pass1, enable_ottava_head=enable_ottava_head)
+
+    if dp_aud is not None and dp_cln is not None:
+        return 0.65 * _s(dp_aud) + 0.20 * _s(dv_sel) + 0.15 * _s(dp_cln)
+    if dp_aud is not None:
+        return 0.75 * _s(dp_aud) + 0.25 * _s(dv_sel)
+    if dp_cln is not None:
+        return 0.65 * _s(dp_cln) + 0.35 * _s(dv_sel)
+    return _s(dv_sel)
+
+
+def _check_step0_guardrails(
+    step0_rec: Optional[Mapping[str, Any]],
+    dp_aud: Optional[Mapping[str, Any]],
+    dp_cln: Optional[Mapping[str, Any]],
+    *,
+    enabled: bool,
+) -> Tuple[bool, List[str]]:
+    if not (enabled and step0_rec is not None):
+        return True, []
+    reasons: List[str] = []
+    s0_aud = step0_rec.get("dev_v040_pred")
+    s0_cln = step0_rec.get("dev_clean_pred")
+    if isinstance(dp_aud, Mapping) and isinstance(s0_aud, Mapping):
+        if float(dp_aud["dur_strict"]) < float(s0_aud["dur_strict"]) - 0.0030:
+            reasons.append(f"aud_dur_strict({dp_aud['dur_strict']:.4f}<{s0_aud['dur_strict']:.4f}-0.0030)")
+        if float(dp_aud["voice_ptr_acc"]) < float(s0_aud["voice_ptr_acc"]) - 0.0050:
+            reasons.append(f"aud_voice({dp_aud['voice_ptr_acc']:.4f}<{s0_aud['voice_ptr_acc']:.4f}-0.0050)")
+        if float(dp_aud["spell"]) < float(s0_aud["spell"]) - 0.0050:
+            reasons.append(f"aud_spell({dp_aud['spell']:.4f}<{s0_aud['spell']:.4f}-0.0050)")
+    if isinstance(dp_cln, Mapping) and isinstance(s0_cln, Mapping):
+        if float(dp_cln["dur_strict"]) < float(s0_cln["dur_strict"]) - 0.0050:
+            reasons.append(f"cln_dur_strict({dp_cln['dur_strict']:.4f}<{s0_cln['dur_strict']:.4f}-0.0050)")
+    return (len(reasons) == 0), reasons
+
+
+def _attach_frozen_pass1_dev_cache(
+    p_state: Any,
+    sdev: Optional[Dict[str, Any]],
+    *,
+    pure_eval_pass1_fn: Callable[[Any, Any, Any], Dict[str, Any]],
+    shared_encoder: bool,
+    use_v3_dur_features: bool,
+    batch_size: int = 16,
+) -> None:
+    """Cache deterministic frozen Pass-1 logits/decodings & Pass-2 `x2` tensors once per static dev cohort."""
+    if sdev is None or ("cached_x2" in sdev and "cached_p1" in sdev):
+        return
+    nw = int(sdev["x1"].shape[0])
+    if nw == 0:
+        return
+    bs = int(batch_size)
+    x2_all: List[np.ndarray] = []
+    p1_all: List[Any] = []
+    for b0 in range(0, nw, bs):
+        b1 = min(nw, b0 + bs)
+        real = b1 - b0
+        x1b = sdev["x1"][b0:b1]
+        mb = sdev["valid_mask"][b0:b1]
+        if real < bs:
+            x1b = np.concatenate([x1b, np.repeat(x1b[-1:], bs - real, axis=0)], axis=0)
+            mb = np.concatenate([mb, np.repeat(mb[-1:], bs - real, axis=0)], axis=0)
+        out1 = pure_eval_pass1_fn(p_state, jnp.asarray(x1b), jnp.asarray(mb))
+        on_logits_b = np.asarray(out1["onset_logits"][:real], dtype=np.float32)
+        st_logits_b = np.asarray(out1["staff_logits"][:real], dtype=np.float32)
+        h_logits_b = np.asarray(out1["hidden"][:real], dtype=np.float32) if shared_encoder else None
+        for loc_i in range(real):
+            sub_n, sub_peds, sub_sem, g_use, g_ora, bp_sub, kf_i, km_i = sdev["win_meta"][b0 + loc_i]
+            cnt = len(sub_n)
+            ob_pred, is_grace_p1, _oc_w, _bm = decode_onsets_structured(
+                sub_n, bp_sub, on_logits_b[loc_i, :cnt], g_use
+            )
+            st01_w = decode_staves_viterbi(sub_n, ob_pred, st_logits_b[loc_i, :cnt])
+            ex_w = build_pass2_extra_features(
+                sub_n,
+                g_use,
+                ob_pred,
+                st01_w,
+                key_fifths=kf_i,
+                key_mode=km_i,
+                window_size=M2_WINDOW_NOTES,
+                use_v3_dur_features=bool(use_v3_dur_features),
+                pedals=sub_peds,
+            )
+            base_feat = h_logits_b[loc_i] if h_logits_b is not None else sdev["x1"][b0 + loc_i]
+            x2_all.append(np.concatenate([base_feat, ex_w], axis=-1).astype(np.float32))
+            p1_all.append((sub_n, sub_peds, sub_sem, g_use, g_ora, ob_pred, st01_w, is_grace_p1))
+    sdev["cached_x2"] = np.stack(x2_all, axis=0)
+    sdev["cached_p1"] = p1_all
+
+
+def _eval_static_dev_with_fns(
+    p_state: Any,
+    sdev: Optional[Mapping[str, Any]],
+    *,
+    pure_eval_pass1_fn: Callable[[Any, Any, Any], Dict[str, Any]],
+    pure_eval_pass2_fn: Callable[[Any, Any, Any], Dict[str, Any]],
+    shared_encoder: bool,
+    use_v3_dur_features: bool,
+    eval_cfg: Model2Config,
+    batch_size: int = 16,
+) -> Dict[str, Any]:
+    """Evaluate Model 2 Pass-2 (and Pass-1 if uncached) metrics on a static dev cohort."""
+    empty_ott = _compute_ottava_confusion_metrics(np.zeros((3, 3), dtype=np.int64))
+    if sdev is None:
+        return {
+            "dur_strict": 0.0,
+            "dur_dry": 0.0,
+            "dur_pedal": 0.0,
+            "staff": 0.0,
+            "subbeat": 0.0,
+            "spell": 0.0,
+            "voice_ptr_acc": 0.0,
+            **empty_ott,
+        }
+
+    nw = int(sdev["x1"].shape[0])
+    bs = int(batch_size)
+    dur_hits, dur_tot, dry_hits, dry_tot, ped_hits, ped_tot = 0, 0, 0, 0, 0, 0
+    staff_hits, on_hits, tot = 0, 0, 0
+    spell_hits, spell_tot = 0, 0
+    voice_hits, voice_tot = 0, 0
+    ott_cm = np.zeros((3, 3), dtype=np.int64)
+    has_ott_logits = False
+    use_cached_p1 = ("cached_x2" in sdev) and ("cached_p1" in sdev)
+
+    for b0 in range(0, nw, bs):
+        b1 = min(nw, b0 + bs)
+        real = b1 - b0
+        mb = sdev["valid_mask"][b0:b1]
+        if real < bs:
+            mb = np.concatenate([mb, np.repeat(mb[-1:], bs - real, axis=0)], axis=0)
+
+        if use_cached_p1:
+            x2b = sdev["cached_x2"][b0:b1]
+            if real < bs:
+                x2b = np.concatenate([x2b, np.repeat(x2b[-1:], bs - real, axis=0)], axis=0)
+            p1_decoded = sdev["cached_p1"][b0:b1]
+        else:
+            x1b = sdev["x1"][b0:b1]
+            if real < bs:
+                x1b = np.concatenate([x1b, np.repeat(x1b[-1:], bs - real, axis=0)], axis=0)
+            out1 = pure_eval_pass1_fn(p_state, jnp.asarray(x1b), jnp.asarray(mb))
+            on_logits_b = np.asarray(out1["onset_logits"][:real], dtype=np.float32)
+            st_logits_b = np.asarray(out1["staff_logits"][:real], dtype=np.float32)
+            h_logits_b = np.asarray(out1["hidden"][:real], dtype=np.float32) if shared_encoder else None
+            x2_list = []
+            p1_decoded = []
+            for loc_i in range(real):
+                sub_n, sub_peds, sub_sem, g_use, g_ora, bp_sub, kf_i, km_i = sdev["win_meta"][b0 + loc_i]
+                cnt = len(sub_n)
+                ob_pred, is_grace_p1, _oc_w, _bm = decode_onsets_structured(
+                    sub_n, bp_sub, on_logits_b[loc_i, :cnt], g_use
+                )
+                st01_w = decode_staves_viterbi(sub_n, ob_pred, st_logits_b[loc_i, :cnt])
+                ex_w = build_pass2_extra_features(
+                    sub_n,
+                    g_use,
+                    ob_pred,
+                    st01_w,
+                    key_fifths=kf_i,
+                    key_mode=km_i,
+                    window_size=M2_WINDOW_NOTES,
+                    use_v3_dur_features=bool(use_v3_dur_features),
+                    pedals=sub_peds,
+                )
+                base_feat = h_logits_b[loc_i] if h_logits_b is not None else sdev["x1"][b0 + loc_i]
+                x2_list.append(np.concatenate([base_feat, ex_w], axis=-1))
+                p1_decoded.append((sub_n, sub_peds, sub_sem, g_use, g_ora, ob_pred, st01_w, is_grace_p1))
+            while len(x2_list) < bs:
+                x2_list.append(x2_list[-1])
+            x2b = np.stack(x2_list)
+
+        out2 = pure_eval_pass2_fn(p_state, jnp.asarray(x2b), jnp.asarray(mb))
+        du_logits_b = np.asarray(out2["duration_logits"][:real], dtype=np.float32)
+        dl_b = np.asarray(out2["duration_log_q"][:real], dtype=np.float32)
+        vo_logits_b = np.asarray(out2["voice_logits"][:real], dtype=np.float32)
+        pred_sp = np.asarray(jnp.argmax(out2["spelling_logits"][:real], axis=-1))
+        ott_logits_b = np.asarray(out2["ottava_logits"][:real], dtype=np.float32) if "ottava_logits" in out2 else None
+        if ott_logits_b is not None:
+            has_ott_logits = True
+
+        for loc_i in range(real):
+            vm_w = sdev["vm"][b0 + loc_i]
+            if not np.any(vm_w):
+                continue
+            sub_n, sub_peds, sub_sem, g_use, g_ora, ob_pred, st01_w, is_grace_p1 = p1_decoded[loc_i]
+            cnt = len(sub_n)
+            vm_c = vm_w[:cnt]
+            if not np.any(vm_c):
+                continue
+
+            qnotes_w: List[QuantizedNote] = []
+            up_c = sdev["under_pedal"][b0 + loc_i, :cnt]
+            for idx_q, nt_q in enumerate(sub_n):
+                q_on_b = float(ob_pred[idx_q])
+                meas_q, bib_q, _seg_q = g_use.beat_to_bar_and_beat(q_on_b)
+                q_on_q = g_use.beat_to_quarter(q_on_b)
+                qnotes_w.append(
+                    QuantizedNote(
+                        note_id=nt_q.note_id,
+                        pitch=nt_q.pitch,
+                        onset_sec=nt_q.onset_sec,
+                        offset_sec=nt_q.offset_sec,
+                        velocity=nt_q.velocity,
+                        onset_beat=q_on_b,
+                        duration_beat=1.0,
+                        onset_quarter=float(q_on_q),
+                        duration_quarter=1.0,
+                        measure=int(meas_q),
+                        beat_in_measure=float(bib_q),
+                        subdivision=4,
+                        staff=int(st01_w[idx_q]) + 1,
+                        voice=1,
+                        under_pedal=bool(up_c[idx_q]),
+                        is_grace=bool(is_grace_p1[idx_q]),
+                    )
+                )
+            pd_q, _, _ = decode_durations_and_voices_coupled(
+                sub_n,
+                g_use,
+                ob_pred,
+                st01_w,
+                du_logits_b[loc_i, :cnt],
+                dl_b[loc_i, :cnt],
+                is_grace_p1,
+                qnotes_w,
+                voice_logits=vo_logits_b[loc_i, :cnt],
+                full_window_pointer=eval_cfg.full_window_voice_pointer,
+                pedals=sub_peds,
+                offset_semantics=sub_sem,
+            )
+            rd_q = sdev["ref_dur"][b0 + loc_i, :cnt]
+            dur_ok = np.abs(pd_q - rd_q) <= np.maximum(0.125, 0.15 * rd_q)
+
+            dvm_c = vm_c & sdev["dur_vm"][b0 + loc_i, :cnt] if "dur_vm" in sdev else vm_c
+            tot += int(np.sum(vm_c))
+            if np.any(dvm_c):
+                dur_tot += int(np.sum(dvm_c))
+                dur_hits += int(np.sum(dur_ok & dvm_c))
+                ped_m = dvm_c & up_c
+                dry_m = dvm_c & (~up_c)
+                if np.any(ped_m):
+                    ped_tot += int(np.sum(ped_m))
+                    ped_hits += int(np.sum(dur_ok & ped_m))
+                if np.any(dry_m):
+                    dry_tot += int(np.sum(dry_m))
+                    dry_hits += int(np.sum(dur_ok & dry_m))
+
+            pred_st_c = np.where(st01_w == 1, 2, 1)
+            staff_hits += int(np.sum((pred_st_c == sdev["ref_staff"][b0 + loc_i, :cnt]) & vm_c))
+
+            if g_use is g_ora:
+                est_ora_b = ob_pred
+            else:
+                est_ora_b = sec_to_beat_positions(g_ora, beat_positions_to_sec(g_use, ob_pred))
+            d_sub = np.abs(np.mod(est_ora_b, 1.0) - sdev["ref_phase"][b0 + loc_i, :cnt])
+            on_ok = np.minimum(d_sub, 1.0 - d_sub) <= 0.065
+            on_hits += int(np.sum(on_ok & vm_c))
+
+            svm_c = sdev["spell_vm"][b0 + loc_i, :cnt] & vm_c
+            if np.any(svm_c):
+                spell_tot += int(np.sum(svm_c))
+                spell_hits += int(np.sum((pred_sp[loc_i, :cnt] == sdev["ref_spell"][b0 + loc_i, :cnt]) & svm_c))
+
+            if "voice_pos" in sdev and "voice_vm" in sdev:
+                vh_w, vt_w = _voice_pointer_accuracy_window(
+                    vo_logits_b[loc_i, :cnt],
+                    sdev["voice_pos"][b0 + loc_i, :cnt],
+                    st01_w,
+                    sdev["voice_vm"][b0 + loc_i, :cnt] & vm_c,
+                    full_window_voice_pointer=bool(eval_cfg.full_window_voice_pointer),
+                    use_voice_rel_bias=bool(eval_cfg.use_voice_rel_bias),
+                )
+                voice_hits += vh_w
+                voice_tot += vt_w
+
+            if ott_logits_b is not None and "ottava_cls" in sdev and "ottava_vm" in sdev:
+                ovm_c = vm_c & sdev["ottava_vm"][b0 + loc_i, :cnt]
+                if np.any(ovm_c):
+                    y_t = sdev["ottava_cls"][b0 + loc_i, :cnt][ovm_c]
+                    y_p = np.argmax(ott_logits_b[loc_i, :cnt][ovm_c], axis=-1)
+                    np.add.at(ott_cm, (y_t, y_p), 1)
+
+    denom = max(1, tot)
+    dur_strict = (dur_hits / dur_tot) if dur_tot > 0 else 0.0
+    dur_dry = (dry_hits / dry_tot) if dry_tot > 0 else dur_strict
+    dur_pedal = (ped_hits / ped_tot) if ped_tot > 0 else dur_strict
+    ott_metrics = (
+        _compute_ottava_confusion_metrics(ott_cm)
+        if (eval_cfg.enable_ottava_head and has_ott_logits)
+        else empty_ott
+    )
+    return {
+        "dur_strict": dur_strict,
+        "dur_dry": dur_dry,
+        "dur_pedal": dur_pedal,
+        "staff": staff_hits / denom,
+        "subbeat": on_hits / denom,
+        "spell": spell_hits / max(1, spell_tot),
+        "voice_ptr_acc": (voice_hits / voice_tot) if voice_tot > 0 else 0.0,
+        **ott_metrics,
+    }
+
+
+def _prebuild_static_m2_dev(
+    items: Sequence[_M2CachedPiece],
+    max_n: Optional[int] = None,
+    *,
+    use_pred_grid: bool = False,
+    full_window_voice_pointer: bool = False,
+):
     """Pre-encode static dev windows once at startup using exact time-domain onset LUTs & pedal masks."""
     x1s, ms, ref_durs, ref_staffs, ref_spells, spell_vms = [], [], [], [], [], []
-    onset_luts, ref_phases, under_pedals, masks_valid, win_meta = [], [], [], [], []
+    onset_luts, ref_phases, under_pedals, masks_valid, dur_vms = [], [], [], [], []
+    ottava_clss, ottava_vms, voice_poss, voice_vms, win_meta = [], [], [], [], []
     n_on_cls = len(ONSET_OFFSET_BEATS)
 
-    for item in items[:max_n]:
+    item_subset = items if max_n is None else items[:max_n]
+    for item in item_subset:
         n_total = len(item.notes)
         if n_total == 0:
             continue
@@ -2314,6 +2752,7 @@ def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *,
         bp, bib, ibis, g_ids, qpbs, confs = extract_note_grid_inputs(
             item.notes, item.pedals, grid_use, offset_semantics=item.offset_semantics
         )
+        rp_aligned = align_oracle_pulses_to_grid_time_domain(item.ref_pulses, item.oracle_grid, grid_use)
         p_ons = np.array([p.onset_sec - 0.07 for p in item.pedals], dtype=np.float64) if item.pedals else None
         p_offs = np.array([p.offset_sec + 0.07 for p in item.pedals], dtype=np.float64) if item.pedals else None
 
@@ -2343,10 +2782,8 @@ def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *,
 
             if p_ons is not None and p_offs is not None:
                 offs_sub = np.array([nt.offset_sec for nt in sub_n], dtype=np.float64)
-                # Matches `any(p.onset_sec - 0.07 <= nt.offset_sec <= p.offset_sec + 0.07 for p in pedals)`
                 up[:cnt] = np.any((offs_sub[:, None] >= p_ons[None, :]) & (offs_sub[:, None] <= p_offs[None, :]), axis=1)
 
-            # Vectorized time-domain onset hit LUT for all `cnt` notes x 29 classes!
             bp_sub = bp[s:e]
             near_b_sub = np.rint(bp_sub)
             cand_beats = np.empty((cnt, NUM_ONSET_CLASSES), dtype=np.float64)
@@ -2361,8 +2798,21 @@ def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *,
                 est_ora_b = sec_to_beat_positions(item.oracle_grid, est_sec).reshape(cnt, NUM_ONSET_CLASSES)
 
             est_phases = np.mod(est_ora_b, 1.0)
-            _, dur_scale, loc_sc, _ = compute_grid_scale_relation(
+            scale_tgt, dur_scale, loc_sc, loc_valid = compute_grid_scale_relation(
                 sub_n, item.pedals, item.oracle_grid, grid_use, offset_semantics=item.offset_semantics, return_local=True
+            )
+            tw = build_model2_window_targets(
+                sub_n,
+                item.score_refs[s:e],
+                bp_sub,
+                qpbs[s:e],
+                ref_pulses_win=rp_aligned[s:e],
+                oracle_grid=item.oracle_grid,
+                dur_scale_factor=dur_scale,
+                scale_tgt=scale_tgt,
+                full_window_voice_pointer=bool(full_window_voice_pointer),
+                local_dur_scales_win=loc_sc,
+                local_dur_valid_win=loc_valid,
             )
 
             for k in range(cnt):
@@ -2393,6 +2843,11 @@ def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *,
             ref_phases.append(rph)
             under_pedals.append(up)
             masks_valid.append(vm)
+            dur_vms.append(tw["dur_mask"] > 0.5)
+            ottava_clss.append(tw["ottava_cls"])
+            ottava_vms.append(tw["ottava_mask"] > 0.5)
+            voice_poss.append(tw["voice_pos"] > 1e-6)
+            voice_vms.append(tw["voice_mask"] > 0.5)
             win_meta.append(
                 (sub_n, item.pedals, item.offset_semantics, grid_use, item.oracle_grid, bp_sub, item.key_fifths, item.key_mode)
             )
@@ -2410,6 +2865,11 @@ def _prebuild_static_m2_dev(items: Sequence[_M2CachedPiece], max_n: int = 35, *,
         "ref_phase": np.stack(ref_phases, axis=0),
         "under_pedal": np.stack(under_pedals, axis=0),
         "vm": np.stack(masks_valid, axis=0),
+        "dur_vm": np.stack(dur_vms, axis=0),
+        "ottava_cls": np.stack(ottava_clss, axis=0),
+        "ottava_vm": np.stack(ottava_vms, axis=0),
+        "voice_pos": np.stack(voice_poss, axis=0),
+        "voice_vm": np.stack(voice_vms, axis=0),
         "win_meta": win_meta,
     }
 
@@ -2639,20 +3099,33 @@ def train_model2(
     train_ext_flat = [it for bkt in train_ext_buckets for it in bkt]
 
     # Load manifest-validated OOF production grids or precompute via Model 1 + Rust fallback
-    all_m1_items = train_clean + train_v050 + train_v040 + train_ext_flat + dev_audio
+    train_m1_items = train_clean + train_v050 + train_v040 + train_ext_flat
+    all_m1_items = train_m1_items + dev_audio + dev_clean
     loaded_oof_grids: Dict[Tuple[str, str], BeatGridV2] = {}
-    if oof_grid_cache is not None and Path(oof_grid_cache).is_file():
+    if oof_grid_cache is not None:
         loaded_oof_grids = load_oof_prod_grid_cache(Path(oof_grid_cache), manifest_path=manifest_path)
-        n_hit = 0
         for item in all_m1_items:
             pg = loaded_oof_grids.get((item.piece_id, item.source_kind))
             if pg is not None:
                 item.pred_grid = pg
-                n_hit += 1
+        n_hit_train = sum(1 for it in train_m1_items if it.pred_grid is not None)
+        n_hit_dev_aud = sum(1 for it in dev_audio if it.pred_grid is not None)
+        n_hit_dev_cln = sum(1 for it in dev_clean if it.pred_grid is not None)
         print(
-            f"Loaded {n_hit}/{len(all_m1_items)} manifest-verified OOF prod grids from {oof_grid_cache}.",
+            f"Loaded OOF prod grids from {oof_grid_cache}: "
+            f"train={n_hit_train}/{len(train_m1_items)}, "
+            f"dev_{dev_audio_tag}={n_hit_dev_aud}/{len(dev_audio)}, "
+            f"dev_clean={n_hit_dev_cln}/{len(dev_clean)}.",
             flush=True,
         )
+        missing_dev_aud = [(it.piece_id, it.source_kind) for it in dev_audio if it.pred_grid is None]
+        missing_dev_cln = [(it.piece_id, it.source_kind) for it in dev_clean if it.pred_grid is None]
+        if missing_dev_aud or missing_dev_cln:
+            raise RuntimeError(
+                f"Fail-closed OOF dev coverage check failed for {oof_grid_cache}: "
+                f"missing dev_{dev_audio_tag}={len(missing_dev_aud)} {missing_dev_aud[:3]}, "
+                f"dev_clean={len(missing_dev_cln)} {missing_dev_cln[:3]}."
+            )
 
     missing_m1_items = [it for it in all_m1_items if it.pred_grid is None]
     if missing_m1_items and model1_ckpt is not None and Path(model1_ckpt).is_file():
@@ -2679,6 +3152,10 @@ def train_model2(
                 manifest_path=manifest_path,
                 extra_meta={"model1_ckpt": str(model1_ckpt)},
             )
+    for tag_s, seq_s in (("clean", train_clean), ("v050", train_v050), ("v040", train_v040), ("external", train_ext_flat)):
+        if seq_s:
+            cov_s = sum(1 for it in seq_s if it.pred_grid is not None)
+            print(f"Realized M2 train pred_grid coverage [{tag_s}]: {cov_s}/{len(seq_s)}", flush=True)
 
     # Precompute stitched production Pass-1 `(onset_beats, staff_ids)` in isolated `spawn` child BEFORE `fork`
     pass1_oof_mix = float(max(0.0, min(1.0, pass1_oof_mix)))
@@ -2726,30 +3203,7 @@ def train_model2(
     )
     print(f"Loaded {len(pdmx_scores)} PDMX scores for Model 2 online expressive synthesis.", flush=True)
 
-    dev_v040_cohort = dev_audio[:40]
-    static_dev_clean = _prebuild_static_m2_dev(dev_clean[:40], max_n=40, use_pred_grid=False)
-    static_dev_v040 = (
-        _prebuild_static_m2_dev(dev_v040_cohort, max_n=len(dev_v040_cohort), use_pred_grid=False)
-        if dev_v040_cohort
-        else static_dev_clean
-    )
-    pred_cohort = [
-        it for it in dev_v040_cohort if it.pred_grid is not None and any(r is not None for r in it.score_refs)
-    ]
-    print(
-        f"Model 2 dev_{dev_audio_tag} predicted-grid coverage: {len(pred_cohort)}/{len(dev_v040_cohort)} pieces",
-        flush=True,
-    )
-    static_dev_v040_pred = (
-        _prebuild_static_m2_dev(pred_cohort, max_n=len(pred_cohort), use_pred_grid=True) if pred_cohort else None
-    )
-    static_dev_v040_ora_matched = (
-        static_dev_v040
-        if (not pred_cohort or len(pred_cohort) == len(dev_v040_cohort))
-        else _prebuild_static_m2_dev(pred_cohort, max_n=len(pred_cohort), use_pred_grid=False)
-    )
-
-    # Resolve init_ckpt config BEFORE forking CPU workers so target shapes match `full_window_voice_pointer`
+    # Resolve init_ckpt config BEFORE static dev prebuild & forking CPU workers so target shapes match `full_window_voice_pointer`
     init_payload = None
     saved_vptr = False
     saved_vdim = 32
@@ -2778,6 +3232,66 @@ def train_model2(
             use_voice_rel_bias = bool(use_voice_rel_bias or saved_cfg.get("use_voice_rel_bias", False))
 
     eff_voice_dim = saved_vdim if (init_payload is not None and voice_dim is None) else (32 if voice_dim is None else int(voice_dim))
+
+    dev_v040_cohort = dev_audio
+    dev_clean_cohort = dev_clean
+    static_dev_clean = _prebuild_static_m2_dev(
+        dev_clean_cohort, max_n=None, use_pred_grid=False, full_window_voice_pointer=bool(full_window_voice_pointer)
+    )
+    clean_pred_cohort = [
+        it for it in dev_clean_cohort if it.pred_grid is not None and any(r is not None for r in it.score_refs)
+    ]
+    static_dev_clean_pred = (
+        _prebuild_static_m2_dev(
+            clean_pred_cohort, max_n=None, use_pred_grid=True, full_window_voice_pointer=bool(full_window_voice_pointer)
+        )
+        if clean_pred_cohort
+        else None
+    )
+    static_dev_v040 = (
+        _prebuild_static_m2_dev(
+            dev_v040_cohort, max_n=None, use_pred_grid=False, full_window_voice_pointer=bool(full_window_voice_pointer)
+        )
+        if dev_v040_cohort
+        else static_dev_clean
+    )
+    pred_cohort = [
+        it for it in dev_v040_cohort if it.pred_grid is not None and any(r is not None for r in it.score_refs)
+    ]
+    print(
+        f"Model 2 dev_{dev_audio_tag} predicted-grid coverage: {len(pred_cohort)}/{len(dev_v040_cohort)} pieces; "
+        f"dev_clean coverage: {len(clean_pred_cohort)}/{len(dev_clean_cohort)} pieces",
+        flush=True,
+    )
+    static_dev_v040_pred = (
+        _prebuild_static_m2_dev(
+            pred_cohort, max_n=None, use_pred_grid=True, full_window_voice_pointer=bool(full_window_voice_pointer)
+        )
+        if pred_cohort
+        else None
+    )
+    static_dev_v040_ora_matched = (
+        static_dev_v040
+        if (not pred_cohort or len(pred_cohort) == len(dev_v040_cohort))
+        else _prebuild_static_m2_dev(
+            pred_cohort, max_n=None, use_pred_grid=False, full_window_voice_pointer=bool(full_window_voice_pointer)
+        )
+    )
+
+    def _sdev_ott_counts(sd: Optional[Mapping[str, Any]]) -> Tuple[int, int, int]:
+        if sd is None or "ottava_cls" not in sd or "ottava_vm" not in sd:
+            return 0, 0, 0
+        m = sd["ottava_vm"] & sd["vm"]
+        cls = sd["ottava_cls"][m]
+        return int(np.sum(cls == 0)), int(np.sum(cls == 1)), int(np.sum(cls == 2))
+
+    print(
+        f"Dev ottava label support (loco/8va/8vb): "
+        f"{dev_audio_tag}-pred={_sdev_ott_counts(static_dev_v040_pred)} "
+        f"{dev_audio_tag}-ora={_sdev_ott_counts(static_dev_v040)} "
+        f"clean-pred={_sdev_ott_counts(static_dev_clean_pred)}",
+        flush=True,
+    )
 
     # Fork CPU workers BEFORE any JAX GPU initialization
     _M2_FORK_CTX["pdmx_scores"] = pdmx_scores
@@ -2943,169 +3457,39 @@ def train_model2(
         m = nnx.merge(eval_gd, p_state, eval_rest)
         return m.run_pass2(x2, vm, deterministic=True)
 
-    def eval_static_dev(p_state, sdev) -> Dict[str, float]:
-        if sdev is None:
-            return {
-                "dur_strict": 0.0,
-                "dur_dry": 0.0,
-                "dur_pedal": 0.0,
-                "staff": 0.0,
-                "subbeat": 0.0,
-                "spell": 0.0,
-            }
-        nw = sdev["x1"].shape[0]
-        bs = 16
-        dur_hits, dry_hits, dry_tot, ped_hits, ped_tot = 0, 0, 0, 0, 0
-        staff_hits, on_hits, tot = 0, 0, 0
-        spell_hits, spell_tot = 0, 0
+    if freeze_pass1:
+        full_init_for_cache = _assemble_full_params(params_state)
+        for sd_c in (
+            static_dev_v040,
+            static_dev_v040_ora_matched,
+            static_dev_v040_pred,
+            static_dev_clean,
+            static_dev_clean_pred,
+        ):
+            _attach_frozen_pass1_dev_cache(
+                full_init_for_cache,
+                sd_c,
+                pure_eval_pass1_fn=pure_eval_pass1,
+                shared_encoder=shared_encoder,
+                use_v3_dur_features=bool(use_v3_dur_features),
+            )
+        print("Cached deterministic frozen Pass-1 outputs for static dev cohorts.", flush=True)
 
-        for b0 in range(0, nw, bs):
-            b1 = min(nw, b0 + bs)
-            real = b1 - b0
-            x1b = sdev["x1"][b0:b1]
-            mb = sdev["valid_mask"][b0:b1]
-            if real < bs:
-                x1b = np.concatenate([x1b, np.repeat(x1b[-1:], bs - real, axis=0)], axis=0)
-                mb = np.concatenate([mb, np.repeat(mb[-1:], bs - real, axis=0)], axis=0)
+    def eval_static_dev(p_state, sdev) -> Dict[str, Any]:
+        return _eval_static_dev_with_fns(
+            p_state,
+            sdev,
+            pure_eval_pass1_fn=pure_eval_pass1,
+            pure_eval_pass2_fn=pure_eval_pass2,
+            shared_encoder=shared_encoder,
+            use_v3_dur_features=bool(use_v3_dur_features),
+            eval_cfg=eval_cfg,
+        )
 
-            out1 = pure_eval_pass1(p_state, jnp.asarray(x1b), jnp.asarray(mb))
-            on_logits_b = np.asarray(out1["onset_logits"][:real], dtype=np.float32)
-            st_logits_b = np.asarray(out1["staff_logits"][:real], dtype=np.float32)
-            h_logits_b = np.asarray(out1["hidden"][:real], dtype=np.float32) if shared_encoder else None
-
-            # Production Pass-1 decoding (`decode_onsets_structured` + `decode_staves_viterbi`) -> Pass-2 inputs
-            x2_list = []
-            p1_decoded = []
-            for loc_i in range(real):
-                sub_n, sub_peds, sub_sem, g_use, g_ora, bp_sub, kf_i, km_i = sdev["win_meta"][b0 + loc_i]
-                cnt = len(sub_n)
-                ob_pred, is_grace_p1, _oc_w, _bm = decode_onsets_structured(
-                    sub_n, bp_sub, on_logits_b[loc_i, :cnt], g_use
-                )
-                st01_w = decode_staves_viterbi(sub_n, ob_pred, st_logits_b[loc_i, :cnt])
-                ex_w = build_pass2_extra_features(
-                    sub_n,
-                    g_use,
-                    ob_pred,
-                    st01_w,
-                    key_fifths=kf_i,
-                    key_mode=km_i,
-                    window_size=M2_WINDOW_NOTES,
-                    use_v3_dur_features=bool(use_v3_dur_features),
-                    pedals=sub_peds,
-                )
-                base_feat = h_logits_b[loc_i] if h_logits_b is not None else sdev["x1"][b0 + loc_i]
-                x2_list.append(np.concatenate([base_feat, ex_w], axis=-1))
-                p1_decoded.append((sub_n, sub_peds, sub_sem, g_use, g_ora, ob_pred, st01_w, is_grace_p1))
-            while len(x2_list) < bs:
-                x2_list.append(x2_list[-1])
-
-            out2 = pure_eval_pass2(p_state, jnp.asarray(np.stack(x2_list)), jnp.asarray(mb))
-            du_logits_b = np.asarray(out2["duration_logits"][:real], dtype=np.float32)
-            dl_b = np.asarray(out2["duration_log_q"][:real], dtype=np.float32)
-            vo_logits_b = np.asarray(out2["voice_logits"][:real], dtype=np.float32)
-            pred_sp = np.asarray(jnp.argmax(out2["spelling_logits"][:real], axis=-1))
-
-            for loc_i in range(real):
-                vm_w = sdev["vm"][b0 + loc_i]
-                if not np.any(vm_w):
-                    continue
-                sub_n, sub_peds, sub_sem, g_use, g_ora, ob_pred, st01_w, is_grace_p1 = p1_decoded[loc_i]
-                cnt = len(sub_n)
-                vm_c = vm_w[:cnt]
-                if not np.any(vm_c):
-                    continue
-
-                # Production coupled voice-duration decoding (matches predict_piece_model2!)
-                qnotes_w: List[QuantizedNote] = []
-                up_c = sdev["under_pedal"][b0 + loc_i, :cnt]
-                for idx_q, nt_q in enumerate(sub_n):
-                    q_on_b = float(ob_pred[idx_q])
-                    meas_q, bib_q, _seg_q = g_use.beat_to_bar_and_beat(q_on_b)
-                    q_on_q = g_use.beat_to_quarter(q_on_b)
-                    qnotes_w.append(
-                        QuantizedNote(
-                            note_id=nt_q.note_id,
-                            pitch=nt_q.pitch,
-                            onset_sec=nt_q.onset_sec,
-                            offset_sec=nt_q.offset_sec,
-                            velocity=nt_q.velocity,
-                            onset_beat=q_on_b,
-                            duration_beat=1.0,
-                            onset_quarter=float(q_on_q),
-                            duration_quarter=1.0,
-                            measure=int(meas_q),
-                            beat_in_measure=float(bib_q),
-                            subdivision=4,
-                            staff=int(st01_w[idx_q]) + 1,
-                            voice=1,
-                            under_pedal=bool(up_c[idx_q]),
-                            is_grace=bool(is_grace_p1[idx_q]),
-                        )
-                    )
-                pd_q, _, _ = decode_durations_and_voices_coupled(
-                    sub_n,
-                    g_use,
-                    ob_pred,
-                    st01_w,
-                    du_logits_b[loc_i, :cnt],
-                    dl_b[loc_i, :cnt],
-                    is_grace_p1,
-                    qnotes_w,
-                    voice_logits=vo_logits_b[loc_i, :cnt],
-                    full_window_pointer=eval_cfg.full_window_voice_pointer,
-                    pedals=sub_peds,
-                    offset_semantics=sub_sem,
-                )
-                rd_q = sdev["ref_dur"][b0 + loc_i, :cnt]
-                dur_ok = np.abs(pd_q - rd_q) <= np.maximum(0.125, 0.15 * rd_q)
-
-                tot += int(np.sum(vm_c))
-                dur_hits += int(np.sum(dur_ok & vm_c))
-
-                ped_m = vm_c & up_c
-                dry_m = vm_c & (~up_c)
-                if np.any(ped_m):
-                    ped_tot += int(np.sum(ped_m))
-                    ped_hits += int(np.sum(dur_ok & ped_m))
-                if np.any(dry_m):
-                    dry_tot += int(np.sum(dry_m))
-                    dry_hits += int(np.sum(dur_ok & dry_m))
-
-                pred_st_c = np.where(st01_w == 1, 2, 1)
-                staff_hits += int(np.sum((pred_st_c == sdev["ref_staff"][b0 + loc_i, :cnt]) & vm_c))
-
-                if g_use is g_ora:
-                    est_ora_b = ob_pred
-                else:
-                    est_ora_b = sec_to_beat_positions(g_ora, beat_positions_to_sec(g_use, ob_pred))
-                d_sub = np.abs(np.mod(est_ora_b, 1.0) - sdev["ref_phase"][b0 + loc_i, :cnt])
-                on_ok = np.minimum(d_sub, 1.0 - d_sub) <= 0.065
-                on_hits += int(np.sum(on_ok & vm_c))
-
-                svm_c = sdev["spell_vm"][b0 + loc_i, :cnt] & vm_c
-                if np.any(svm_c):
-                    spell_tot += int(np.sum(svm_c))
-                    spell_hits += int(np.sum((pred_sp[loc_i, :cnt] == sdev["ref_spell"][b0 + loc_i, :cnt]) & svm_c))
-
-        denom = max(1, tot)
-        dur_strict = dur_hits / denom
-        dur_dry = (dry_hits / dry_tot) if dry_tot > 0 else dur_strict
-        dur_pedal = (ped_hits / ped_tot) if ped_tot > 0 else dur_strict
-        return {
-            "dur_strict": dur_strict,
-            "dur_dry": dur_dry,
-            "dur_pedal": dur_pedal,
-            "staff": staff_hits / denom,
-            "subbeat": on_hits / denom,
-            "spell": spell_hits / max(1, spell_tot),
-        }
-
-    def _dev_selection_score(d: Dict[str, float]) -> float:
-        dur_comb = 0.50 * d["dur_strict"] + 0.35 * d["dur_pedal"] + 0.15 * d["dur_dry"]
-        if freeze_pass1:
-            return dur_comb
-        return 0.45 * dur_comb + 0.30 * d["subbeat"] + 0.25 * d["staff"]
+    def _dev_selection_score(d: Mapping[str, Any]) -> float:
+        return _compute_m2_dev_selection_score(
+            d, freeze_pass1=freeze_pass1, enable_ottava_head=bool(enable_ottava_head)
+        )
 
     has_ext_m2 = len(train_ext_buckets) > 0 and external_mix > 0.0
     w_ext_m2 = float(max(0.0, min(0.75, external_mix))) if has_ext_m2 else 0.0
@@ -3126,6 +3510,40 @@ def train_model2(
     else:
         src_names = base_names
         src_probs = tuple(w / max(1e-9, base_tot) for w in base_raw)
+
+    # Log expected realized train-grid sampling mix across all sources
+    _exp_prod, _exp_ora, _exp_pert = 0.0, 0.0, 0.0
+    _g3 = max(1e-9, prod_grid_mix + oracle_grid_mix + perturb_grid_mix)
+    _g2 = max(1e-9, oracle_grid_mix + perturb_grid_mix)
+    for _sn, _sp in zip(src_names, src_probs):
+        if _sn == "pdmx":
+            _exp_ora += _sp * (oracle_grid_mix / _g2)
+            _exp_pert += _sp * (perturb_grid_mix / _g2)
+        else:
+            if _sn == "external":
+                _cov = (
+                    sum(
+                        sum(1 for _it in _bkt if _it.pred_grid is not None) / len(_bkt)
+                        for _bkt in train_ext_buckets
+                        if _bkt
+                    )
+                    / max(1, len(train_ext_buckets))
+                ) if train_ext_buckets else 0.0
+            else:
+                _seq = {
+                    "clean": train_clean,
+                    "v050": train_v050,
+                    "v040": train_v040,
+                }.get(_sn, [])
+                _cov = (sum(1 for _it in _seq if _it.pred_grid is not None) / len(_seq)) if _seq else 0.0
+            _exp_prod += _sp * _cov * (prod_grid_mix / _g3)
+            _exp_ora += _sp * (_cov * (oracle_grid_mix / _g3) + (1.0 - _cov) * (oracle_grid_mix / _g2))
+            _exp_pert += _sp * (_cov * (perturb_grid_mix / _g3) + (1.0 - _cov) * (perturb_grid_mix / _g2))
+    print(
+        f"Realized expected train grid mix: prod={_exp_prod:.3f} oracle={_exp_ora:.3f} perturb={_exp_pert:.3f} | "
+        f"sources={dict(zip(src_names, [round(float(x), 3) for x in src_probs]))}",
+        flush=True,
+    )
     if pass1_oof_warmup_steps > 0:
         task_args = [
             (
@@ -3167,13 +3585,131 @@ def train_model2(
     pf_thread = threading.Thread(target=_prefetch_worker, daemon=True)
     pf_thread.start()
 
-    best_score = -1.0
+    best_eligible_score = -1.0
+    best_eligible_rec: Optional[Dict[str, Any]] = None
+    best_fallback_score = -1.0
+    best_fallback_rec: Optional[Dict[str, Any]] = None
+    best_fallback_np: Any = None
+    top3_snapshots: List[Tuple[float, int, Path]] = []
+    for _stale_snap in output_dir.glob("model2_step_*.pkl"):
+        _stale_snap.unlink(missing_ok=True)
     best_path = output_dir / "model2_best.pkl"
+    last_path = output_dir / "model2_last.pkl"
+    history_path = output_dir / "train_history.jsonl"
+    if history_path.exists():
+        history_path.unlink()
+    val_metrics_path = output_dir / "val_metrics.json"
     saved_this_run = False
+    step0_rec: Optional[Dict[str, Any]] = None
+    guardrail_active = bool(init_ckpt is not None and freeze_pass1)
     t0 = time.perf_counter()
     base_key = jax.random.PRNGKey(seed)
 
+    def _fmt_cohort_str(label: str, d: Optional[Mapping[str, Any]]) -> str:
+        if d is None:
+            return f"{label}=N/A"
+        o8a = d.get("ott_8va_f1")
+        o8b = d.get("ott_8vb_f1")
+        omac = d.get("ott_pos_macro_f1")
+        o8a_s = f"{o8a:.3f}" if o8a is not None else "N/A"
+        o8b_s = f"{o8b:.3f}" if o8b is not None else "N/A"
+        omac_s = f"{omac:.3f}" if omac is not None else "N/A"
+        o_str = f" ott={omac_s}(8va={o8a_s},8vb={o8b_s})" if enable_ottava_head else ""
+        return (
+            f"{label} dur={d['dur_strict']:.3f}(dry={d['dur_dry']:.3f},ped={d['dur_pedal']:.3f}) "
+            f"v={d['voice_ptr_acc']:.3f} sub={d['subbeat']:.3f} st={d['staff']:.3f} sp={d['spell']:.3f}{o_str}"
+        )
+
+    def _evaluate_and_record(step_idx: int) -> None:
+        nonlocal best_eligible_score, best_eligible_rec, best_fallback_score, best_fallback_rec
+        nonlocal best_fallback_np, saved_this_run, step0_rec
+        full_ema = _assemble_full_params(ema_state)
+        dc = eval_static_dev(full_ema, static_dev_clean)
+        dp_cln = eval_static_dev(full_ema, static_dev_clean_pred) if static_dev_clean_pred is not None else None
+        dv = eval_static_dev(full_ema, static_dev_v040)
+        if static_dev_v040_pred is not None:
+            dv_sel = (
+                dv
+                if static_dev_v040_ora_matched is static_dev_v040
+                else eval_static_dev(full_ema, static_dev_v040_ora_matched)
+            )
+            dp_aud = eval_static_dev(full_ema, static_dev_v040_pred)
+        else:
+            dv_sel = dv
+            dp_aud = None
+
+        sc = _combine_m2_dev_scores(
+            dv_sel, dp_aud, dp_cln, freeze_pass1=freeze_pass1, enable_ottava_head=bool(enable_ottava_head)
+        )
+        g_pass, g_reasons = (
+            (True, [])
+            if step_idx == 0
+            else _check_step0_guardrails(step0_rec, dp_aud, dp_cln, enabled=guardrail_active)
+        )
+        g_tag = "BASE" if step_idx == 0 else ("PASS" if g_pass else f"FAIL({','.join(g_reasons)})")
+        print(
+            f"  [M2 DEV step {step_idx}] sc={sc:.4f} G={g_tag}\n"
+            f"    {_fmt_cohort_str('clean-ora', dc)} | {_fmt_cohort_str('clean-pred', dp_cln)}\n"
+            f"    {_fmt_cohort_str(f'{dev_audio_tag}-ora', dv)} | {_fmt_cohort_str(f'{dev_audio_tag}-pred', dp_aud)}",
+            flush=True,
+        )
+
+        rec: Dict[str, Any] = {
+            "step": int(step_idx),
+            "score": float(sc),
+            "guardrail_pass": bool(g_pass),
+            "guardrail_reasons": list(g_reasons),
+            "dev_clean": dc,
+            "dev_clean_pred": dp_cln,
+            "dev_v040": dv,
+            "dev_v040_pred": dp_aud,
+            "dev_v040_pred_coverage": f"{len(pred_cohort)}/{len(dev_v040_cohort)}",
+            "dev_clean_pred_coverage": f"{len(clean_pred_cohort)}/{len(dev_clean_cohort)}",
+            "freeze_pass1": bool(freeze_pass1),
+            "pass1_oof_mix": float(pass1_oof_mix),
+        }
+        with history_path.open("a", encoding="utf-8") as hf:
+            hf.write(json.dumps(rec) + "\n")
+            hf.flush()
+
+        extra_ckpt = dict(rec)
+        if step0_rec is not None:
+            extra_ckpt["step0_baseline"] = {
+                "score": step0_rec["score"],
+                "dev_v040_pred": step0_rec["dev_v040_pred"],
+                "dev_clean_pred": step0_rec["dev_clean_pred"],
+            }
+
+        ema_m = nnx.merge(eval_gd, full_ema, eval_rest)
+        save_model2_checkpoint(last_path, ema_m, eval_cfg, extra_ckpt)
+
+        if step_idx == 0:
+            step0_rec = rec
+            return
+
+        if sc > best_fallback_score:
+            best_fallback_score = sc
+            best_fallback_rec = extra_ckpt
+            best_fallback_np = jax.tree.map(np.asarray, full_ema)
+
+        if g_pass:
+            if len(top3_snapshots) < 3 or sc > min(x[0] for x in top3_snapshots):
+                snap_path = output_dir / f"model2_step_{step_idx:05d}.pkl"
+                save_model2_checkpoint(snap_path, ema_m, eval_cfg, extra_ckpt)
+                top3_snapshots.append((float(sc), int(step_idx), snap_path))
+                top3_snapshots.sort(key=lambda x: (-x[0], -x[1]))
+                while len(top3_snapshots) > 3:
+                    _, _, drop_p = top3_snapshots.pop()
+                    if drop_p.exists():
+                        drop_p.unlink()
+            if sc > best_eligible_score:
+                best_eligible_score = sc
+                best_eligible_rec = extra_ckpt
+                save_model2_checkpoint(best_path, ema_m, eval_cfg, extra_ckpt)
+                saved_this_run = True
+
     try:
+        _evaluate_and_record(0)
         for step in range(1, num_steps + 1):
             batch_np, worker_err = cpu_q.get()
             if worker_err is not None:
@@ -3189,61 +3725,43 @@ def train_model2(
             if step == 1 or step % 200 == 0:
                 mp_m = {k: float(v) for k, v in metrics.items()}
                 dt = time.perf_counter() - t0
+                cur_lr = float(schedule(step - 1))
+                cur_oof = (
+                    float(pass1_oof_mix * min(1.0, float(step) / float(pass1_oof_warmup_steps)))
+                    if pass1_oof_warmup_steps > 0
+                    else float(pass1_oof_mix)
+                )
                 print(
                     f"M2 step {step:5d}/{num_steps} ({dt:6.1f}s, {(dt/step)*1000.0:5.1f}ms/st) | "
                     f"tot={mp_m['total']:.4f} on={mp_m['onset']:.4f} st={mp_m['staff']:.4f} "
-                    f"sc={mp_m['scale']:.4f} dur={mp_m['dur']:.4f} v={mp_m['voice']:.4f} sp={mp_m['spell']:.4f}",
+                    f"sc={mp_m['scale']:.4f} dur={mp_m['dur']:.4f} dexp={mp_m['dur_exp']:.4f} "
+                    f"v={mp_m['voice']:.4f} sp={mp_m['spell']:.4f} ott={mp_m['ottava']:.4f} | "
+                    f"lr={cur_lr:.2e} oof={cur_oof:.2f}",
                     flush=True,
                 )
 
             if step % eval_every == 0 or step == num_steps:
-                full_ema = _assemble_full_params(ema_state)
-                dc = eval_static_dev(full_ema, static_dev_clean)
-                dv = eval_static_dev(full_ema, static_dev_v040)
-                if static_dev_v040_pred is not None:
-                    dv_sel = (
-                        dv
-                        if static_dev_v040_ora_matched is static_dev_v040
-                        else eval_static_dev(full_ema, static_dev_v040_ora_matched)
-                    )
-                    dp = eval_static_dev(full_ema, static_dev_v040_pred)
-                    sc = 0.5 * _dev_selection_score(dv_sel) + 0.5 * _dev_selection_score(dp)
-                    pred_str = (
-                        f"{dev_audio_tag}-pred dur={dp['dur_strict']:.3f}(dry={dp['dur_dry']:.3f},ped={dp['dur_pedal']:.3f}) "
-                        f"sub={dp['subbeat']:.3f} st={dp['staff']:.3f} sp={dp['spell']:.3f}"
-                    )
-                else:
-                    dp = None
-                    sc = _dev_selection_score(dv)
-                    pred_str = f"{dev_audio_tag}-pred=N/A"
-                print(
-                    f"  [M2 DEV step {step}] clean dur={dc['dur_strict']:.3f}(dry={dc['dur_dry']:.3f},ped={dc['dur_pedal']:.3f}) "
-                    f"sub={dc['subbeat']:.3f} st={dc['staff']:.3f} sp={dc['spell']:.3f} | "
-                    f"{dev_audio_tag}-ora dur={dv['dur_strict']:.3f}(dry={dv['dur_dry']:.3f},ped={dv['dur_pedal']:.3f}) "
-                    f"sub={dv['subbeat']:.3f} st={dv['staff']:.3f} sp={dv['spell']:.3f} | {pred_str}",
-                    flush=True,
-                )
-                if sc > best_score:
-                    best_score = sc
-                    ema_m = nnx.merge(eval_gd, full_ema, eval_rest)
-                    save_model2_checkpoint(
-                        best_path,
-                        ema_m,
-                        eval_cfg,
-                        {
-                            "step": step,
-                            "dev_clean": dc,
-                            "dev_v040": dv,
-                            "dev_v040_pred": dp,
-                            "dev_v040_pred_coverage": f"{len(pred_cohort)}/{len(dev_v040_cohort)}",
-                            "freeze_pass1": bool(freeze_pass1),
-                            "pass1_oof_mix": float(pass1_oof_mix),
-                        },
-                    )
-                    saved_this_run = True
+                _evaluate_and_record(step)
     finally:
         proc_pool.terminate()
         proc_pool.join()
+
+    winning_rec = best_eligible_rec
+    if (not saved_this_run) and best_fallback_np is not None and best_fallback_rec is not None:
+        fallback_extra = dict(best_fallback_rec)
+        fallback_extra["guardrail_pass"] = False
+        fallback_state = jax.tree.map(lambda a: jnp.asarray(a, dtype=jnp.float32), best_fallback_np)
+        fallback_m = nnx.merge(eval_gd, fallback_state, eval_rest)
+        save_model2_checkpoint(best_path, fallback_m, eval_cfg, fallback_extra)
+        winning_rec = fallback_extra
+        saved_this_run = True
+        print(
+            f"WARNING: No training step passed step-0 guardrails; saved best fallback step={fallback_extra['step']} to {best_path}.",
+            flush=True,
+        )
+
+    if winning_rec is not None:
+        _atomic_write_text(val_metrics_path, json.dumps(winning_rec, indent=2))
 
     if not saved_this_run or not best_path.is_file():
         raise RuntimeError(f"Model 2 training did not produce a checkpoint in this run at {best_path}")

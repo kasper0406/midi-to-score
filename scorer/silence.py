@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from typing import List, Sequence, Tuple
+from typing import List, Mapping, Sequence, Tuple
 
+from .ottava import clone_note_ottava_probs
 from .types import NoteEvent, PedalInterval, ScoreResult
 
 DEFAULT_LEAD_MARGIN_SEC: float = 0.35
@@ -207,6 +208,9 @@ def restore_score_timestamps(result: ScoreResult, trim_offset_sec: float) -> Sco
             new_rm["visual_measure_times"] = new_vmt
         meta["repeat_map"] = new_rm
     meta["trim_offset_sec"] = d
+    copied_ott = clone_note_ottava_probs(result.note_ottava_probs)
+    if isinstance(meta.get("note_ottava_probs"), Mapping):
+        meta["note_ottava_probs"] = clone_note_ottava_probs(meta["note_ottava_probs"])
 
     return ScoreResult(
         beat_grid=shifted_grid,
@@ -217,4 +221,5 @@ def restore_score_timestamps(result: ScoreResult, trim_offset_sec: float) -> Sco
         title=result.title,
         composer=result.composer,
         metadata=meta,
+        note_ottava_probs=copied_ott,
     )

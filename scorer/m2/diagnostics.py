@@ -434,7 +434,7 @@ def compute_repeat_writing_inconsistency(
     from collections import defaultdict
 
     from ..musicxml import _build_measure_layout, _parse_clef_segments_metadata, estimate_clef_segments
-    from ..ottava import _clef_for_bar, estimate_ottava_spans
+    from ..ottava import _clef_for_bar, estimate_ottava_spans, resolve_note_ottava_probs
     from ..quantize import DIVISIONS_PER_QUARTER
 
     layout = _build_measure_layout(res)
@@ -469,7 +469,13 @@ def compute_repeat_writing_inconsistency(
         else:
             clef_segs[st] = [(0, max(1, last_m), "treble" if st == 1 else "bass")]
 
-    ottava_spans = estimate_ottava_spans(res.notes, clef_segs, layout)
+    eff_ottava_probs = resolve_note_ottava_probs(res)
+    ottava_spans = estimate_ottava_spans(
+        res.notes,
+        clef_segs,
+        layout,
+        note_ottava_probs=eff_ottava_probs,
+    )
     ott_intervals_by_staff: Dict[int, List[Tuple[int, int, int]]] = {1: [], 2: []}
     for sp in ottava_spans:
         s_d = int(layout.starts[int(sp.start_measure)]) + int(sp.start_div)

@@ -9,8 +9,9 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .ottava import clone_note_ottava_probs, resolve_note_ottava_probs
 from .quantize import DIVISIONS_PER_QUARTER
 from .types import QuantizedNote, ScoreResult
 
@@ -807,7 +808,17 @@ def simplify_score_result(
     # A prior repeat_map was computed on the unsimplified note stream and is stale once simplified.
     copied_meta.pop("repeat_map", None)
 
+    src_ott = resolve_note_ottava_probs(score_result)
+    if src_ott is None:
+        if isinstance(score_result.note_ottava_probs, Mapping) or isinstance(
+            raw_meta.get("note_ottava_probs"), Mapping
+        ):
+            src_ott = {}
+
     if not score_result.notes:
+        empty_ott = {} if src_ott is not None else None
+        if empty_ott is not None:
+            copied_meta["note_ottava_probs"] = {}
         return ScoreResult(
             beat_grid=score_result.beat_grid.shift_time(0.0),
             key_fifths=int(score_result.key_fifths),
@@ -817,6 +828,7 @@ def simplify_score_result(
             title=str(score_result.title),
             composer=str(score_result.composer),
             metadata=copied_meta,
+            note_ottava_probs=empty_ott,
         )
 
     grid_ref = copied_meta.get("beat_grid_v2", score_result.beat_grid)
@@ -832,6 +844,10 @@ def simplify_score_result(
             work_items = _cap_voices(capped_items, cfg, grid_ref)
 
     simplified_notes = [qn for _idx, qn in sorted(work_items, key=lambda it: it[0])]
+    surviving_ids = {str(qn.note_id) for qn in simplified_notes}
+    filtered_ott = clone_note_ottava_probs(src_ott, surviving_ids=surviving_ids)
+    if filtered_ott is not None:
+        copied_meta["note_ottava_probs"] = dict(filtered_ott)
     return ScoreResult(
         beat_grid=score_result.beat_grid.shift_time(0.0),
         key_fifths=int(score_result.key_fifths),
@@ -841,4 +857,5 @@ def simplify_score_result(
         title=str(score_result.title),
         composer=str(score_result.composer),
         metadata=copied_meta,
+        note_ottava_probs=filtered_ott,
     )

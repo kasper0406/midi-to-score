@@ -22,14 +22,19 @@ from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
 from scorer.m2.export_nnx import (
     _make_sample_pass2_inputs,
     audit_stablehlo_mlir,
+    build_ios_runtime_config,
     check_fp16_parity,
     export_nnx_to_stablehlo,
     run_phase20_smoke_check,
 )
+from scorer.m2.diagnostics import compute_repeat_writing_inconsistency
+from scorer.m2.eval_m2 import score_piece_m2
 from scorer.m2.external_corpus import deserialize_asap_piece, serialize_asap_piece
 from scorer.m2.features import encode_note_window_features
 from scorer.m2.m2_decode import _unpack_voice_logits_to_lag_probs, assign_voices_structured, extract_note_grid_inputs
+from scorer.m2.model1_nnx import Model1Config, SymbolicBeatTrackerNNX
 from scorer.m2.model2_nnx import Model2Config, TwoPassNoteRefinerNNX, build_pass2_extra_features
+from scorer.m2.vocab import M1_GLOBAL_DIM, M1_GLOBAL_TOKENS, M1_INPUT_DIM
 from scorer.m2.ottava_labels import (
     extract_ottava_note_labels,
     parse_musicxml_ottava,
@@ -64,10 +69,12 @@ from scorer.m2.vocab import (
     WRITTEN_TS_TO_ID,
     ottava_shift_to_class,
 )
-from scorer.musicxml import export_musicxml, validate_musicxml
-from scorer.ottava import estimate_ottava_spans
+from scorer.musicxml import build_musicxml_tree, export_musicxml, validate_musicxml
+from scorer.ottava import DEFAULT_OTTAVA_NEURAL_WEIGHT, estimate_ottava_spans
 from scorer.quantize import DIVISIONS_PER_QUARTER
 from scorer.repeats import RepeatConfig
+from scorer.silence import restore_score_timestamps
+from scorer.simplify import simplify_score_result
 from scorer.types import AsapPiece, BeatGrid, NoteEvent, PedalInterval, QuantizedNote, ScoreNoteRef, ScoreResult, TimeSignature
 
 _REAL_V2_CKPT = Path("/home/knielsen/.gemini/antigravity-cli/scratch/midi-to-score/scorer/results/m2/model2_v2_v040_oof_run/model2_best.pkl")
@@ -1328,3 +1335,557 @@ def test_load_oof_prod_grid_cache_accepts_1a_provenance_schema(tmp_path: Path) -
     bad_path.write_bytes(pickle.dumps(payload))
     with pytest.raises(ValueError):
         load_oof_prod_grid_cache(bad_path, manifest_path=manifest_path)
+
+
+def test_static_dev_eval_ottava_voice_cache_equiv_and_guardrails() -> None:
+    from scorer.m2.train_model2 import (
+        _M2CachedPiece,
+        _attach_frozen_pass1_dev_cache,
+        _check_step0_guardrails,
+        _combine_m2_dev_scores,
+        _compute_m2_dev_selection_score,
+        _eval_static_dev_with_fns,
+        _prebuild_static_m2_dev,
+        _voice_pointer_accuracy_window,
+    )
+
+    cfg = Model2Config(
+        d_model=64,
+        num_heads=4,
+        pass1_layers=1,
+        pass2_layers=1,
+        ffn_mult=2,
+        voice_dim=16,
+        full_window_voice_pointer=True,
+        dropout_rate=0.0,
+        compute_dtype="float32",
+        enable_ottava_head=True,
+        use_v3_dur_features=True,
+        use_voice_rel_bias=True,
+    )
+    model = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(11))
+    gd, params, rest = nnx.split(model, nnx.Param, ...)
+
+    @jax.jit
+    def _p1_fn(p_state, x1, vm):
+        return nnx.merge(gd, p_state, rest).run_pass1(x1, vm, deterministic=True)
+
+    @jax.jit
+    def _p2_fn(p_state, x2, vm):
+        return nnx.merge(gd, p_state, rest).run_pass2(x2, vm, deterministic=True)
+
+    # Synthetic piece with 8va notes (ottava_shift=1, masked=True) and loco notes, zero 8vb support
+    beats = [0.5 * i for i in range(20)]
+    dbs = [0, 4, 8, 12, 16]
+    segs = [MetreSegment(0, 5, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)]
+    ora_grid = BeatGridV2(beats, dbs, segs, 0, 120.0, [1.0] * len(beats))
+    # Predicted grid with 1x rate (local valid = True)
+    pred_grid = BeatGridV2([0.5 * i + 0.01 for i in range(20)], dbs, segs, 0, 120.0, [0.9] * len(beats))
+
+    notes = []
+    refs = []
+    rps = []
+    for k in range(8):
+        q = float(k) * 0.5
+        t = q * 0.5
+        is_hi = k < 4
+        notes.append(NoteEvent(t, t + 0.2, 86 if is_hi else 60, 72, f"n_{k}"))
+        refs.append(
+            ScoreNoteRef(
+                f"s_{k}", 86 if is_hi else 60, q, 0.5, q, 0.5,
+                1, 1, "D" if is_hi else "C", 0, 6 if is_hi else 4,
+                ottava_shift=(1 if is_hi else 0),
+                ottava_mask=True,
+            )
+        )
+        rps.append(q)
+
+    item = _M2CachedPiece(
+        piece_id="dev_synth",
+        split="internal_dev",
+        notes=notes,
+        pedals=[],
+        score_refs=refs,
+        ref_pulses=np.asarray(rps, dtype=np.float64),
+        oracle_grid=ora_grid,
+        pred_grid=pred_grid,
+        offset_semantics=0.0,
+        source_kind="asap_v050_fr",
+    )
+    sdev_uncached = _prebuild_static_m2_dev([item], max_n=None, use_pred_grid=True, full_window_voice_pointer=True)
+    assert sdev_uncached is not None
+    assert "dur_vm" in sdev_uncached and "voice_pos" in sdev_uncached and "ottava_cls" in sdev_uncached
+    assert sdev_uncached["voice_pos"].shape[-1] == M2_WINDOW_NOTES + 2
+
+    m_uncached = _eval_static_dev_with_fns(
+        params,
+        sdev_uncached,
+        pure_eval_pass1_fn=_p1_fn,
+        pure_eval_pass2_fn=_p2_fn,
+        shared_encoder=False,
+        use_v3_dur_features=True,
+        eval_cfg=cfg,
+    )
+    assert m_uncached["ott_8va_sup"] == 4
+    assert m_uncached["ott_8vb_sup"] == 0
+    assert m_uncached["ott_8vb_f1"] is None
+    assert m_uncached["ott_pos_macro_f1"] == m_uncached["ott_8va_f1"]
+
+    sdev_cached = dict(sdev_uncached)
+    _attach_frozen_pass1_dev_cache(
+        params, sdev_cached, pure_eval_pass1_fn=_p1_fn, shared_encoder=False, use_v3_dur_features=True
+    )
+    assert "cached_x2" in sdev_cached and "cached_p1" in sdev_cached
+    m_cached = _eval_static_dev_with_fns(
+        params,
+        sdev_cached,
+        pure_eval_pass1_fn=_p1_fn,
+        pure_eval_pass2_fn=_p2_fn,
+        shared_encoder=False,
+        use_v3_dur_features=True,
+        eval_cfg=cfg,
+    )
+    for key_m in ("dur_strict", "dur_dry", "dur_pedal", "staff", "subbeat", "spell", "voice_ptr_acc", "ott_pos_macro_f1"):
+        assert m_cached[key_m] == pytest.approx(m_uncached[key_m], abs=1e-6)
+
+    # Test _voice_pointer_accuracy_window in both full_window and lookback modes, excluding cross-staff flipped rows
+    st01 = np.array([0, 1, 0], dtype=np.int32)  # note 1 flipped to bass, notes 0&2 on treble
+    vo_fw = np.full((3, 5), -10.0, dtype=np.float32)  # ptr_cols=3 + 2 special
+    vo_fw[0, 3] = 5.0  # new_voice
+    vo_fw[1, 0] = 9.0  # cross-staff pointing to 0 -> MUST be masked to -1e4 -> picks col 3 (new_voice)!
+    vo_fw[1, 3] = 1.0
+    vo_fw[2, 0] = 8.0  # same-staff pointer to 0
+    vpos_fw = np.zeros((3, 5), dtype=bool)
+    vpos_fw[0, 3] = True
+    vpos_fw[1, 0] = True  # only target was true staff 0 predecessor 0 -> excluded after predicted-staff mask!
+    vpos_fw[2, 0] = True
+    hits_fw, tot_fw = _voice_pointer_accuracy_window(
+        vo_fw, vpos_fw, st01, np.ones(3, dtype=bool), full_window_voice_pointer=True, use_voice_rel_bias=True
+    )
+    assert (hits_fw, tot_fw) == (2, 2)
+
+    # Lookback mode: lag 1 = col 0, lag 2 = col 1
+    vo_lb = np.full((3, 4), -10.0, dtype=np.float32)  # ptr_cols=2 + 2 special
+    vo_lb[0, 2] = 5.0
+    vo_lb[1, 0] = 9.0  # lag 1 -> j=0 (cross-staff -> masked!)
+    vo_lb[1, 2] = 1.0
+    vo_lb[2, 1] = 8.0  # lag 2 -> j=0 (same staff!)
+    vpos_lb = np.zeros((3, 4), dtype=bool)
+    vpos_lb[0, 2] = True
+    vpos_lb[1, 0] = True
+    vpos_lb[2, 1] = True
+    hits_lb, tot_lb = _voice_pointer_accuracy_window(
+        vo_lb, vpos_lb, st01, np.ones(3, dtype=bool), full_window_voice_pointer=False, use_voice_rel_bias=True
+    )
+    assert (hits_lb, tot_lb) == (2, 2)
+
+    # Test selection score & guardrails
+    s_with_ott = _compute_m2_dev_selection_score(
+        {"dur_strict": 0.8, "dur_pedal": 0.8, "dur_dry": 0.8, "voice_ptr_acc": 0.9, "ott_pos_macro_f1": 0.5, "spell": 0.95},
+        freeze_pass1=True,
+        enable_ottava_head=True,
+    )
+    assert s_with_ott == pytest.approx(0.75 * 0.8 + 0.15 * 0.9 + 0.07 * 0.5 + 0.03 * 0.95)
+    comb = _combine_m2_dev_scores(m_cached, m_cached, m_cached, freeze_pass1=True, enable_ottava_head=True)
+    assert comb > 0.0
+
+    s0 = {"dev_v040_pred": {"dur_strict": 0.85, "voice_ptr_acc": 0.90, "spell": 0.95}, "dev_clean_pred": {"dur_strict": 0.86}}
+    assert _check_step0_guardrails(s0, {"dur_strict": 0.848, "voice_ptr_acc": 0.896, "spell": 0.946}, {"dur_strict": 0.856}, enabled=True)[0] is True
+    ok_bad, reasons_bad = _check_step0_guardrails(s0, {"dur_strict": 0.840, "voice_ptr_acc": 0.890, "spell": 0.950}, {"dur_strict": 0.850}, enabled=True)
+    assert not ok_bad and any("aud_dur_strict" in r for r in reasons_bad)
+
+
+def test_train_model2_fail_closed_dev_coverage_and_atomic_artifacts(tmp_path: Path) -> None:
+    import csv
+    import os
+    import subprocess
+    import sys
+    import mido
+    from scorer.m2.beat_metre_nnx import build_oof_production_grid_cache
+    from scorer.m2.train_model2 import train_model2
+
+    asap_dir = tmp_path / "asap"
+    maestro_dir = tmp_path / "maestro"
+    maestro_dir.mkdir()
+    for sp_dir in ("p_train", "p_dev"):
+        d = asap_dir / sp_dir
+        d.mkdir(parents=True)
+        (d / "xml_score.musicxml").write_bytes(
+            b"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1"><measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves></attributes>
+<direction><direction-type><octave-shift type="down" size="8"/></direction-type><staff>1</staff></direction>
+<note id="n1"><pitch><step>C</step><octave>6</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff></note>
+<note id="n2"><pitch><step>D</step><octave>6</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff></note>
+<direction><direction-type><octave-shift type="stop" size="8"/></direction-type><staff>1</staff></direction>
+</measure><measure number="2">
+<note id="n3"><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff></note>
+<note id="n4"><pitch><step>C</step><octave>3</octave></pitch><duration>2</duration><voice>2</voice><staff>2</staff></note>
+</measure></part></score-partwise>"""
+        )
+        mid = mido.MidiFile(ticks_per_beat=480)
+        tr = mido.MidiTrack()
+        mid.tracks.append(tr)
+        for p in (84, 86, 64, 48):
+            tr.append(mido.Message("note_on", note=p, velocity=80, time=0))
+            tr.append(mido.Message("note_off", note=p, velocity=0, time=240))
+        mid.save(str(d / "perf.mid"))
+        with (d / "note_alignments.tsv").open("w", encoding="utf-8") as af:
+            af.write("xml_id\tmidi_id\ttrack\tchannel\tpitch\tonset\n")
+            for idx_n, (sid, p) in enumerate(zip(("n1-1", "n2-1", "n3-1", "n4-1"), (84, 86, 64, 48))):
+                af.write(f"{sid}\tn{idx_n}\t0\t0\t{p}\t{idx_n * 0.25}\n")
+
+    anns = {}
+    rows = []
+    for sp_dir, spl in (("p_train", "train"), ("p_dev", "internal_dev")):
+        pid = f"{sp_dir}/perf.mid"
+        beats_d = [0.25 * i for i in range(10)]
+        anns[pid] = {
+            "performance_beats": beats_d,
+            "performance_downbeats": [0.0, 1.0, 2.0],
+            "performance_beats_type": {f"{b}": ("db" if k % 4 == 0 else "b") for k, b in enumerate(beats_d)},
+            "perf_time_signatures": {"0.0": ["4/4", 4]},
+            "score_and_performance_aligned": True,
+        }
+        rows.append(
+            {
+                "piece_id": pid,
+                "canonical_work_id": f"test::{sp_dir}",
+                "split": spl,
+                "robust_note_alignment": True,
+                "has_maestro_audio": False,
+            }
+        )
+    (asap_dir / "asap_annotations.json").write_text(json.dumps(anns), encoding="utf-8")
+    with (asap_dir / "metadata.csv").open("w", newline="", encoding="utf-8") as cf:
+        w = csv.DictWriter(
+            cf,
+            fieldnames=[
+                "composer", "title", "folder", "xml_score", "midi_score",
+                "midi_performance", "performance_annotations", "note_alignments",
+                "maestro_audio_performance", "maestro_midi_performance",
+                "start", "end", "robust_note_alignment",
+            ],
+        )
+        w.writeheader()
+        for sp_dir in ("p_train", "p_dev"):
+            w.writerow(
+                {
+                    "composer": "Test",
+                    "title": sp_dir,
+                    "folder": sp_dir,
+                    "xml_score": f"{sp_dir}/xml_score.musicxml",
+                    "midi_score": "",
+                    "midi_performance": f"{sp_dir}/perf.mid",
+                    "performance_annotations": "",
+                    "note_alignments": f"{sp_dir}/note_alignments.tsv",
+                    "maestro_audio_performance": "",
+                    "maestro_midi_performance": "",
+                    "start": "",
+                    "end": "",
+                    "robust_note_alignment": "1",
+                }
+            )
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({"rows": rows}), encoding="utf-8")
+
+    # Initial v2 checkpoint for frozen-Pass-1 v3 warm-start
+    v2_cfg = Model2Config(
+        d_model=64, num_heads=4, pass1_layers=1, pass2_layers=1, ffn_mult=2, voice_dim=16,
+        full_window_voice_pointer=True, dropout_rate=0.0, compute_dtype="float32",
+    )
+    init_ckpt = tmp_path / "init_v2.pkl"
+    save_model2_checkpoint(init_ckpt, TwoPassNoteRefinerNNX(v2_cfg, rngs=nnx.Rngs(0)), v2_cfg, {"step": 1})
+
+    # Empty OOF dev cache must fail closed BEFORE JAX/fork because dev_clean item is missing!
+    empty_oof_cache = tmp_path / "empty_oof.pkl"
+    build_oof_production_grid_cache(
+        manifest_path=manifest_path,
+        output_path=empty_oof_cache,
+        fold_id="dev_only",
+        fold_piece_ids=["p_dev/perf.mid"],
+        items=[],
+        allowed_splits=("internal_dev",),
+    )
+    with pytest.raises(RuntimeError, match="Fail-closed OOF dev coverage check failed"):
+        train_model2(
+            manifest_path=manifest_path,
+            asap_dir=asap_dir,
+            maestro_dir=maestro_dir,
+            v040_cache_dir=None,
+            checkpoint_dir=None,
+            pdmx_clean_dir=None,
+            oof_grid_cache=empty_oof_cache,
+            init_ckpt=init_ckpt,
+            freeze_pass1=True,
+            output_dir=tmp_path / "run_fail",
+            num_steps=1,
+            batch_size=1,
+            num_workers=1,
+        )
+
+    # Populated OOF dev cache for dev_clean succeeds and emits best/last/step/history artifacts
+    beats = [0.25 * i for i in range(10)]
+    dbs = [0, 4, 8]
+    pg = BeatGridV2(
+        beats_sec=beats,
+        downbeat_indices=dbs,
+        metre_segments=[MetreSegment(0, 3, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        tempo_bpm_median=120.0,
+        beat_confidences=[1.0] * len(beats),
+    )
+    full_oof_cache = tmp_path / "full_oof.pkl"
+    build_oof_production_grid_cache(
+        manifest_path=manifest_path,
+        output_path=full_oof_cache,
+        fold_id="dev_only",
+        fold_piece_ids=["p_dev/perf.mid"],
+        items=[
+            {
+                "piece_id": "p_dev/perf.mid",
+                "work_id": "test::p_dev",
+                "split": "internal_dev",
+                "source_kind": "asap_clean",
+                "notes": [NoteEvent(0.125 * i, 0.125 * i + 0.1, 60, 80, f"n{i}") for i in range(4)],
+                "pedals": [],
+                "beats_sec": beats,
+                "downbeats_sec": [beats[i] for i in dbs],
+                "time_signatures": [(0.0, TimeSignature(4, 4), 4)],
+                "pred_grid": pg,
+            }
+        ],
+        allowed_splits=("internal_dev",),
+    )
+
+    out_dir = tmp_path / "run_ok"
+    repo_root = Path(__file__).resolve().parents[3]
+    sub_code = (
+        "from pathlib import Path; "
+        "from scorer.m2.train_model2 import train_model2; "
+        f"best = train_model2(manifest_path=Path({str(manifest_path)!r}), asap_dir=Path({str(asap_dir)!r}), "
+        f"maestro_dir=Path({str(maestro_dir)!r}), v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
+        f"oof_grid_cache=Path({str(full_oof_cache)!r}), init_ckpt=Path({str(init_ckpt)!r}), "
+        "freeze_pass1=True, enable_ottava_head=True, use_v3_dur_features=True, use_voice_rel_bias=True, "
+        f"output_dir=Path({str(out_dir)!r}), num_steps=3, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
+        "assert best.is_file()"
+    )
+    sub_env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+    proc = subprocess.run([sys.executable, "-c", sub_code], cwd=str(repo_root), env=sub_env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert (out_dir / "model2_best.pkl").is_file()
+    assert (out_dir / "model2_last.pkl").is_file()
+    assert (out_dir / "val_metrics.json").is_file()
+    hist_lines = [json.loads(line) for line in (out_dir / "train_history.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["step"] for r in hist_lines] == [0, 1, 2, 3]
+    assert 1 <= len(list(out_dir.glob("model2_step_*.pkl"))) <= 3
+
+
+def test_end_to_end_ottava_propagation_and_default_weight(tmp_path: Path) -> None:
+    """Verify note_ottava_probs survive score_piece_m2 -> restore_score_timestamps -> simplify -> diagnostics -> XML cleanly."""
+    assert DEFAULT_OTTAVA_NEURAL_WEIGHT == pytest.approx(0.75)
+
+    m1 = SymbolicBeatTrackerNNX(
+        Model1Config(
+            input_dim=M1_INPUT_DIM,
+            skip_dim=16,
+            d_model=32,
+            num_heads=2,
+            num_layers=1,
+            ffn_mult=2,
+            dropout_rate=0.0,
+            global_tokens=M1_GLOBAL_TOKENS,
+            global_dim=M1_GLOBAL_DIM,
+            cross_pos_dim=16,
+        ),
+        rngs=nnx.Rngs(3),
+    )
+    m2_v3 = TwoPassNoteRefinerNNX(
+        Model2Config(
+            d_model=48,
+            num_heads=4,
+            pass1_layers=1,
+            pass2_layers=1,
+            ffn_mult=2,
+            voice_dim=48,
+            full_window_voice_pointer=True,
+            dropout_rate=0.0,
+            enable_ottava_head=True,
+            use_v3_dur_features=True,
+            use_voice_rel_bias=True,
+        ),
+        rngs=nnx.Rngs(5),
+    )
+    m2_v3.pass2.ottava_head.bias[...] = jnp.asarray([-2.0, 3.0, -3.0], dtype=jnp.float32)
+
+    m2_v2 = TwoPassNoteRefinerNNX(
+        Model2Config(
+            d_model=32,
+            num_heads=2,
+            pass1_layers=1,
+            pass2_layers=1,
+            ffn_mult=2,
+            voice_dim=16,
+            full_window_voice_pointer=False,
+            dropout_rate=0.0,
+            enable_ottava_head=False,
+            use_v3_dur_features=False,
+            use_voice_rel_bias=False,
+        ),
+        rngs=nnx.Rngs(7),
+    )
+
+    rcfg = build_ios_runtime_config(m1, {}, m2_v3)
+    assert rcfg["model_version"] == "v0.5.0"
+    assert rcfg["ottava"] == {"neural_weight": pytest.approx(0.75)}
+
+    # Build a piece with high treble notes + 6-note simultaneous RH chord + quiet short ghost notes so easy simplify drops some
+    base_events: list[NoteEvent] = []
+    for i in range(16):
+        t0 = 0.1 + 0.5 * i
+        base_events.append(NoteEvent(t0, t0 + 0.42, 84 + (i % 4), 85, f"mel_{i}"))
+        if i in (2, 6):
+            # Quiet short ghost note (dropped by simplify)
+            base_events.append(NoteEvent(t0 + 0.15, t0 + 0.21, 67, 25, f"ghost_{i}"))
+        if i == 4:
+            # Dense 6-note chord on treble range (chord capping drops excess notes)
+            for k, p in enumerate((72, 74, 76, 79, 81, 83)):
+                base_events.append(NoteEvent(t0, t0 + 0.42, p, 70 + k, f"dense_{k}"))
+        base_events.append(NoteEvent(t0, t0 + 0.42, 48 + (i % 5), 78, f"lh_{i}"))
+
+    # 1. Zero leading trim + 2. Nonzero leading trim through public score_piece_m2 -> simplify_score_result
+    res_notrim, _ = score_piece_m2(
+        base_events, [], model1=m1, model1_extra={}, model2=m2_v3, lead_margin_sec=0.35
+    )
+    assert float(res_notrim.metadata["trim_offset_sec"]) == pytest.approx(0.0)
+    assert res_notrim.note_ottava_probs is not None
+    assert set(res_notrim.note_ottava_probs.keys()) == {qn.note_id for qn in res_notrim.notes}
+
+    shifted_events = [
+        NoteEvent(n.onset_sec + 3.0, n.offset_sec + 3.0, n.pitch, n.velocity, n.note_id)
+        for n in base_events
+    ]
+    res_trim, _ = score_piece_m2(
+        shifted_events, [], model1=m1, model1_extra={}, model2=m2_v3, lead_margin_sec=0.35
+    )
+    assert float(res_trim.metadata["trim_offset_sec"]) > 2.0
+    assert res_trim.note_ottava_probs is not None
+    assert set(res_trim.note_ottava_probs.keys()) == {qn.note_id for qn in res_trim.notes}
+    assert res_trim.note_ottava_probs is not res_trim.metadata["note_ottava_probs"]
+
+    for mode in ("clean", "easy"):
+        simp = simplify_score_result(res_trim, mode=mode)
+        assert len(simp.notes) < len(res_trim.notes)
+        assert simp.note_ottava_probs is not None
+        surv_ids = {qn.note_id for qn in simp.notes}
+        assert set(simp.note_ottava_probs.keys()) == surv_ids
+        assert set(simp.metadata["note_ottava_probs"].keys()) == surv_ids
+        assert simp.note_ottava_probs is not simp.metadata["note_ottava_probs"]
+
+    empty_src = copy.deepcopy(res_trim)
+    empty_src.notes = []
+    simp_empty = simplify_score_result(empty_src, mode="clean")
+    assert simp_empty.note_ottava_probs == {}
+    assert simp_empty.metadata["note_ottava_probs"] == {}
+
+    # Empty typed map {} falls back to populated metadata["note_ottava_probs"] during simplification
+    empty_typed_meta_fallback = copy.deepcopy(res_trim)
+    empty_typed_meta_fallback.note_ottava_probs = {}
+    simp_fb = simplify_score_result(empty_typed_meta_fallback, mode="easy")
+    assert simp_fb.note_ottava_probs is not None and len(simp_fb.note_ottava_probs) == len(simp_fb.notes)
+    assert set(simp_fb.note_ottava_probs.keys()) == {qn.note_id for qn in simp_fb.notes}
+    assert simp_fb.metadata["note_ottava_probs"] == simp_fb.note_ottava_probs
+
+    # 3. Legacy M2 v2 preserves None through score_piece_m2, restore_score_timestamps, and simplify_score_result
+    res_v2, _ = score_piece_m2(
+        shifted_events, [], model1=m1, model1_extra={}, model2=m2_v2, lead_margin_sec=0.35
+    )
+    assert res_v2.note_ottava_probs is None
+    assert "note_ottava_probs" not in res_v2.metadata
+    res_v2_simp = simplify_score_result(res_v2, mode="clean")
+    assert res_v2_simp.note_ottava_probs is None
+    assert "note_ottava_probs" not in res_v2_simp.metadata
+    empty_v2 = copy.deepcopy(res_v2)
+    empty_v2.notes = []
+    assert simplify_score_result(empty_v2, mode="clean").note_ottava_probs is None
+    assert "note_ottava_probs" not in simplify_score_result(empty_v2, mode="clean").metadata
+
+    # 4. Discriminating fixture WITHOUT metadata mirror: default neural_weight=0.75 vs heuristic=0.0
+    layout = _layout_from_bars([4, 4, 4])
+    clefs = {1: [(0, 3, "treble")], 2: [(0, 3, "bass")]}
+    step_map = {60: ("C", 4), 62: ("D", 4), 84: ("C", 6), 86: ("D", 6), 88: ("E", 6)}
+    hi_fig = [84, 86, 88, 86]
+    lo_sep = [60, 62]
+    disc_notes: list[QuantizedNote] = []
+    disc_probs: dict[str, tuple[float, float, float]] = {}
+    for m_idx in (1, 2):
+        # High 4-note figure separated across bars by low separator beats 2..4 -> heuristic emits 0 spans
+        bar_seq = [(k * 0.5, hi_fig[k], m_idx == 2) for k in range(len(hi_fig))]
+        if m_idx == 1:
+            bar_seq += [(2.0 + j * 1.0, lo_sep[j], False) for j in range(len(lo_sep))]
+        for k, (bib, p, is_bar2_hi) in enumerate(bar_seq):
+            oq = (m_idx - 1) * 4.0 + bib
+            dur_q = 0.5 if p >= 80 else 1.0
+            st, octv = step_map[p]
+            nid = f"m{m_idx}_{k}"
+            disc_notes.append(
+                QuantizedNote(
+                    note_id=nid, pitch=p, onset_sec=oq * 0.5, offset_sec=(oq + dur_q) * 0.5, velocity=80,
+                    onset_beat=oq, duration_beat=dur_q, onset_quarter=oq, duration_quarter=dur_q,
+                    measure=m_idx, beat_in_measure=bib, subdivision=2, staff=1, voice=1,
+                    step=st, alter=0, octave=octv,
+                )
+            )
+            # Only bar 2 high figure carries strong neural 8va confidence; heuristic alone emits 0 spans
+            disc_probs[nid] = (0.01, 0.98, 0.01) if is_bar2_hi else (0.96, 0.02, 0.02)
+
+    assert estimate_ottava_spans(disc_notes, clefs, layout, note_ottava_probs=disc_probs, neural_weight=0.0) == []
+    sp_def = estimate_ottava_spans(disc_notes, clefs, layout, note_ottava_probs=disc_probs)
+    sp_075 = estimate_ottava_spans(disc_notes, clefs, layout, note_ottava_probs=disc_probs, neural_weight=0.75)
+    assert sp_def == sp_075
+    assert len(sp_def) == 1 and sp_def[0].start_measure == 2 and sp_def[0].shift_type == "down"
+
+    sr_typed_only = ScoreResult(
+        beat_grid=_make_grid_4_4(3).to_legacy_beat_grid(),
+        key_fifths=0,
+        key_mode="major",
+        notes=disc_notes,
+        pedal_lines=[],
+        title="DiscrimOttava",
+        metadata={},
+        note_ottava_probs=disc_probs,
+    )
+    sr_restored = restore_score_timestamps(sr_typed_only, 1.25)
+    assert "note_ottava_probs" not in sr_restored.metadata
+    assert sr_restored.note_ottava_probs is not None
+    assert sr_restored.note_ottava_probs is not disc_probs
+    disc_probs["m2_0"] = (0.99, 0.01, 0.0)  # Verify mutation of caller dict does not alias restored result
+    assert sr_restored.note_ottava_probs["m2_0"] == pytest.approx((0.01, 0.98, 0.01))
+
+    # Strip metadata fallback explicitly & confirm both diagnostics and MusicXML export use typed field
+    rwi_typed = compute_repeat_writing_inconsistency(sr_restored)
+    rwi_heur = compute_repeat_writing_inconsistency(
+        ScoreResult(
+            beat_grid=sr_restored.beat_grid,
+            key_fifths=0,
+            key_mode="major",
+            notes=disc_notes,
+            pedal_lines=[],
+            metadata={},
+            note_ottava_probs=None,
+        )
+    )
+    assert int(rwi_typed["octave_inconsistent"]) > 0
+    assert int(rwi_heur["octave_inconsistent"]) == 0
+
+    xml_path = tmp_path / "discrim_typed_only.musicxml"
+    tree_typed = build_musicxml_tree(sr_restored, repeat_config=RepeatConfig(min_bars=99999))
+    tree_typed.write(xml_path, encoding="utf-8", xml_declaration=True)
+    v_typed = validate_musicxml(xml_path)
+    assert v_typed["valid"], f"DTD invalid: {v_typed}"
+    parsed = parse_musicxml_ottava(xml_path.read_bytes())
+    assert any(sp.is_clean_supported and sp.ottava_shift == 1 for sp in parsed["spans"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        pt_arr = pt.score.merge_parts(pt.load_score(str(xml_path))).note_array()
+    assert Counter(int(p) for p in pt_arr["pitch"]) == Counter(qn.pitch for qn in disc_notes)
