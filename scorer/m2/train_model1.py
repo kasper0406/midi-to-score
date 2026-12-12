@@ -1721,6 +1721,10 @@ def predict_batch_model1_global(
     return _pure_predict_batch_model1_global(gdef, state, x, valid_mask, x_global, global_mask)
 
 
+_ORIG_PREDICT_BATCH_MODEL1 = predict_batch_model1
+_ORIG_PREDICT_BATCH_MODEL1_GLOBAL = predict_batch_model1_global
+
+
 # ---------------------------------------------------------------------------
 # Full-Piece Overlapping Hann-Window Stitching & Calibration
 # ---------------------------------------------------------------------------
@@ -1770,7 +1774,12 @@ def predict_piece_model1(
     x_f32 = np.asarray(x_full, dtype=np.float32)
     g_tokens = int(getattr(model.config, "global_tokens", 0))
     g_full = extract_global_context_frames(x_f32) if g_tokens > 0 else None
-    m1_gdef, m1_state = nnx.split(model)
+    use_pure_m1 = isinstance(model, nnx.Module) and (
+        (predict_batch_model1_global is _ORIG_PREDICT_BATCH_MODEL1_GLOBAL)
+        if g_full is not None
+        else (predict_batch_model1 is _ORIG_PREDICT_BATCH_MODEL1)
+    )
+    m1_gdef, m1_state = nnx.split(model) if use_pure_m1 else (None, None)
     for b_start in range(0, len(starts), batch_size):
         chunk_starts = starts[b_start : b_start + batch_size]
         real_n = len(chunk_starts)
@@ -1797,21 +1806,21 @@ def predict_piece_model1(
             if g_full is not None:
                 xgs.append(xgs[-1])
                 gms.append(gms[-1])
+        x_j = jnp.asarray(np.stack(xs))
+        m_j = jnp.asarray(np.stack(ms))
         if g_full is not None:
-            out = _pure_predict_batch_model1_global(
-                m1_gdef,
-                m1_state,
-                jnp.asarray(np.stack(xs)),
-                jnp.asarray(np.stack(ms)),
-                jnp.asarray(np.stack(xgs)),
-                jnp.asarray(np.stack(gms)),
+            xg_j = jnp.asarray(np.stack(xgs))
+            gm_j = jnp.asarray(np.stack(gms))
+            out = (
+                _pure_predict_batch_model1_global(m1_gdef, m1_state, x_j, m_j, xg_j, gm_j)
+                if use_pure_m1
+                else predict_batch_model1_global(model, x_j, m_j, xg_j, gm_j)
             )
         else:
-            out = _pure_predict_batch_model1(
-                m1_gdef,
-                m1_state,
-                jnp.asarray(np.stack(xs)),
-                jnp.asarray(np.stack(ms)),
+            out = (
+                _pure_predict_batch_model1(m1_gdef, m1_state, x_j, m_j)
+                if use_pure_m1
+                else predict_batch_model1(model, x_j, m_j)
             )
         ev_np = np.asarray(out["event_logits"], dtype=np.float32)[:real_n]
         ibi_lg = np.asarray(out["ibi_logits"], dtype=np.float32)[:real_n]

@@ -926,6 +926,9 @@ def _predict_batch_beat_metre(
     return _pure_predict_batch_beat_metre(gdef, state, x_beats, valid_mask)
 
 
+_ORIG_PREDICT_BATCH_BEAT_METRE = _predict_batch_beat_metre
+
+
 def _predict_beat_metre_from_feats(
     model: BeatMetreTransformerNNX,
     feats: np.ndarray,
@@ -968,7 +971,8 @@ def _predict_beat_metre_from_feats(
     acc_oct = np.zeros((n_b, 3), dtype=np.float64)
     acc_w = np.zeros((n_b,), dtype=np.float64)
 
-    bm_gdef, bm_state = nnx.split(model)
+    use_pure_bm = isinstance(model, nnx.Module) and (_predict_batch_beat_metre is _ORIG_PREDICT_BATCH_BEAT_METRE)
+    bm_gdef, bm_state = nnx.split(model) if use_pure_bm else (None, None)
     for b_start in range(0, len(starts), batch_size):
         chunk = starts[b_start : b_start + batch_size]
         real_n = len(chunk)
@@ -990,7 +994,13 @@ def _predict_beat_metre_from_feats(
         while len(xs) < pad_b:
             xs.append(xs[-1])
             ms.append(ms[-1])
-        out = _pure_predict_batch_beat_metre(bm_gdef, bm_state, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
+        xb_j = jnp.asarray(np.stack(xs))
+        mb_j = jnp.asarray(np.stack(ms))
+        out = (
+            _pure_predict_batch_beat_metre(bm_gdef, bm_state, xb_j, mb_j)
+            if use_pure_bm
+            else _predict_batch_beat_metre(model, xb_j, mb_j)
+        )
         db_np = np.asarray(out["downbeat_logits"][:real_n], dtype=np.float64)
         grp_np = np.asarray(out["grouping_logits"][:real_n], dtype=np.float64)
         wts_np = np.asarray(out["written_ts_logits"][:real_n], dtype=np.float64)

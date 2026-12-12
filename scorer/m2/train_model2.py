@@ -865,6 +865,10 @@ def predict_batch_pass2(
     return _pure_predict_batch_pass2(gdef, state, x2, valid_mask)
 
 
+_ORIG_PREDICT_BATCH_PASS1 = predict_batch_pass1
+_ORIG_PREDICT_BATCH_PASS2 = predict_batch_pass2
+
+
 def _finalize_stitched_voice_log_probs(
     acc_v_lb: np.ndarray,
     w_v_lb: np.ndarray,
@@ -1187,7 +1191,8 @@ def predict_piece_model2(
     shared_enc = bool(getattr(model2.config, "shared_encoder", False))
     h1_windows: List[np.ndarray] = []
 
-    p1_gdef, p1_state = nnx.split(model2.pass1)
+    use_pure_p1 = isinstance(model2.pass1, nnx.Module) and (predict_batch_pass1 is _ORIG_PREDICT_BATCH_PASS1)
+    p1_gdef, p1_state = nnx.split(model2.pass1) if use_pure_p1 else (None, None)
     for b0 in range(0, len(starts), batch_size):
         b1 = min(len(starts), b0 + batch_size)
         real_n = b1 - b0
@@ -1201,7 +1206,13 @@ def predict_piece_model2(
         while len(xs) < pad_b:
             xs.append(xs[-1])
             ms.append(ms[-1])
-        out1 = _pure_predict_batch_pass1(p1_gdef, p1_state, jnp.asarray(np.stack(xs)), jnp.asarray(np.stack(ms)))
+        x1_b = jnp.asarray(np.stack(xs))
+        m1_b = jnp.asarray(np.stack(ms))
+        out1 = (
+            _pure_predict_batch_pass1(p1_gdef, p1_state, x1_b, m1_b)
+            if use_pure_p1
+            else predict_batch_pass1(model2.pass1, x1_b, m1_b)
+        )
         on_np = np.asarray(out1["onset_logits"][:real_n], dtype=np.float32)
         st_np = np.asarray(out1["staff_logits"][:real_n], dtype=np.float32)
         sc_np = np.asarray(out1["scale_logits"][:real_n], dtype=np.float32)
@@ -1238,12 +1249,17 @@ def predict_piece_model2(
     from .reconciler import _respects_user_locks
 
     def _locks_overlap_opening_window(win_lo: float, win_hi: float) -> bool:
+        anchor_hi = (
+            max(win_hi, float(grid.beats_sec[grid.downbeat_indices[0]]) + 0.05)
+            if grid.downbeat_indices
+            else win_hi
+        )
         for lk in grid.locks:
             t0 = float(lk.time_sec)
             if not math.isfinite(t0):
                 return True
             if lk.kind in ("beat", "downbeat"):
-                if win_lo - 0.05 <= t0 <= win_hi:
+                if win_lo - 0.05 <= t0 <= anchor_hi:
                     return True
             elif lk.kind in ("grouping", "written_ts", "tempo_scale"):
                 t1 = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
@@ -1358,7 +1374,8 @@ def predict_piece_model2(
             >= np.arange(1, v_lb_dim + 1, dtype=np.int32)[None, :]
         )
 
-    p2_gdef, p2_state = nnx.split(model2.pass2)
+    use_pure_p2 = isinstance(model2.pass2, nnx.Module) and (predict_batch_pass2 is _ORIG_PREDICT_BATCH_PASS2)
+    p2_gdef, p2_state = nnx.split(model2.pass2) if use_pure_p2 else (None, None)
     for b0 in range(0, len(starts), batch_size):
         b1 = min(len(starts), b0 + batch_size)
         real_n = b1 - b0
@@ -1381,7 +1398,13 @@ def predict_piece_model2(
             x2s.append(x2s[-1])
             ms.append(ms[-1])
 
-        out2 = _pure_predict_batch_pass2(p2_gdef, p2_state, jnp.asarray(np.stack(x2s)), jnp.asarray(np.stack(ms)))
+        x2_b = jnp.asarray(np.stack(x2s))
+        m2_b = jnp.asarray(np.stack(ms))
+        out2 = (
+            _pure_predict_batch_pass2(p2_gdef, p2_state, x2_b, m2_b)
+            if use_pure_p2
+            else predict_batch_pass2(model2.pass2, x2_b, m2_b)
+        )
         du_np = np.asarray(out2["duration_logits"][:real_n], dtype=np.float32)
         dl_np = np.asarray(out2["duration_log_q"][:real_n], dtype=np.float32)
         sp_np = np.asarray(out2["spelling_logits"][:real_n], dtype=np.float32)
