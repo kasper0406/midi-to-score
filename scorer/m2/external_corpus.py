@@ -2291,14 +2291,23 @@ def resolve_verified_external_shards(
                 f"Recompile the external corpus against {manifest_path}."
             )
 
-    shard_sha256s: Dict[str, str] = mdata.get("shard_sha256s", {})
+    shard_sha256s = mdata.get("shard_sha256s")
+    if verify_sha256 and (not isinstance(shard_sha256s, dict) or not shard_sha256s):
+        raise ValueError(
+            f"Missing or empty shard_sha256s in {ext_manifest_p} while verify_sha256=True"
+        )
     shard_paths: List[Path] = []
     for sname in listed_shards:
         sp = compiled_dir / str(sname)
         if not sp.is_file():
             raise FileNotFoundError(f"Listed external corpus shard missing: {sp}")
-        if verify_sha256 and str(sname) in shard_sha256s:
-            if _file_sha256(sp) != shard_sha256s[str(sname)]:
+        if verify_sha256:
+            exp_hash = str(shard_sha256s.get(str(sname), "") or "").strip()  # type: ignore[union-attr]
+            if not exp_hash:
+                raise ValueError(
+                    f"Missing SHA-256 entry for external corpus shard {sname!r} in {ext_manifest_p}"
+                )
+            if _file_sha256(sp) != exp_hash:
                 raise ValueError(f"SHA-256 mismatch for external corpus shard: {sp}")
         shard_paths.append(sp)
     return shard_paths
@@ -2324,12 +2333,29 @@ def iter_external_asap_pieces(
     max_pieces: Optional[int] = None,
     min_reliable_frac: float = 0.60,
     load_score_alignment: bool = False,
-    verify_sha256: bool = False,
+    verify_sha256: Optional[bool] = None,
     ottava_sidecar: Optional[Any] = None,
+    exclude_works_manifest: Optional[Path] = None,
+    split_policy_path: Optional[Path] = None,
 ) -> Iterator[AsapPiece]:
     """Stream manifest-verified external pieces one by one (low peak RAM)."""
+    exclusion_filter = None
+    if split_policy_path is not None or exclude_works_manifest is not None:
+        if verify_sha256 is False:
+            raise ValueError(
+                "Cannot disable verify_sha256=False when split_policy_path or exclude_works_manifest is active."
+            )
+        from .split_policy import build_exclusion_filter
+
+        exclusion_filter = build_exclusion_filter(
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
+            manifest_path=manifest_path,
+            external_manifest_path=Path(compiled_dir) / "external_corpus_manifest.json",
+        )
+    effective_verify_sha256 = True if exclusion_filter is not None else bool(verify_sha256)
     shard_paths = resolve_verified_external_shards(
-        compiled_dir, manifest_path=manifest_path, verify_sha256=verify_sha256
+        compiled_dir, manifest_path=manifest_path, verify_sha256=effective_verify_sha256
     )
     src_set = {s.strip().lower() for s in sources} if sources else None
     per_work_counts: Counter[str] = Counter()
@@ -2344,6 +2370,8 @@ def iter_external_asap_pieces(
                 if not _license_allowed(str(rec.get("license_tag", "nc")), license_filter):
                     continue
                 if src_set is not None and str(rec.get("corpus_source", "")).lower() not in src_set:
+                    continue
+                if exclusion_filter is not None and exclusion_filter.is_record_excluded(rec):
                     continue
                 aq = rec.get("alignment_quality", {})
                 if aq and float(aq.get("reliable_beat_frac", 1.0)) < min_reliable_frac:
@@ -2375,8 +2403,10 @@ def load_external_asap_pieces(
     max_pieces: Optional[int] = None,
     min_reliable_frac: float = 0.60,
     load_score_alignment: bool = False,
-    verify_sha256: bool = False,
+    verify_sha256: Optional[bool] = None,
     ottava_sidecar: Optional[Any] = None,
+    exclude_works_manifest: Optional[Path] = None,
+    split_policy_path: Optional[Path] = None,
 ) -> List[AsapPiece]:
     """Load manifest-verified external pieces as `AsapPiece` objects."""
     return list(
@@ -2391,6 +2421,8 @@ def load_external_asap_pieces(
             load_score_alignment=load_score_alignment,
             verify_sha256=verify_sha256,
             ottava_sidecar=ottava_sidecar,
+            exclude_works_manifest=exclude_works_manifest,
+            split_policy_path=split_policy_path,
         )
     )
 
@@ -2404,7 +2436,9 @@ def load_external_cached_pieces(
     max_perfs_per_work: Optional[int] = None,
     max_pieces: Optional[int] = None,
     min_reliable_frac: float = 0.60,
-    verify_sha256: bool = False,
+    verify_sha256: Optional[bool] = None,
+    exclude_works_manifest: Optional[Path] = None,
+    split_policy_path: Optional[Path] = None,
 ) -> List[Any]:
     """Stream manifest-verified external pieces directly into `CachedPieceData` for Model 1."""
     from .train_model1 import CachedPieceData
@@ -2420,6 +2454,8 @@ def load_external_cached_pieces(
         min_reliable_frac=min_reliable_frac,
         load_score_alignment=False,
         verify_sha256=verify_sha256,
+        exclude_works_manifest=exclude_works_manifest,
+        split_policy_path=split_policy_path,
     ):
         dur = max(
             float(p.duration_sec),

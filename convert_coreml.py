@@ -130,6 +130,66 @@ def convert_mlir_to_mlpackage(
     print(f"Saved Core ML bundle: {output_path}")
 
 
+_MODEL_SPECS = (
+    ("model1_beat_tracker.mlir", "MidiToScore_BeatTracker.mlpackage", MODEL1_INPUT_NAMES, MODEL1_OUTPUT_NAMES, True, True),
+    ("beat_metre_transformer.mlir", "MidiToScore_BeatMetre.mlpackage", BEAT_METRE_INPUT_NAMES, BEAT_METRE_OUTPUT_NAMES, False, False),
+    ("model2_pass1.mlir", "MidiToScore_NoteRefinerPass1.mlpackage", MODEL2_PASS1_INPUT_NAMES, MODEL2_PASS1_OUTPUT_NAMES, True, True),
+    ("model2_pass2.mlir", "MidiToScore_NoteRefinerPass2.mlpackage", MODEL2_PASS2_INPUT_NAMES, MODEL2_PASS2_OUTPUT_NAMES, True, True),
+)
+
+
+def _resolve_model_fp16(
+    mlir_dir: Path,
+    model_key: str,
+    *,
+    default_fp16: bool,
+    force_fp32: bool,
+) -> bool:
+    """Resolve model precision from `--fp32`, `runtime_config.json` compute_precision, or per-model default."""
+    if force_fp32:
+        return False
+    cfg_path = mlir_dir / "runtime_config.json"
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        meta = cfg.get("models", {}).get(model_key, {}) if isinstance(cfg.get("models"), dict) else {}
+        if isinstance(meta, dict):
+            raw_prec = meta.get("compute_precision")
+            if isinstance(raw_prec, str):
+                prec = raw_prec.strip().lower()
+                if prec in ("fp32", "float32", "fp32_explicit_required"):
+                    return False
+                if prec in ("fp16", "float16", "fp16_default"):
+                    return True
+    return bool(default_fp16)
+
+
+def resolve_conversion_plan(mlir_dir: Path, *, force_fp32: bool = False) -> List[dict]:
+    """Return concrete Core ML conversion entries (inputs, outputs, fp16 flag) for existing `.mlir` graphs."""
+    plan: List[dict] = []
+    for mlir_name, pkg_name, in_names, out_names, _req, default_fp16 in _MODEL_SPECS:
+        mp = mlir_dir / mlir_name
+        if not mp.is_file():
+            continue
+        eff_in, eff_out = _resolve_model_io_names(mlir_dir, mp.stem, in_names, out_names)
+        eff_fp16 = _resolve_model_fp16(
+            mlir_dir,
+            mp.stem,
+            default_fp16=default_fp16,
+            force_fp32=force_fp32,
+        )
+        plan.append(
+            {
+                "mlir_path": mp,
+                "pkg_name": pkg_name,
+                "model_key": mp.stem,
+                "input_names": eff_in,
+                "output_names": eff_out,
+                "fp16": eff_fp16,
+            }
+        )
+    return plan
+
+
 def main() -> None:
     root = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description="Convert StableHLO .mlir models to Core ML .mlpackage.")
@@ -138,23 +198,17 @@ def main() -> None:
     p.add_argument("--fp32", action="store_true", help="Keep FP32 compute instead of FP16.")
     args = p.parse_args()
 
-    fp16 = not args.fp32
-    specs = [
-        ("model1_beat_tracker.mlir", "MidiToScore_BeatTracker.mlpackage", MODEL1_INPUT_NAMES, MODEL1_OUTPUT_NAMES, True),
-        ("beat_metre_transformer.mlir", "MidiToScore_BeatMetre.mlpackage", BEAT_METRE_INPUT_NAMES, BEAT_METRE_OUTPUT_NAMES, False),
-        ("model2_pass1.mlir", "MidiToScore_NoteRefinerPass1.mlpackage", MODEL2_PASS1_INPUT_NAMES, MODEL2_PASS1_OUTPUT_NAMES, True),
-        ("model2_pass2.mlir", "MidiToScore_NoteRefinerPass2.mlpackage", MODEL2_PASS2_INPUT_NAMES, MODEL2_PASS2_OUTPUT_NAMES, True),
-    ]
-    missing = [mlir_name for mlir_name, _, _, _, req in specs if req and not (args.mlir_dir / mlir_name).is_file()]
+    missing = [mlir_name for mlir_name, _, _, _, req, _ in _MODEL_SPECS if req and not (args.mlir_dir / mlir_name).is_file()]
     if missing:
         raise FileNotFoundError(f"Required StableHLO graph(s) missing in {args.mlir_dir}: {', '.join(missing)}")
-    for mlir_name, pkg_name, in_names, out_names, _req in specs:
-        mp = args.mlir_dir / mlir_name
-        if mp.is_file():
-            eff_in, eff_out = _resolve_model_io_names(args.mlir_dir, mp.stem, in_names, out_names)
-            convert_mlir_to_mlpackage(
-                mp, args.output_dir / pkg_name, input_names=eff_in, output_names=eff_out, fp16=fp16
-            )
+    for item in resolve_conversion_plan(args.mlir_dir, force_fp32=bool(args.fp32)):
+        convert_mlir_to_mlpackage(
+            item["mlir_path"],
+            args.output_dir / item["pkg_name"],
+            input_names=item["input_names"],
+            output_names=item["output_names"],
+            fp16=bool(item["fp16"]),
+        )
 
 
 if __name__ == "__main__":

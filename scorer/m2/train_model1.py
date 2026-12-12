@@ -151,8 +151,20 @@ def load_asap_training_pool(
     *,
     splits: Sequence[str] = ("train", "internal_dev"),
     include_cluster_periodicity: bool = False,
+    split_policy_path: Optional[Path] = None,
+    exclude_works_manifest: Optional[Path] = None,
 ) -> Dict[str, List[CachedPieceData]]:
     """Load pre-encoded 50 Hz tensors for `(n)ASAP` train & internal_dev (clean + cached v0.5.0/v0.4.0 + degraded)."""
+    exclusion_filter = None
+    if split_policy_path is not None or exclude_works_manifest is not None:
+        from .split_policy import build_exclusion_filter
+
+        exclusion_filter = build_exclusion_filter(
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
+            manifest_path=manifest_path,
+            asap_train_mode=True,
+        )
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     rows_by_id = {r["piece_id"]: r for r in manifest["rows"] if r["split"] in splits}
 
@@ -197,6 +209,10 @@ def load_asap_training_pool(
     for idx, e in enumerate(entries, start=1):
         row = rows_by_id[e.piece_id]
         sp = row["split"]
+        if sp == "train" and exclusion_filter is not None and exclusion_filter.is_excluded(
+            row["canonical_work_id"], asap_train_mode=True
+        ):
+            continue
         piece = load_asap_piece(e, asap_dir, maestro_dir, annotations=anns, load_score_alignment=False)
 
         clean_item = _pack_piece_for_ram(
@@ -283,9 +299,21 @@ def load_pdmx_scores(
     *,
     manifest_path: Optional[Path] = None,
     max_scores: Optional[int] = None,
+    split_policy_path: Optional[Path] = None,
+    exclude_works_manifest: Optional[Path] = None,
 ) -> List[Tuple[List[ScoreBar], List[ScoreNote], bool]]:
     """Load manifest-verified filtered PDMX scores from `.jsonl.gz` shards into lightweight tuples."""
     from .pdmx_filter import resolve_pdmx_shards
+
+    exclusion_filter = None
+    if split_policy_path is not None or exclude_works_manifest is not None:
+        from .split_policy import build_exclusion_filter
+
+        exclusion_filter = build_exclusion_filter(
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
+            manifest_path=manifest_path,
+        )
 
     pdmx_clean_dir = Path(pdmx_clean_dir)
     if not pdmx_clean_dir.is_dir():
@@ -296,6 +324,8 @@ def load_pdmx_scores(
         with gzip.open(sp, "rt", encoding="utf-8") as f:
             for line in f:
                 rec = json.loads(line)
+                if exclusion_filter is not None and exclusion_filter.is_record_excluded(rec):
+                    continue
                 bars = [ScoreBar(float(b[0]), float(b[1]), int(b[2]), int(b[3])) for b in rec["bars"]]
                 notes = [ScoreNote(float(n[0]), float(n[1]), int(n[2]), int(n[3]), int(n[4])) for n in rec["notes"]]
                 ts_set = {(b.ts_num, b.ts_den) for b in bars}
@@ -499,10 +529,22 @@ def load_pdmx_multi_ts_scores(
     min_segment_bars: int = 2,
     dedup: bool = True,
     multi_ts_only: bool = True,
+    split_policy_path: Optional[Path] = None,
+    exclude_works_manifest: Optional[Path] = None,
 ) -> List[Tuple[List[ScoreBar], List[ScoreNote], bool]]:
     """Incrementally load filtered & canonical-deduplicated PDMX scores with bounded memory."""
     from .pdmx_filter import resolve_pdmx_shards
     from .synth import clean_spurious_short_ts_bars
+
+    exclusion_filter = None
+    if split_policy_path is not None or exclude_works_manifest is not None:
+        from .split_policy import build_exclusion_filter
+
+        exclusion_filter = build_exclusion_filter(
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
+            manifest_path=manifest_path,
+        )
 
     pdmx_clean_dir = Path(pdmx_clean_dir)
     if not pdmx_clean_dir.is_dir():
@@ -520,6 +562,8 @@ def load_pdmx_multi_ts_scores(
         with gzip.open(sp, "rt", encoding="utf-8") as f:
             for line in f:
                 rec = json.loads(line)
+                if exclusion_filter is not None and exclusion_filter.is_record_excluded(rec):
+                    continue
                 bars = [ScoreBar(float(b[0]), float(b[1]), int(b[2]), int(b[3])) for b in rec["bars"]]
                 use_bars = clean_spurious_short_ts_bars(bars)
                 segs = extract_pdmx_ts_segments(use_bars)
@@ -2299,6 +2343,8 @@ def train_model1(
     grad_accum: int = 1,
     num_workers: int = 12,
     seed: int = 42,
+    split_policy_path: Optional[Path] = None,
+    exclude_works_manifest: Optional[Path] = None,
 ) -> Path:
     import multiprocessing as mp
     import queue
@@ -2308,6 +2354,21 @@ def train_model1(
     output_dir.mkdir(parents=True, exist_ok=True)
     if init_ckpt is not None and not Path(init_ckpt).is_file():
         raise FileNotFoundError(f"Initial Model 1 checkpoint not found: {init_ckpt}")
+
+    if split_policy_path is not None or exclude_works_manifest is not None:
+        from .split_policy import build_exclusion_filter
+
+        build_exclusion_filter(
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
+            manifest_path=manifest_path,
+            external_manifest_path=(
+                Path(external_dir) / "external_corpus_manifest.json"
+                if (external_dir is not None and Path(external_dir).is_dir())
+                else None
+            ),
+            asap_train_mode=True,
+        )
 
     # Resolve and validate input_dim BEFORE building CPU feature pools so conflicts fail loudly!
     init_payload = None
@@ -2341,6 +2402,8 @@ def train_model1(
         v050_cache_dir=v050_cache_dir,
         v050_checkpoint_dir=v050_checkpoint_dir,
         include_cluster_periodicity=include_cluster_periodicity,
+        split_policy_path=split_policy_path,
+        exclude_works_manifest=exclude_works_manifest,
     )
     pools["train_external"] = []
     if external_dir is not None and Path(external_dir).is_dir():
@@ -2351,6 +2414,8 @@ def train_model1(
             manifest_path=manifest_path,
             license_filter=external_license,
             max_perfs_per_work=external_max_perfs_per_work,
+            exclude_works_manifest=exclude_works_manifest,
+            split_policy_path=split_policy_path,
         )
     work_buckets = {
         k: _group_pool_by_work(pools[k])
@@ -2371,9 +2436,16 @@ def train_model1(
                 min_segment_bars=int(min_segment_bars),
                 dedup=True,
                 multi_ts_only=False,
+                split_policy_path=split_policy_path,
+                exclude_works_manifest=exclude_works_manifest,
             )
         else:
-            pdmx_scores = load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path)
+            pdmx_scores = load_pdmx_scores(
+                pdmx_clean_dir,
+                manifest_path=manifest_path,
+                split_policy_path=split_policy_path,
+                exclude_works_manifest=exclude_works_manifest,
+            )
     else:
         pdmx_scores = []
     pdmx_rare_indices = [i for i, sc in enumerate(pdmx_scores) if sc[2]]
@@ -2789,6 +2861,8 @@ def main() -> None:
     p.add_argument("--min-segment-bars", type=int, default=2, help="Minimum contiguous bars per TS segment for multi-TS eligibility.")
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--num-workers", type=int, default=12)
+    p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
+    p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional excluded-works manifest (reserved_dev_8vb_manifest.json or ext_stress_v2_manifest.json).")
     args = p.parse_args()
 
     train_model1(
@@ -2827,6 +2901,8 @@ def main() -> None:
         min_segment_bars=int(args.min_segment_bars),
         grad_accum=args.grad_accum,
         num_workers=args.num_workers,
+        split_policy_path=args.split_policy,
+        exclude_works_manifest=args.exclude_works_manifest,
     )
 
 

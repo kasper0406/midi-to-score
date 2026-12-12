@@ -38,7 +38,7 @@ import pickle
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -473,6 +473,212 @@ def _find_v050_cache_json(v050_dir: Path, piece_id: str) -> Optional[Path]:
     return cands[0] if cands else None
 
 
+class TrunkCacheVerificationError(ValueError):
+    """Raised when an ES trunk cache fails split-policy or anti-leakage verification."""
+
+
+def _file_sha256_or_empty(path: Optional[Path]) -> str:
+    if path is None or not Path(path).is_file():
+        return ""
+    from .ottava_labels import compute_file_sha256
+
+    return compute_file_sha256(Path(path))
+
+
+def _dir_inventory_digest(dir_path: Optional[Path]) -> str:
+    import hashlib
+
+    if dir_path is None or not Path(dir_path).is_dir():
+        return "missing"
+    entries = []
+    for p in sorted(Path(dir_path).rglob("*.json")):
+        try:
+            st = p.stat()
+            entries.append((p.relative_to(dir_path).as_posix(), int(st.st_size), int(st.st_mtime_ns)))
+        except OSError:
+            continue
+    encoded = json.dumps(entries, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _load_external_piece_work_map(shard_paths: Sequence[Path]) -> Dict[str, str]:
+    """Scan verified external `.jsonl.gz` shards for authoritative `{piece_id: canonical_work_id}` mapping."""
+    import gzip
+    from .split_policy import extract_record_work_id, normalize_work_id
+
+    piece_to_wid: Dict[str, str] = {}
+    for sp in shard_paths:
+        with gzip.open(sp, "rt", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                pid = str(rec.get("piece_id", ""))
+                if not pid:
+                    continue
+                wid_comp = canonical_work_id(str(rec.get("composer", "") or ""), str(rec.get("title", "") or ""))
+                wid_rec = normalize_work_id(extract_record_work_id(rec))
+                wid = wid_comp if wid_comp and wid_comp != "::" else wid_rec
+                prev = piece_to_wid.get(pid)
+                if prev is not None and prev != wid:
+                    raise TrunkCacheVerificationError(
+                        f"Duplicate external piece_id {pid!r} with conflicting work_ids: {prev!r} vs {wid!r}"
+                    )
+                piece_to_wid[pid] = wid
+    return piece_to_wid
+
+
+def verify_es_trunk_cache_payload(
+    cached: Any,
+    *,
+    expected_fp: Mapping[str, Any],
+    protected_wids: AbstractSet[str],
+    dev_rows: Mapping[str, Any],
+    heldout_wids: AbstractSet[str],
+    train_rows: Optional[Mapping[str, Any]] = None,
+    heldout_rows: Optional[Mapping[str, Any]] = None,
+    include_external: Optional[bool] = None,
+    ext_piece_to_wid: Optional[Mapping[str, str]] = None,
+    exclusion_filter: Optional[Any] = None,
+) -> Tuple[List[dict], List[dict]]:
+    """Fail-closed validation of cached ES trunk records, authoritative split mappings, and policy digest."""
+    from .split_policy import _expand_equiv_keys_from_ids_and_keys, _normalize_eq_set, _normalize_id_set, is_work_excluded, normalize_work_id
+
+    if not isinstance(cached, dict):
+        raise TrunkCacheVerificationError("Invalid ES trunk cache payload (not a dict)")
+    fp = cached.get("fingerprint")
+    if not isinstance(fp, Mapping):
+        raise TrunkCacheVerificationError("ES trunk cache missing fingerprint dictionary")
+    if fp.get("split_policy_sha256") != expected_fp.get("split_policy_sha256"):
+        raise TrunkCacheVerificationError(
+            f"ES trunk cache split_policy_sha256 mismatch: "
+            f"cached={fp.get('split_policy_sha256')!r}, expected={expected_fp.get('split_policy_sha256')!r}"
+        )
+    if fp.get("exclude_filter_digest") != expected_fp.get("exclude_filter_digest"):
+        raise TrunkCacheVerificationError(
+            f"ES trunk cache exclude_filter_digest mismatch: "
+            f"cached={fp.get('exclude_filter_digest')!r}, expected={expected_fp.get('exclude_filter_digest')!r}"
+        )
+    if dict(fp) != dict(expected_fp):
+        raise TrunkCacheVerificationError("ES trunk cache fingerprint mismatch")
+
+    eff_include_external = (
+        bool(expected_fp.get("include_external", True))
+        if include_external is None
+        else bool(include_external)
+    )
+    norm_protected = {normalize_work_id(w) for w in protected_wids}
+    norm_heldout = {normalize_work_id(w) for w in heldout_wids}
+
+    tr_r = cached["train_records"]
+    dv_r = cached["dev_records"]
+    for r in tr_r:
+        pid = str(r.get("piece_id", ""))
+        wid = normalize_work_id(str(r.get("work_id", "")))
+        sk = str(r.get("source_kind", ""))
+        if not pid or not wid:
+            raise TrunkCacheVerificationError("Cached ES train record missing piece_id or work_id")
+        if heldout_rows is not None and pid in heldout_rows:
+            raise TrunkCacheVerificationError(
+                f"Blind/excluded ASAP piece_id leaked into cached ES train records: {pid!r}"
+            )
+        if pid in dev_rows:
+            raise TrunkCacheVerificationError(
+                f"internal_dev piece_id leaked into cached ES train records: {pid!r}"
+            )
+        if wid in norm_protected:
+            raise TrunkCacheVerificationError("Leakage in cached ES train records (protected work_id)!")
+
+        if sk.startswith("asap"):
+            if train_rows is not None:
+                if pid not in train_rows:
+                    raise TrunkCacheVerificationError(
+                        f"Cached ASAP train piece_id {pid!r} not in authoritative asap train split!"
+                    )
+                auth_wid = normalize_work_id(str(train_rows[pid]["canonical_work_id"]))
+                if wid != auth_wid:
+                    raise TrunkCacheVerificationError(
+                        f"Cached ASAP train piece_id {pid!r} work_id mismatch: cached={wid!r} != manifest={auth_wid!r}"
+                    )
+            is_asap_verified = True
+        else:
+            if not eff_include_external:
+                raise TrunkCacheVerificationError(
+                    f"External record {pid!r} present in cached ES train records while include_external=False"
+                )
+            if train_rows is not None and pid in train_rows:
+                raise TrunkCacheVerificationError(
+                    f"ASAP piece_id {pid!r} cached under non-ASAP source_kind={sk!r}"
+                )
+            if ext_piece_to_wid is None:
+                raise TrunkCacheVerificationError(
+                    f"External record {pid!r} present in cached ES train records without verified external corpus manifest!"
+                )
+            if pid not in ext_piece_to_wid:
+                raise TrunkCacheVerificationError(
+                    f"Cached external train piece_id {pid!r} not found in verified external shards!"
+                )
+            auth_ext_wid = normalize_work_id(str(ext_piece_to_wid[pid]))
+            if wid != auth_ext_wid:
+                raise TrunkCacheVerificationError(
+                    f"Cached external train piece_id {pid!r} work_id mismatch: cached={wid!r} != corpus={auth_ext_wid!r}"
+                )
+            is_asap_verified = False
+
+        if exclusion_filter is not None and exclusion_filter.is_excluded(wid, asap_train_mode=is_asap_verified):
+            raise TrunkCacheVerificationError(
+                f"Excluded work present in cached ES train records: {wid!r} (source={sk!r})"
+            )
+
+    for r in dv_r:
+        pid = str(r.get("piece_id", ""))
+        wid = normalize_work_id(str(r.get("work_id", "")))
+        if pid not in dev_rows:
+            raise TrunkCacheVerificationError(
+                f"Cached ES dev record {pid!r} outside authoritative internal_dev!"
+            )
+        if heldout_rows is not None and pid in heldout_rows:
+            raise TrunkCacheVerificationError(
+                f"Held-out/excluded piece_id leaked into cached ES dev records: {pid!r}"
+            )
+        if train_rows is not None and pid in train_rows:
+            raise TrunkCacheVerificationError(
+                f"Train piece_id leaked into cached ES dev records: {pid!r}"
+            )
+        auth_dev_wid = normalize_work_id(str(dev_rows[pid]["canonical_work_id"]))
+        if wid != auth_dev_wid or wid in norm_heldout:
+            raise TrunkCacheVerificationError(
+                f"Cached ES dev record {pid!r} work_id mismatch: cached={wid!r} != manifest={auth_dev_wid!r}"
+            )
+
+    if exclusion_filter is not None:
+        pol = exclusion_filter.policy
+        non_dev_wids: Set[str] = set()
+        non_dev_eqs: Set[str] = set()
+        if pol is not None:
+            dev_cohort_wids = _normalize_id_set(pol.cohorts.get("asap_internal_dev", {}).get("canonical_work_ids", ()))
+            non_dev_wids.update(pol.excluded_work_ids - dev_cohort_wids)
+            for c_name, c_info in pol.cohorts.items():
+                if c_name != "asap_internal_dev":
+                    c_wids = _normalize_id_set(c_info.get("canonical_work_ids", ()))
+                    c_eqs = _normalize_eq_set(c_info.get("work_equiv_keys", ()))
+                    non_dev_eqs.update(_expand_equiv_keys_from_ids_and_keys(c_wids, c_eqs))
+        if exclusion_filter.manifest_excluded_work_ids or exclusion_filter.manifest_excluded_equiv_keys:
+            non_dev_wids.update(exclusion_filter.manifest_excluded_work_ids)
+            non_dev_eqs.update(exclusion_filter.manifest_excluded_equiv_keys)
+        if non_dev_wids or non_dev_eqs:
+            for r in dv_r:
+                if is_work_excluded(
+                    str(r.get("work_id", "")),
+                    extra_excluded_work_ids=non_dev_wids,
+                    extra_excluded_eq_keys=non_dev_eqs,
+                ):
+                    raise TrunkCacheVerificationError(
+                        f"Excluded work present in cached ES dev records: {r.get('work_id')!r}"
+                    )
+    return tr_r, dv_r
+
+
 def load_es_dataset_records(
     *,
     manifest_path: Path,
@@ -486,16 +692,48 @@ def load_es_dataset_records(
     include_external: bool = True,
     max_single_ts_train_works: int = 240,
     seed: int = 42,
+    split_policy_path: Optional[Path] = None,
+    exclude_works_manifest: Optional[Path] = None,
+    allow_stale_cache_rebuild: bool = True,
 ) -> Tuple[List[dict], List[dict], BeatMetreTransformerNNX, dict]:
     """Load strictly split-verified `train` and `internal_dev` records with precomputed trunk activations `h`."""
     import hashlib
+    from .external_corpus import resolve_verified_external_shards
+    from .ottava_labels import compute_file_sha256
+    from .split_policy import build_exclude_filter_digest, build_exclusion_filter
+
+    ext_dir_path = Path(external_dir) if (include_external and external_dir is not None) else None
+    ext_dir_exists = bool(ext_dir_path is not None and ext_dir_path.is_dir())
+    ext_manifest_p = (ext_dir_path / "external_corpus_manifest.json") if ext_dir_exists and ext_dir_path is not None else None
+
+    exclusion_filter = None
+    if split_policy_path is not None or exclude_works_manifest is not None:
+        exclusion_filter = build_exclusion_filter(
+            split_policy_path=split_policy_path,
+            exclude_works_manifest=exclude_works_manifest,
+            manifest_path=manifest_path,
+            external_manifest_path=ext_manifest_p,
+        )
+
+    # Always verify external corpus manifest/shards upfront when external data is referenced (even on cache hit).
+    ext_manifest_sha256 = ""
+    verified_ext_shards: List[Path] = []
+    if ext_dir_exists and ext_dir_path is not None:
+        verified_ext_shards = resolve_verified_external_shards(
+            ext_dir_path,
+            manifest_path=manifest_path,
+            verify_sha256=bool(exclusion_filter is not None),
+        )
+        assert ext_manifest_p is not None
+        ext_manifest_sha256 = compute_file_sha256(ext_manifest_p)
+
     manifest_text = Path(manifest_path).read_text(encoding="utf-8")
     manifest = json.loads(manifest_text)
     rows = manifest["rows"]
 
     train_rows = {r["piece_id"]: r for r in rows if r["split"] == "train"}
     dev_rows = {r["piece_id"]: r for r in rows if r["split"] == "internal_dev"}
-    heldout_rows = {r["piece_id"]: r for r in rows if r["split"] == "heldout_eval"}
+    heldout_rows = {r["piece_id"]: r for r in rows if r["split"] in ("heldout_eval", "excluded_overlap")}
 
     train_wids = {r["canonical_work_id"] for r in train_rows.values()}
     dev_wids = {r["canonical_work_id"] for r in dev_rows.values()}
@@ -508,35 +746,71 @@ def load_es_dataset_records(
     bm_model, bm_extra = load_beat_metre_checkpoint(bm_ckpt_path)
     feat_dim = int(bm_model.config.feature_dim)
 
-    st_bm = bm_ckpt_path.stat()
     manifest_sha256 = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
+    split_policy_sha256 = exclusion_filter.split_policy_sha256 if exclusion_filter is not None else ""
+    exclude_filter_digest = (
+        exclusion_filter.filter_digest
+        if exclusion_filter is not None
+        else build_exclude_filter_digest()
+    )
     cache_fp = {
-        "schema_version": 2,
+        "schema_version": 4,
         "manifest_sha256": manifest_sha256,
         "bm_ckpt": str(bm_ckpt_path.resolve()),
-        "bm_mtime": float(st_bm.st_mtime),
-        "bm_size": int(st_bm.st_size),
+        "bm_ckpt_sha256": compute_file_sha256(bm_ckpt_path),
+        "m1_cache": str(Path(m1_cache_path).resolve()),
+        "m1_cache_sha256": _file_sha256_or_empty(Path(m1_cache_path)),
+        "v050_cache_dir": str(Path(v050_cache_dir).resolve()),
+        "v050_cache_digest": _dir_inventory_digest(Path(v050_cache_dir)),
+        "external_dir": str(ext_dir_path.resolve()) if ext_dir_path is not None else "",
+        "external_dir_exists": ext_dir_exists,
+        "external_manifest_sha256": ext_manifest_sha256,
         "include_external": bool(include_external),
         "max_single_ts_train_works": int(max_single_ts_train_works),
+        "seed": int(seed),
+        "split_policy_sha256": split_policy_sha256,
+        "exclude_manifest_sha256": exclusion_filter.exclude_manifest_sha256 if exclusion_filter is not None else "",
+        "exclude_filter_digest": exclude_filter_digest,
     }
     if trunk_cache_path.is_file():
+        fp_matches = False
         try:
             cached = pickle.loads(trunk_cache_path.read_bytes())
-            if isinstance(cached, dict) and cached.get("fingerprint") == cache_fp:
-                tr_r = cached["train_records"]
-                dv_r = cached["dev_records"]
-                # Verify zero leakage AND active dev-split membership on cached payload
-                assert all(r["work_id"] not in protected_wids for r in tr_r), "Leakage in cached ES train records!"
-                assert all(
-                    (r["piece_id"] in dev_rows) and (r["work_id"] not in heldout_wids)
-                    for r in dv_r
-                ), "Cached ES dev records contain entries outside current internal_dev!"
-                print(
-                    f"[ES Data] Loaded trunk cache ({len(tr_r)} train, {len(dv_r)} internal_dev) from {trunk_cache_path}",
-                    flush=True,
-                )
-                return tr_r, dv_r, bm_model, bm_extra
+            fp_matches = isinstance(cached, dict) and dict(cached.get("fingerprint") or {}) == cache_fp
+            has_ext_records = isinstance(cached, dict) and any(
+                isinstance(r, Mapping) and not str(r.get("source_kind", "")).startswith("asap")
+                for r in cached.get("train_records", ())
+            )
+            cached_ext_map = (
+                _load_external_piece_work_map(verified_ext_shards)
+                if (has_ext_records and include_external and ext_dir_exists and verified_ext_shards)
+                else None
+            )
+            tr_r, dv_r = verify_es_trunk_cache_payload(
+                cached,
+                expected_fp=cache_fp,
+                protected_wids=protected_wids,
+                dev_rows=dev_rows,
+                heldout_wids=heldout_wids,
+                train_rows=train_rows,
+                heldout_rows=heldout_rows,
+                include_external=include_external,
+                ext_piece_to_wid=cached_ext_map,
+                exclusion_filter=exclusion_filter,
+            )
+            print(
+                f"[ES Data] Loaded trunk cache ({len(tr_r)} train, {len(dv_r)} internal_dev) from {trunk_cache_path}",
+                flush=True,
+            )
+            return tr_r, dv_r, bm_model, bm_extra
+        except TrunkCacheVerificationError as exc:
+            # Never swallow leakage when the cache claims the active fingerprint, or when rebuild is disallowed.
+            if fp_matches or not allow_stale_cache_rebuild:
+                raise
+            print(f"[ES Data] Rejecting stale trunk cache and rebuilding ({exc})...", flush=True)
         except Exception as exc:
+            if not allow_stale_cache_rebuild:
+                raise
             print(f"[ES Data] Rebuilding trunk cache ({exc})...", flush=True)
 
     m1_raw = pickle.loads(Path(m1_cache_path).read_bytes())
@@ -558,6 +832,8 @@ def load_es_dataset_records(
         wid = dev_rows[e.piece_id]["canonical_work_id"] if is_dev else train_rows[e.piece_id]["canonical_work_id"]
         if is_tr:
             assert wid not in protected_wids
+            if exclusion_filter is not None and exclusion_filter.is_excluded(wid, asap_train_mode=True):
+                continue
 
         rc = m1_items.get((e.piece_id, "asap_v050_fr"))
         if rc is None:
@@ -595,6 +871,8 @@ def load_es_dataset_records(
             license_filter="all",
             max_perfs_per_work=4,
             load_score_alignment=False,
+            exclude_works_manifest=exclude_works_manifest,
+            split_policy_path=split_policy_path,
         )
         for ep in ext_pieces:
             sk = f"ext_{ep.corpus_source}"
@@ -603,6 +881,8 @@ def load_es_dataset_records(
                 continue
             wid = canonical_work_id(ep.composer, ep.title)
             assert wid not in protected_wids, f"External work leaked into protected set: {wid}"
+            if exclusion_filter is not None and exclusion_filter.is_excluded(wid, asap_train_mode=False):
+                continue
             raw_train.append(
                 {
                     "piece_id": ep.piece_id,
@@ -698,15 +978,37 @@ def load_es_dataset_records(
     train_records = _finalize(balanced_train, keep_notes=False, label="train")
     dev_records = _finalize(raw_dev, keep_notes=True, label="internal_dev")
 
+    payload = {
+        "fingerprint": cache_fp,
+        "train_records": train_records,
+        "dev_records": dev_records,
+    }
+    rebuilt_ext_map: Optional[Dict[str, str]] = (
+        {
+            str(r["piece_id"]): str(r["work_id"])
+            for r in train_records
+            if not str(r.get("source_kind", "")).startswith("asap")
+        }
+        if (include_external and ext_dir_exists)
+        else None
+    )
+    verify_es_trunk_cache_payload(
+        payload,
+        expected_fp=cache_fp,
+        protected_wids=protected_wids,
+        dev_rows=dev_rows,
+        heldout_wids=heldout_wids,
+        train_rows=train_rows,
+        heldout_rows=heldout_rows,
+        include_external=include_external,
+        ext_piece_to_wid=rebuilt_ext_map,
+        exclusion_filter=exclusion_filter,
+    )
     trunk_cache_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = trunk_cache_path.with_suffix(".tmp")
     with tmp_p.open("wb") as f:
         pickle.dump(
-            {
-                "fingerprint": cache_fp,
-                "train_records": train_records,
-                "dev_records": dev_records,
-            },
+            payload,
             f,
             protocol=pickle.HIGHEST_PROTOCOL,
         )
@@ -1075,6 +1377,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--eval-every", type=int, default=6)
     p.add_argument("--max-single-works", type=int, default=240)
     p.add_argument("--no-external", action="store_true")
+    p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
+    p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional excluded-works manifest (reserved_dev_8vb_manifest.json or ext_stress_v2_manifest.json).")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -1094,6 +1398,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         include_external=not args.no_external,
         max_single_ts_train_works=int(args.max_single_works),
         seed=int(args.seed),
+        split_policy_path=args.split_policy,
+        exclude_works_manifest=args.exclude_works_manifest,
     )
 
     # Verify exact linearity identity: Head(h_stitched) == _predict_beat_metre_from_feats(feats)
