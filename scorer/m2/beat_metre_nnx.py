@@ -1327,7 +1327,6 @@ def repair_grid_local_octaves_two_pass(
     non_1x_prior_penalty: float = 0.0,
     min_span_conf: float = 0.50,
     min_p1x_gain: float = 0.005,
-    use_rust: bool = True,
 ) -> Tuple[BeatGridV2, Dict[str, np.ndarray], bool]:
     """Closed-loop 2-pass local octave repair using BeatMetre `octave_logits` -> Rust DP `tempo_scale` locks."""
     from dataclasses import replace as _dc_replace
@@ -1438,7 +1437,6 @@ def repair_grid_local_octaves_two_pass(
             emissions,
             locks=list(locks) + local_locks,
             config=pass2_cfg,
-            use_rust=use_rust,
         )
     except ValueError:
         return grid, bm_preds, False
@@ -3928,7 +3926,6 @@ def _precompute_m1_subprocess(model1_ckpt_str: str, in_path_str: str, out_path_s
             model1_extra=m1_extra,
             reconciler_cfg=rec_cfg,
             offset_semantics=offset_sem,
-            use_rust=True,
             precomputed_emissions=em_with_origin,
             return_aux=True,
         )

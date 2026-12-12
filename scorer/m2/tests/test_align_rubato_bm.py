@@ -1067,7 +1067,7 @@ def test_fit_reconciler_calibration_conservative_inherited_guardrail(monkeypatch
         lambda _m, _x, batch_size=2: {"event_logits": np.zeros((100, 3), dtype=np.float32)},
     )
 
-    def _fake_reconcile(em_u, config=None, use_rust=True):
+    def _fake_reconcile(em_u, config=None):
         # Encode b_bt, anch, and domain marker via beats_sec / downbeats_sec
         b_bt = round(float(em_u["event_logits"][0, 1]), 2)
         is_clean = float(em_u["event_logits"][0, 0]) > 5.0

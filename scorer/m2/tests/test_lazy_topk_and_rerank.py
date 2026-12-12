@@ -164,44 +164,7 @@ def _make_grid(
     )
 
 
-def test_reconcile_beats_topk_lazy_gating_and_zero_dp_written_ts_first(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: List[str] = []
-    primary_calls: List[int] = []
-    orig_primary = reconciler_mod.reconcile_beats_semi_markov
-    orig_run = reconciler_mod._run_reconcile_candidate
-
-    def _spy_primary(*args, **kwargs):
-        primary_calls.append(len(args))
-        return orig_primary(*args, **kwargs)
-
-    def _spy_run(
-        emissions,
-        base_locks,
-        cand_locks,
-        cand_cfg,
-        hypothesis_kind,
-        ibi_prior,
-        use_rust,
-        *,
-        score_config=None,
-    ):
-        calls.append(str(hypothesis_kind))
-        return orig_run(
-            emissions,
-            base_locks,
-            cand_locks,
-            cand_cfg,
-            hypothesis_kind,
-            ibi_prior,
-            use_rust,
-            score_config=score_config,
-        )
-
-    monkeypatch.setattr(reconciler_mod, "reconcile_beats_semi_markov", _spy_primary)
-    monkeypatch.setattr(reconciler_mod, "_run_reconcile_candidate", _spy_run)
-
+def test_reconcile_beats_topk_lazy_gating_and_zero_dp_written_ts_first() -> None:
     # 1. Unambiguous 4/4 emissions: k=1 runs 1 primary DP + 0 extra DPs and returns [primary];
     #    k=4 runs 0 extra octave/grouping DPs while emitting zero-DP written_ts_* siblings first!
     em_clear = _build_emissions(
@@ -217,24 +180,26 @@ def test_reconcile_beats_topk_lazy_gating_and_zero_dp_written_ts_first(
     notes_clear = [NoteEvent(0.5 * i, 0.5 * i + 0.3, 60 + (i % 7), 70, f"n_{i}") for i in range(44)]
     cfg = ReconcilerConfig()
 
-    calls.clear()
-    primary_calls.clear()
-    out_k1 = reconcile_beats_topk(em_clear, notes=notes_clear, k=1, config=cfg, use_rust=False)
+    out_k1 = reconcile_beats_topk(em_clear, notes=notes_clear, k=1, config=cfg)
+    stats_k1 = reconciler_mod.get_last_topk_dp_stats()
     assert len(out_k1) == 1
-    assert len(primary_calls) == 1
-    assert calls == []
+    assert stats_k1["primary_dp_calls"] == 1
+    assert stats_k1["candidate_dp_calls"] == 0
+    assert stats_k1["total_dp_calls"] == 1
 
-    calls.clear()
-    primary_calls.clear()
-    out_clear_k4 = reconcile_beats_topk(em_clear, notes=notes_clear, k=4, config=cfg, use_rust=False)
-    assert len(primary_calls) == 1
-    assert calls == [], f"Unambiguous emissions should NOT run extra octave/grouping DPs, got {calls}"
+    out_clear_k4 = reconcile_beats_topk(em_clear, notes=notes_clear, k=4, config=cfg)
+    stats_clear_k4 = reconciler_mod.get_last_topk_dp_stats()
+    assert stats_clear_k4["primary_dp_calls"] == 1
+    assert stats_clear_k4["candidate_dp_calls"] == 0, (
+        f"Unambiguous emissions should NOT run extra octave/grouping DPs, got {stats_clear_k4}"
+    )
+    assert stats_clear_k4["total_dp_calls"] == 1
     kinds_clear = [str(g.debug.get("hypothesis_kind", "")) for g in out_clear_k4]
     assert kinds_clear[0] == "primary"
     assert any(k.startswith("written_ts_") for k in kinds_clear[1:])
 
     # 2. Ambiguous opening + octave + grouping:
-    #    - At k=2 with ambiguous opening, slot 1 is zero-DP opening_phase_half_shift and runs 0 extra DPs!
+    #    - At k=2 with ambiguous opening, slot 1 is opening_phase_half_shift and stops BEFORE octave/grouping DPs!
     #    - At k=3, stops lazily as soon as 3 distinct candidates are built without exhausting all octave/grouping DPs.
     #    - With gate_by_ambiguity=False at k=3, still respects lazy early stop once k=3 is filled.
     em_ambig = _build_emissions(
@@ -249,28 +214,30 @@ def test_reconcile_beats_topk_lazy_gating_and_zero_dp_written_ts_first(
     )
     notes_ambig = [NoteEvent(1.0 + 0.5 * i, 1.0 + 0.5 * i + 0.25, 60 + (i % 4), 72, f"a_{i}") for i in range(40)]
 
-    calls.clear()
-    out_amb_k2 = reconcile_beats_topk(em_ambig, notes=notes_ambig, k=2, config=cfg, use_rust=False)
+    out_amb_k2 = reconcile_beats_topk(em_ambig, notes=notes_ambig, k=2, config=cfg)
+    stats_amb_k2 = reconciler_mod.get_last_topk_dp_stats()
     assert len(out_amb_k2) == 2
     assert out_amb_k2[1].debug.get("hypothesis_kind") == "opening_phase_half_shift"
-    assert calls == ["opening_phase_half_shift"], f"Expected lazy stop before octave/grouping DPs at k=2, got {calls}"
+    assert stats_amb_k2["primary_dp_calls"] == 1
+    assert stats_amb_k2["candidate_dp_calls"] == 1, (
+        f"Expected lazy stop right after opening_phase_half_shift at k=2, got {stats_amb_k2}"
+    )
 
-    calls.clear()
-    out_amb_k3 = reconcile_beats_topk(em_ambig, notes=notes_ambig, k=3, config=cfg, use_rust=False)
+    out_amb_k3 = reconcile_beats_topk(em_ambig, notes=notes_ambig, k=3, config=cfg)
+    stats_amb_k3 = reconciler_mod.get_last_topk_dp_stats()
     assert len(out_amb_k3) == 3
-    assert len(calls) <= 2
+    assert stats_amb_k3["candidate_dp_calls"] <= 2
 
-    calls.clear()
     out_unbuf = reconcile_beats_topk(
         em_ambig,
         notes=notes_ambig,
         k=3,
         config=cfg,
-        use_rust=False,
         gate_by_ambiguity=False,
     )
+    stats_unbuf = reconciler_mod.get_last_topk_dp_stats()
     assert len(out_unbuf) == 3
-    assert len(calls) <= 2
+    assert stats_unbuf["candidate_dp_calls"] <= 2
 
 
 def test_eval_m2_k1_skip_comparable_dp_refresh_and_post_bm_dedup(
@@ -392,7 +359,6 @@ def test_eval_m2_k1_skip_comparable_dp_refresh_and_post_bm_dedup(
         model2=object(),
         beat_metre_model=object(),
         topk_rerank=1,
-        use_rust=False,
         trim_silence=False,
         return_aux=True,
     )
@@ -410,7 +376,6 @@ def test_eval_m2_k1_skip_comparable_dp_refresh_and_post_bm_dedup(
         model2=object(),
         beat_metre_model=object(),
         topk_rerank=4,
-        use_rust=False,
         trim_silence=False,
         return_aux=True,
     )

@@ -662,7 +662,6 @@ def infer_production_beatgrid(
             work_emissions,
             locks=(),
             config=resolved_reconciler_cfg,
-            use_rust=bool(use_rust),
         )
     req_tempo_ev = bool(has_tempo_scale_lock and ev_len >= 20)
 
@@ -674,7 +673,6 @@ def infer_production_beatgrid(
             k=int(topk_rerank),
             locks=work_locks,
             config=resolved_reconciler_cfg,
-            use_rust=bool(use_rust),
         )
     else:
         cand_grids = [
@@ -682,7 +680,6 @@ def infer_production_beatgrid(
                 work_emissions,
                 locks=work_locks,
                 config=resolved_reconciler_cfg,
-                use_rust=bool(use_rust),
             )
         ]
 

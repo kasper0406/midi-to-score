@@ -2060,7 +2060,7 @@ def evaluate_model1_dev(
     # PyO3 Rust reconciler releases the GIL -> parallelize across threads for ~10x faster dev eval!
     def _eval_one(pair):
         item, pred = pair
-        grid = reconcile_beats_semi_markov(pred, config=cfg, use_rust=True)
+        grid = reconcile_beats_semi_markov(pred, config=cfg)
         est_b = np.asarray(grid.beats_sec, dtype=np.float64)
         est_db = np.asarray(grid.downbeats_sec, dtype=np.float64)
         ref_b = np.asarray(item.beats_sec, dtype=np.float64)
@@ -2173,7 +2173,7 @@ def fit_reconciler_calibration(
     def _eval_domain(ex: ThreadPoolExecutor, shifted_pairs, cfg_obj: ReconcilerConfig) -> Tuple[float, float, float, float, float, float]:
         def _score_one(pair, _cfg=cfg_obj):
             it, em_u = pair
-            grid = reconcile_beats_semi_markov(em_u, config=_cfg, use_rust=True)
+            grid = reconcile_beats_semi_markov(em_u, config=_cfg)
             eb = np.asarray(grid.beats_sec, dtype=np.float64)
             edb = np.asarray(grid.downbeats_sec, dtype=np.float64)
             rb = np.asarray(it.beats_sec, dtype=np.float64)

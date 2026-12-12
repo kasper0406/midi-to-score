@@ -6,6 +6,7 @@ from typing import Dict, List, Sequence
 import numpy as np
 import pytest
 
+from scorer import _native
 from scorer.m2.reconciler import (
     FRAME_HOP_SEC,
     FRAME_RATE_HZ,
@@ -14,7 +15,6 @@ from scorer.m2.reconciler import (
     BeatGridV2,
     ReconcilerConfig,
     UserOverrideLock,
-    _reconcile_dp_rust,
     reconcile_beats_semi_markov,
     score_beatgrid_under_emissions,
 )
@@ -84,9 +84,8 @@ def _assert_grid_equal(a: BeatGridV2, b: BeatGridV2, score_tol: float = 1e-8) ->
     assert abs(a.debug["dp_score"] - b.debug["dp_score"]) <= score_tol
 
 
-@pytest.mark.skipif(_reconcile_dp_rust is None, reason="Rust reconciler extension not loaded")
 @pytest.mark.parametrize("anchor", [False, True])
-def test_rust_vs_python_parity_tail_stop(anchor: bool):
+def test_rust_native_tail_stop_and_rubato_fermata(anchor: bool):
     # Steady opening, expressive rubato, silent fermata, and weak noisy trailing blip
     n_f = 1250
     beat_dt = (
@@ -122,10 +121,29 @@ def test_rust_vs_python_parity_tail_stop(anchor: bool):
         em["event_probs"][blip_f] = [0.46, 0.46, 0.08]
 
     cfg = ReconcilerConfig(anchor_tempo=anchor)
-    g_rust = reconcile_beats_semi_markov(em, config=cfg, use_rust=True)
-    g_py = reconcile_beats_semi_markov(em, config=cfg, use_rust=False)
-    _assert_grid_equal(g_rust, g_py, score_tol=1e-7)
+    g_rust = reconcile_beats_semi_markov(em, config=cfg)
+    raw_core = _native.rhythm_reconcile_dp_core(
+        em["event_probs"],
+        em["ibi_probs"],
+        em["subframe"],
+        em["grouping_logits"],
+        em["ts_change_probs"],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        None,
+        em["phase_sc"],
+        None,
+        cfg,
+    )
+    assert np.allclose(g_rust.beats_sec, raw_core[0], atol=1e-9, rtol=0.0)
+    assert list(g_rust.downbeat_indices) == list(raw_core[1])
+    assert g_rust.debug["dp_score"] == pytest.approx(raw_core[4], abs=1e-9)
     assert g_rust.beats_sec[-1] <= beat_f[-1] * FRAME_HOP_SEC + 0.05
+    assert float(np.max(np.diff(g_rust.beats_sec))) >= 0.90
 
 
 def test_tail_stop_suppresses_noisy_tail_without_truncating_codas_or_locks():
@@ -134,9 +152,7 @@ def test_tail_stop_suppresses_noisy_tail_without_truncating_codas_or_locks():
     # Inject phantom weak peak at 13.50s (f=675) and quiet gap after 12.50s
     em_noisy["event_probs"][675] = [0.42, 0.50, 0.08]
 
-    g_rust = reconcile_beats_semi_markov(em_noisy, config=ReconcilerConfig(), use_rust=True)
-    g_py = reconcile_beats_semi_markov(em_noisy, config=ReconcilerConfig(), use_rust=False)
-    _assert_grid_equal(g_rust, g_py, score_tol=1e-7)
+    g_rust = reconcile_beats_semi_markov(em_noisy, config=ReconcilerConfig())
     assert g_rust.beats_sec[-1] <= 12.6
 
     # Comparable rescoring must reward stopping at the genuine coda rather than extending over silent tail
@@ -155,13 +171,13 @@ def test_tail_stop_suppresses_noisy_tail_without_truncating_codas_or_locks():
     # Active coda with genuine beats must NOT be truncated
     beats_28 = [25 + 25 * i for i in range(29)]  # up to 14.50s
     em_coda = _make_emissions(900, beats_28, beats_28[::4], ibi_sec=0.50, bg_ev=(0.94, 0.04, 0.02))
-    g_coda = reconcile_beats_semi_markov(em_coda, config=ReconcilerConfig(), use_rust=True)
+    g_coda = reconcile_beats_semi_markov(em_coda, config=ReconcilerConfig())
     assert g_coda.beats_sec[-1] >= 14.4
 
     # Mandatory trailing user lock must never be truncated
     tail_lock = [UserOverrideLock(kind="beat", time_sec=14.50)]
     g_locked = reconcile_beats_semi_markov(
-        em_noisy, locks=tail_lock, config=ReconcilerConfig(), use_rust=True
+        em_noisy, locks=tail_lock, config=ReconcilerConfig()
     )
     assert g_locked.beats_sec[-1] >= 14.4
 
@@ -172,19 +188,16 @@ def test_tail_stop_suppresses_noisy_tail_without_truncating_codas_or_locks():
         n_long_f, beats_long, beats_long[::4], ibi_sec=0.50, bg_ev=(0.94, 0.04, 0.02)
     )
     em_long_tail["event_probs"][1100] = [0.46, 0.46, 0.08]
-    for backend in (True, False):
-        g_long_stop = reconcile_beats_semi_markov(
-            em_long_tail, config=ReconcilerConfig(), use_rust=backend
-        )
-        assert g_long_stop.beats_sec[-1] <= 12.6, (
-            f"expected 17.5s silent tail trim back to <=12.6s (use_rust={backend}), got {g_long_stop.beats_sec[-1]}"
-        )
+    g_long_stop = reconcile_beats_semi_markov(em_long_tail, config=ReconcilerConfig())
+    assert g_long_stop.beats_sec[-1] <= 12.6, (
+        f"expected 17.5s silent tail trim back to <=12.6s, got {g_long_stop.beats_sec[-1]}"
+    )
 
 
 def test_long_piece_functional_and_beam_safety():
     n_f = 9000
     beats = [25 + 25 * i for i in range(350)]
     em = _make_emissions(n_f, beats, beats[::4], ibi_sec=0.50)
-    g = reconcile_beats_semi_markov(em, config=ReconcilerConfig(), use_rust=True)
+    g = reconcile_beats_semi_markov(em, config=ReconcilerConfig())
     assert len(g.beats_sec) >= 340
     assert math.isfinite(g.debug["dp_score"])

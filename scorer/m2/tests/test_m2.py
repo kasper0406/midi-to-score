@@ -334,15 +334,15 @@ def test_reconciler_ordinary_fermata_and_tied_emissions_rust_python_parity():
         "written_ts_logits": wts,
         "ts_change_probs": chg,
     }
-    g_py = reconcile_beats_semi_markov(em_ferm, use_rust=False)
-    g_rs = reconcile_beats_semi_markov(em_ferm, use_rust=True)
-    assert np.allclose(g_py.beats_sec, g_rs.beats_sec, atol=1e-6)
-    assert g_py.downbeat_indices == g_rs.downbeat_indices
+    g_rs = reconcile_beats_semi_markov(em_ferm)
+    assert len(g_rs.beats_sec) >= 14
+    assert len(g_rs.downbeat_indices) >= 3
+    assert g_rs.metre_segments[0].written_ts_id == 0
     # Must preserve the ~0.95s fermata gap without inserting a spurious beat in the middle
     gaps = np.diff(np.asarray(g_rs.beats_sec))
     assert float(np.max(gaps)) >= 0.88
 
-    # (b) 100% tied uniform emissions: Python and Rust must break ties identically
+    # (b) 100% tied uniform emissions: deterministic tie-breaking produces strictly increasing valid beat grid
     n_f2 = 200
     n_tok2 = (n_f2 + M1_STRIDE - 1) // M1_STRIDE
     em_tied = {
@@ -353,10 +353,37 @@ def test_reconciler_ordinary_fermata_and_tied_emissions_rust_python_parity():
         "written_ts_logits": np.zeros((n_tok2, 15), dtype=np.float32),
         "ts_change_probs": np.full((n_tok2,), 0.05, dtype=np.float32),
     }
-    t_py = reconcile_beats_semi_markov(em_tied, use_rust=False)
-    t_rs = reconcile_beats_semi_markov(em_tied, use_rust=True)
-    assert np.allclose(t_py.beats_sec, t_rs.beats_sec, atol=1e-6)
-    assert t_py.downbeat_indices == t_rs.downbeat_indices
+    t_rs = reconcile_beats_semi_markov(em_tied)
+    assert len(t_rs.beats_sec) >= 1
+    assert np.all(np.diff(np.asarray(t_rs.beats_sec)) > 0.1)
+    assert t_rs.downbeat_indices == sorted(t_rs.downbeat_indices)
+    assert len(t_rs.downbeat_indices) >= 1
+    assert t_rs.metre_segments[0].pulse_grouping_id == 0
+    assert t_rs.metre_segments[0].written_ts_id == 2
+    assert np.isfinite(t_rs.debug["dp_score"])
+
+    # Deterministic tie-breaking across multi-beat tied grouping & written-TS logits
+    n_f3 = 520
+    n_tok3 = (n_f3 + M1_STRIDE - 1) // M1_STRIDE
+    ev3 = np.full((n_f3, 3), [0.985, 0.010, 0.005], dtype=np.float32)
+    for k in range(19):
+        fk = int(round((0.4 + 0.5 * k) * FRAME_RATE_HZ))
+        ev3[fk] = [0.01, 0.89, 0.10]
+    em_tied_beats = {
+        "event_probs": ev3,
+        "ibi_probs": np.full((n_f3, NUM_IBI_BINS), 1.0 / NUM_IBI_BINS, dtype=np.float32),
+        "subframe": np.zeros((n_f3,), dtype=np.float32),
+        "grouping_logits": np.zeros((n_tok3, 10), dtype=np.float32),
+        "written_ts_logits": np.zeros((n_tok3, 15), dtype=np.float32),
+        "ts_change_probs": np.full((n_tok3,), 0.05, dtype=np.float32),
+    }
+    tb_rs = reconcile_beats_semi_markov(em_tied_beats)
+    tb_rs_repeat = reconcile_beats_semi_markov(em_tied_beats)
+    assert len(tb_rs.beats_sec) >= 4
+    assert np.all(np.diff(np.asarray(tb_rs.beats_sec)) > 0.1)
+    assert tb_rs.beats_sec == tb_rs_repeat.beats_sec
+    assert tb_rs.downbeat_indices == tb_rs_repeat.downbeat_indices
+    assert tb_rs.metre_segments == tb_rs_repeat.metre_segments
 
 
 def test_pdmx_shard_inventory_fingerprint_enforcement(tmp_path):
@@ -458,21 +485,19 @@ def test_reconciler_phase_parity_no_1beat_bars_and_feature_edge_cases():
     from scorer.m2.reconciler import ReconcilerConfig
     from scorer.types import NoteEvent
 
-    # 1. Rust vs Python bit-exact parity with non-zero phase_sc + shape validation parity
+    # 1. Native Rust phase_sc handling + shape validation
     em = _make_synthetic_emissions(num_beats=24, ibi_sec=0.5, bpb=4, grouping_id=2, written_ts_id=0)
     n_f = len(em["event_probs"])
     t = np.arange(n_f, dtype=np.float32) * 0.02
     em["phase_sc"] = np.stack([np.sin(2 * np.pi * t / 0.5), np.cos(2 * np.pi * t / 0.5)], axis=-1)
-    g_rs = reconcile_beats_semi_markov(em, use_rust=True)
-    g_py = reconcile_beats_semi_markov(em, use_rust=False)
-    assert g_rs.beats_sec == g_py.beats_sec
-    assert g_rs.downbeat_indices == g_py.downbeat_indices
+    g_rs = reconcile_beats_semi_markov(em)
+    assert 20 <= len(g_rs.beats_sec) <= 26
+    assert float(np.median(np.diff(g_rs.beats_sec))) == pytest.approx(0.50, abs=0.04)
+    assert g_rs.downbeat_indices and all((d - g_rs.downbeat_indices[0]) % 4 == 0 for d in g_rs.downbeat_indices)
 
     em_bad = {**em, "phase_sc": np.zeros((n_f, 3), dtype=np.float32)}
     with pytest.raises(ValueError):
-        reconcile_beats_semi_markov(em_bad, use_rust=True)
-    with pytest.raises(ValueError):
-        reconcile_beats_semi_markov(em_bad, use_rust=False)
+        reconcile_beats_semi_markov(em_bad)
 
     # 2. Phase resync never emits 1-beat bars under a 4/4 grouping lock even with extreme downbeat logits
     em_db = _make_synthetic_emissions(num_beats=24, ibi_sec=0.5, bpb=4, grouping_id=2, written_ts_id=0)
@@ -1142,10 +1167,9 @@ def test_bet_b_beat_metre_v4_96dim_features_and_local_octave_viterbi():
 
 
 def test_bet_b_reconciler_v4_next_parity_and_local_tempo_scale():
-    """Duration-normalized DP + missed-beat penalty + anchor-tempo state: Python/Rust parity & local tempo_scale lock."""
+    """Duration-normalized DP + missed-beat penalty + anchor-tempo state & local tempo_scale lock."""
     from scorer.m2.reconciler import (
         ReconcilerConfig,
-        _rust_supports_v4_next,
         score_beatgrid_under_emissions,
     )
 
@@ -1165,24 +1189,19 @@ def test_bet_b_reconciler_v4_next_parity_and_local_tempo_scale():
         anchor_max_drift_bins=1,
         anchor_barline_drift_bins=2,
     )
-    g_py = reconcile_beats_semi_markov(em, config=cfg, use_rust=False)
-    assert len(g_py.beats_sec) >= 20
-    assert float(np.median(np.diff(g_py.beats_sec))) == pytest.approx(0.50, abs=0.04)
+    g_rs = reconcile_beats_semi_markov(em, config=cfg)
+    assert len(g_rs.beats_sec) >= 20
+    assert float(np.median(np.diff(g_rs.beats_sec))) == pytest.approx(0.50, abs=0.04)
+    assert np.isfinite(g_rs.debug["dp_score"])
 
-    tot_sc, mean_sc = score_beatgrid_under_emissions(g_py, em, config=cfg)
+    tot_sc, mean_sc = score_beatgrid_under_emissions(g_rs, em, config=cfg)
     assert np.isfinite(tot_sc) and np.isfinite(mean_sc)
 
-    if _rust_supports_v4_next:
-        g_rs = reconcile_beats_semi_markov(em, config=cfg, use_rust=True)
-        assert g_rs.beats_sec == g_py.beats_sec
-        assert g_rs.downbeat_indices == g_py.downbeat_indices
-        assert g_rs.debug["dp_score"] == pytest.approx(g_py.debug["dp_score"], abs=1e-11)
-
     # Mid-piece off-grid local tempo_scale=0.5 lock ([4.0s, 8.0s]) must actually double IBIs inside [4.0, 8.0]
-    # and cleanly return to 0.50s afterward with bit-exact Rust/Python parity!
+    # and cleanly return to 0.50s afterward!
     local_lock = [UserOverrideLock(kind="tempo_scale", time_sec=4.0, end_time_sec=8.0, value=0.5)]
-    g_loc_py = reconcile_beats_semi_markov(em, locks=local_lock, config=cfg, use_rust=False)
-    b_arr = np.asarray(g_loc_py.beats_sec, dtype=np.float64)
+    g_loc_rs = reconcile_beats_semi_markov(em, locks=local_lock, config=cfg)
+    b_arr = np.asarray(g_loc_rs.beats_sec, dtype=np.float64)
     ibis_loc = np.diff(b_arr)
     pre_ibis = ibis_loc[b_arr[:-1] < 3.8]
     in_ibis = ibis_loc[(b_arr[:-1] >= 4.0) & (b_arr[:-1] < 7.8)]
@@ -1190,11 +1209,6 @@ def test_bet_b_reconciler_v4_next_parity_and_local_tempo_scale():
     assert len(pre_ibis) >= 3 and float(np.median(pre_ibis)) == pytest.approx(0.50, abs=0.05)
     assert len(in_ibis) >= 2 and float(np.median(in_ibis)) == pytest.approx(1.00, abs=0.08)
     assert len(post_ibis) >= 3 and float(np.median(post_ibis)) == pytest.approx(0.50, abs=0.05)
-    if _rust_supports_v4_next:
-        g_loc_rs = reconcile_beats_semi_markov(em, locks=local_lock, config=cfg, use_rust=True)
-        assert g_loc_rs.beats_sec == g_loc_py.beats_sec
-        assert g_loc_rs.downbeat_indices == g_loc_py.downbeat_indices
-        assert g_loc_rs.debug["dp_score"] == pytest.approx(g_loc_py.debug["dp_score"], abs=1e-11)
 
 
 def test_bet_b_synth_forward_rubato_syncopated_pedal_and_pdmx_rare_sampling():

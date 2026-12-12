@@ -30,6 +30,8 @@ use score_domain::vocabulary;
 
 const NATIVE_ABI_VERSION: u32 = 1;
 
+mod rhythm;
+
 fn to_py_err(err: score_domain::ScoreError) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
@@ -701,5 +703,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(vocab_spelling_step_to_alter_octave, m)?)?;
     m.add_function(wrap_pyfunction!(vocab_nearest_onset_class, m)?)?;
     m.add_function(wrap_pyfunction!(vocab_nearest_duration_class, m)?)?;
+    rhythm::register(m)?;
     Ok(())
 }
