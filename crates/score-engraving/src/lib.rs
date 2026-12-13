@@ -17,3 +17,13 @@ pub use interpretation::ottava::{
     DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB,
 };
 pub use interpretation::{EngravingError, MeasureLayout, DIVISIONS_PER_QUARTER};
+pub use interpretation::repeats::{
+    build_repeat_map_payload, detect_repeat_sections, format_sound_tempo, metronome_beat_unit,
+    repeat_map_violates_velocity_contrast, ArpeggiateDirection, PlaythroughSegment, RepeatBarInput,
+    RepeatConfig, RepeatMapPayload, RepeatPassTime, RepeatSection, RepeatSectionPayload,
+    RepeatSimilarity, RepeatSpan, VisualMeasureTime, REPEAT_MAP_SCHEMA_VERSION,
+};
+pub use interpretation::simplify::{
+    get_simplify_config, simplify_notes, simplify_notes_with_indices, SimplifyConfig, SimplifyGrid,
+    SimplifyGridCallbacks, SimplifyNotesOutput,
+};
