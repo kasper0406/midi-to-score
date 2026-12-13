@@ -1,0 +1,982 @@
+//! End-to-end native MusicXML 3.1 engraving pipeline uniting simplify, arpeggio rollback,
+//! repeat detection, interpretation, layout, planning, and streaming XML serialization.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use score_domain::events::{PedalLine, QuantizedNote, TimeSignature};
+use score_domain::grid::BeatGridV2;
+use score_domain::numeric::round_ties_even;
+
+use crate::interpretation::ottava::{ClefSegment, OttavaConfig};
+use crate::interpretation::ornaments::{BeatGridContext, RolledChordConfig};
+use crate::interpretation::repeats::{
+    detect_repeat_sections, repeat_map_violates_velocity_contrast, ArpeggiateDirection,
+    RepeatBarInput, RepeatConfig, RepeatMapPayload, RepeatSpan,
+};
+use crate::interpretation::simplify::{
+    get_simplify_config, simplify_notes_with_indices, SimplifyConfig, SimplifyGrid,
+    SimplifyGridCallbacks,
+};
+use crate::interpretation::tempo::{
+    format_sound_tempo, metronome_beat_unit, resolve_tempo_by_measure_with,
+};
+use crate::interpretation::{EngravingError, DIVISIONS_PER_QUARTER};
+use crate::layout::bar_positions::{beat_to_sec_with, GridInput};
+use crate::layout::measure_map::MeasureMapEntry;
+use crate::layout::measures::{build_measure_layout, LayoutMetadata, UnfoldedLayout};
+use crate::layout::metre::{key_for_bar, time_sig_for_bar};
+use crate::musicxml::write_musicxml;
+use crate::planning::{
+    apply_arpeggio_detection_with, build_engraving_document_with, EngravingInput, RepeatMapSpec,
+    RepeatSectionSpec,
+};
+
+/// Optional precomputed metadata consumed by [`engrave_score_to_musicxml_bytes`].
+#[derive(Debug, Clone, Default)]
+pub struct EngravingPipelineMetadata {
+    pub metre_segments: Option<Vec<(i32, i32, TimeSignature)>>,
+    pub metre_qpb_segments: Option<Vec<(i32, i32, f64)>>,
+    pub pickup_quarters: Option<f64>,
+    pub bar_start_quarters: Option<Vec<f64>>,
+    pub key_segments: Option<Vec<(i32, i32, i32, String)>>,
+    pub tempo_segments: Option<Vec<(i32, i32, f64)>>,
+    pub explicit_clef_segments: Option<BTreeMap<i32, Vec<ClefSegment>>>,
+    pub note_ottava_probs: Option<HashMap<String, [f64; 3]>>,
+    pub ottava_config: Option<OttavaConfig>,
+    pub repeat_map: Option<RepeatMapPayload>,
+    pub measure_map: Option<Vec<MeasureMapEntry>>,
+}
+
+/// Optional engraving modes and detector overrides for MusicXML rendering.
+#[derive(Debug, Clone)]
+pub struct EngravingOptions {
+    pub custom_repeat_config: Option<RepeatConfig>,
+    pub arpeggio_config: RolledChordConfig,
+    pub simplify: Option<String>,
+    pub simplify_config: Option<SimplifyConfig>,
+    pub ottava_config: Option<OttavaConfig>,
+    pub max_bar_vel_diff: f64,
+}
+
+impl Default for EngravingOptions {
+    fn default() -> Self {
+        Self {
+            custom_repeat_config: None,
+            arpeggio_config: RolledChordConfig::default(),
+            simplify: None,
+            simplify_config: None,
+            ottava_config: None,
+            max_bar_vel_diff: 28.0,
+        }
+    }
+}
+
+/// Result of [`engrave_score_to_musicxml_bytes_with`]: UTF-8 MusicXML document bytes and an
+/// optional updated `repeat_map` payload when `repeat_config` was default and simplify was inactive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngravedMusicXmlOutput {
+    pub xml_bytes: Vec<u8>,
+    pub updated_repeat_map: Option<RepeatMapPayload>,
+}
+
+/// Callback bridge for non-native beat grids passed from external callers (e.g. duck-typed Python grids).
+pub trait PipelineGridCallbacks: SimplifyGridCallbacks {
+    fn beat_to_sec(&mut self, beat: f64) -> Option<f64>;
+    fn has_beat_to_sec(&self) -> bool;
+}
+
+/// Detect repeat sections and volta endings directly from unfolded layout & score events.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_repeat_sections_native_with<F>(
+    notes: &[QuantizedNote],
+    pedal_lines: &[PedalLine],
+    key_fifths: i32,
+    key_mode: &str,
+    grid: &GridInput<'_>,
+    layout_meta: &LayoutMetadata<'_>,
+    explicit_grid_v2: Option<&BeatGridV2>,
+    key_segments: Option<&[(i32, i32, i32, String)]>,
+    tempo_segments: Option<&[(i32, i32, f64)]>,
+    config: &RepeatConfig,
+    arpeggiate_by_index: Option<&HashMap<usize, String>>,
+    max_bar_vel_diff: Option<f64>,
+    mut custom_beat_to_sec: Option<F>,
+) -> RepeatMapPayload
+where
+    F: FnMut(f64) -> Option<f64>,
+{
+    let layout: UnfoldedLayout = build_measure_layout(notes, pedal_lines, grid, layout_meta);
+    let first_m = layout.first_measure;
+    let last_m = layout.last_measure;
+
+    let grid_v2_obj = explicit_grid_v2.or(grid.grid_v2);
+    let v2_metre_segs: Vec<(i32, i32, TimeSignature)> = if layout_meta.metre_segments.is_none() {
+        grid_v2_obj
+            .map(|gv2| gv2.measure_time_signatures())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let nominal_metre_segments: Option<&[(i32, i32, TimeSignature)]> =
+        if let Some(ms) = layout_meta.metre_segments.filter(|s| !s.is_empty()) {
+            Some(ms)
+        } else if !v2_metre_segs.is_empty() {
+            Some(&v2_metre_segs)
+        } else {
+            None
+        };
+
+    let min_bars = config.min_bars.max(1) as i32;
+    let need_detect = last_m >= 2 * min_bars && !notes.is_empty();
+
+    let tempo_by_measure: BTreeMap<i32, f64> = if need_detect {
+        let pairs: Vec<(i32, i32)> = (first_m..=last_m).map(|m| (m, m)).collect();
+        resolve_tempo_by_measure_with(
+            grid,
+            explicit_grid_v2,
+            &layout,
+            &pairs,
+            tempo_segments,
+            custom_beat_to_sec.as_mut(),
+        )
+    } else {
+        BTreeMap::new()
+    };
+
+    let div_q = DIVISIONS_PER_QUARTER as f64;
+    let mut boundary_beats: BTreeMap<i32, f64> = BTreeMap::new();
+    if last_m >= first_m {
+        if let Some(gv2) = grid_v2_obj {
+            for m in first_m..=last_m {
+                boundary_beats.insert(m, gv2.quarter_to_beat((layout.starts[&m] as f64) / div_q));
+            }
+            boundary_beats.insert(
+                last_m + 1,
+                gv2.quarter_to_beat((layout.total_divs as f64) / div_q),
+            );
+        } else {
+            let first_qpb = layout
+                .grid_qpb_for(if first_m == 1 { 0 } else { first_m })
+                .max(0.0625);
+            let mut cur_beat = ((layout.starts[&first_m] as f64) / div_q) / first_qpb;
+            boundary_beats.insert(first_m, cur_beat);
+            for m in first_m..=last_m {
+                let qpb = layout.grid_qpb_for(m).max(0.0625);
+                cur_beat += ((layout.length(m) as f64) / div_q) / qpb;
+                boundary_beats.insert(m + 1, cur_beat);
+            }
+        }
+    }
+
+    let mut bars: Vec<RepeatBarInput> = Vec::new();
+    for m in first_m..=last_m {
+        let mut cb_start = custom_beat_to_sec.as_mut().map(|f| |bp: f64| f(bp));
+        let start_sec = beat_to_sec_with(grid, boundary_beats[&m], &mut cb_start);
+        let mut cb_end = custom_beat_to_sec.as_mut().map(|f| |bp: f64| f(bp));
+        let end_sec = beat_to_sec_with(grid, boundary_beats[&(m + 1)], &mut cb_end);
+        let ts_m = layout.time_sigs[&m];
+        let qpb_m = layout.tempo_qpb_for(m);
+        if need_detect && m >= 1 {
+            let raw_tempo_m = tempo_by_measure
+                .get(&m)
+                .copied()
+                .unwrap_or(120.0)
+                .clamp(5.0, 1200.0);
+            let nom_ts_m = time_sig_for_bar(m - 1, grid.time_signature, nominal_metre_segments);
+            let (kf_m, km_m) = key_for_bar(m - 1, key_fifths, key_mode, key_segments);
+            let (beat_unit, dotted) = metronome_beat_unit(ts_m, Some(qpb_m));
+            let sound_tempo = format_sound_tempo(raw_tempo_m, qpb_m);
+            bars.push(RepeatBarInput {
+                measure: m,
+                start_sec,
+                end_sec,
+                time_sig: ts_m,
+                nominal_time_sig: nom_ts_m,
+                qpb: qpb_m,
+                key_fifths: kf_m,
+                key_mode: km_m,
+                tempo_bpm: raw_tempo_m,
+                beat_unit: Some(beat_unit.to_string()),
+                dotted: Some(dotted),
+                sound_tempo: Some(sound_tempo),
+            });
+        } else {
+            bars.push(RepeatBarInput {
+                measure: m,
+                start_sec,
+                end_sec,
+                time_sig: ts_m,
+                nominal_time_sig: ts_m,
+                qpb: qpb_m,
+                key_fifths,
+                key_mode: key_mode.to_string(),
+                tempo_bpm: 120.0,
+                beat_unit: None,
+                dotted: None,
+                sound_tempo: None,
+            });
+        }
+    }
+
+    let m_layout = layout.to_measure_layout();
+    let arp_dirs: Option<HashMap<usize, ArpeggiateDirection>> = arpeggiate_by_index.map(|raw| {
+        raw.iter()
+            .filter_map(|(&idx, s)| ArpeggiateDirection::parse(s).map(|d| (idx, d)))
+            .collect()
+    });
+
+    detect_repeat_sections(
+        notes,
+        &m_layout,
+        &bars,
+        config,
+        arp_dirs.as_ref(),
+        max_bar_vel_diff,
+    )
+}
+
+/// Non-callback convenience wrapper for [`detect_repeat_sections_native_with`].
+#[allow(clippy::too_many_arguments)]
+pub fn detect_repeat_sections_native(
+    notes: &[QuantizedNote],
+    pedal_lines: &[PedalLine],
+    key_fifths: i32,
+    key_mode: &str,
+    grid: &GridInput<'_>,
+    layout_meta: &LayoutMetadata<'_>,
+    explicit_grid_v2: Option<&BeatGridV2>,
+    key_segments: Option<&[(i32, i32, i32, String)]>,
+    tempo_segments: Option<&[(i32, i32, f64)]>,
+    config: &RepeatConfig,
+    arpeggiate_by_index: Option<&HashMap<usize, String>>,
+    max_bar_vel_diff: Option<f64>,
+) -> RepeatMapPayload {
+    detect_repeat_sections_native_with(
+        notes,
+        pedal_lines,
+        key_fifths,
+        key_mode,
+        grid,
+        layout_meta,
+        explicit_grid_v2,
+        key_segments,
+        tempo_segments,
+        config,
+        arpeggiate_by_index,
+        max_bar_vel_diff,
+        None::<fn(f64) -> Option<f64>>,
+    )
+}
+
+/// Validate whether an existing [`RepeatMapPayload`] violates melodic velocity contrast under
+/// unfolded layout without invoking Python layout builders.
+pub fn repeat_map_violates_velocity_contrast_native(
+    notes: &[QuantizedNote],
+    pedal_lines: &[PedalLine],
+    grid: &GridInput<'_>,
+    layout_meta: &LayoutMetadata<'_>,
+    repeat_map: &RepeatMapPayload,
+    max_bar_vel_diff: f64,
+) -> bool {
+    if !repeat_map.folded || repeat_map.repeats.is_empty() || notes.is_empty() {
+        return false;
+    }
+    let m_layout = build_measure_layout(notes, pedal_lines, grid, layout_meta).to_measure_layout();
+    let spans: Vec<RepeatSpan> = repeat_map
+        .repeats
+        .iter()
+        .map(|r| RepeatSpan {
+            unfolded_pass1: (r.unfolded_pass1[0], r.unfolded_pass1[1]),
+            unfolded_pass2: (r.unfolded_pass2[0], r.unfolded_pass2[1]),
+        })
+        .collect();
+    repeat_map_violates_velocity_contrast(notes, &m_layout, &spans, max_bar_vel_diff)
+}
+
+#[inline]
+fn note_moved(a: &QuantizedNote, b: &QuantizedNote) -> bool {
+    let dq = DIVISIONS_PER_QUARTER as f64;
+    (round_ties_even(a.onset_quarter * dq) as i64) != (round_ties_even(b.onset_quarter * dq) as i64)
+        || (round_ties_even(a.duration_quarter * dq) as i64)
+            != (round_ties_even(b.duration_quarter * dq) as i64)
+}
+
+#[inline]
+fn note_identity_key(nt: &QuantizedNote) -> (String, i64, i32, i32) {
+    (
+        nt.note_id.clone(),
+        round_ties_even(nt.onset_sec * 1_000_000.0) as i64,
+        nt.pitch,
+        nt.staff,
+    )
+}
+
+fn rollback_non_surviving_rolls(
+    base_notes: &[QuantizedNote],
+    snapped_notes: &[QuantizedNote],
+    snapped_gid_by_idx: Option<&HashMap<usize, i32>>,
+    final_notes: &[QuantizedNote],
+    final_arp_by_idx: Option<&HashMap<usize, String>>,
+) -> (Option<Vec<QuantizedNote>>, HashSet<(String, i64, i32, i32)>) {
+    let Some(gids_map) = snapped_gid_by_idx else {
+        return (None, HashSet::new());
+    };
+    if gids_map.is_empty() {
+        return (None, HashSet::new());
+    }
+    let surviving_keys: HashSet<(String, i64, i32, i32)> = final_arp_by_idx
+        .map(|m| {
+            m.keys()
+                .filter_map(|&idx| final_notes.get(idx).map(note_identity_key))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut by_gid: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+    for (&idx_p, &g_p) in gids_map {
+        by_gid.entry(g_p).or_default().push(idx_p);
+    }
+
+    let mut revert_idxs: HashSet<usize> = HashSet::new();
+    for (_g_p, idxs_p) in by_gid {
+        if idxs_p
+            .iter()
+            .any(|&i| note_moved(&base_notes[i], &snapped_notes[i]))
+        {
+            let kept_cnt = idxs_p
+                .iter()
+                .filter(|&&i| surviving_keys.contains(&note_identity_key(&snapped_notes[i])))
+                .count();
+            if kept_cnt < 2 {
+                revert_idxs.extend(idxs_p);
+            }
+        }
+    }
+    if revert_idxs.is_empty() {
+        return (None, HashSet::new());
+    }
+
+    let mut restored = snapped_notes.to_vec();
+    let mut reverted_keys = HashSet::with_capacity(revert_idxs.len());
+    for idx_r in revert_idxs {
+        restored[idx_r] = base_notes[idx_r].clone();
+        reverted_keys.insert(note_identity_key(&base_notes[idx_r]));
+    }
+    (Some(restored), reverted_keys)
+}
+
+fn repeat_payload_to_spec(payload: &RepeatMapPayload) -> RepeatMapSpec {
+    RepeatMapSpec {
+        folded: payload.folded,
+        repeats: payload
+            .repeats
+            .iter()
+            .map(|r| RepeatSectionSpec {
+                unfolded_pass1: (r.unfolded_pass1[0], r.unfolded_pass1[1]),
+                unfolded_pass2: (r.unfolded_pass2[0], r.unfolded_pass2[1]),
+                volta1_unfolded: r.volta1_unfolded.map(|v| (v[0], v[1])),
+                volta2_unfolded: r.volta2_unfolded.map(|v| (v[0], v[1])),
+                kept_pass: r.kept_pass,
+            })
+            .collect(),
+    }
+}
+
+fn make_beat_grid_ctx(
+    grid: &GridInput<'_>,
+    explicit_grid_v2: Option<&BeatGridV2>,
+    has_beat_to_sec_cb: bool,
+) -> Option<BeatGridContext> {
+    if let Some(gv2) = explicit_grid_v2.or(grid.grid_v2) {
+        return Some(BeatGridContext {
+            beats_sec: Some(gv2.beats_sec.clone()),
+            downbeats_sec: Some(gv2.downbeats_sec()),
+            tempo_bpm_median: Some(gv2.tempo_bpm_median),
+            has_beat_to_sec: true,
+        });
+    }
+    if grid.beats_sec.is_empty() && grid.downbeat_indices.is_empty() {
+        return None;
+    }
+    let downbeats_sec: Vec<f64> = grid
+        .downbeat_indices
+        .iter()
+        .filter_map(|&idx| grid.beats_sec.get(idx).copied())
+        .collect();
+    Some(BeatGridContext {
+        beats_sec: Some(grid.beats_sec.to_vec()),
+        downbeats_sec: Some(downbeats_sec),
+        tempo_bpm_median: Some(grid.tempo_bpm_median),
+        has_beat_to_sec: has_beat_to_sec_cb,
+    })
+}
+
+/// Run simplify (with rolled-chord preservation/rollback), repeat detection/validation,
+/// engraving planning, and MusicXML 3.1 serialization in pure Rust.
+#[allow(clippy::too_many_arguments)]
+pub fn engrave_score_to_musicxml_bytes_with(
+    orig_notes: &[QuantizedNote],
+    pedal_lines: &[PedalLine],
+    key_fifths: i32,
+    key_mode: &str,
+    title: Option<&str>,
+    composer: Option<&str>,
+    grid: &GridInput<'_>,
+    layout_meta: &LayoutMetadata<'_>,
+    explicit_grid_v2: Option<&BeatGridV2>,
+    meta: &EngravingPipelineMetadata,
+    options: &EngravingOptions,
+    mut callbacks: Option<&mut dyn PipelineGridCallbacks>,
+) -> Result<EngravedMusicXmlOutput, EngravingError> {
+    let has_simplify = options.simplify.is_some() || options.simplify_config.is_some();
+    let eff_simp_cfg = if has_simplify {
+        if let Some(ref mode_override) = options.simplify {
+            let _ = get_simplify_config(mode_override)?;
+        }
+        if let Some(ref cfg) = options.simplify_config {
+            cfg.clone()
+        } else {
+            get_simplify_config(options.simplify.as_deref().unwrap_or("clean"))?
+        }
+    } else {
+        SimplifyConfig::clean()
+    };
+
+    let simp_grid = if let Some(gv2) = explicit_grid_v2.or(grid.grid_v2) {
+        SimplifyGrid::BeatGridV2(gv2)
+    } else {
+        SimplifyGrid::TimeSignature(grid.time_signature)
+    };
+
+    let mmap_pairs: Vec<(i32, f64)> = meta
+        .measure_map
+        .as_ref()
+        .map(|rows| rows.iter().map(|r| (r.measure, r.start_sec)).collect())
+        .unwrap_or_default();
+    let has_custom_cb = callbacks.as_ref().is_some_and(|c| c.has_beat_to_sec());
+    let bg_ctx = make_beat_grid_ctx(grid, explicit_grid_v2, has_custom_cb);
+
+    let run_simplify = |in_notes: &[QuantizedNote],
+                        cbs: &mut Option<&mut dyn PipelineGridCallbacks>|
+     -> Result<Vec<QuantizedNote>, EngravingError> {
+        let cb_dyn: Option<&mut dyn SimplifyGridCallbacks> = match cbs.as_deref_mut() {
+            Some(c) => Some(c as &mut dyn SimplifyGridCallbacks),
+            None => None,
+        };
+        let out = simplify_notes_with_indices(in_notes, &eff_simp_cfg, simp_grid, cb_dyn)?;
+        Ok(out.notes)
+    };
+
+    let run_arp = |in_notes: &[QuantizedNote],
+                   cbs: &mut Option<&mut dyn PipelineGridCallbacks>| {
+        let cb_opt = cbs
+            .as_deref_mut()
+            .map(|c| move |bp: f64| c.beat_to_sec(bp));
+        apply_arpeggio_detection_with(
+            in_notes,
+            grid,
+            layout_meta,
+            bg_ctx.as_ref(),
+            pedal_lines,
+            &mmap_pairs,
+            Some(options.arpeggio_config),
+            cb_opt,
+        )
+    };
+
+    let mut work_notes = orig_notes.to_vec();
+    let mut pre_simp_notes: Option<Vec<QuantizedNote>> = None;
+    let mut pre_gid_by_idx: Option<HashMap<usize, i32>> = None;
+
+    if has_simplify {
+        let (p_notes, _, p_gid) = run_arp(orig_notes, &mut callbacks);
+        work_notes = run_simplify(&p_notes, &mut callbacks)?;
+        pre_simp_notes = Some(p_notes);
+        pre_gid_by_idx = p_gid;
+    }
+
+    let mut pre_res_notes = work_notes.clone();
+    let (arp_notes, mut arpeggiate_by_index, mut arpeggiate_group_by_index) =
+        run_arp(&work_notes, &mut callbacks);
+    work_notes = arp_notes;
+
+    if has_simplify {
+        if let (Some(ref p_notes), Some(ref p_gid)) = (pre_simp_notes, pre_gid_by_idx) {
+            if !p_gid.is_empty() {
+                let (rebuilt_pre, _) = rollback_non_surviving_rolls(
+                    orig_notes,
+                    p_notes,
+                    Some(p_gid),
+                    &work_notes,
+                    arpeggiate_by_index.as_ref(),
+                );
+                if let Some(reb) = rebuilt_pre {
+                    work_notes = run_simplify(&reb, &mut callbacks)?;
+                    pre_res_notes = work_notes.clone();
+                    let (a2, arp2, gid2) = run_arp(&work_notes, &mut callbacks);
+                    work_notes = a2;
+                    arpeggiate_by_index = arp2;
+                    arpeggiate_group_by_index = gid2;
+                }
+            }
+        }
+    }
+
+    if has_simplify && arpeggiate_by_index.is_some() {
+        let moved = pre_res_notes
+            .iter()
+            .zip(work_notes.iter())
+            .any(|(a, b)| note_moved(a, b));
+        if moved {
+            let snapped_notes = work_notes;
+            let snapped_gids = arpeggiate_group_by_index;
+            work_notes = run_simplify(&snapped_notes, &mut callbacks)?;
+            let (a2, arp2, gid2) = run_arp(&work_notes, &mut callbacks);
+            work_notes = a2;
+            arpeggiate_by_index = arp2;
+            arpeggiate_group_by_index = gid2;
+
+            let (rolled_back, reverted_keys) = rollback_non_surviving_rolls(
+                &pre_res_notes,
+                &snapped_notes,
+                snapped_gids.as_ref(),
+                &work_notes,
+                arpeggiate_by_index.as_ref(),
+            );
+            if let Some(rb_notes) = rolled_back {
+                let base_post = run_simplify(&rb_notes, &mut callbacks)?;
+                let (mut cand_notes, mut cand_arp, mut cand_gid) =
+                    run_arp(&base_post, &mut callbacks);
+                if let (Some(c_arp), Some(c_gid)) = (cand_arp.as_ref(), cand_gid.as_ref()) {
+                    if !reverted_keys.is_empty() {
+                        let drop_gids: HashSet<i32> = c_gid
+                            .iter()
+                            .filter_map(|(&idx_c, &gid_c)| {
+                                base_post.get(idx_c).and_then(|nt| {
+                                    if reverted_keys.contains(&note_identity_key(nt)) {
+                                        Some(gid_c)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                            .collect();
+                        if !drop_gids.is_empty() {
+                            let mut kept_notes = cand_notes;
+                            let mut new_arp = c_arp.clone();
+                            let mut new_gid = c_gid.clone();
+                            for (&idx_c, &gid_c) in c_gid {
+                                if drop_gids.contains(&gid_c) {
+                                    kept_notes[idx_c] = base_post[idx_c].clone();
+                                    new_arp.remove(&idx_c);
+                                    new_gid.remove(&idx_c);
+                                }
+                            }
+                            cand_notes = kept_notes;
+                            cand_arp = if new_arp.is_empty() {
+                                None
+                            } else {
+                                Some(new_arp)
+                            };
+                            cand_gid = if new_gid.is_empty() {
+                                None
+                            } else {
+                                Some(new_gid)
+                            };
+                        }
+                    }
+                }
+                work_notes = cand_notes;
+                arpeggiate_by_index = cand_arp;
+                arpeggiate_group_by_index = cand_gid;
+            }
+        }
+    }
+
+    let existing_rm = if has_simplify {
+        None
+    } else {
+        meta.repeat_map.as_ref()
+    };
+    let mut cached_dyn_compatible = true;
+    if let Some(ex_rm) = existing_rm.filter(|r| r.folded) {
+        if repeat_map_violates_velocity_contrast_native(
+            &work_notes,
+            pedal_lines,
+            grid,
+            layout_meta,
+            ex_rm,
+            options.max_bar_vel_diff,
+        ) {
+            cached_dyn_compatible = false;
+        }
+    }
+
+    let active_repeat_spec: Option<RepeatMapSpec>;
+    let mut updated_repeat_map: Option<RepeatMapPayload> = None;
+
+    if options.custom_repeat_config.is_none()
+        && arpeggiate_by_index.is_none()
+        && cached_dyn_compatible
+        && existing_rm.is_some_and(|r| r.folded)
+    {
+        active_repeat_spec = existing_rm.map(repeat_payload_to_spec);
+    } else {
+        let rep_cfg = options.custom_repeat_config.unwrap_or_default();
+        let cb_rep = callbacks
+            .as_deref_mut()
+            .map(|c| move |bp: f64| c.beat_to_sec(bp));
+        let computed_rm = detect_repeat_sections_native_with(
+            &work_notes,
+            pedal_lines,
+            key_fifths,
+            key_mode,
+            grid,
+            layout_meta,
+            explicit_grid_v2,
+            meta.key_segments.as_deref(),
+            meta.tempo_segments.as_deref(),
+            &rep_cfg,
+            arpeggiate_by_index.as_ref(),
+            Some(options.max_bar_vel_diff),
+            cb_rep,
+        );
+        active_repeat_spec = Some(repeat_payload_to_spec(&computed_rm));
+        if !has_simplify && options.custom_repeat_config.is_none() {
+            updated_repeat_map = Some(computed_rm);
+        }
+    }
+
+    if let Some(ref ecs) = meta.explicit_clef_segments {
+        let layout_for_clefs = build_measure_layout(&work_notes, pedal_lines, grid, layout_meta);
+        let num_bars = layout_for_clefs.last_measure.max(1);
+        crate::interpretation::clefs::validate_clef_segments(ecs.clone(), num_bars)
+            .map_err(EngravingError::InvalidLayout)?;
+    }
+
+    let resolved_ottava_cfg = options
+        .ottava_config
+        .as_ref()
+        .or(meta.ottava_config.as_ref());
+
+    let cb_doc = callbacks
+        .as_deref_mut()
+        .map(|c| move |bp: f64| c.beat_to_sec(bp));
+    let doc = build_engraving_document_with(
+        &EngravingInput {
+            notes: &work_notes,
+            arpeggiate_by_index: arpeggiate_by_index.as_ref(),
+            arpeggiate_group_by_index: arpeggiate_group_by_index.as_ref(),
+            pedal_lines,
+            key_fifths,
+            key_mode,
+            title,
+            composer,
+            grid,
+            layout_meta,
+            explicit_grid_v2,
+            key_segments: meta.key_segments.as_deref(),
+            tempo_segments: meta.tempo_segments.as_deref(),
+            explicit_clef_segments: meta.explicit_clef_segments.clone(),
+            note_ottava_probs: meta.note_ottava_probs.as_ref(),
+            ottava_config: resolved_ottava_cfg,
+            repeat_map: active_repeat_spec.as_ref(),
+        },
+        cb_doc,
+    );
+
+    let xml_bytes = write_musicxml(&doc).map_err(|e| EngravingError::InvalidLayout(e.to_string()))?;
+    Ok(EngravedMusicXmlOutput {
+        xml_bytes,
+        updated_repeat_map,
+    })
+}
+
+/// Non-callback convenience wrapper for [`engrave_score_to_musicxml_bytes_with`].
+#[allow(clippy::too_many_arguments)]
+pub fn engrave_score_to_musicxml_bytes(
+    notes: &[QuantizedNote],
+    pedal_lines: &[PedalLine],
+    key_fifths: i32,
+    key_mode: &str,
+    title: Option<&str>,
+    composer: Option<&str>,
+    grid: &GridInput<'_>,
+    layout_meta: &LayoutMetadata<'_>,
+    explicit_grid_v2: Option<&BeatGridV2>,
+    meta: &EngravingPipelineMetadata,
+    options: &EngravingOptions,
+) -> Result<EngravedMusicXmlOutput, EngravingError> {
+    engrave_score_to_musicxml_bytes_with(
+        notes,
+        pedal_lines,
+        key_fifths,
+        key_mode,
+        title,
+        composer,
+        grid,
+        layout_meta,
+        explicit_grid_v2,
+        meta,
+        options,
+        None,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use score_domain::grid::BeatGridV2;
+    use score_domain::metre::MetreSegment;
+    use score_domain::vocabulary::ts_to_written_id;
+
+    #[test]
+    fn native_engraving_pipeline_emits_valid_musicxml_and_supports_simplify() {
+        let grid = BeatGridV2::new(
+            (0..20).map(|i| i as f64 * 0.5).collect(),
+            vec![0, 4, 8, 12, 16],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 5,
+                pulse_grouping_id: 2,
+                written_ts_id: ts_to_written_id(4, 4),
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 10.0,
+            }],
+            0,
+            120.0,
+            vec![0.9; 20],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let notes = vec![
+            QuantizedNote {
+                note_id: "n0".to_string(),
+                pitch: 60,
+                onset_sec: 0.0,
+                offset_sec: 0.5,
+                velocity: 80,
+                onset_beat: 0.0,
+                duration_beat: 1.0,
+                onset_quarter: 0.0,
+                duration_quarter: 1.0,
+                measure: 1,
+                beat_in_measure: 0.0,
+                subdivision: 4,
+                staff: 1,
+                voice: 1,
+                under_pedal: false,
+                is_grace: false,
+                is_staccato: false,
+                step: "C".to_string(),
+                alter: 0,
+                octave: 4,
+            },
+            QuantizedNote {
+                note_id: "n1".to_string(),
+                pitch: 64,
+                onset_sec: 0.5,
+                offset_sec: 1.0,
+                velocity: 80,
+                onset_beat: 1.0,
+                duration_beat: 1.0,
+                onset_quarter: 1.0,
+                duration_quarter: 1.0,
+                measure: 1,
+                beat_in_measure: 1.0,
+                subdivision: 4,
+                staff: 1,
+                voice: 1,
+                under_pedal: false,
+                is_grace: false,
+                is_staccato: false,
+                step: "E".to_string(),
+                alter: 0,
+                octave: 4,
+            },
+        ];
+
+        let grid_inp = GridInput::from_v2(&grid);
+        let lmeta = LayoutMetadata {
+            metre_segments: None,
+            metre_qpb_segments: None,
+            pickup_quarters: None,
+            bar_start_quarters: None,
+        };
+        let meta = EngravingPipelineMetadata::default();
+        let out = engrave_score_to_musicxml_bytes(
+            &notes,
+            &[],
+            0,
+            "major",
+            Some("Test"),
+            Some("Tester"),
+            &grid_inp,
+            &lmeta,
+            Some(&grid),
+            &meta,
+            &EngravingOptions::default(),
+        )
+        .unwrap();
+        let xml = String::from_utf8(out.xml_bytes).unwrap();
+        assert!(xml.contains("<score-partwise version=\"3.1\">"));
+        assert!(xml.contains("<work-title>Test</work-title>"));
+        assert!(out.updated_repeat_map.is_some());
+
+        let simp_out = engrave_score_to_musicxml_bytes(
+            &notes,
+            &[],
+            0,
+            "major",
+            Some("Test"),
+            None,
+            &grid_inp,
+            &lmeta,
+            Some(&grid),
+            &meta,
+            &EngravingOptions {
+                simplify: Some("clean".to_string()),
+                ..EngravingOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(simp_out.updated_repeat_map.is_none());
+        assert!(!simp_out.xml_bytes.is_empty());
+
+        // Short explicit clef_segments must return Err(InvalidLayout)
+        let mut notes_3bars = notes.clone();
+        notes_3bars.push(QuantizedNote {
+            note_id: "n2".to_string(),
+            measure: 3,
+            onset_beat: 8.0,
+            onset_quarter: 8.0,
+            onset_sec: 4.0,
+            offset_sec: 4.5,
+            ..notes[0].clone()
+        });
+        let mut bad_meta = EngravingPipelineMetadata::default();
+        bad_meta.explicit_clef_segments = Some(BTreeMap::from([(
+            2,
+            vec![ClefSegment {
+                start_bar: 0,
+                end_bar: 2,
+                clef: "bass".to_string(),
+            }],
+        )]));
+        assert!(engrave_score_to_musicxml_bytes(
+            &notes_3bars,
+            &[],
+            0,
+            "major",
+            None,
+            None,
+            &grid_inp,
+            &lmeta,
+            Some(&grid),
+            &bad_meta,
+            &EngravingOptions::default(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn native_engraving_pipeline_applies_custom_ottava_config() {
+        let grid = BeatGridV2::new(
+            (0..20).map(|i| i as f64 * 0.5).collect(),
+            vec![0, 4, 8, 12, 16],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 5,
+                pulse_grouping_id: 2,
+                written_ts_id: ts_to_written_id(4, 4),
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 10.0,
+            }],
+            0,
+            120.0,
+            vec![0.9; 20],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let notes: Vec<QuantizedNote> = (0..8)
+            .map(|i| QuantizedNote {
+                note_id: format!("hi_{i}"),
+                pitch: 91 + (i % 3),
+                onset_sec: i as f64 * 0.5,
+                offset_sec: (i + 1) as f64 * 0.5,
+                velocity: 80,
+                onset_beat: i as f64,
+                duration_beat: 1.0,
+                onset_quarter: i as f64,
+                duration_quarter: 1.0,
+                measure: 1 + (i / 4),
+                beat_in_measure: (i % 4) as f64,
+                subdivision: 4,
+                staff: 1,
+                voice: 1,
+                under_pedal: false,
+                is_grace: false,
+                is_staccato: false,
+                step: "G".to_string(),
+                alter: 0,
+                octave: 6,
+            })
+            .collect();
+        let grid_inp = GridInput::from_v2(&grid);
+        let lmeta = LayoutMetadata {
+            metre_segments: None,
+            metre_qpb_segments: None,
+            pickup_quarters: None,
+            bar_start_quarters: None,
+        };
+        let meta = EngravingPipelineMetadata::default();
+        let def_xml = String::from_utf8(
+            engrave_score_to_musicxml_bytes(
+                &notes,
+                &[],
+                0,
+                "major",
+                None,
+                None,
+                &grid_inp,
+                &lmeta,
+                Some(&grid),
+                &meta,
+                &EngravingOptions::default(),
+            )
+            .unwrap()
+            .xml_bytes,
+        )
+        .unwrap();
+        assert!(def_xml.contains("<octave-shift type=\"down\" size=\"8\""));
+
+        let suppress_cfg = OttavaConfig {
+            bias_8va: -100.0,
+            ..OttavaConfig::default()
+        };
+        let no_ott_xml = String::from_utf8(
+            engrave_score_to_musicxml_bytes(
+                &notes,
+                &[],
+                0,
+                "major",
+                None,
+                None,
+                &grid_inp,
+                &lmeta,
+                Some(&grid),
+                &meta,
+                &EngravingOptions {
+                    ottava_config: Some(suppress_cfg),
+                    ..EngravingOptions::default()
+                },
+            )
+            .unwrap()
+            .xml_bytes,
+        )
+        .unwrap();
+        assert!(!no_ott_xml.contains("<octave-shift"));
+    }
+}

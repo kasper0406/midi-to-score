@@ -109,10 +109,10 @@ def main() -> None:
 
     notes, pedals = parse_performance_midi(midi_path, use_sustain_extended=args.sustain_extended)
     model1, m1_extra = load_model1_checkpoint(args.model1_ckpt)
-    model2, _ = load_model2_checkpoint(args.model2_ckpt)
-    beat_metre_model = None
-    if bm_ckpt_path is not None:
-        beat_metre_model, _ = load_beat_metre_checkpoint(bm_ckpt_path)
+    model2, m2_extra = load_model2_checkpoint(args.model2_ckpt)
+    beat_metre_model, bm_extra = (
+        load_beat_metre_checkpoint(bm_ckpt_path) if bm_ckpt_path is not None else (None, None)
+    )
 
     t0 = time.perf_counter()
     score_result, grid_v2 = score_piece_m2(
@@ -121,7 +121,9 @@ def main() -> None:
         model1=model1,
         model1_extra=m1_extra,
         model2=model2,
+        model2_extra=m2_extra,
         beat_metre_model=beat_metre_model,
+        beat_metre_extra=bm_extra,
         topk_rerank=args.topk_rerank,
         offset_semantics=1.0 if args.sustain_extended else 0.0,
         title=title,

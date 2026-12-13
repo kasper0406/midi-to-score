@@ -14,12 +14,11 @@ engraved measures, pickups, durations, and MusicXML identical to an untrimmed cl
 from __future__ import annotations
 
 import copy
-import math
 from typing import List, Mapping, Sequence, Tuple
 
 from . import _native
 from .ottava import clone_note_ottava_probs
-from .types import NoteEvent, PedalInterval, ScoreResult
+from .types import NoteEvent, PedalInterval, QuantizedNote, ScoreResult
 
 DEFAULT_LEAD_MARGIN_SEC: float = 0.35
 DEFAULT_TAIL_MARGIN_SEC: float = 0.50
@@ -93,55 +92,19 @@ def restore_score_timestamps(result: ScoreResult, trim_offset_sec: float) -> Sco
     coordinates (`onset_beat`, `duration_beat`, `onset_quarter`, `duration_quarter`,
     `measure`, `beat_in_measure`, `pickup_beats`, or `PedalLine` beat/quarter coordinates).
     """
-    d = float(trim_offset_sec)
-    if not math.isfinite(d):
-        raise ValueError(f"trim_offset_sec must be finite, got {trim_offset_sec!r}")
-
+    restored = _native.engine_restore_score_timestamps(result, float(trim_offset_sec))
+    d = float(restored["trim_offset_sec"])
     shifted_grid = result.beat_grid.shift_time(d)
-    if d == 0.0:
-        shifted_notes = [copy.copy(qn) for qn in result.notes]
-    else:
-        shifted_notes = []
-        for qn in result.notes:
-            n_qn = copy.copy(qn)
-            if math.isfinite(qn.onset_sec):
-                n_qn.onset_sec = float(qn.onset_sec + d)
-            if math.isfinite(qn.offset_sec):
-                n_qn.offset_sec = float(qn.offset_sec + d)
-            shifted_notes.append(n_qn)
+    shifted_notes: List[QuantizedNote] = []
+    for qn, (on_sec, off_sec) in zip(result.notes, restored["note_times"]):
+        n_qn = copy.copy(qn)
+        n_qn.onset_sec = float(on_sec)
+        n_qn.offset_sec = float(off_sec)
+        shifted_notes.append(n_qn)
 
     meta = dict(result.metadata) if isinstance(result.metadata, dict) else {}
-    raw_repeat_map = meta.get("repeat_map")
-    if isinstance(raw_repeat_map, dict):
-        def _shift_seg_times(seg_dict: dict) -> dict:
-            out = dict(seg_dict)
-            for k_sec in ("start_sec", "end_sec"):
-                v_sec = out.get(k_sec)
-                if isinstance(v_sec, (int, float)) and not isinstance(v_sec, bool) and math.isfinite(v_sec):
-                    out[k_sec] = float(v_sec + d)
-            return out
-
-        new_rm = dict(raw_repeat_map)
-        if isinstance(raw_repeat_map.get("playthrough_timeline"), list):
-            new_rm["playthrough_timeline"] = [
-                _shift_seg_times(seg) if isinstance(seg, dict) else seg
-                for seg in raw_repeat_map["playthrough_timeline"]
-            ]
-        if isinstance(raw_repeat_map.get("visual_measure_times"), list):
-            new_vmt = []
-            for entry in raw_repeat_map["visual_measure_times"]:
-                if isinstance(entry, dict):
-                    new_entry = dict(entry)
-                    if isinstance(entry.get("passes"), list):
-                        new_entry["passes"] = [
-                            _shift_seg_times(p) if isinstance(p, dict) else p
-                            for p in entry["passes"]
-                        ]
-                    new_vmt.append(new_entry)
-                else:
-                    new_vmt.append(entry)
-            new_rm["visual_measure_times"] = new_vmt
-        meta["repeat_map"] = new_rm
+    if restored["repeat_map"] is not None:
+        meta["repeat_map"] = restored["repeat_map"]
     meta["trim_offset_sec"] = d
     copied_ott = clone_note_ottava_probs(result.note_ottava_probs)
     if isinstance(meta.get("note_ottava_probs"), Mapping):

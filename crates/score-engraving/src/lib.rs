@@ -31,6 +31,7 @@ pub use interpretation::simplify::{
 pub mod layout;
 pub mod musicxml;
 pub mod notation;
+pub mod pipeline;
 pub mod planning;
 
 pub use interpretation::clefs::{
@@ -55,6 +56,12 @@ pub use notation::{
     resolve_note_spelling, resolve_same_onset_voice_lanes, split_notes_into_measures,
     tidy_micro_rests, xml_voice_number, ChordRecord, GraceByMsv, MeasureGraceNote, MeasureNoteSeg,
     RecordsByMsv, SecondaryEvent, SecondaryEventKind, SecondaryPlan,
+};
+pub use pipeline::{
+    detect_repeat_sections_native, detect_repeat_sections_native_with,
+    engrave_score_to_musicxml_bytes, engrave_score_to_musicxml_bytes_with,
+    repeat_map_violates_velocity_contrast_native, EngravedMusicXmlOutput, EngravingOptions,
+    EngravingPipelineMetadata, PipelineGridCallbacks,
 };
 pub use planning::{
     allocate_doc_span_numbers, apply_arpeggio_detection_with, assign_arpeggio_numbers,

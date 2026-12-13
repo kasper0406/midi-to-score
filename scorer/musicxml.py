@@ -5,14 +5,14 @@ from __future__ import annotations
 import warnings
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import _native
 from .ornaments import RolledChordConfig
 from .quantize import DIVISIONS_PER_QUARTER
-from .simplify import SimplifyConfig, simplify_score_result
+from .simplify import SimplifyConfig
 from .types import QuantizedNote, ScoreResult, TimeSignature
 
 if TYPE_CHECKING:
@@ -360,43 +360,6 @@ def _reconcile_arpeggios_for_osmd(
                 seg.arpeggiate_dir = str(b[6]) if b[6] is not None else None
                 seg.arpeggiate_group_id = int(b[7]) if b[7] is not None else None
     return list(arp_text)
-
-
-def _apply_arpeggio_detection(
-    score_result: ScoreResult,
-    arpeggio_config: Optional[RolledChordConfig] = None,
-) -> Tuple[ScoreResult, Optional[Dict[int, str]], Optional[Dict[int, int]]]:
-    if not score_result.notes:
-        return score_result, None, None
-    deltas, arp_by_idx, gid_by_idx = _native.musicxml_apply_arpeggio_detection(
-        score_result, arpeggio_config
-    )
-    if not arp_by_idx:
-        return score_result, None, None
-    notes = list(score_result.notes)
-    for idx, on_b, dur_b, on_q, dur_q, meas, bim, sub in deltas:
-        notes[int(idx)] = replace(
-            notes[int(idx)],
-            onset_beat=float(on_b),
-            duration_beat=float(dur_b),
-            onset_quarter=float(on_q),
-            duration_quarter=float(dur_q),
-            measure=int(meas),
-            beat_in_measure=float(bim),
-            subdivision=int(sub),
-        )
-    updated = ScoreResult(
-        beat_grid=score_result.beat_grid,
-        key_fifths=score_result.key_fifths,
-        key_mode=score_result.key_mode,
-        notes=notes,
-        pedal_lines=score_result.pedal_lines,
-        title=score_result.title,
-        composer=score_result.composer,
-        metadata=score_result.metadata,
-        note_ottava_probs=score_result.note_ottava_probs,
-    )
-    return updated, dict(arp_by_idx), dict(gid_by_idx) if gid_by_idx is not None else None
 
 
 def _parse_clef_segments_metadata(
@@ -903,178 +866,24 @@ def _prepare_musicxml_render_bytes(
     simplify: Optional[str] = None,
     simplify_config: Optional[SimplifyConfig] = None,
 ) -> bytes:
-    """Resolve Wave 2B simplify/repeats adapters and delegate full engraving + XML serialization to Rust."""
-    orig_result = result
-    work_result = result
+    """Delegate simplify, arpeggio rollback, repeat detection, engraving, and XML serialization to Rust."""
     has_simplify = simplify is not None or simplify_config is not None
-    eff_mode = (simplify if simplify is not None else simplify_config.mode) if has_simplify else "clean"
-
-    pre_simp_res: Optional[ScoreResult] = None
-    pre_gid_by_idx: Optional[Dict[int, int]] = None
-    if has_simplify:
-        pre_simp_res, _, pre_gid_by_idx = _apply_arpeggio_detection(orig_result, arpeggio_config)
-        work_result = simplify_score_result(pre_simp_res, mode=eff_mode, config=simplify_config)
-
-    def _note_moved(a: QuantizedNote, b: QuantizedNote) -> bool:
-        return (
-            int(round(float(a.onset_quarter) * DIVISIONS_PER_QUARTER))
-            != int(round(float(b.onset_quarter) * DIVISIONS_PER_QUARTER))
-            or int(round(float(a.duration_quarter) * DIVISIONS_PER_QUARTER))
-            != int(round(float(b.duration_quarter) * DIVISIONS_PER_QUARTER))
-        )
-
-    def _nkey(nt: QuantizedNote) -> Tuple[str, float, int, int]:
-        return (str(nt.note_id), round(float(nt.onset_sec), 6), int(nt.pitch), int(nt.staff))
-
-    def _rollback_non_surviving_rolls(
-        base_res: ScoreResult,
-        snapped_res: ScoreResult,
-        snapped_gid_by_idx: Optional[Dict[int, int]],
-        final_res: ScoreResult,
-        final_arp_by_idx: Optional[Dict[int, str]],
-    ) -> Tuple[Optional[ScoreResult], Set[Tuple[str, float, int, int]]]:
-        if not snapped_gid_by_idx:
-            return None, set()
-        surviving_keys = {
-            _nkey(final_res.notes[idx])
-            for idx in (final_arp_by_idx or {}).keys()
-            if 0 <= idx < len(final_res.notes)
-        }
-        by_gid: Dict[int, List[int]] = defaultdict(list)
-        for idx_p, g_p in snapped_gid_by_idx.items():
-            by_gid[g_p].append(idx_p)
-        revert_idxs: Set[int] = set()
-        for _g_p, idxs_p in by_gid.items():
-            if any(_note_moved(base_res.notes[i], snapped_res.notes[i]) for i in idxs_p):
-                kept_cnt = sum(1 for i in idxs_p if _nkey(snapped_res.notes[i]) in surviving_keys)
-                if kept_cnt < 2:
-                    revert_idxs.update(idxs_p)
-        if not revert_idxs:
-            return None, set()
-        restored = list(snapped_res.notes)
-        reverted_keys: Set[Tuple[str, float, int, int]] = set()
-        for idx_r in revert_idxs:
-            restored[idx_r] = base_res.notes[idx_r]
-            reverted_keys.add(_nkey(base_res.notes[idx_r]))
-        return (
-            ScoreResult(
-                beat_grid=base_res.beat_grid,
-                key_fifths=base_res.key_fifths,
-                key_mode=base_res.key_mode,
-                notes=restored,
-                pedal_lines=base_res.pedal_lines,
-                title=base_res.title,
-                composer=base_res.composer,
-                metadata=base_res.metadata,
-                note_ottava_probs=base_res.note_ottava_probs,
-            ),
-            reverted_keys,
-        )
-
-    pre_res = work_result
-    work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
-        work_result, arpeggio_config
+    xml_bytes, updated_repeat_map = _native.engrave_score_to_musicxml_bytes(
+        result,
+        repeat_config,
+        arpeggio_config=arpeggio_config,
+        simplify=simplify,
+        simplify_config=simplify_config,
+        max_bar_vel_diff=28.0,
     )
-
-    if has_simplify and pre_simp_res is not None and pre_gid_by_idx:
-        rebuilt_pre, _ = _rollback_non_surviving_rolls(
-            orig_result, pre_simp_res, pre_gid_by_idx, work_result, arpeggiate_by_index
-        )
-        if rebuilt_pre is not None:
-            work_result = simplify_score_result(rebuilt_pre, mode=eff_mode, config=simplify_config)
-            pre_res = work_result
-            work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
-                work_result, arpeggio_config
-            )
-
-    if has_simplify and arpeggiate_by_index:
-        moved = any(_note_moved(a, b) for a, b in zip(pre_res.notes, work_result.notes))
-        if moved:
-            snapped_res = work_result
-            snapped_gids = arpeggiate_group_by_index
-            work_result = simplify_score_result(snapped_res, mode=eff_mode, config=simplify_config)
-            work_result, arpeggiate_by_index, arpeggiate_group_by_index = _apply_arpeggio_detection(
-                work_result, arpeggio_config
-            )
-            rolled_back, reverted_keys = _rollback_non_surviving_rolls(
-                pre_res, snapped_res, snapped_gids, work_result, arpeggiate_by_index
-            )
-            if rolled_back is not None:
-                base_post = simplify_score_result(rolled_back, mode=eff_mode, config=simplify_config)
-                cand_res, cand_arp, cand_gid = _apply_arpeggio_detection(base_post, arpeggio_config)
-                if cand_arp and cand_gid and reverted_keys:
-                    drop_gids = {
-                        gid_c
-                        for idx_c, gid_c in cand_gid.items()
-                        if 0 <= idx_c < len(base_post.notes) and _nkey(base_post.notes[idx_c]) in reverted_keys
-                    }
-                    if drop_gids:
-                        kept_notes = list(cand_res.notes)
-                        new_arp = dict(cand_arp)
-                        new_gid = dict(cand_gid)
-                        for idx_c, gid_c in list(new_gid.items()):
-                            if gid_c in drop_gids:
-                                kept_notes[idx_c] = base_post.notes[idx_c]
-                                new_arp.pop(idx_c, None)
-                                new_gid.pop(idx_c, None)
-                        cand_res = ScoreResult(
-                            beat_grid=base_post.beat_grid,
-                            key_fifths=base_post.key_fifths,
-                            key_mode=base_post.key_mode,
-                            notes=kept_notes,
-                            pedal_lines=base_post.pedal_lines,
-                            title=base_post.title,
-                            composer=base_post.composer,
-                            metadata=base_post.metadata,
-                            note_ottava_probs=base_post.note_ottava_probs,
-                        )
-                        cand_arp = new_arp or None
-                        cand_gid = new_gid or None
-                work_result = cand_res
-                arpeggiate_by_index = cand_arp
-                arpeggiate_group_by_index = cand_gid
-
-    meta = work_result.metadata if isinstance(work_result.metadata, dict) else {}
-    existing_rm = None if has_simplify else meta.get("repeat_map")
-    active_repeat_map: Optional[Mapping[str, object]] = None
-    cached_dyn_compatible = True
-    if isinstance(existing_rm, Mapping) and existing_rm.get("folded"):
-        from .repeats import repeat_map_violates_velocity_contrast
-
-        unfolded_layout = _build_measure_layout(work_result)
-        if repeat_map_violates_velocity_contrast(work_result, unfolded_layout, existing_rm, max_bar_vel_diff=28.0):
-            cached_dyn_compatible = False
     if (
-        repeat_config is None
-        and not arpeggiate_by_index
-        and cached_dyn_compatible
-        and isinstance(existing_rm, Mapping)
-        and existing_rm.get("folded")
-        and isinstance(existing_rm.get("repeats"), Sequence)
+        updated_repeat_map is not None
+        and not has_simplify
+        and repeat_config is None
+        and isinstance(result.metadata, dict)
     ):
-        active_repeat_map = existing_rm
-    else:
-        from .repeats import RepeatConfig as _RepeatConfig, detect_repeat_sections
-
-        cfg = repeat_config if repeat_config is not None else _RepeatConfig()
-        computed_rm = detect_repeat_sections(
-            work_result,
-            config=cfg,
-            arpeggiate_by_index=arpeggiate_by_index,
-            max_bar_vel_diff=28.0,
-        )
-        if not has_simplify and repeat_config is None and isinstance(orig_result.metadata, dict):
-            orig_result.metadata["repeat_map"] = computed_rm
-        active_repeat_map = computed_rm
-
-    return bytes(
-        _native.musicxml_render_bytes(
-            work_result,
-            arpeggiate_by_index,
-            arpeggiate_group_by_index,
-            active_repeat_map,
-        )
-    )
+        result.metadata["repeat_map"] = updated_repeat_map
+    return bytes(xml_bytes)
 
 
 def build_musicxml_tree(

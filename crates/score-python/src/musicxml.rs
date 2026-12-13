@@ -902,9 +902,8 @@ fn extract_grace_by_msv(obj: &Bound<'_, PyAny>) -> PyResult<GraceByMsv> {
     Ok(out)
 }
 
-fn parse_clef_segments_metadata_strict(
+pub(crate) fn parse_clef_segments_metadata_raw(
     raw_clef_segs: &Bound<'_, PyAny>,
-    num_bars: i32,
 ) -> PyResult<BTreeMap<i32, Vec<ClefSegment>>> {
     if raw_clef_segs.is_none() {
         return Ok(BTreeMap::new());
@@ -1042,6 +1041,14 @@ fn parse_clef_segments_metadata_strict(
         parsed_by_staff.insert(staff, segs);
     }
 
+    Ok(parsed_by_staff)
+}
+
+fn parse_clef_segments_metadata_strict(
+    raw_clef_segs: &Bound<'_, PyAny>,
+    num_bars: i32,
+) -> PyResult<BTreeMap<i32, Vec<ClefSegment>>> {
+    let parsed_by_staff = parse_clef_segments_metadata_raw(raw_clef_segs)?;
     rs_validate_clef_segments(parsed_by_staff, num_bars).map_err(PyValueError::new_err)
 }
 
@@ -2042,6 +2049,7 @@ fn musicxml_render_bytes<'py>(
             tempo_segments: lmeta.tempo_segments.as_deref(),
             explicit_clef_segments,
             note_ottava_probs: lmeta.note_ottava_probs.as_ref(),
+            ottava_config: None,
             repeat_map: rep_spec.as_ref(),
         },
         cb,

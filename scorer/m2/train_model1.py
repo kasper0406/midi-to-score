@@ -20,6 +20,7 @@ import numpy as np
 import optax
 from flax import nnx
 
+from .. import _native
 from ..asap_loader import (
     list_asap_entries,
     load_annotations_json,
@@ -1740,77 +1741,38 @@ def predict_piece_model1(
 ) -> Dict[str, np.ndarray]:
     """Run Model 1 over overlapping 30.72 s windows and stitch onto the piece's 50 Hz / 12.5 Hz timeline."""
     expected_dim = int(model.config.input_dim)
-    if x_full.shape[1] < expected_dim:
-        raise ValueError(f"Model 1 expects {expected_dim} input channels, got {x_full.shape[1]}")
-    if x_full.shape[1] > expected_dim:
-        x_full = x_full[:, :expected_dim]
-    total_f = x_full.shape[0]
-    total_tok = (total_f + M1_STRIDE - 1) // M1_STRIDE
-
-    # Generate stride-aligned window starts covering [0, total_f) completely (including tail frames)
-    starts = list(range(0, max(1, total_f - window_frames + 1), hop_frames))
-    if not starts or starts[-1] + window_frames < total_f:
-        raw_last = max(0, total_f - window_frames)
-        last_s = ((raw_last + M1_STRIDE - 1) // M1_STRIDE) * M1_STRIDE
-        if not starts or last_s != starts[-1]:
-            starts.append(last_s)
-
-    # Hann weights (clamped >= 0.05 so start/end physical frames always receive weight)
-    hann_f = np.maximum(0.05, np.hanning(window_frames).astype(np.float32))
-    hann_t = np.maximum(0.05, np.hanning(window_frames // M1_STRIDE).astype(np.float32))
-
-    acc_ev = np.zeros((total_f, 3), dtype=np.float64)
-    acc_ibi = np.zeros((total_f, NUM_IBI_BINS), dtype=np.float64)
-    acc_ph = np.zeros((total_f, 2), dtype=np.float64)
-    acc_sf = np.zeros((total_f,), dtype=np.float64)
-    acc_sb = np.zeros((total_f,), dtype=np.float64)
-    w_f = np.zeros((total_f,), dtype=np.float64)
-
-    acc_grp = np.zeros((total_tok, NUM_PULSE_GROUPINGS), dtype=np.float64)
-    acc_wts = np.zeros((total_tok, NUM_WRITTEN_TS), dtype=np.float64)
-    acc_chg = np.zeros((total_tok,), dtype=np.float64)
-    w_t = np.zeros((total_tok,), dtype=np.float64)
-
-    x_f32 = np.asarray(x_full, dtype=np.float32)
     g_tokens = int(getattr(model.config, "global_tokens", 0))
-    g_full = extract_global_context_frames(x_f32) if g_tokens > 0 else None
+    x_arr = np.ascontiguousarray(x_full, dtype=np.float32)
+    starts, batches = _native.m1_plan_windows(
+        x_arr,
+        window_frames=int(window_frames),
+        hop_frames=int(hop_frames),
+        batch_size=int(batch_size),
+        expected_dim=expected_dim,
+        global_tokens=g_tokens,
+    )
     use_pure_m1 = isinstance(model, nnx.Module) and (
         (predict_batch_model1_global is _ORIG_PREDICT_BATCH_MODEL1_GLOBAL)
-        if g_full is not None
+        if g_tokens > 0
         else (predict_batch_model1 is _ORIG_PREDICT_BATCH_MODEL1)
     )
     m1_gdef, m1_state = nnx.split(model) if use_pure_m1 else (None, None)
-    for b_start in range(0, len(starts), batch_size):
-        chunk_starts = starts[b_start : b_start + batch_size]
-        real_n = len(chunk_starts)
-        xs, ms, xgs, gms = [], [], [], []
-        for s in chunk_starts:
-            xw, mw, _ = slice_model1_window(x_f32, None, s, window_frames=window_frames)
-            xs.append(xw)
-            ms.append(mw)
-            if g_full is not None:
-                xg, gm = slice_model1_global_window(
-                    g_full, s, window_frames=window_frames, global_tokens=g_tokens
-                )
-                xgs.append(xg)
-                gms.append(gm)
-        # Pad chunk to compact fixed bucket `(1, 2, 4, 6, 8, ...)` so XLA compiles once per bucket without dummy FLOPs.
-        pad_b = batch_size
-        for b_cap in (1, 2, 4, 6, 8):
-            if real_n <= b_cap <= batch_size:
-                pad_b = b_cap
-                break
-        while len(xs) < pad_b:
-            xs.append(xs[-1])
-            ms.append(ms[-1])
-            if g_full is not None:
-                xgs.append(xgs[-1])
-                gms.append(gms[-1])
-        x_j = jnp.asarray(np.stack(xs))
-        m_j = jnp.asarray(np.stack(ms))
-        if g_full is not None:
-            xg_j = jnp.asarray(np.stack(xgs))
-            gm_j = jnp.asarray(np.stack(gms))
+
+    ev_wins: List[np.ndarray] = []
+    ibi_wins: List[np.ndarray] = []
+    ph_wins: List[np.ndarray] = []
+    sf_wins: List[np.ndarray] = []
+    sb_wins: Optional[List[np.ndarray]] = []
+    grp_wins: List[np.ndarray] = []
+    wts_wins: List[np.ndarray] = []
+    chg_wins: List[np.ndarray] = []
+
+    for x_b, m_b, xg_b, gm_b, real_n, _pad_b in batches:
+        x_j = jnp.asarray(x_b)
+        m_j = jnp.asarray(m_b)
+        if xg_b is not None and gm_b is not None:
+            xg_j = jnp.asarray(xg_b)
+            gm_j = jnp.asarray(gm_b)
             out = (
                 _pure_predict_batch_model1_global(m1_gdef, m1_state, x_j, m_j, xg_j, gm_j)
                 if use_pure_m1
@@ -1822,76 +1784,33 @@ def predict_piece_model1(
                 if use_pure_m1
                 else predict_batch_model1(model, x_j, m_j)
             )
-        ev_np = np.asarray(out["event_logits"], dtype=np.float32)[:real_n]
-        ibi_lg = np.asarray(out["ibi_logits"], dtype=np.float32)[:real_n]
-        ibi_lg = ibi_lg - np.max(ibi_lg, axis=-1, keepdims=True)
-        ibi_exp = np.exp(ibi_lg)
-        ibi_np = (ibi_exp / np.maximum(1e-12, np.sum(ibi_exp, axis=-1, keepdims=True))).astype(np.float32)
-        ph_np = np.asarray(out["phase_sc"], dtype=np.float32)[:real_n]
-        sf_np = np.asarray(out["subframe"], dtype=np.float32)[:real_n]
-        if "subbeat_logits" in out:
-            sb_lg = np.asarray(out["subbeat_logits"], dtype=np.float32)[:real_n]
-            sb_np = (1.0 / (1.0 + np.exp(-np.clip(sb_lg, -30.0, 30.0)))).astype(np.float32)
+        ev_wins.append(np.asarray(out["event_logits"], dtype=np.float32)[:real_n])
+        ibi_wins.append(np.asarray(out["ibi_logits"], dtype=np.float32)[:real_n])
+        ph_wins.append(np.asarray(out["phase_sc"], dtype=np.float32)[:real_n])
+        sf_wins.append(np.asarray(out["subframe"], dtype=np.float32)[:real_n])
+        if "subbeat_logits" in out and sb_wins is not None:
+            sb_wins.append(np.asarray(out["subbeat_logits"], dtype=np.float32)[:real_n])
         else:
-            sb_np = np.zeros_like(sf_np)
-        grp_np = np.asarray(out["grouping_logits"], dtype=np.float32)[:real_n]
-        wts_np = np.asarray(out["written_ts_logits"], dtype=np.float32)[:real_n]
-        chg_lg = np.asarray(out["ts_change_logits"], dtype=np.float32)[:real_n]
-        chg_np = (1.0 / (1.0 + np.exp(-np.clip(chg_lg, -30.0, 30.0)))).astype(np.float32)
+            sb_wins = None
+        grp_wins.append(np.asarray(out["grouping_logits"], dtype=np.float32)[:real_n])
+        wts_wins.append(np.asarray(out["written_ts_logits"], dtype=np.float32)[:real_n])
+        chg_wins.append(np.asarray(out["ts_change_logits"], dtype=np.float32)[:real_n])
 
-        for i, s in enumerate(chunk_starts):
-            flen = min(window_frames, total_f - s)
-            if flen <= 0:
-                continue
-            wf = hann_f[:flen]
-            # At piece boundaries, give full weight to the unique covering window
-            if s == 0:
-                wf = np.maximum(wf, 0.5)
-            if s + flen >= total_f:
-                wf = np.maximum(wf, 0.5)
-
-            acc_ev[s : s + flen] += ev_np[i, :flen] * wf[:, None]
-            acc_ibi[s : s + flen] += ibi_np[i, :flen] * wf[:, None]
-            acc_ph[s : s + flen] += ph_np[i, :flen] * wf[:, None]
-            acc_sf[s : s + flen] += sf_np[i, :flen] * wf
-            acc_sb[s : s + flen] += sb_np[i, :flen] * wf
-            w_f[s : s + flen] += wf
-
-            ts_idx = s // M1_STRIDE
-            tlen = min(window_frames // M1_STRIDE, total_tok - ts_idx)
-            if tlen > 0:
-                wt = hann_t[:tlen]
-                acc_grp[ts_idx : ts_idx + tlen] += grp_np[i, :tlen] * wt[:, None]
-                acc_wts[ts_idx : ts_idx + tlen] += wts_np[i, :tlen] * wt[:, None]
-                acc_chg[ts_idx : ts_idx + tlen] += chg_np[i, :tlen] * wt
-                w_t[ts_idx : ts_idx + tlen] += wt
-
-    w_f = np.maximum(w_f, 1e-6)
-    w_t = np.maximum(w_t, 1e-6)
-
-    ev_logits = (acc_ev / w_f[:, None]).astype(np.float32)
-    if event_temp != 1.0:
-        ev_logits = ev_logits / float(event_temp)
-    if event_bias is not None:
-        ev_logits = ev_logits + np.asarray(event_bias, dtype=np.float32)[None, :]
-    ev_shift = ev_logits - np.max(ev_logits, axis=-1, keepdims=True)
-    ev_exp = np.exp(ev_shift)
-    event_probs = (ev_exp / np.sum(ev_exp, axis=-1, keepdims=True)).astype(np.float32)
-
-    ibi_probs = (acc_ibi / w_f[:, None]).astype(np.float32)
-    ibi_probs = ibi_probs / np.maximum(1e-8, np.sum(ibi_probs, axis=-1, keepdims=True))
-
-    return {
-        "event_logits": ev_logits,
-        "event_probs": event_probs,
-        "ibi_probs": ibi_probs,
-        "phase_sc": (acc_ph / w_f[:, None]).astype(np.float32),
-        "subframe": (acc_sf / w_f).astype(np.float32),
-        "subbeat_probs": (acc_sb / w_f).astype(np.float32),
-        "grouping_logits": (acc_grp / w_t[:, None]).astype(np.float32),
-        "written_ts_logits": (acc_wts / w_t[:, None]).astype(np.float32),
-        "ts_change_probs": (acc_chg / w_t).astype(np.float32),
-    }
+    return _native.m1_stitch_predictions(
+        int(x_arr.shape[0]),
+        int(window_frames),
+        starts,
+        np.concatenate(ev_wins, axis=0),
+        np.concatenate(ibi_wins, axis=0),
+        np.concatenate(ph_wins, axis=0),
+        np.concatenate(sf_wins, axis=0),
+        None if sb_wins is None else np.concatenate(sb_wins, axis=0),
+        np.concatenate(grp_wins, axis=0),
+        np.concatenate(wts_wins, axis=0),
+        np.concatenate(chg_wins, axis=0),
+        event_temp=float(event_temp),
+        event_bias=event_bias,
+    )
 
 
 def simple_peak_pick_beats(

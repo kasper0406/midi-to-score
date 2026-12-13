@@ -10,7 +10,11 @@ pub mod score;
 pub mod silence;
 pub mod vocabulary;
 
-pub use config::{FeatureSchemaConfig, RuntimeConfig};
+pub use config::{
+    BeatMetreRefinerRuntimeConfig, FeatureSchemaConfig, Model1EventCalibration,
+    Model1RuntimeConfig, ModelContract, OttavaRuntimeConfig, ReconcilerRuntimeConfig,
+    RerankRuntimeConfig, RuntimeConfig,
+};
 pub use error::{ScoreError, ScoreResult};
 pub use events::{NoteEvent, PedalInterval, PedalLine, QuantizedNote, TimeSignature};
 pub use grid::{legacy_beat_to_sec, legacy_sec_to_beat, BeatGridV2};

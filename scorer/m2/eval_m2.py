@@ -22,8 +22,12 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+import jax
+import jax.numpy as jnp
 import numpy as np
+from flax import nnx
 
+from .. import _native
 from ..asap_loader import (
     list_asap_entries,
     load_annotations_json,
@@ -56,8 +60,11 @@ from ..silence import (
 )
 from ..staff import assign_staves
 from ..transcribe import AudioTranscriber, load_cached_transcription
-from ..types import AsapPiece, NoteEvent, PedalInterval, ScoreResult
+from ..types import AsapPiece, NoteEvent, PedalInterval, PedalLine, QuantizedNote, ScoreResult, TimeSignature
 from ..voices import assign_voices_in_staves
+from . import beat_metre_nnx as _bm_mod
+from . import train_model1 as _train_m1
+from . import train_model2 as _train_m2
 from .beat_metre_nnx import (
     _m1_timeline_origin_sec,
     load_beat_metre_checkpoint,
@@ -66,6 +73,7 @@ from .beat_metre_nnx import (
     score_candidate_grid_with_beat_metre,
 )
 from .beatgrid_v2 import BeatGridV2, MetreSegment, UserOverrideLock, shift_user_locks
+from .m2_decode import _grid_from_native
 from .diagnostics import (
     build_beat_level_confidence,
     classify_piece_tempo_octave,
@@ -85,6 +93,7 @@ from .reconciler import (
     score_beatgrid_under_emissions,
 )
 from .rerank import (
+    CandidateRerankDiagnostic,
     RerankConfig,
     beat_sequence_key,
     make_model2_scorer_fn,
@@ -99,14 +108,14 @@ from .train_model2 import (
 )
 from .vocab import (
     FRAME_HOP_SEC,
+    M1_INPUT_DIM,
     M1_INPUT_DIM_V7,
-    PULSE_GROUPING_BEATS_PER_BAR,
-    PULSE_GROUPING_TO_ID,
-    WRITTEN_TS_DEFAULT_GROUPING,
-    WRITTEN_TS_NAMES,
-    WRITTEN_TS_TO_ID,
-    compatible_written_ts_ids,
-    written_ts_quarters_per_beat,
+    M2_PASS1_DIM,
+    M2_PASS2_EXTRA_DIM,
+    M2_PASS2_EXTRA_DIM_V3,
+    M2_PASS2_EXTRA_DIM_V4,
+    M2_VOICE_LOOKBACK,
+    M2_WINDOW_NOTES,
 )
 
 
@@ -200,331 +209,469 @@ def _build_short_piece_fallback_grid(
     debug: Optional[Dict[str, Any]] = None,
 ) -> BeatGridV2:
     """Build a lock-consistent fallback BeatGridV2 when an ultra-short piece yields <20 frames."""
-    t_start = float(work_notes[0].onset_sec)
-    t_end = max(t_start + 0.5, max(float(n.offset_sec) for n in work_notes))
+    raw_fb = _native.rhythm_build_short_piece_fallback_grid(
+        list(work_notes),
+        list(work_locks),
+    )
+    return _grid_from_native(raw_fb, debug=dict(debug or {}))
 
-    grp_locks: List[Tuple[float, float, int]] = []
-    wts_locks: List[Tuple[float, float, int]] = []
-    tempo_locks: List[Tuple[float, float, float]] = []
-    raw_anchors: List[Tuple[float, bool]] = []
 
-    for lk in work_locks:
-        if lk.kind in ("downbeat", "beat"):
-            raw_anchors.append((float(lk.time_sec), lk.kind == "downbeat"))
-        elif lk.kind == "grouping" and lk.value is not None:
-            g_id = int(lk.value)
-            if not (0 <= g_id < len(PULSE_GROUPING_BEATS_PER_BAR)):
-                raise ValueError(f"Invalid grouping lock value={lk.value!r} in short-piece fallback.")
-            t0 = float(lk.time_sec)
-            t1 = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
-            grp_locks.append((t0, t1, g_id))
-        elif lk.kind == "written_ts" and lk.value is not None:
-            w_id = int(lk.value)
-            if not (0 <= w_id < len(WRITTEN_TS_NAMES)):
-                raise ValueError(f"Invalid written_ts lock value={lk.value!r} in short-piece fallback.")
-            t0 = float(lk.time_sec)
-            t1 = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
-            wts_locks.append((t0, t1, w_id))
-        elif lk.kind == "tempo_scale" and lk.value is not None:
-            sc_val = float(lk.value)
-            if not math.isfinite(sc_val) or sc_val <= 0.0:
-                raise ValueError(f"Invalid tempo_scale lock value={lk.value!r} in short-piece fallback.")
-            t0 = float(lk.time_sec)
-            t1 = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
-            tempo_locks.append((t0, t1, sc_val))
+def _resolve_model2_pass2_extra_dim(model2) -> int:
+    """Infer Pass-2 extra feature dimension from a Model 2 checkpoint/object."""
+    if model2 is None:
+        return M2_PASS2_EXTRA_DIM_V4
+    eff_ext = getattr(getattr(model2, "config", None), "effective_extra_dim", None)
+    if eff_ext is not None and int(eff_ext) > 0:
+        return int(eff_ext)
+    p1_cfg = getattr(getattr(model2, "pass1", None), "config", None)
+    p2_cfg = getattr(getattr(model2, "pass2", None), "config", None)
+    extra_dim = int(getattr(p2_cfg, "pass2_extra_dim", 0) or 0)
+    if extra_dim > 0:
+        return extra_dim
+    p2_in = getattr(p2_cfg, "pass2_input_dim", None)
+    if p2_in is not None:
+        return int(p2_in) - int(getattr(p1_cfg, "input_dim", M2_PASS1_DIM) or M2_PASS1_DIM)
+    return M2_PASS2_EXTRA_DIM_V4
 
-    for i in range(len(grp_locks)):
-        for j in range(i + 1, len(grp_locks)):
-            a0, a1, ga = grp_locks[i]
-            b0, b1, gb = grp_locks[j]
-            if ga != gb and max(a0, b0) < min(a1, b1) - 1e-6:
-                raise ValueError(f"Conflicting overlapping grouping locks ({ga} vs {gb}) in short-piece fallback.")
-    for i in range(len(wts_locks)):
-        for j in range(i + 1, len(wts_locks)):
-            a0, a1, wa = wts_locks[i]
-            b0, b1, wb = wts_locks[j]
-            if wa != wb and max(a0, b0) < min(a1, b1) - 1e-6:
-                raise ValueError(f"Conflicting overlapping written_ts locks ({wa} vs {wb}) in short-piece fallback.")
-    for i in range(len(tempo_locks)):
-        for j in range(i + 1, len(tempo_locks)):
-            a0, a1, sa = tempo_locks[i]
-            b0, b1, sb = tempo_locks[j]
-            if abs(sa - sb) > 1e-6 and max(a0, b0) < min(a1, b1) - 1e-6:
-                raise ValueError(f"Conflicting overlapping tempo_scale locks ({sa} vs {sb}) in short-piece fallback.")
-    for g0, g1, g_id in grp_locks:
-        compat = compatible_written_ts_ids(g_id)
-        for w0, w1, w_id in wts_locks:
-            if max(g0, w0) < min(g1, w1) - 1e-6 and w_id not in compat:
-                raise ValueError(
-                    f"Incompatible overlapping grouping={g_id} and written_ts={WRITTEN_TS_NAMES[w_id]} locks "
-                    "in short-piece fallback."
+
+def _is_standard_model_dims(
+    *,
+    precomputed_emissions: Optional[Mapping[str, Any]],
+    model1=None,
+    beat_metre_model=None,
+    model2=None,
+) -> bool:
+    """Return True when active models satisfy authoritative `RuntimeConfig` tensor contracts."""
+    if precomputed_emissions is None and model1 is not None:
+        cfg1 = getattr(model1, "config", None)
+        in1 = int(getattr(cfg1, "input_dim", M1_INPUT_DIM_V7) or M1_INPUT_DIM_V7)
+        g1 = int(getattr(cfg1, "global_dim", 64) or 64)
+        if in1 not in (M1_INPUT_DIM, M1_INPUT_DIM_V7) or g1 != 64:
+            return False
+    if beat_metre_model is not None:
+        cfg_bm = getattr(beat_metre_model, "config", None)
+        bm_dim = int(getattr(cfg_bm, "feature_dim", 96) or 96)
+        if bm_dim not in (48, 96):
+            return False
+    if model2 is not None:
+        p1_cfg = getattr(getattr(model2, "pass1", None), "config", None)
+        p1_dim = int(getattr(p1_cfg, "input_dim", M2_PASS1_DIM) or M2_PASS1_DIM)
+        extra_dim = _resolve_model2_pass2_extra_dim(model2)
+        if p1_dim != M2_PASS1_DIM or extra_dim not in (
+            M2_PASS2_EXTRA_DIM,
+            M2_PASS2_EXTRA_DIM_V3,
+            M2_PASS2_EXTRA_DIM_V4,
+        ):
+            return False
+    return True
+
+
+def _overlay_mapping_fields(dst: Dict[str, Any], src: object) -> None:
+    if not isinstance(src, Mapping):
+        return
+    for k, v in src.items():
+        if k in dst and v is not None:
+            dst[k] = float(v) if isinstance(dst[k], float) else (
+                bool(v) if isinstance(dst[k], bool) else (
+                    int(v) if isinstance(dst[k], int) else v
                 )
-
-    def _step_at_time(t_q: float) -> float:
-        for a0, a1, sc_val in tempo_locks:
-            if a0 - 1e-6 <= t_q < a1 - 1e-6:
-                sc = max(0.25, min(4.0, float(sc_val)))
-                return max(0.08, min(2.0, 0.5 / sc))
-        return 0.5
-
-    def _best_interval_match(locks_list: Sequence[Tuple[float, float, int]], t_lo: float, t_hi: float) -> Optional[int]:
-        hi_eff = max(t_hi, t_lo + 1e-3)
-        best_val: Optional[int] = None
-        best_ov = 0.0
-        for a0, a1, val in locks_list:
-            ov = min(a1, hi_eff) - max(a0, t_lo)
-            if ov > 1e-6 and ov > best_ov + 1e-9:
-                best_ov = ov
-                best_val = val
-        return best_val
-
-    def _resolve_bar_metre(bar_start: float, bar_end: float, span_beats: Optional[int] = None) -> Tuple[int, int]:
-        g_match = _best_interval_match(grp_locks, bar_start, bar_end)
-        w_match = _best_interval_match(wts_locks, bar_start, bar_end)
-        if g_match is not None:
-            compat = compatible_written_ts_ids(g_match)
-            if w_match is not None and w_match not in compat:
-                raise ValueError(f"Incompatible grouping={g_match} and written_ts={w_match} on [{bar_start:.3f}s, {bar_end:.3f}s).")
-            return g_match, (w_match if w_match is not None else compat[0])
-        if w_match is not None:
-            w_name = WRITTEN_TS_NAMES[w_match]
-            if span_beats is not None:
-                for g_cand in range(len(PULSE_GROUPING_BEATS_PER_BAR)):
-                    if int(PULSE_GROUPING_BEATS_PER_BAR[g_cand]) == span_beats and w_match in compatible_written_ts_ids(g_cand):
-                        return g_cand, w_match
-            def_g = WRITTEN_TS_DEFAULT_GROUPING.get(w_name, "4-sim")
-            return PULSE_GROUPING_TO_ID[def_g], w_match
-        if span_beats is not None:
-            bpb_to_g = {1: "1-sim", 2: "2-sim", 3: "3-sim", 4: "4-sim", 5: "5-sim"}
-            if span_beats in bpb_to_g:
-                g_sp = PULSE_GROUPING_TO_ID[bpb_to_g[span_beats]]
-                return g_sp, compatible_written_ts_ids(g_sp)[0]
-        return PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"]
-
-    def _explicit_bpb_for_interval(t_lo: float, t_hi: float) -> Optional[int]:
-        g_m = _best_interval_match(grp_locks, t_lo, t_hi)
-        w_m = _best_interval_match(wts_locks, t_lo, t_hi)
-        if g_m is None and w_m is None:
-            return None
-        g_res, _ = _resolve_bar_metre(t_lo, t_hi)
-        return max(1, int(PULSE_GROUPING_BEATS_PER_BAR[g_res]))
-
-    # Merge beat/downbeat anchors within 20ms; reject infeasible tighter spacing (<80ms)
-    raw_anchors.sort(key=lambda x: x[0])
-    anchors: List[Tuple[float, bool]] = []
-    for t_a, is_db in raw_anchors:
-        if not anchors:
-            anchors.append((t_a, is_db))
-            continue
-        dt = t_a - anchors[-1][0]
-        if dt <= 0.02 + 1e-9:
-            prev_t, prev_db = anchors[-1]
-            anchors[-1] = (t_a if (is_db and not prev_db) else prev_t, prev_db or is_db)
-        elif dt < 0.08 - 1e-9:
-            raise ValueError(
-                f"Infeasible beat/downbeat locks at {anchors[-1][0]:.3f}s and {t_a:.3f}s (<80 ms spacing)."
             )
-        else:
-            anchors.append((t_a, is_db))
 
-    if not anchors:
-        fb_beats: List[float] = []
-        cur_t = t_start
-        while cur_t < t_end + 1e-9 or len(fb_beats) < 2:
-            fb_beats.append(float(round(cur_t, 12)))
-            cur_t += _step_at_time(cur_t)
-        fb_dbs: List[int] = []
-        cur_db = 0
-        while cur_db < len(fb_beats):
-            fb_dbs.append(cur_db)
-            bar_s = fb_beats[cur_db]
-            probe_step = _step_at_time(bar_s)
-            bpb = _explicit_bpb_for_interval(bar_s, bar_s + 4.0 * probe_step) or 4
-            cur_db += max(1, bpb)
-    else:
-        fb_beats = []
-        locked_db_indices: List[int] = []
 
-        t_first = anchors[0][0]
-        step_pre0 = _step_at_time(max(0.0, t_first - 1e-3))
-        if t_first > t_start + 0.5 * step_pre0:
-            pre_ts: List[float] = []
-            cur_t = t_first - step_pre0
-            while cur_t >= max(0.0, t_start - 0.1 * step_pre0):
-                pre_ts.append(float(round(cur_t, 12)))
-                step_p = _step_at_time(max(0.0, cur_t - 1e-3))
-                cur_t -= step_p
-            pre_ts.reverse()
-            fb_beats.extend(pre_ts)
+def _build_runtime_config_v2(
+    *,
+    model1=None,
+    model1_extra: Optional[Mapping[str, Any]] = None,
+    model2=None,
+    model2_extra: Optional[Mapping[str, Any]] = None,
+    beat_metre_model=None,
+    beat_metre_extra: Optional[Mapping[str, Any]] = None,
+    reconciler_cfg: ReconcilerConfig,
+    rerank_cfg: RerankConfig,
+    offset_semantics: float = 0.0,
+) -> str:
+    """Build and validate a `RuntimeConfig` v2 JSON payload matching checkpoints and CLI flags."""
+    cfg = json.loads(_native.default_runtime_config_json())
+    cfg["offset_semantics"] = float(offset_semantics)
 
-        def _append_unconstrained_span(t_a: float, t_b: float) -> None:
-            gap = t_b - t_a
-            step_loc = _step_at_time(0.5 * (t_a + t_b))
-            if gap > 1.5 * step_loc:
-                n_sub = max(2, int(round(gap / step_loc)))
-                step_g = gap / float(n_sub)
-                if step_g < 0.08 - 1e-9:
-                    n_sub = max(1, int(gap / 0.08))
-                    step_g = gap / float(n_sub)
-                for k in range(1, n_sub):
-                    fb_beats.append(float(round(t_a + k * step_g, 12)))
-
-        db_anchor_positions = [i for i, (_, is_db) in enumerate(anchors) if is_db]
-        # Build piecewise anchor-to-anchor subdivisions, subdividing consecutive downbeat intervals when feasible
-        seg_subdivs: Dict[int, int] = {}
-        for k_db in range(len(db_anchor_positions) - 1):
-            p0 = db_anchor_positions[k_db]
-            p1 = db_anchor_positions[k_db + 1]
-            t_db0, t_db1 = anchors[p0][0], anchors[p1][0]
-            bpb_req = _explicit_bpb_for_interval(t_db0, t_db1)
-            n_sub_spans = p1 - p0
-            if bpb_req is None:
-                continue
-            need = bpb_req - n_sub_spans
-            if need < 0:
-                raise ValueError(
-                    f"Infeasible downbeat/beat/metre locks in short-piece fallback: {n_sub_spans} intervals between "
-                    f"{t_db0:.3f}s and {t_db1:.3f}s exceed expected {bpb_req}."
-                )
-            counts = [1] * n_sub_spans
-            gaps = [anchors[r + 1][0] - anchors[r][0] for r in range(p0, p1)]
-            for _ in range(need):
-                best_r = -1
-                best_step = 0.0
-                for r_i in range(n_sub_spans):
-                    cand_step = gaps[r_i] / float(counts[r_i] + 1)
-                    if cand_step >= 0.08 - 1e-9 and cand_step > best_step:
-                        best_step = cand_step
-                        best_r = r_i
-                if best_r < 0:
-                    raise ValueError(
-                        f"Infeasible downbeat/metre locks in short-piece fallback: interval [{t_db0:.3f}s, {t_db1:.3f}s) "
-                        f"cannot accommodate {bpb_req} beats >= 80 ms."
-                    )
-                counts[best_r] += 1
-            for r_i in range(n_sub_spans):
-                seg_subdivs[p0 + r_i] = counts[r_i]
-
-        for a_idx, (t_a, is_db) in enumerate(anchors):
-            if a_idx > 0:
-                prev_t_a = anchors[a_idx - 1][0]
-                if (a_idx - 1) in seg_subdivs:
-                    n_sub_ex = seg_subdivs[a_idx - 1]
-                    step_ex = (t_a - prev_t_a) / float(n_sub_ex)
-                    for k_sub in range(1, n_sub_ex):
-                        fb_beats.append(float(round(prev_t_a + k_sub * step_ex, 12)))
-                else:
-                    _append_unconstrained_span(prev_t_a, t_a)
-            cur_bi = len(fb_beats)
-            fb_beats.append(t_a)
-            if is_db:
-                locked_db_indices.append(cur_bi)
-
-        t_last = fb_beats[-1]
-        while t_last < max(t_end, anchors[-1][0]) or len(fb_beats) < 2:
-            t_last = float(round(t_last + _step_at_time(t_last), 12))
-            fb_beats.append(t_last)
-
-        if not locked_db_indices:
-            fb_dbs = []
-            cur_db = 0
-            while cur_db < len(fb_beats):
-                fb_dbs.append(cur_db)
-                bar_s = fb_beats[cur_db]
-                bpb = _explicit_bpb_for_interval(bar_s, bar_s + 4.0 * _step_at_time(bar_s)) or 4
-                cur_db += max(1, bpb)
-        else:
-            for k in range(len(locked_db_indices) - 1):
-                d0 = locked_db_indices[k]
-                d1 = locked_db_indices[k + 1]
-                span = d1 - d0
-                bar_s, bar_e = fb_beats[d0], fb_beats[d1]
-                g_bar, _ = _resolve_bar_metre(bar_s, bar_e, span_beats=span)
-                bpb_req = max(1, int(PULSE_GROUPING_BEATS_PER_BAR[g_bar]))
-                if span != bpb_req:
-                    has_explicit = _explicit_bpb_for_interval(bar_s, bar_e) is not None
-                    if has_explicit or span not in (1, 2, 3, 4, 5):
-                        raise ValueError(
-                            f"Infeasible downbeat/metre locks in short-piece fallback: downbeats at {bar_s:.3f}s "
-                            f"and {bar_e:.3f}s span {span} beats, expected {bpb_req}."
-                        )
-
-            fb_dbs_set = set(locked_db_indices)
-            cur_db = locked_db_indices[0]
-            while cur_db > 0:
-                t_hi_b = fb_beats[cur_db]
-                t_lo_probe = fb_beats[max(0, cur_db - 4)]
-                bpb_prev = _explicit_bpb_for_interval(t_lo_probe, t_hi_b) or 4
-                cur_db -= max(1, bpb_prev)
-                if cur_db >= 0:
-                    fb_dbs_set.add(cur_db)
-            cur_db = locked_db_indices[-1]
-            while True:
-                bar_s = fb_beats[cur_db]
-                bpb_next = _explicit_bpb_for_interval(bar_s, max(t_end, fb_beats[-1] + _step_at_time(bar_s))) or 4
-                cur_db += max(1, bpb_next)
-                if cur_db < len(fb_beats):
-                    fb_dbs_set.add(cur_db)
-                else:
-                    break
-            fb_dbs = sorted(fb_dbs_set)
-
-    if not fb_dbs:
-        fb_dbs = [0]
-
-    # Build contiguous MetreSegments resolving locks by interval intersection per bar [bar_start, bar_end)
-    num_bars = len(fb_dbs)
-    bar_gw: List[Tuple[int, int]] = []
-    for bi in range(num_bars):
-        d0 = fb_dbs[bi]
-        d1 = fb_dbs[bi + 1] if (bi + 1 < num_bars) else None
-        span_b = (d1 - d0) if d1 is not None else None
-        bar_s = float(fb_beats[0]) if bi == 0 else float(fb_beats[d0])
-        bar_e = (
-            float(fb_beats[d1])
-            if d1 is not None
-            else max(bar_s + 0.08, t_end, float(fb_beats[-1]) + _step_at_time(fb_beats[-1]))
+    fs = cfg["feature_schema"]
+    models_map = cfg.get("models", {})
+    if model1 is not None and getattr(model1, "config", None) is not None:
+        fs["model1_input_dim"] = int(getattr(model1.config, "input_dim", fs["model1_input_dim"]))
+        fs["model1_global_dim"] = int(getattr(model1.config, "global_dim", fs["model1_global_dim"]))
+        m1_gtok = int(getattr(model1.config, "global_tokens", 192))
+        if isinstance(models_map.get("model1_beat_tracker"), dict):
+            ish = models_map["model1_beat_tracker"].get("input_shapes", {})
+            if isinstance(ish.get("x"), list) and len(ish["x"]) == 3:
+                ish["x"][2] = fs["model1_input_dim"]
+            if isinstance(ish.get("x_global"), list) and len(ish["x_global"]) == 3:
+                if m1_gtok > 0:
+                    ish["x_global"][1] = m1_gtok
+                ish["x_global"][2] = fs["model1_global_dim"]
+            if m1_gtok > 0 and isinstance(ish.get("global_mask"), list) and len(ish["global_mask"]) == 2:
+                ish["global_mask"][1] = m1_gtok
+    if beat_metre_model is not None and getattr(beat_metre_model, "config", None) is not None:
+        fs["beat_metre_feature_dim"] = int(
+            getattr(beat_metre_model.config, "feature_dim", fs["beat_metre_feature_dim"])
         )
-        bar_gw.append(_resolve_bar_metre(bar_s, bar_e, span_beats=span_b))
+        bm_max_beats = int(getattr(beat_metre_model.config, "max_beats", 1024) or 1024)
+        if isinstance(models_map.get("beat_metre_transformer"), dict):
+            bm_m = models_map["beat_metre_transformer"]
+            ish = bm_m.get("input_shapes", {})
+            if isinstance(ish.get("x"), list) and len(ish["x"]) == 3:
+                if bm_max_beats > 0:
+                    ish["x"][1] = bm_max_beats
+                ish["x"][2] = fs["beat_metre_feature_dim"]
+            if bm_max_beats > 0 and isinstance(ish.get("valid_mask"), list) and len(ish["valid_mask"]) == 2:
+                ish["valid_mask"][1] = bm_max_beats
+            if bm_max_beats > 0:
+                for sh in bm_m.get("output_shapes", {}).values():
+                    if isinstance(sh, list) and len(sh) >= 2:
+                        sh[1] = bm_max_beats
+    if model2 is not None:
+        m2_cfg = getattr(model2, "config", None)
+        p1_cfg = getattr(getattr(model2, "pass1", None), "config", None)
+        p2_cfg = getattr(getattr(model2, "pass2", None), "config", None)
+        shared_enc = bool(getattr(m2_cfg, "shared_encoder", False))
+        d_model = int(getattr(p1_cfg, "d_model", getattr(m2_cfg, "d_model", 192)) or 192)
+        if p1_cfg is not None:
+            fs["model2_pass1_dim"] = int(getattr(p1_cfg, "input_dim", M2_PASS1_DIM))
+        fs["model2_pass2_extra_dim"] = _resolve_model2_pass2_extra_dim(model2)
+        if isinstance(models_map.get("model2_pass1"), dict):
+            p1_m = models_map["model2_pass1"]
+            ish = p1_m.get("input_shapes", {})
+            if isinstance(ish.get("x"), list) and len(ish["x"]) == 3:
+                ish["x"][2] = fs["model2_pass1_dim"]
+            if shared_enc:
+                if "hidden" not in p1_m.get("output_names", []):
+                    p1_m["output_names"].append("hidden")
+                p1_m.setdefault("output_shapes", {})["hidden"] = [1, M2_WINDOW_NOTES, d_model]
+                p1_m.setdefault("dtypes", {})["hidden"] = "float32"
+        if isinstance(models_map.get("model2_pass2"), dict):
+            p2_m = models_map["model2_pass2"]
+            ish = p2_m.get("input_shapes", {})
+            if isinstance(ish.get("x"), list) and len(ish["x"]) == 3:
+                base_dim = d_model if shared_enc else fs["model2_pass1_dim"]
+                ish["x"][2] = base_dim + fs["model2_pass2_extra_dim"]
+            osh = p2_m.get("output_shapes", {})
+            full_vptr = bool(getattr(p2_cfg, "full_window_voice_pointer", True)) if p2_cfg is not None else True
+            v_lb = int(getattr(p2_cfg, "voice_lookback", M2_VOICE_LOOKBACK) or M2_VOICE_LOOKBACK)
+            v_dim = (M2_WINDOW_NOTES + 2) if full_vptr else (v_lb + 2)
+            if isinstance(osh.get("voice_logits"), list) and len(osh["voice_logits"]) == 3:
+                osh["voice_logits"][2] = v_dim
+            if m2_cfg is not None and not bool(getattr(m2_cfg, "enable_ottava_head", True)):
+                if "ottava_logits" in p2_m.get("output_names", []):
+                    p2_m["output_names"] = [k for k in p2_m["output_names"] if k != "ottava_logits"]
+                osh.pop("ottava_logits", None)
+                p2_m.get("dtypes", {}).pop("ottava_logits", None)
 
-    segments: List[MetreSegment] = []
-    cur_s = 0
-    cur_gw = bar_gw[0]
-    for bi in range(1, num_bars):
-        if bar_gw[bi] != cur_gw:
-            g_s, w_s = cur_gw
-            segments.append(
-                MetreSegment(cur_s, bi, g_s, w_s, float(written_ts_quarters_per_beat(w_s, g_s)))
-            )
-            cur_s = bi
-            cur_gw = bar_gw[bi]
-    g_s, w_s = cur_gw
-    segments.append(
-        MetreSegment(cur_s, num_bars, g_s, w_s, float(written_ts_quarters_per_beat(w_s, g_s)))
+    m1_ex = model1_extra if isinstance(model1_extra, Mapping) else {}
+    cal = m1_ex.get("calibration") if isinstance(m1_ex.get("calibration"), Mapping) else {}
+    raw_ev_cal = m1_ex.get("event_calib")
+    if not isinstance(raw_ev_cal, Mapping):
+        raw_ev_cal = cal.get("event_calib") if isinstance(cal.get("event_calib"), Mapping) else {}
+    ev_temp = raw_ev_cal.get("event_temp", cal.get("event_temp", m1_ex.get("event_temp", 1.0)))
+    ev_bias = raw_ev_cal.get("event_bias", cal.get("event_bias", m1_ex.get("event_bias")))
+    cfg["model1"]["event_calib"]["event_temp"] = float(1.0 if ev_temp is None else ev_temp)
+    if ev_bias is not None and len(ev_bias) == 3:
+        cfg["model1"]["event_calib"]["event_bias"] = [float(x) for x in ev_bias]
+
+    raw_priors = m1_ex.get("prior_logit_offsets")
+    if not isinstance(raw_priors, Mapping):
+        raw_priors = cal.get("prior_logit_offsets")
+    if isinstance(raw_priors, Mapping):
+        cfg["model1"]["prior_logit_offsets"] = {
+            str(k): [float(x) for x in v] for k, v in raw_priors.items()
+        }
+
+    _overlay_mapping_fields(cfg["reconciler"], asdict(reconciler_cfg))
+    _overlay_mapping_fields(cfg["rerank"], asdict(rerank_cfg))
+
+    if isinstance(beat_metre_extra, Mapping):
+        _overlay_mapping_fields(cfg["beat_metre_refiner"], beat_metre_extra.get("refiner_config"))
+        _overlay_mapping_fields(cfg["beat_metre_refiner"], beat_metre_extra.get("beat_metre_refiner"))
+
+    if isinstance(model2_extra, Mapping):
+        _overlay_mapping_fields(cfg["ottava"], model2_extra.get("ottava"))
+        _overlay_mapping_fields(cfg["ottava"], model2_extra.get("ottava_config"))
+
+    return _native.validate_runtime_config_json(json.dumps(cfg))
+
+
+def _session_model_kwargs(
+    *,
+    model1=None,
+    beat_metre_model=None,
+    model2=None,
+    topk_rerank: int = 1,
+    lead_margin_sec: float = DEFAULT_LEAD_MARGIN_SEC,
+    tail_margin_sec: float = DEFAULT_TAIL_MARGIN_SEC,
+    trim_silence: bool = True,
+    title: str = "",
+    composer: str = "",
+    include_trim_silence: bool = True,
+) -> Dict[str, Any]:
+    p1_cfg = getattr(getattr(model2, "pass1", None), "config", None) if model2 is not None else None
+    p2_cfg = getattr(getattr(model2, "pass2", None), "config", None) if model2 is not None else None
+    kwargs: Dict[str, Any] = {
+        "topk_rerank": int(topk_rerank),
+        "has_beat_metre": bool(beat_metre_model is not None),
+        "has_model2": bool(model2 is not None),
+        "beat_metre_batch_size": 4,
+        "model2_batch_size": 16,
+        "model2_shared_encoder": bool(getattr(getattr(model2, "config", None), "shared_encoder", False))
+        if model2 is not None
+        else False,
+        "model2_d_model": int(getattr(p1_cfg, "d_model", 192) or 192),
+        "model2_full_window_voice_pointer": bool(getattr(p2_cfg, "full_window_voice_pointer", True))
+        if p2_cfg is not None
+        else True,
+        "model2_voice_lookback": int(getattr(p2_cfg, "voice_lookback", M2_VOICE_LOOKBACK) or M2_VOICE_LOOKBACK),
+        "model2_extra_dim": _resolve_model2_pass2_extra_dim(model2),
+        "lead_margin_sec": float(lead_margin_sec),
+        "tail_margin_sec": float(tail_margin_sec),
+        "engrave_musicxml": False,
+        "title": str(title),
+        "composer": str(composer),
+    }
+    if include_trim_silence:
+        kwargs["model1_batch_size"] = 8
+        kwargs["model1_global_tokens"] = (
+            int(getattr(getattr(model1, "config", None), "global_tokens", 192))
+            if model1 is not None
+            else 192
+        )
+        kwargs["trim_silence"] = bool(trim_silence)
+    return kwargs
+
+
+def _run_native_session_with_jax(
+    sess: "_native.NativeSession",
+    *,
+    model1=None,
+    beat_metre_model=None,
+    model2=None,
+) -> Dict[str, Any]:
+    """Drive a resumable `NativeSession` through JAX/NNX batch forward passes."""
+    m1_split = nnx.split(model1) if isinstance(model1, nnx.Module) else None
+    bm_split = nnx.split(beat_metre_model) if isinstance(beat_metre_model, nnx.Module) else None
+    p1_split = (
+        nnx.split(model2.pass1)
+        if model2 is not None and isinstance(getattr(model2, "pass1", None), nnx.Module)
+        else None
+    )
+    p2_split = (
+        nnx.split(model2.pass2)
+        if model2 is not None and isinstance(getattr(model2, "pass2", None), nnx.Module)
+        else None
     )
 
-    ibis = np.diff(np.asarray(fb_beats, dtype=np.float64)) if len(fb_beats) > 1 else np.array([0.5])
-    bpm = 60.0 / max(float(np.median(ibis)), 1e-3)
-    return BeatGridV2(
-        beats_sec=fb_beats,
-        downbeat_indices=fb_dbs,
-        metre_segments=segments,
-        pickup_beats=int(fb_dbs[0]),
-        tempo_bpm_median=float(bpm),
-        beat_confidences=[1.0] * len(fb_beats),
-        locks=list(work_locks),
-        debug=dict(debug or {}),
+    while True:
+        req = sess.next()
+        if req is None:
+            return sess.take_result()
+        if req == "cancelled":
+            raise RuntimeError("NativeSession was cancelled before completion.")
+
+        req_id = int(req["request_id"])
+        kind = str(req["model_kind"])
+        x_j = jnp.asarray(req["x"], dtype=jnp.float32)
+        m_j = jnp.asarray(req["valid_mask"], dtype=jnp.float32)
+
+        if kind == "model1":
+            if model1 is None:
+                raise ValueError("model1 is required when precomputed_emissions is None.")
+            xg_raw = req.get("x_global")
+            gm_raw = req.get("global_mask")
+            if xg_raw is not None and gm_raw is not None:
+                xg_j = jnp.asarray(xg_raw, dtype=jnp.float32)
+                gm_j = jnp.asarray(gm_raw, dtype=jnp.float32)
+                if (
+                    m1_split is not None
+                    and _train_m1.predict_batch_model1_global is _train_m1._ORIG_PREDICT_BATCH_MODEL1_GLOBAL
+                ):
+                    out = _train_m1._pure_predict_batch_model1_global(
+                        m1_split[0], m1_split[1], x_j, m_j, xg_j, gm_j
+                    )
+                elif isinstance(model1, nnx.Module):
+                    out = _train_m1.predict_batch_model1_global(model1, x_j, m_j, xg_j, gm_j)
+                else:
+                    out = model1(x_j, m_j, xg_j, gm_j, deterministic=True)
+            else:
+                if (
+                    m1_split is not None
+                    and _train_m1.predict_batch_model1 is _train_m1._ORIG_PREDICT_BATCH_MODEL1
+                ):
+                    out = _train_m1._pure_predict_batch_model1(m1_split[0], m1_split[1], x_j, m_j)
+                elif isinstance(model1, nnx.Module):
+                    out = _train_m1.predict_batch_model1(model1, x_j, m_j)
+                else:
+                    out = model1(x_j, m_j, deterministic=True)
+        elif kind == "beat_metre":
+            if beat_metre_model is None:
+                raise ValueError("beat_metre_model is required for BeatMetre stage.")
+            if (
+                bm_split is not None
+                and _bm_mod._predict_batch_beat_metre is _bm_mod._ORIG_PREDICT_BATCH_BEAT_METRE
+            ):
+                out = _bm_mod._pure_predict_batch_beat_metre(bm_split[0], bm_split[1], x_j, m_j)
+            elif isinstance(beat_metre_model, nnx.Module):
+                out = _bm_mod._predict_batch_beat_metre(beat_metre_model, x_j, m_j)
+            else:
+                out = beat_metre_model(x_j, m_j, deterministic=True)
+        elif kind == "model2_pass1":
+            if model2 is None:
+                raise ValueError("model2 is required for Model2Pass1 stage.")
+            if (
+                p1_split is not None
+                and _train_m2.predict_batch_pass1 is _train_m2._ORIG_PREDICT_BATCH_PASS1
+            ):
+                out = _train_m2._pure_predict_batch_pass1(p1_split[0], p1_split[1], x_j, m_j)
+            elif isinstance(model2.pass1, nnx.Module):
+                out = _train_m2.predict_batch_pass1(model2.pass1, x_j, m_j)
+            else:
+                out = model2.pass1(x_j, m_j, deterministic=True)
+        elif kind == "model2_pass2":
+            if model2 is None:
+                raise ValueError("model2 is required for Model2Pass2 stage.")
+            if (
+                p2_split is not None
+                and _train_m2.predict_batch_pass2 is _train_m2._ORIG_PREDICT_BATCH_PASS2
+            ):
+                out = _train_m2._pure_predict_batch_pass2(p2_split[0], p2_split[1], x_j, m_j)
+            elif isinstance(model2.pass2, nnx.Module):
+                out = _train_m2.predict_batch_pass2(model2.pass2, x_j, m_j)
+            else:
+                out = model2.pass2(x_j, m_j, deterministic=True)
+        else:
+            raise ValueError(f"Unsupported model_kind from NativeSession: {kind!r}")
+
+        payload = {
+            str(k): np.ascontiguousarray(np.asarray(v, dtype=np.float32))
+            for k, v in out.items()
+            if v is not None
+        }
+        sess.submit(req_id, payload)
+
+
+def _score_from_native_pipeline(sd: Mapping[str, Any]) -> ScoreResult:
+    """Reconstruct a Python `ScoreResult` from `NativeSession.take_result()['score']`."""
+    score_grid_v2 = _grid_from_native(sd["beat_grid_raw"])
+    qnotes = [
+        QuantizedNote(
+            note_id=str(t0[0]),
+            pitch=int(t0[1]),
+            onset_sec=float(t0[2]),
+            offset_sec=float(t0[3]),
+            velocity=int(t0[4]),
+            onset_beat=float(t0[5]),
+            duration_beat=float(t0[6]),
+            onset_quarter=float(t0[7]),
+            duration_quarter=float(t0[8]),
+            measure=int(t1[0]),
+            beat_in_measure=float(t1[1]),
+            subdivision=int(t1[2]),
+            staff=int(t1[3]),
+            voice=int(t1[4]),
+            step=str(t1[5]),
+            alter=int(t1[6]),
+            octave=int(t1[7]),
+            under_pedal=bool(t1[8]),
+            is_grace=bool(t1[9]),
+        )
+        for t0, t1 in sd["notes"]
+    ]
+    pedal_lines = [
+        PedalLine(
+            onset_beat=float(a),
+            offset_beat=float(b),
+            onset_quarter=float(c),
+            offset_quarter=float(d),
+        )
+        for a, b, c, d in sd["pedal_lines"]
+    ]
+    meta = dict(sd["metadata"])
+    if "metre_segments" in meta:
+        meta["metre_segments"] = [
+            (int(sb), int(eb), TimeSignature(int(ts[0]), int(ts[1])))
+            for sb, eb, ts in meta["metre_segments"]
+        ]
+    raw_ott = sd.get("note_ottava_probs")
+    ott_top = (
+        {str(k): (float(v[0]), float(v[1]), float(v[2])) for k, v in raw_ott.items()}
+        if isinstance(raw_ott, Mapping)
+        else None
+    )
+    if isinstance(meta.get("note_ottava_probs"), Mapping):
+        meta["note_ottava_probs"] = {
+            str(k): (float(v[0]), float(v[1]), float(v[2]))
+            for k, v in meta["note_ottava_probs"].items()
+        }
+    return ScoreResult(
+        beat_grid=score_grid_v2.to_legacy_beat_grid(),
+        key_fifths=int(sd["key_fifths"]),
+        key_mode=str(sd["key_mode"]),
+        notes=qnotes,
+        pedal_lines=pedal_lines,
+        title=str(sd["title"]),
+        composer=str(sd["composer"]),
+        metadata=meta,
+        note_ottava_probs=ott_top,
     )
 
 
-def infer_production_beatgrid(
+_ORIG_TRIM_PERFORMANCE_SILENCE = trim_performance_silence
+_ORIG_ENCODE_PIECE_FRAMES = encode_piece_frames
+_ORIG_PREDICT_PIECE_MODEL1 = predict_piece_model1
+_ORIG_RECONCILE_BEATS_SEMI_MARKOV = reconcile_beats_semi_markov
+_ORIG_RECONCILE_BEATS_TOPK = reconcile_beats_topk
+_ORIG_PREPEND_OPENING_BEATS_FOR_NOTES = prepend_opening_beats_for_notes
+_ORIG_PREDICT_BEAT_METRE = predict_beat_metre
+_ORIG_REFINE_GRID_WITH_BEAT_METRE = refine_grid_with_beat_metre
+_ORIG_SCORE_CANDIDATE_GRID_WITH_BEAT_METRE = score_candidate_grid_with_beat_metre
+_ORIG_SCORE_BEATGRID_UNDER_EMISSIONS = score_beatgrid_under_emissions
+_ORIG_MAKE_MODEL2_SCORER_FN = make_model2_scorer_fn
+_ORIG_RERANK_BEATGRIDS_WITH_MODEL2 = rerank_beatgrids_with_model2
+_ORIG_DECODE_PIECE_WITH_MODEL2 = decode_piece_with_model2
+_ORIG_RESPECTS_USER_LOCKS = _respects_user_locks
+_ORIG_TRAIN_M2_DECODE_ONSETS = _train_m2.decode_onsets_structured
+
+
+def _upstream_hooks_unpatched() -> bool:
+    return (
+        trim_performance_silence is _ORIG_TRIM_PERFORMANCE_SILENCE
+        and encode_piece_frames is _ORIG_ENCODE_PIECE_FRAMES
+        and predict_piece_model1 is _ORIG_PREDICT_PIECE_MODEL1
+    )
+
+
+def _downstream_hooks_unpatched() -> bool:
+    return (
+        reconcile_beats_semi_markov is _ORIG_RECONCILE_BEATS_SEMI_MARKOV
+        and reconcile_beats_topk is _ORIG_RECONCILE_BEATS_TOPK
+        and prepend_opening_beats_for_notes is _ORIG_PREPEND_OPENING_BEATS_FOR_NOTES
+        and predict_beat_metre is _ORIG_PREDICT_BEAT_METRE
+        and refine_grid_with_beat_metre is _ORIG_REFINE_GRID_WITH_BEAT_METRE
+        and score_candidate_grid_with_beat_metre is _ORIG_SCORE_CANDIDATE_GRID_WITH_BEAT_METRE
+        and score_beatgrid_under_emissions is _ORIG_SCORE_BEATGRID_UNDER_EMISSIONS
+        and make_model2_scorer_fn is _ORIG_MAKE_MODEL2_SCORER_FN
+        and rerank_beatgrids_with_model2 is _ORIG_RERANK_BEATGRIDS_WITH_MODEL2
+        and decode_piece_with_model2 is _ORIG_DECODE_PIECE_WITH_MODEL2
+        and _respects_user_locks is _ORIG_RESPECTS_USER_LOCKS
+        and _train_m2.decode_onsets_structured is _ORIG_TRAIN_M2_DECODE_ONSETS
+    )
+
+
+def _run_production_pipeline(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
     *,
     model1=None,
     model1_extra: Optional[dict] = None,
     model2=None,
+    model2_extra: Optional[Mapping[str, Any]] = None,
     beat_metre_model=None,
+    beat_metre_extra: Optional[Mapping[str, Any]] = None,
     topk_rerank: int = 1,
     rerank_cfg: Optional[Union[RerankConfig, Mapping[str, Any]]] = None,
     offset_semantics: float = 0.0,
@@ -535,16 +682,155 @@ def infer_production_beatgrid(
     use_rust: bool = True,
     precomputed_emissions: Optional[Dict[str, np.ndarray]] = None,
     trim_silence: bool = True,
-    return_aux: bool = False,
-) -> Union[BeatGridV2, Tuple[BeatGridV2, Dict[str, Any]]]:
-    """Authoritative production BeatGridV2 inference shared by scoring, evaluation, and OOF caches.
+    title: str = "",
+    composer: str = "",
+    full_score: bool = False,
+) -> Tuple[BeatGridV2, Dict[str, Any], bool]:
+    """Execute the production pipeline via `NativeSession`, or hook-compatible orchestration if patched."""
+    resolved_reconciler_cfg = _resolve_reconciler_config(reconciler_cfg, model1_extra)
+    resolved_rerank_cfg = _resolve_rerank_config(rerank_cfg)
 
-    Executes sanitization, silence trimming, Model 1 emission inference (unless
-    `precomputed_emissions` is supplied), lock shifting, semi-Markov/top-K reconciliation,
-    opening-beat extrapolation, BeatMetre refinement, optional Model 2 reranking & Pass-1
-    effective-grid extension, short-piece fallback, and timestamp restoration to original
-    timeline coordinates.
-    """
+    can_native = (
+        bool(use_rust)
+        and _downstream_hooks_unpatched()
+        and _is_standard_model_dims(
+            precomputed_emissions=precomputed_emissions,
+            model1=model1,
+            beat_metre_model=beat_metre_model,
+            model2=model2,
+        )
+        and (precomputed_emissions is not None or _upstream_hooks_unpatched())
+    )
+    if can_native:
+        cfg_json = _build_runtime_config_v2(
+            model1=model1,
+            model1_extra=model1_extra,
+            model2=model2,
+            model2_extra=model2_extra,
+            beat_metre_model=beat_metre_model,
+            beat_metre_extra=beat_metre_extra,
+            reconciler_cfg=resolved_reconciler_cfg,
+            rerank_cfg=resolved_rerank_cfg,
+            offset_semantics=offset_semantics,
+        )
+        engine = _native.NativeEngine(cfg_json)
+        if precomputed_emissions is None:
+            sess_kw = _session_model_kwargs(
+                model1=model1,
+                beat_metre_model=beat_metre_model,
+                model2=model2,
+                topk_rerank=topk_rerank,
+                lead_margin_sec=lead_margin_sec,
+                tail_margin_sec=tail_margin_sec,
+                trim_silence=trim_silence,
+                title=title,
+                composer=composer,
+                include_trim_silence=True,
+            )
+            if full_score and model2 is not None:
+                sess = engine.session_from_events(notes, pedals, locks=locks, **sess_kw)
+            else:
+                sess = engine.session_infer_grid(notes, pedals, locks=locks, **sess_kw)
+        else:
+            sess_kw = _session_model_kwargs(
+                model1=model1,
+                beat_metre_model=beat_metre_model,
+                model2=model2,
+                topk_rerank=topk_rerank,
+                lead_margin_sec=lead_margin_sec,
+                tail_margin_sec=tail_margin_sec,
+                trim_silence=trim_silence,
+                title=title,
+                composer=composer,
+                include_trim_silence=False,
+            )
+            mode = "full_score" if (full_score and model2 is not None) else "grid_only"
+            sess = engine.session_from_emissions(
+                notes, pedals, precomputed_emissions, locks=locks, mode=mode, **sess_kw
+            )
+
+        raw = _run_native_session_with_jax(
+            sess,
+            model1=model1,
+            beat_metre_model=beat_metre_model,
+            model2=model2,
+        )
+        grid_v2 = _grid_from_native(raw["grid_v2"])
+        work_grid_v2 = _grid_from_native(raw["work_grid_v2"])
+        work_notes = [
+            NoteEvent(onset_sec=on, offset_sec=off, pitch=p, velocity=v, note_id=nid)
+            for on, off, p, v, nid in raw["work_notes"]
+        ]
+        work_pedals = [
+            PedalInterval(onset_sec=on, offset_sec=off, value=val)
+            for on, off, val in raw["work_pedals"]
+        ]
+        work_locks = [
+            UserOverrideLock(kind=str(k), time_sec=float(t0), end_time_sec=t1, value=v)
+            for k, t0, t1, v in raw["work_locks"]
+        ]
+        final_bm = raw["final_bm"]
+        bm_cache: Dict[bytes, Dict[str, np.ndarray]] = {}
+        if final_bm is not None and work_grid_v2.beats_sec:
+            bm_cache[beat_sequence_key(work_grid_v2.beats_sec)] = final_bm
+        cand_grids: List[BeatGridV2] = []
+        for g_raw, kind in zip(raw["cand_grids"], raw["cand_kinds"]):
+            g_c = _grid_from_native(g_raw)
+            g_c.debug["hypothesis_kind"] = str(kind)
+            cand_grids.append(g_c)
+        native_score = _score_from_native_pipeline(raw["score"]) if raw["score"] is not None else None
+        raw_diags = raw["rerank_diagnostics"]
+        rerank_diags = (
+            [
+                CandidateRerankDiagnostic(
+                    rank=int(d["rank"]),
+                    candidate_index=int(d["candidate_index"]),
+                    hypothesis_kind=str(d["hypothesis_kind"]),
+                    time_signature=str(d["time_signature"]),
+                    pulse_grouping=str(d["pulse_grouping"]),
+                    tempo_bpm_median=float(d["tempo_bpm_median"]),
+                    num_beats=int(d["num_beats"]),
+                    num_bars=int(d["num_bars"]),
+                    dp_score_norm=float(d["dp_score_norm"]),
+                    beat_metre_score=float(d["beat_metre_score"]),
+                    mean_onset_nll=float(d["mean_onset_nll"]),
+                    fallback_rate=float(d["fallback_rate"]),
+                    extreme_subdiv_rate=float(d["extreme_subdiv_rate"]),
+                    scale_probs=(
+                        tuple(float(x) for x in d["scale_probs"])
+                        if d.get("scale_probs") is not None
+                        else None
+                    ),
+                    scale_mismatch_penalty=float(d["scale_mismatch_penalty"]),
+                    parsimony_penalty=float(d["parsimony_penalty"]),
+                    total_score=float(d["total_score"]),
+                    written_ts_prior=float(d.get("written_ts_prior", 0.0)),
+                )
+                for d in raw_diags
+            ]
+            if raw_diags is not None
+            else None
+        )
+        aux: Dict[str, Any] = {
+            "work_notes": work_notes,
+            "work_pedals": work_pedals,
+            "trim_offset_sec": float(raw["trim_offset_sec"]),
+            "work_locks": work_locks,
+            "emissions": raw["emissions"],
+            "work_grid_v2": work_grid_v2,
+            "bm_cache": bm_cache,
+            "final_bm": final_bm,
+            "reconciler_cfg": resolved_reconciler_cfg,
+            "cand_grids": cand_grids,
+            "rerank_diagnostics": rerank_diags,
+            "requested_topk_rerank": int(raw["requested_topk_rerank"]),
+            "effective_topk_rerank": int(raw["effective_topk_rerank"]),
+            "rerank_executed": bool(raw["rerank_executed"]),
+            "rerank_method": str(raw["rerank_method"]),
+            "model2_result": native_score,
+        }
+        return grid_v2, aux, True
+
     ordered = sorted(
         sanitize_note_events(notes),
         key=lambda n: (n.onset_sec, n.pitch, n.note_id),
@@ -553,10 +839,6 @@ def infer_production_beatgrid(
         sanitize_pedal_intervals(pedals),
         key=lambda p: (p.onset_sec, p.offset_sec),
     )
-
-    resolved_reconciler_cfg = _resolve_reconciler_config(reconciler_cfg, model1_extra)
-    resolved_rerank_cfg = _resolve_rerank_config(rerank_cfg)
-
     cal_raw = model1_extra.get("calibration") if isinstance(model1_extra, Mapping) else None
     cal = cal_raw if isinstance(cal_raw, Mapping) else {}
     ev_temp = float(cal.get("event_temp", 1.0))
@@ -587,26 +869,24 @@ def infer_production_beatgrid(
                 tempo_bpm_median=120.0,
                 locks=list(locks),
             )
-            if return_aux:
-                return empty_grid_v2, {
-                    "work_notes": [],
-                    "work_pedals": [],
-                    "trim_offset_sec": 0.0,
-                    "work_locks": list(locks),
-                    "emissions": None,
-                    "work_grid_v2": empty_grid_v2,
-                    "bm_cache": {},
-                    "final_bm": None,
-                    "reconciler_cfg": resolved_reconciler_cfg,
-                    "cand_grids": [],
-                    "rerank_diagnostics": None,
-                    "requested_topk_rerank": int(topk_rerank),
-                    "effective_topk_rerank": 1,
-                    "rerank_executed": False,
-                    "rerank_method": "none",
-                    "model2_result": None,
-                }
-            return empty_grid_v2
+            return empty_grid_v2, {
+                "work_notes": [],
+                "work_pedals": [],
+                "trim_offset_sec": 0.0,
+                "work_locks": list(locks),
+                "emissions": None,
+                "work_grid_v2": empty_grid_v2,
+                "bm_cache": {},
+                "final_bm": None,
+                "reconciler_cfg": resolved_reconciler_cfg,
+                "cand_grids": [],
+                "rerank_diagnostics": None,
+                "requested_topk_rerank": int(topk_rerank),
+                "effective_topk_rerank": 1,
+                "rerank_executed": False,
+                "rerank_method": "none",
+                "model2_result": None,
+            }, False
 
         use_cluster_per = bool(
             model1 is not None and int(getattr(getattr(model1, "config", None), "input_dim", 0)) >= M1_INPUT_DIM_V7
@@ -647,13 +927,11 @@ def infer_production_beatgrid(
     content_horizon_sec = max(max_note_t, max_ped_t) + max(float(tail_margin_sec), 0.5)
     trimmed_horizon_sec = max(frame_horizon_sec, content_horizon_sec)
 
-    if locks:
-        work_locks: Sequence[UserOverrideLock] = shift_user_locks(
-            locks, -trim_offset_sec, active_horizon_sec=trimmed_horizon_sec
-        )
-    else:
-        work_locks = ()
-
+    work_locks: Sequence[UserOverrideLock] = (
+        shift_user_locks(locks, -trim_offset_sec, active_horizon_sec=trimmed_horizon_sec)
+        if locks
+        else ()
+    )
     has_tempo_scale_lock = any(lk.kind == "tempo_scale" and lk.value is not None for lk in work_locks)
     ev_len = len(work_emissions.get("event_probs", ()))
     tempo_ref_grid: Optional[BeatGridV2] = None
@@ -691,9 +969,6 @@ def infer_production_beatgrid(
         )
 
     pre_sigs = [_post_bm_grid_sig(g) for g in cand_grids]
-
-    # Backward-extrapolate opening beat(s) when real opening attacks precede beats_sec[0]
-    # BEFORE BeatMetre and Model 2 so pickups/sparse intros never collapse onto beat 0.0.
     cand_grids = [
         prepend_opening_beats_for_notes(
             g,
@@ -706,11 +981,10 @@ def infer_production_beatgrid(
     ]
 
     bm_scores: Optional[List[float]] = None
-    bm_cache: Dict[bytes, Dict[str, np.ndarray]] = {}
+    bm_cache = {}
     if beat_metre_model is not None:
         refined_cands: List[BeatGridV2] = []
-        collect_bm_scores = len(cand_grids) > 1
-        bm_scores = [] if collect_bm_scores else None
+        bm_scores = [] if len(cand_grids) > 1 else None
         for g in cand_grids:
             hyp = str(g.debug.get("hypothesis_kind", g.debug.get("hypothesis", "primary")))
             bkey = beat_sequence_key(g.beats_sec)
@@ -720,7 +994,6 @@ def infer_production_beatgrid(
                     beat_metre_model, work_notes, work_pedals, g.beats_sec, m1_preds=work_emissions
                 )
                 bm_cache[bkey] = bm_preds
-            # Preserve explicit grouping/written-scale alternatives while enforcing user locks locally inside BM
             if hyp.startswith("written_ts_") or hyp.startswith("grouping_"):
                 g_ref = g
             else:
@@ -731,14 +1004,12 @@ def infer_production_beatgrid(
                 if "dp_score_per_beat" in g.debug:
                     g_ref.debug["dp_score_per_beat"] = g.debug["dp_score_per_beat"]
                 g_ref.debug["hypothesis_kind"] = hyp
-            # Skip BeatMetre candidate scoring entirely on K=1 (single-candidate fast path)
             if bm_scores is not None:
                 bm_scores.append(score_candidate_grid_with_beat_metre(g_ref, bm_preds))
             refined_cands.append(g_ref)
         cand_grids = refined_cands
 
     if len(cand_grids) > 1:
-        # Refresh comparable_dp_score for every candidate modified by prepend or BeatMetre refinement
         for ci_g, g_cand in enumerate(cand_grids):
             if _post_bm_grid_sig(g_cand) != pre_sigs[ci_g] or "comparable_dp_score" not in g_cand.debug:
                 comp_tot, comp_pb = score_beatgrid_under_emissions(
@@ -747,7 +1018,6 @@ def infer_production_beatgrid(
                 g_cand.debug["comparable_dp_score"] = comp_tot
                 g_cand.debug["comparable_dp_score_per_beat"] = comp_pb
 
-        # Deduplicate identical post-BM grids cleanly before invoking Model 2 reranking
         dedup_grids: List[BeatGridV2] = []
         dedup_bm: Optional[List[float]] = [] if bm_scores is not None else None
         seen_post: Dict[Tuple[Any, ...], int] = {}
@@ -764,16 +1034,10 @@ def infer_production_beatgrid(
                 prev_g = dedup_grids[prev_pos]
                 prev_bm = dedup_bm[prev_pos] if dedup_bm is not None else 0.0
                 cur_dp = float(
-                    g_cand.debug.get(
-                        "comparable_dp_score_per_beat",
-                        g_cand.debug.get("dp_score_per_beat", -1e9),
-                    )
+                    g_cand.debug.get("comparable_dp_score_per_beat", g_cand.debug.get("dp_score_per_beat", -1e9))
                 )
                 prev_dp = float(
-                    prev_g.debug.get(
-                        "comparable_dp_score_per_beat",
-                        prev_g.debug.get("dp_score_per_beat", -1e9),
-                    )
+                    prev_g.debug.get("comparable_dp_score_per_beat", prev_g.debug.get("dp_score_per_beat", -1e9))
                 )
                 if (cur_dp + bm_v) > (prev_dp + prev_bm) + 1e-6:
                     dedup_grids[prev_pos] = g_cand
@@ -813,7 +1077,6 @@ def infer_production_beatgrid(
         rerank_method = "none"
         effective_topk_rerank = 1
 
-    # Ensure nonempty ultra-short pieces have a valid, lock-honoring beat grid anchor
     if not work_grid_v2.beats_sec and work_notes:
         work_grid_v2 = _build_short_piece_fallback_grid(
             work_notes,
@@ -873,28 +1136,74 @@ def infer_production_beatgrid(
         require_tempo_evidence=req_tempo_ev,
     ):
         raise ValueError("Restored beatgrid failed user lock verification.")
-    if return_aux:
-        aux_emissions = dict(work_emissions)
-        aux_emissions["timeline_origin_sec"] = np.asarray(float(trim_offset_sec), dtype=np.float64)
-        return grid_v2, {
-            "work_notes": work_notes,
-            "work_pedals": work_pedals,
-            "trim_offset_sec": trim_offset_sec,
-            "work_locks": list(work_locks),
-            "emissions": aux_emissions,
-            "work_grid_v2": work_grid_v2,
-            "bm_cache": bm_cache,
-            "final_bm": final_bm,
-            "reconciler_cfg": resolved_reconciler_cfg,
-            "cand_grids": cand_grids,
-            "rerank_diagnostics": rerank_diag,
-            "requested_topk_rerank": int(topk_rerank),
-            "effective_topk_rerank": int(effective_topk_rerank),
-            "rerank_executed": bool(rerank_executed),
-            "rerank_method": rerank_method,
-            "model2_result": model2_result,
-        }
-    return grid_v2
+
+    aux_emissions = dict(work_emissions)
+    aux_emissions["timeline_origin_sec"] = np.asarray(float(trim_offset_sec), dtype=np.float64)
+    return grid_v2, {
+        "work_notes": work_notes,
+        "work_pedals": work_pedals,
+        "trim_offset_sec": trim_offset_sec,
+        "work_locks": list(work_locks),
+        "emissions": aux_emissions,
+        "work_grid_v2": work_grid_v2,
+        "bm_cache": bm_cache,
+        "final_bm": final_bm,
+        "reconciler_cfg": resolved_reconciler_cfg,
+        "cand_grids": cand_grids,
+        "rerank_diagnostics": rerank_diag,
+        "requested_topk_rerank": int(topk_rerank),
+        "effective_topk_rerank": int(effective_topk_rerank),
+        "rerank_executed": bool(rerank_executed),
+        "rerank_method": rerank_method,
+        "model2_result": model2_result,
+    }, False
+
+
+def infer_production_beatgrid(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    *,
+    model1=None,
+    model1_extra: Optional[dict] = None,
+    model2=None,
+    model2_extra: Optional[Mapping[str, Any]] = None,
+    beat_metre_model=None,
+    beat_metre_extra: Optional[Mapping[str, Any]] = None,
+    topk_rerank: int = 1,
+    rerank_cfg: Optional[Union[RerankConfig, Mapping[str, Any]]] = None,
+    offset_semantics: float = 0.0,
+    reconciler_cfg: Optional[Union[ReconcilerConfig, Mapping[str, Any]]] = None,
+    locks: Sequence[UserOverrideLock] = (),
+    lead_margin_sec: float = DEFAULT_LEAD_MARGIN_SEC,
+    tail_margin_sec: float = DEFAULT_TAIL_MARGIN_SEC,
+    use_rust: bool = True,
+    precomputed_emissions: Optional[Dict[str, np.ndarray]] = None,
+    trim_silence: bool = True,
+    return_aux: bool = False,
+) -> Union[BeatGridV2, Tuple[BeatGridV2, Dict[str, Any]]]:
+    """Authoritative production BeatGridV2 inference routed through Rust `NativeSession` when unpatched."""
+    grid_v2, aux, _used_native = _run_production_pipeline(
+        notes,
+        pedals,
+        model1=model1,
+        model1_extra=model1_extra,
+        model2=model2,
+        model2_extra=model2_extra,
+        beat_metre_model=beat_metre_model,
+        beat_metre_extra=beat_metre_extra,
+        topk_rerank=topk_rerank,
+        rerank_cfg=rerank_cfg,
+        offset_semantics=offset_semantics,
+        reconciler_cfg=reconciler_cfg,
+        locks=locks,
+        lead_margin_sec=lead_margin_sec,
+        tail_margin_sec=tail_margin_sec,
+        use_rust=use_rust,
+        precomputed_emissions=precomputed_emissions,
+        trim_silence=trim_silence,
+        full_score=False,
+    )
+    return (grid_v2, aux) if return_aux else grid_v2
 
 
 def score_piece_m2(
@@ -904,7 +1213,9 @@ def score_piece_m2(
     model1,
     model1_extra: dict,
     model2=None,
+    model2_extra: Optional[Mapping[str, Any]] = None,
     beat_metre_model=None,
+    beat_metre_extra: Optional[Mapping[str, Any]] = None,
     topk_rerank: int = 1,
     rerank_cfg: Optional[RerankConfig] = None,
     offset_semantics: float = 0.0,
@@ -917,14 +1228,16 @@ def score_piece_m2(
     use_rust: bool = True,
     precomputed_emissions: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[ScoreResult, BeatGridV2]:
-    """Run the full v0.1.0 neural + semi-Markov reconciler (+ beat-metre + Top-K rerank) pipeline."""
-    grid_v2, aux = infer_production_beatgrid(
+    """Run the full neural + semi-Markov reconciler (+ BeatMetre + Top-K rerank + Model 2) pipeline."""
+    grid_v2, aux, used_native = _run_production_pipeline(
         notes,
         pedals,
         model1=model1,
         model1_extra=model1_extra,
         model2=model2,
+        model2_extra=model2_extra,
         beat_metre_model=beat_metre_model,
+        beat_metre_extra=beat_metre_extra,
         topk_rerank=topk_rerank,
         rerank_cfg=rerank_cfg,
         offset_semantics=offset_semantics,
@@ -934,7 +1247,9 @@ def score_piece_m2(
         tail_margin_sec=tail_margin_sec,
         use_rust=use_rust,
         precomputed_emissions=precomputed_emissions,
-        return_aux=True,
+        title=title,
+        composer=composer,
+        full_score=True,
     )
     work_notes: List[NoteEvent] = aux["work_notes"]
     work_pedals: List[PedalInterval] = aux["work_pedals"]
@@ -942,6 +1257,9 @@ def score_piece_m2(
     work_grid_v2: BeatGridV2 = aux["work_grid_v2"]
     final_bm: Optional[Dict[str, np.ndarray]] = aux["final_bm"]
     model2_result: Optional[ScoreResult] = aux["model2_result"]
+
+    if used_native and model2_result is not None and (not work_notes or model2 is not None):
+        return replace(model2_result, title=title, composer=composer), grid_v2
 
     if not work_notes:
         empty_res = ScoreResult(
@@ -1033,6 +1351,18 @@ def score_piece_m2(
             res.metadata["beat_level_confidence"] = build_beat_level_confidence(
                 grid_v2, final_bm["octave_probs"], measure_map=mmap
             )
+        if isinstance(model2_extra, Mapping) and (
+            isinstance(model2_extra.get("ottava"), Mapping)
+            or isinstance(model2_extra.get("ottava_config"), Mapping)
+        ):
+            ott_cfg_json = json.loads(
+                _build_runtime_config_v2(
+                    model2_extra=model2_extra,
+                    reconciler_cfg=_resolve_reconciler_config(reconciler_cfg, model1_extra=model1_extra),
+                    rerank_cfg=RerankConfig(),
+                )
+            )
+            res.metadata["ottava_config"] = ott_cfg_json["ottava"]
     return res, grid_v2
 
 
@@ -1058,15 +1388,17 @@ def run_m2_evaluation(
 
     model1, m1_extra = load_model1_checkpoint(model1_ckpt)
     model2 = None
+    m2_extra = None
     if model2_ckpt is not None:
         if not Path(model2_ckpt).is_file():
             raise FileNotFoundError(f"Model 2 checkpoint not found: {model2_ckpt}")
-        model2 = load_model2_checkpoint(model2_ckpt)[0]
+        model2, m2_extra = load_model2_checkpoint(model2_ckpt)
     beat_metre_model = None
+    bm_extra = None
     if beat_metre_ckpt is not None:
         if not Path(beat_metre_ckpt).is_file():
             raise FileNotFoundError(f"BeatMetre checkpoint not found: {beat_metre_ckpt}")
-        beat_metre_model = load_beat_metre_checkpoint(beat_metre_ckpt)[0]
+        beat_metre_model, bm_extra = load_beat_metre_checkpoint(beat_metre_ckpt)
 
     anns = load_annotations_json(asap_dir)
     entries = list_asap_entries(
@@ -1115,7 +1447,9 @@ def run_m2_evaluation(
                 model1=model1,
                 model1_extra=m1_extra,
                 model2=model2,
+                model2_extra=m2_extra,
                 beat_metre_model=beat_metre_model,
+                beat_metre_extra=bm_extra,
                 topk_rerank=topk_rerank,
                 offset_semantics=sem,
                 title=f"{piece.title} (M2 {src})",

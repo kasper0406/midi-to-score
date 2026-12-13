@@ -1,0 +1,2649 @@
+//! Deterministic 16-stage resumable [`Session`] state machine driving Model 1, BeatMetre,
+//! Top-K Model 2 reranking, Final Two-Pass Model 2 decoding, confidence, measure maps, and engraving.
+
+use std::collections::{BTreeMap, HashMap};
+
+use score_decode::{
+    decode_durations_and_voices_coupled, decode_onsets_structured, decode_staves_viterbi,
+    plan_parsimony_windows, prepare_voice_edge_tables, resolve_negative_lead_effective_grid,
+    CoupledDecodeConfig, OnsetDecodeConfig,
+};
+use score_decode::pitch::{
+    estimate_key_segments, estimate_key_signature, fix_simultaneous_augmented_unisons,
+    key_fifths_for_notes, spell_pitches_ps13, KeySegmentConfig,
+};
+use score_domain::events::{NoteEvent, PedalInterval, QuantizedNote};
+use score_domain::grid::BeatGridV2;
+use score_domain::locks::{shift_user_locks, LockKind, UserOverrideLock};
+use score_domain::metre::MetreSegment;
+use score_domain::numeric::round_ties_even;
+use score_domain::pedal::simplify_pedals;
+use score_domain::score::Score;
+use score_domain::silence::{
+    sanitize_note_events, sanitize_pedal_intervals, trim_performance_silence,
+    DEFAULT_FALLBACK_NOTE_DUR_SEC,
+};
+use score_domain::vocabulary::{
+    nearest_onset_class, FRAME_HOP_SEC, M1_HOP_FRAMES, M1_INPUT_DIM_V7, M1_STRIDE,
+    M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_STRIDE_NOTES, M2_WINDOW_NOTES, NUM_DURATION_CLASSES,
+    NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS,
+    NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
+};
+use score_domain::config::OttavaRuntimeConfig;
+use score_domain::{RuntimeConfig, ScoreError, ScoreResult};
+use score_engraving::{
+    build_measure_map, engrave_score_to_musicxml_bytes, estimate_tempo_segments,
+    DIVISIONS_PER_QUARTER, GridInput, LayoutMetadata,
+};
+use score_features::{
+    build_model2_pass1_plan, build_pass2_extra_features, encode_note_window_features,
+    encode_piece_frames, extract_beat_sync_features, extract_note_grid_inputs,
+    plan_beat_metre_windows, plan_model1_windows, plan_model2_pass2_batches,
+    stitch_beat_metre_predictions, stitch_model1_predictions, stitch_model2_pass1_predictions,
+    stitch_model2_pass2_predictions, BeatMetreWindowPlan, M1SummaryInput, MatrixF32,
+    Model1WindowPlan, Model2Pass1Plan, Model2Pass2Batch, Model2Pass2Stitched,
+};
+use score_rhythm::{
+    aggregate_candidate_window_metrics, beat_sequence_key, build_beat_level_confidence,
+    build_short_piece_fallback_grid, compute_model2_grid_metrics_from_logits,
+    prepend_opening_beats_for_notes, reconcile_beats_semi_markov, reconcile_beats_topk_with_stats,
+    refine_grid_with_beat_metre, rerank_beatgrids_with_model2, respects_user_locks,
+    score_beatgrid_under_emissions, score_candidate_grid_with_beat_metre,
+    select_disputed_note_windows, select_representative_note_windows, BeatMetrePredsView,
+    BeatMetreRefinerConfig, CandidateRerankDiagnostic, EmissionsView, M1PriorInputs,
+    M1RefinerInputs, MeasureSpanRow, ReconcilerConfig, ReconcilerError, RerankCandidate,
+    RerankConfig,
+};
+
+use crate::timeline::{restore_score_timestamps_native, shift_events_by_origin};
+use crate::types::{
+    BeatMetreOutputsOwned, M1EmissionsOwned, ModelKind, ModelOutputs, ModelRequest, NextAction,
+    PipelineResult, RequestId, ScoreMetadata, SessionConfig, SessionMode,
+};
+
+type PostBmGridSig = (
+    [u8; 16],
+    Vec<usize>,
+    Vec<(i32, i32, usize, usize)>,
+);
+
+#[derive(Default)]
+struct M1Collector {
+    total_frames: usize,
+    window_frames: usize,
+    starts: Vec<usize>,
+    event_logits: Vec<f32>,
+    ibi_logits: Vec<f32>,
+    phase_sc: Vec<f32>,
+    subframe: Vec<f32>,
+    subbeat_logits: Option<Vec<f32>>,
+    grouping_logits: Vec<f32>,
+    written_ts_logits: Vec<f32>,
+    ts_change_logits: Vec<f32>,
+}
+
+struct BmCandidateRun {
+    plan: BeatMetreWindowPlan,
+    batch_idx: usize,
+    db_windows: Vec<Vec<f64>>,
+    grp_windows: Vec<Vec<f64>>,
+    wts_windows: Vec<Vec<f64>>,
+    oct_windows: Vec<Vec<f64>>,
+    target_key: [u8; 16],
+}
+
+struct RerankBatchState {
+    n_cands: usize,
+    n_wins: usize,
+    window_notes: usize,
+    pad_b: usize,
+    total_b: usize,
+    window_note_counts: Vec<f64>,
+    window_weights: Option<Vec<f64>>,
+    valid_masks_f64: Vec<Vec<f64>>,
+    snap_classes: Vec<Vec<i64>>,
+    dp_scores: Vec<f64>,
+}
+
+struct Pass1Collect {
+    plan: Model2Pass1Plan,
+    batch_idx: usize,
+    onset_windows: Vec<f32>,
+    staff_windows: Vec<f32>,
+    scale_windows: Vec<f32>,
+    hidden_windows: Vec<MatrixF32>,
+}
+
+struct Pass2State {
+    eff_grid: BeatGridV2,
+    onset_beats: Vec<f64>,
+    is_grace_p1: Vec<bool>,
+    beat_modes: BTreeMap<i64, score_decode::BeatMode>,
+    staff_ids: Vec<i32>,
+    key_fifths_init: i32,
+    key_mode_init: String,
+    scale_probs: [f32; 3],
+    full_vptr: bool,
+    v_lb_dim: usize,
+    starts: Vec<usize>,
+    batches: Vec<Model2Pass2Batch>,
+    batch_idx: usize,
+    dur_windows: Vec<f32>,
+    dur_log_windows: Vec<f32>,
+    spell_windows: Vec<f32>,
+    voice_windows: Vec<f32>,
+    ottava_windows: Option<Vec<f32>>,
+}
+
+enum EngineState {
+    RunModel1 {
+        plan: Model1WindowPlan,
+        batch_idx: usize,
+        collect: M1Collector,
+    },
+    RunBeatMetreForCandidates {
+        cand_idx: usize,
+        pre_sigs: Vec<PostBmGridSig>,
+        bm_scores: Option<Vec<f64>>,
+        active: Option<BmCandidateRun>,
+    },
+    RunRerankPass1 {
+        state: RerankBatchState,
+        bm_scores: Option<Vec<f64>>,
+    },
+    RunFinalPass1 {
+        collect: Pass1Collect,
+    },
+    RunFinalPass2 {
+        state: Pass2State,
+    },
+    RunFinalBeatMetre {
+        active: BmCandidateRun,
+        score_wip: Option<(Score, ScoreMetadata)>,
+    },
+    Done,
+    Cancelled,
+    Taken,
+}
+
+fn to_reconciler_config(c: &score_domain::ReconcilerRuntimeConfig) -> ReconcilerConfig {
+    ReconcilerConfig {
+        max_candidates_per_5min: c.max_candidates_per_5min,
+        candidate_block_size: c.candidate_block_size,
+        beam_width: c.beam_width,
+        ibi_weight: c.ibi_weight,
+        grouping_weight: c.grouping_weight,
+        huber_weight: c.huber_weight,
+        huber_delta_bins: c.huber_delta_bins,
+        fermata_cost: c.fermata_cost,
+        metre_change_cost: c.metre_change_cost,
+        written_ts_change_cost: c.written_ts_change_cost,
+        event_logodds_scale: c.event_logodds_scale,
+        downbeat_bonus: c.downbeat_bonus,
+        phase_weight: c.phase_weight,
+        phase_resync_cost: c.phase_resync_cost,
+        tempo_band_min_bin: c.tempo_band_min_bin,
+        tempo_band_max_bin: c.tempo_band_max_bin,
+        global_phase_align: c.global_phase_align,
+        max_ibi_delta_bins: c.max_ibi_delta_bins,
+        rubato_extra_cost: c.rubato_extra_cost,
+        subbeat_weight: c.subbeat_weight,
+        duration_normalize: c.duration_normalize,
+        missed_beat_weight: c.missed_beat_weight,
+        anchor_tempo: c.anchor_tempo,
+        anchor_max_drift_bins: c.anchor_max_drift_bins,
+        anchor_barline_drift_bins: c.anchor_barline_drift_bins,
+    }
+}
+
+fn to_bm_refiner_config(c: &score_domain::BeatMetreRefinerRuntimeConfig) -> BeatMetreRefinerConfig {
+    BeatMetreRefinerConfig {
+        metre_change_cost: c.metre_change_cost,
+        boundary_bonus: c.boundary_bonus,
+        min_dwell_bars: c.min_dwell_bars,
+        strong_boundary_thresh: c.strong_boundary_thresh,
+        written_ts_change_cost: c.written_ts_change_cost,
+        written_ts_min_dwell_bars: c.written_ts_min_dwell_bars,
+        grouping_weight: c.grouping_weight,
+        downbeat_weight: c.downbeat_weight,
+        bm_wts_weight: c.bm_wts_weight,
+        wts_rel_weight: c.wts_rel_weight,
+        joint_wts_change_frac: c.joint_wts_change_frac,
+        incomplete_bar_switch_cost: c.incomplete_bar_switch_cost,
+        local_boundary_max_shift_bars: c.local_boundary_max_shift_bars,
+    }
+}
+
+fn to_rerank_config(c: &score_domain::RerankRuntimeConfig) -> RerankConfig {
+    RerankConfig {
+        dp_weight: c.dp_weight,
+        beat_metre_weight: c.beat_metre_weight,
+        onset_nll_weight: c.onset_nll_weight,
+        fallback_weight: c.fallback_weight,
+        extreme_subdiv_weight: c.extreme_subdiv_weight,
+        scale_mismatch_weight: c.scale_mismatch_weight,
+        written_ts_prior_weight: c.written_ts_prior_weight,
+        max_windows: c.max_windows,
+        window_notes: c.window_notes,
+        normalize_dp_scores: c.normalize_dp_scores,
+        enable_disputed_windowing: c.enable_disputed_windowing,
+        disputed_window_min_notes: c.disputed_window_min_notes,
+        disputed_window_weight: c.disputed_window_weight,
+    }
+}
+
+fn map_rhythm_err(e: ReconcilerError) -> ScoreError {
+    ScoreError::InvalidArgument(e.to_string())
+}
+
+fn post_bm_grid_sig(grid: &BeatGridV2) -> PostBmGridSig {
+    let seg_sigs: Vec<(i32, i32, usize, usize)> = grid
+        .metre_segments
+        .iter()
+        .map(|s| {
+            (
+                s.start_bar,
+                s.end_bar,
+                s.pulse_grouping_id,
+                s.written_ts_id,
+            )
+        })
+        .collect();
+    (
+        beat_sequence_key(&grid.beats_sec),
+        grid.downbeat_indices.clone(),
+        seg_sigs,
+    )
+}
+
+fn sort_events_canonical(
+    notes: &[NoteEvent],
+    pedals: &[PedalInterval],
+) -> (Vec<NoteEvent>, Vec<PedalInterval>) {
+    let mut ordered = sanitize_note_events(notes, DEFAULT_FALLBACK_NOTE_DUR_SEC);
+    ordered.sort_by(|a, b| {
+        a.onset_sec
+            .total_cmp(&b.onset_sec)
+            .then_with(|| a.pitch.cmp(&b.pitch))
+            .then_with(|| a.note_id.cmp(&b.note_id))
+    });
+    let mut ordered_p = sanitize_pedal_intervals(pedals);
+    ordered_p.sort_by(|a, b| {
+        a.onset_sec
+            .total_cmp(&b.onset_sec)
+            .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+    });
+    (ordered, ordered_p)
+}
+
+fn emissions_view(em: &M1EmissionsOwned) -> EmissionsView<'_, f32> {
+    EmissionsView {
+        event_probs: &em.event_probs,
+        ibi_probs: &em.ibi_probs,
+        subframe: &em.subframe,
+        grouping_logits: &em.grouping_logits,
+        written_ts_logits: &em.written_ts_logits,
+        ts_change_probs: &em.ts_change_probs,
+        phase_sc: if em.phase_sc.is_empty() {
+            None
+        } else {
+            Some(&em.phase_sc)
+        },
+        subbeat_probs: if em.subbeat_probs.is_empty() {
+            None
+        } else {
+            Some(&em.subbeat_probs)
+        },
+        n_frames: em.total_frames,
+        n_tok: em.total_tokens,
+        n_wts_tok: em.total_tokens,
+        n_wts_classes: em.num_written_ts_classes,
+    }
+}
+
+fn bm_outputs_from_stitched(s: &score_features::BeatMetrePredictions) -> BeatMetreOutputsOwned {
+    BeatMetreOutputsOwned {
+        n_beats: s.downbeat_logits.len(),
+        downbeat_logits: s.downbeat_logits.clone(),
+        downbeat_probs: s.downbeat_probs.clone(),
+        grouping_logits: s.grouping_logits.data.clone(),
+        grouping_probs: s.grouping_probs.data.clone(),
+        written_ts_logits: s.written_ts_logits.data.clone(),
+        written_ts_probs: s.written_ts_probs.data.clone(),
+        octave_logits: s.octave_logits.data.clone(),
+        octave_probs: s.octave_probs.data.clone(),
+    }
+}
+
+fn make_collision_free_note_ids(ordered: &[NoteEvent]) -> Vec<String> {
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(ordered.len());
+    let mut out = Vec::with_capacity(ordered.len());
+    for (i, nt) in ordered.iter().enumerate() {
+        let raw = nt.note_id.trim();
+        if raw.is_empty() {
+            let mut cand = format!("__m2_note_{i}");
+            while seen.contains_key(&cand) {
+                cand.push_str("_u");
+            }
+            seen.insert(cand.clone(), 1);
+            out.push(cand);
+        } else if let Some(&occ_prev) = seen.get(raw) {
+            let mut occ = occ_prev;
+            seen.insert(raw.to_string(), occ + 1);
+            let mut cand = format!("{raw}__dup{occ}");
+            while seen.contains_key(&cand) {
+                occ += 1;
+                cand = format!("{raw}__dup{occ}");
+            }
+            seen.insert(cand.clone(), 1);
+            out.push(cand);
+        } else {
+            seen.insert(raw.to_string(), 1);
+            out.push(raw.to_string());
+        }
+    }
+    out
+}
+
+fn compute_under_pedal_flags(ordered: &[NoteEvent], pedals: &[PedalInterval]) -> Vec<bool> {
+    let n = ordered.len();
+    let mut out = vec![false; n];
+    if n == 0 || pedals.is_empty() {
+        return out;
+    }
+    let mut ivs: Vec<(f64, f64)> = pedals
+        .iter()
+        .filter_map(|p| {
+            let lo = p.onset_sec - 0.07;
+            let hi = p.offset_sec + 0.07;
+            if lo.is_finite() && hi.is_finite() && lo <= hi {
+                Some((lo, hi))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if ivs.is_empty() {
+        return out;
+    }
+    ivs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f64, f64)> = vec![ivs[0]];
+    for (ps, pe) in ivs.into_iter().skip(1) {
+        let last = merged.last_mut().unwrap();
+        if ps <= last.1 {
+            if pe > last.1 {
+                last.1 = pe;
+            }
+        } else {
+            merged.push((ps, pe));
+        }
+    }
+    for (i, nt) in ordered.iter().enumerate() {
+        let idx_p = merged.partition_point(|&(lo, _)| lo <= nt.offset_sec);
+        if idx_p > 0 {
+            let (_lo, hi) = merged[idx_p - 1];
+            if nt.offset_sec <= hi {
+                out[i] = true;
+            }
+        }
+    }
+    out
+}
+
+/// Resumable 16-stage production transcription session driven via pull/submit.
+pub struct Session {
+    runtime_config: RuntimeConfig,
+    session_config: SessionConfig,
+    orig_notes: Vec<NoteEvent>,
+    work_notes: Vec<NoteEvent>,
+    work_pedals: Vec<PedalInterval>,
+    orig_locks: Vec<UserOverrideLock>,
+    work_locks: Vec<UserOverrideLock>,
+    trim_offset_sec: f64,
+    m1_emissions: Option<M1EmissionsOwned>,
+    tempo_ref_grid: Option<BeatGridV2>,
+    req_tempo_ev: bool,
+    cand_grids: Vec<BeatGridV2>,
+    cand_kinds: Vec<String>,
+    bm_cache: HashMap<[u8; 16], BeatMetreOutputsOwned>,
+    work_grid_v2: Option<BeatGridV2>,
+    rerank_diagnostics: Option<Vec<CandidateRerankDiagnostic>>,
+    effective_topk_rerank: usize,
+    rerank_executed: bool,
+    rerank_method: String,
+    final_result: Option<PipelineResult>,
+    state: EngineState,
+    next_request_seq: u64,
+    pending_request: Option<ModelRequest>,
+}
+
+impl Session {
+    fn base_session(
+        config: RuntimeConfig,
+        session_config: SessionConfig,
+        orig_notes: Vec<NoteEvent>,
+        work_notes: Vec<NoteEvent>,
+        work_pedals: Vec<PedalInterval>,
+        orig_locks: Vec<UserOverrideLock>,
+        trim_offset_sec: f64,
+    ) -> Self {
+        Self {
+            runtime_config: config,
+            session_config,
+            orig_notes,
+            work_notes,
+            work_pedals,
+            orig_locks,
+            work_locks: Vec::new(),
+            trim_offset_sec,
+            m1_emissions: None,
+            tempo_ref_grid: None,
+            req_tempo_ev: false,
+            cand_grids: Vec::new(),
+            cand_kinds: Vec::new(),
+            bm_cache: HashMap::new(),
+            work_grid_v2: None,
+            rerank_diagnostics: None,
+            effective_topk_rerank: 1,
+            rerank_executed: false,
+            rerank_method: "none".to_string(),
+            final_result: None,
+            state: EngineState::Done,
+            next_request_seq: 1,
+            pending_request: None,
+        }
+    }
+
+    /// Start a resumable full-pipeline session from raw note, pedal, and user-lock events.
+    pub fn from_events(
+        config: RuntimeConfig,
+        mut session_config: SessionConfig,
+        notes: Vec<NoteEvent>,
+        pedals: Vec<PedalInterval>,
+        locks: Vec<UserOverrideLock>,
+    ) -> ScoreResult<Self> {
+        config.validate()?;
+        session_config.mode = SessionMode::FullScore;
+        Self::init_from_events(config, session_config, notes, pedals, locks)
+    }
+
+    /// Start a resumable beatgrid-only inference session matching `eval_m2.infer_production_beatgrid`.
+    pub fn infer_production_grid(
+        config: RuntimeConfig,
+        mut session_config: SessionConfig,
+        notes: Vec<NoteEvent>,
+        pedals: Vec<PedalInterval>,
+        locks: Vec<UserOverrideLock>,
+    ) -> ScoreResult<Self> {
+        config.validate()?;
+        session_config.mode = SessionMode::GridOnly;
+        Self::init_from_events(config, session_config, notes, pedals, locks)
+    }
+
+    fn init_from_events(
+        config: RuntimeConfig,
+        session_config: SessionConfig,
+        notes: Vec<NoteEvent>,
+        pedals: Vec<PedalInterval>,
+        locks: Vec<UserOverrideLock>,
+    ) -> ScoreResult<Self> {
+        let (ordered, ordered_p) = sort_events_canonical(&notes, &pedals);
+        let (work_notes, work_pedals, trim_offset_sec) = if session_config.trim_silence {
+            trim_performance_silence(
+                &ordered,
+                &ordered_p,
+                session_config.lead_margin_sec,
+                session_config.tail_margin_sec,
+            )?
+        } else {
+            (ordered.clone(), ordered_p, 0.0)
+        };
+
+        let mut sess = Self::base_session(
+            config.clone(),
+            session_config.clone(),
+            ordered,
+            work_notes,
+            work_pedals,
+            locks,
+            trim_offset_sec,
+        );
+
+        if sess.work_notes.is_empty() {
+            sess.finish_empty_piece();
+            return Ok(sess);
+        }
+
+        let include_cluster_per = config.feature_schema.model1_input_dim >= M1_INPUT_DIM_V7;
+        let x_full = encode_piece_frames(
+            &sess.work_notes,
+            &sess.work_pedals,
+            config.offset_semantics,
+            true,
+            None,
+            include_cluster_per,
+        );
+        let plan = plan_model1_windows(
+            &x_full,
+            M1_WINDOW_FRAMES,
+            M1_HOP_FRAMES,
+            session_config.model1_batch_size,
+            config.feature_schema.model1_input_dim,
+            session_config.model1_global_tokens,
+        )?;
+        let total_frames = plan.total_frames;
+        let window_frames = plan.window_frames;
+        let starts = plan.starts.clone();
+        sess.state = EngineState::RunModel1 {
+            plan,
+            batch_idx: 0,
+            collect: M1Collector {
+                total_frames,
+                window_frames,
+                starts,
+                ..M1Collector::default()
+            },
+        };
+        sess.prepare_next_request()?;
+        Ok(sess)
+    }
+
+    /// Resume from precomputed Model 1 emissions (`precomputed_emissions` / fixture replay).
+    pub fn infer_from_emissions(
+        config: RuntimeConfig,
+        session_config: SessionConfig,
+        notes: Vec<NoteEvent>,
+        pedals: Vec<PedalInterval>,
+        locks: Vec<UserOverrideLock>,
+        mut emissions: M1EmissionsOwned,
+    ) -> ScoreResult<Self> {
+        config.validate()?;
+        let (ordered, ordered_p) = sort_events_canonical(&notes, &pedals);
+        let em_origin = if emissions.timeline_origin_sec.is_finite()
+            && emissions.timeline_origin_sec >= 0.0
+        {
+            emissions.timeline_origin_sec
+        } else {
+            0.0
+        };
+        emissions.timeline_origin_sec = 0.0;
+        let (work_notes, work_pedals) = shift_events_by_origin(
+            &ordered,
+            &ordered_p,
+            em_origin,
+            session_config.tail_margin_sec,
+        );
+
+        let mut sess = Self::base_session(
+            config,
+            session_config,
+            ordered,
+            work_notes,
+            work_pedals,
+            locks,
+            em_origin,
+        );
+        sess.m1_emissions = Some(emissions);
+        sess.enter_after_model1()?;
+        Ok(sess)
+    }
+
+    /// Decode a piece directly against an existing `BeatGridV2` (e.g. `decode_piece_with_model2`).
+    pub fn decode_with_grid(
+        config: RuntimeConfig,
+        mut session_config: SessionConfig,
+        notes: Vec<NoteEvent>,
+        pedals: Vec<PedalInterval>,
+        work_grid: BeatGridV2,
+        tempo_reference_grid: Option<BeatGridV2>,
+        trim_offset_sec: f64,
+    ) -> ScoreResult<Self> {
+        config.validate()?;
+        session_config.mode = SessionMode::DecodeWithGrid;
+        session_config.has_model2 = true;
+        let (ordered, ordered_p) = sort_events_canonical(&notes, &pedals);
+        let mut sess = Self::base_session(
+            config,
+            session_config,
+            ordered.clone(),
+            ordered,
+            ordered_p,
+            work_grid.locks.clone(),
+            trim_offset_sec,
+        );
+        sess.tempo_ref_grid = tempo_reference_grid;
+        sess.work_grid_v2 = Some(work_grid);
+        if sess.work_notes.is_empty() {
+            sess.finish_empty_notes_with_grid()?;
+            return Ok(sess);
+        }
+        sess.start_final_model2_pass1()?;
+        Ok(sess)
+    }
+
+    /// Inspect active session hyperparameters.
+    pub fn session_config(&self) -> &SessionConfig {
+        &self.session_config
+    }
+
+    /// Expected final axis dimension of `voice_logits` for [`ModelKind::Model2Pass2`].
+    pub fn expected_pass2_voice_dim(&self) -> usize {
+        if self.session_config.model2_full_window_voice_pointer {
+            M2_WINDOW_NOTES + 2
+        } else {
+            self.session_config.model2_voice_lookback + 2
+        }
+    }
+
+    /// Return the next pending action (`RunModel`, `Done`, or `Cancelled`). Calling `next()`
+    /// repeatedly without submitting does not advance state or issue duplicate requests.
+    pub fn next(&self) -> ScoreResult<NextAction> {
+        match &self.state {
+            EngineState::Cancelled => Ok(NextAction::Cancelled),
+            EngineState::Done | EngineState::Taken => Ok(NextAction::Done),
+            _ => match &self.pending_request {
+                Some(req) => Ok(NextAction::RunModel(req.clone())),
+                None => Err(ScoreError::InvalidArgument(
+                    "Session internal state missing pending ModelRequest".to_string(),
+                )),
+            },
+        }
+    }
+
+    /// Submit model outputs corresponding to the active `RequestId` and advance the state machine.
+    pub fn submit(&mut self, req_id: RequestId, outputs: ModelOutputs) -> ScoreResult<()> {
+        if matches!(self.state, EngineState::Cancelled) {
+            return Err(ScoreError::InvalidArgument(
+                "cannot submit to a cancelled Session".to_string(),
+            ));
+        }
+        if matches!(self.state, EngineState::Done | EngineState::Taken) {
+            return Err(ScoreError::InvalidArgument(
+                "cannot submit to a completed Session".to_string(),
+            ));
+        }
+        let pending = self.pending_request.as_ref().ok_or_else(|| {
+            ScoreError::InvalidArgument("no ModelRequest is currently pending".to_string())
+        })?;
+        if req_id != pending.request_id {
+            return Err(ScoreError::InvalidArgument(format!(
+                "stale or mismatched RequestId {:?} (expected {:?})",
+                req_id, pending.request_id
+            )));
+        }
+
+        let expected_kind = pending.model_kind;
+        let pad_b = pending.batch_size;
+
+        match (&mut self.state, expected_kind, outputs) {
+            (
+                EngineState::RunModel1 {
+                    plan,
+                    batch_idx,
+                    collect,
+                },
+                ModelKind::Model1,
+                ModelOutputs::Model1 {
+                    event_logits,
+                    ibi_logits,
+                    phase_sc,
+                    subframe,
+                    subbeat_logits,
+                    grouping_logits,
+                    written_ts_logits,
+                    ts_change_logits,
+                },
+            ) => {
+                let batch = &plan.batches[*batch_idx];
+                let real_n = batch.real_n;
+                let wf = plan.window_frames;
+                let tw = wf / M1_STRIDE;
+
+                check_exact_len("event_logits", event_logits.len(), pad_b * wf * NUM_EVENT_CLASSES)?;
+                check_exact_len("ibi_logits", ibi_logits.len(), pad_b * wf * NUM_IBI_BINS)?;
+                check_exact_len("phase_sc", phase_sc.len(), pad_b * wf * 2)?;
+                check_exact_len("subframe", subframe.len(), pad_b * wf)?;
+                if let Some(ref sb) = subbeat_logits {
+                    check_exact_len("subbeat_logits", sb.len(), pad_b * wf)?;
+                }
+                check_exact_len(
+                    "grouping_logits",
+                    grouping_logits.len(),
+                    pad_b * tw * NUM_PULSE_GROUPINGS,
+                )?;
+                check_exact_len(
+                    "written_ts_logits",
+                    written_ts_logits.len(),
+                    pad_b * tw * NUM_WRITTEN_TS,
+                )?;
+                check_exact_len("ts_change_logits", ts_change_logits.len(), pad_b * tw)?;
+
+                self.pending_request = None;
+                collect
+                    .event_logits
+                    .extend_from_slice(&event_logits[..real_n * wf * NUM_EVENT_CLASSES]);
+                collect
+                    .ibi_logits
+                    .extend_from_slice(&ibi_logits[..real_n * wf * NUM_IBI_BINS]);
+                collect
+                    .phase_sc
+                    .extend_from_slice(&phase_sc[..real_n * wf * 2]);
+                collect.subframe.extend_from_slice(&subframe[..real_n * wf]);
+                if let Some(sb) = subbeat_logits {
+                    collect
+                        .subbeat_logits
+                        .get_or_insert_with(Vec::new)
+                        .extend_from_slice(&sb[..real_n * wf]);
+                }
+                collect
+                    .grouping_logits
+                    .extend_from_slice(&grouping_logits[..real_n * tw * NUM_PULSE_GROUPINGS]);
+                collect
+                    .written_ts_logits
+                    .extend_from_slice(&written_ts_logits[..real_n * tw * NUM_WRITTEN_TS]);
+                collect
+                    .ts_change_logits
+                    .extend_from_slice(&ts_change_logits[..real_n * tw]);
+
+                *batch_idx += 1;
+                if *batch_idx >= plan.batches.len() {
+                    let stitched = stitch_model1_predictions(
+                        collect.total_frames,
+                        collect.window_frames,
+                        &collect.starts,
+                        &score_features::Model1WindowOutputs {
+                            event_logits: &collect.event_logits,
+                            ibi_logits: &collect.ibi_logits,
+                            phase_sc: &collect.phase_sc,
+                            subframe: &collect.subframe,
+                            subbeat_logits: collect.subbeat_logits.as_deref(),
+                            grouping_logits: &collect.grouping_logits,
+                            written_ts_logits: &collect.written_ts_logits,
+                            ts_change_logits: &collect.ts_change_logits,
+                        },
+                        self.runtime_config.model1.event_calib.event_temp,
+                        Some(self.runtime_config.model1.event_calib.event_bias),
+                        Some(&self.runtime_config.model1.prior_logit_offsets),
+                    )?;
+                    self.m1_emissions = Some(M1EmissionsOwned {
+                        total_frames: stitched.total_frames,
+                        total_tokens: stitched.total_tokens,
+                        num_written_ts_classes: NUM_WRITTEN_TS,
+                        event_logits: stitched.event_logits.data,
+                        event_probs: stitched.event_probs.data,
+                        ibi_probs: stitched.ibi_probs.data,
+                        phase_sc: stitched.phase_sc.data,
+                        subframe: stitched.subframe,
+                        subbeat_probs: stitched.subbeat_probs,
+                        grouping_logits: stitched.grouping_logits.data,
+                        written_ts_logits: stitched.written_ts_logits.data,
+                        ts_change_probs: stitched.ts_change_probs,
+                        timeline_origin_sec: 0.0,
+                    });
+                    self.enter_after_model1()?;
+                } else {
+                    self.prepare_next_request()?;
+                }
+            }
+            (
+                EngineState::RunBeatMetreForCandidates {
+                    cand_idx,
+                    pre_sigs,
+                    bm_scores,
+                    active,
+                },
+                ModelKind::BeatMetre,
+                ModelOutputs::BeatMetre {
+                    downbeat_logits,
+                    grouping_logits,
+                    written_ts_logits,
+                    octave_logits,
+                },
+            ) => {
+                let run = active.as_mut().ok_or_else(|| {
+                    ScoreError::InvalidArgument("BeatMetre run missing".to_string())
+                })?;
+                Self::ingest_bm_batch(
+                    run,
+                    pad_b,
+                    &downbeat_logits,
+                    &grouping_logits,
+                    &written_ts_logits,
+                    &octave_logits,
+                )?;
+                self.pending_request = None;
+                if run.batch_idx >= run.plan.batches.len() {
+                    let completed = active.take().unwrap();
+                    let bm_out = Self::finalize_bm_run(&completed)?;
+                    self.bm_cache.insert(completed.target_key, bm_out);
+                    let next_idx = *cand_idx + 1;
+                    *cand_idx = next_idx;
+                    let pre = std::mem::take(pre_sigs);
+                    let sc = bm_scores.take();
+                    self.advance_bm_candidate_loop(next_idx, pre, sc)?;
+                } else {
+                    self.prepare_next_request()?;
+                }
+            }
+            (
+                EngineState::RunRerankPass1 { state, bm_scores },
+                ModelKind::Model2Pass1,
+                ModelOutputs::Model2Pass1 {
+                    onset_logits,
+                    staff_logits,
+                    scale_logits,
+                    hidden: _,
+                },
+            ) => {
+                let st = state;
+                let wn = st.window_notes;
+                let total_b = st.total_b;
+                check_exact_len(
+                    "rerank onset_logits",
+                    onset_logits.len(),
+                    st.pad_b * wn * NUM_ONSET_CLASSES,
+                )?;
+                check_exact_len("rerank staff_logits", staff_logits.len(), st.pad_b * wn * 2)?;
+                check_exact_len("rerank scale_logits", scale_logits.len(), st.pad_b * 3)?;
+
+                self.pending_request = None;
+                let bm_s = bm_scores.take();
+                let mut cand_metrics = Vec::with_capacity(st.n_cands);
+                let mut cursor = 0usize;
+                for _ci in 0..st.n_cands {
+                    let mut win_metrics = Vec::with_capacity(st.n_wins);
+                    for wi in 0..st.n_wins {
+                        let on_slice = &onset_logits
+                            [cursor * wn * NUM_ONSET_CLASSES..(cursor + 1) * wn * NUM_ONSET_CLASSES];
+                        let on_f64: Vec<f64> = on_slice.iter().map(|&v| v as f64).collect();
+                        let sc_slice = &scale_logits[cursor * 3..(cursor + 1) * 3];
+                        let sc_f64: Vec<f64> = sc_slice.iter().map(|&v| v as f64).collect();
+                        let m = compute_model2_grid_metrics_from_logits(
+                            &on_f64,
+                            wn,
+                            NUM_ONSET_CLASSES,
+                            &st.valid_masks_f64[cursor],
+                            &st.snap_classes[cursor],
+                            None,
+                            Some(&sc_f64),
+                        );
+                        win_metrics.push(m);
+                        cursor += 1;
+                        let _ = wi;
+                    }
+                    cand_metrics.push(aggregate_candidate_window_metrics(
+                        &win_metrics,
+                        &st.window_note_counts,
+                        st.window_weights.as_deref(),
+                    ));
+                }
+                debug_assert_eq!(cursor, total_b);
+
+                let cands: Vec<RerankCandidate<'_>> = self
+                    .cand_grids
+                    .iter()
+                    .zip(self.cand_kinds.iter())
+                    .map(|(g, k)| RerankCandidate {
+                        grid: g,
+                        hypothesis_kind: Some(k.as_str()),
+                    })
+                    .collect();
+                let em = self.m1_emissions.as_ref();
+                let m1_prior = M1PriorInputs {
+                    written_ts_logits: None,
+                    n_event_frames: em.map(|e| e.total_frames),
+                    timeline_origin_sec: Some(0.0),
+                };
+                // Rerank expects optional f64 M1 written_ts logits when present.
+                let wts_f64: Option<Vec<f64>> = em.map(|e| e.written_ts_logits.iter().map(|&v| v as f64).collect());
+                let m1_prior_with_wts = M1PriorInputs {
+                    written_ts_logits: wts_f64.as_deref().map(|v| {
+                        let e = em.unwrap();
+                        (v, e.total_tokens, e.num_written_ts_classes)
+                    }),
+                    n_event_frames: m1_prior.n_event_frames,
+                    timeline_origin_sec: m1_prior.timeline_origin_sec,
+                };
+                let rerank_cfg = to_rerank_config(&self.runtime_config.rerank);
+                let (best_idx, diags) = rerank_beatgrids_with_model2(
+                    &self.work_notes,
+                    &self.work_pedals,
+                    &cands,
+                    Some(&st.dp_scores),
+                    bm_s.as_deref(),
+                    None,
+                    &m1_prior_with_wts,
+                    &rerank_cfg,
+                    |_w, _ww| Ok(cand_metrics.clone()),
+                )
+                .map_err(map_rhythm_err)?;
+
+                self.work_grid_v2 = Some(self.cand_grids[best_idx].clone());
+                self.rerank_diagnostics = Some(diags);
+                self.rerank_executed = true;
+                self.rerank_method = "model2_rerank".to_string();
+                self.effective_topk_rerank = self.cand_grids.len();
+                self.after_rerank()?;
+            }
+            (
+                EngineState::RunFinalPass1 { collect },
+                ModelKind::Model2Pass1,
+                ModelOutputs::Model2Pass1 {
+                    onset_logits,
+                    staff_logits,
+                    scale_logits,
+                    hidden,
+                },
+            ) => {
+                let batch = &collect.plan.batches[collect.batch_idx];
+                let real_n = batch.real_n;
+                check_exact_len(
+                    "pass1 onset_logits",
+                    onset_logits.len(),
+                    pad_b * M2_WINDOW_NOTES * NUM_ONSET_CLASSES,
+                )?;
+                check_exact_len(
+                    "pass1 staff_logits",
+                    staff_logits.len(),
+                    pad_b * M2_WINDOW_NOTES * 2,
+                )?;
+                check_exact_len("pass1 scale_logits", scale_logits.len(), pad_b * 3)?;
+                let dm = self.session_config.model2_d_model;
+                if self.session_config.model2_shared_encoder {
+                    let h_ref = hidden.as_ref().ok_or_else(|| {
+                        ScoreError::InvalidArgument(
+                            "shared_encoder Model 2 Pass-1 output missing 'hidden'".to_string(),
+                        )
+                    })?;
+                    check_exact_len("pass1 hidden", h_ref.len(), pad_b * M2_WINDOW_NOTES * dm)?;
+                }
+
+                self.pending_request = None;
+                collect
+                    .onset_windows
+                    .extend_from_slice(&onset_logits[..real_n * M2_WINDOW_NOTES * NUM_ONSET_CLASSES]);
+                collect
+                    .staff_windows
+                    .extend_from_slice(&staff_logits[..real_n * M2_WINDOW_NOTES * 2]);
+                collect
+                    .scale_windows
+                    .extend_from_slice(&scale_logits[..real_n * 3]);
+                if self.session_config.model2_shared_encoder {
+                    let h = hidden.unwrap();
+                    for idx_c in 0..real_n {
+                        let lo = idx_c * M2_WINDOW_NOTES * dm;
+                        let hi = (idx_c + 1) * M2_WINDOW_NOTES * dm;
+                        collect.hidden_windows.push(MatrixF32::from_vec(
+                            h[lo..hi].to_vec(),
+                            M2_WINDOW_NOTES,
+                            dm,
+                        )?);
+                    }
+                }
+                collect.batch_idx += 1;
+                if collect.batch_idx >= collect.plan.batches.len() {
+                    self.transition_pass1_to_pass2()?;
+                } else {
+                    self.prepare_next_request()?;
+                }
+            }
+            (
+                EngineState::RunFinalPass2 { state },
+                ModelKind::Model2Pass2,
+                ModelOutputs::Model2Pass2 {
+                    duration_logits,
+                    duration_log_q,
+                    spelling_logits,
+                    voice_logits,
+                    ottava_logits,
+                },
+            ) => {
+                let batch = &state.batches[state.batch_idx];
+                let real_n = batch.real_n;
+                let expected_v_dim = if state.full_vptr {
+                    M2_WINDOW_NOTES + 2
+                } else {
+                    state.v_lb_dim + 2
+                };
+                check_exact_len(
+                    "pass2 duration_logits",
+                    duration_logits.len(),
+                    pad_b * M2_WINDOW_NOTES * NUM_DURATION_CLASSES,
+                )?;
+                check_exact_len(
+                    "pass2 duration_log_q",
+                    duration_log_q.len(),
+                    pad_b * M2_WINDOW_NOTES,
+                )?;
+                check_exact_len(
+                    "pass2 spelling_logits",
+                    spelling_logits.len(),
+                    pad_b * M2_WINDOW_NOTES * NUM_SPELLING_STEPS,
+                )?;
+                check_exact_len(
+                    "pass2 voice_logits",
+                    voice_logits.len(),
+                    pad_b * M2_WINDOW_NOTES * expected_v_dim,
+                )?;
+                if let Some(ref ott) = ottava_logits {
+                    check_exact_len(
+                        "pass2 ottava_logits",
+                        ott.len(),
+                        pad_b * M2_WINDOW_NOTES * NUM_OTTAVA_CLASSES,
+                    )?;
+                }
+
+                self.pending_request = None;
+                state.dur_windows.extend_from_slice(
+                    &duration_logits[..real_n * M2_WINDOW_NOTES * NUM_DURATION_CLASSES],
+                );
+                state
+                    .dur_log_windows
+                    .extend_from_slice(&duration_log_q[..real_n * M2_WINDOW_NOTES]);
+                state.spell_windows.extend_from_slice(
+                    &spelling_logits[..real_n * M2_WINDOW_NOTES * NUM_SPELLING_STEPS],
+                );
+                state
+                    .voice_windows
+                    .extend_from_slice(&voice_logits[..real_n * M2_WINDOW_NOTES * expected_v_dim]);
+                if let Some(ott) = ottava_logits {
+                    state
+                        .ottava_windows
+                        .get_or_insert_with(Vec::new)
+                        .extend_from_slice(&ott[..real_n * M2_WINDOW_NOTES * NUM_OTTAVA_CLASSES]);
+                }
+
+                state.batch_idx += 1;
+                if state.batch_idx >= state.batches.len() {
+                    self.finish_model2_decode()?;
+                } else {
+                    self.prepare_next_request()?;
+                }
+            }
+            (
+                EngineState::RunFinalBeatMetre { active, score_wip },
+                ModelKind::BeatMetre,
+                ModelOutputs::BeatMetre {
+                    downbeat_logits,
+                    grouping_logits,
+                    written_ts_logits,
+                    octave_logits,
+                },
+            ) => {
+                Self::ingest_bm_batch(
+                    active,
+                    pad_b,
+                    &downbeat_logits,
+                    &grouping_logits,
+                    &written_ts_logits,
+                    &octave_logits,
+                )?;
+                self.pending_request = None;
+                if active.batch_idx >= active.plan.batches.len() {
+                    let bm_out = Self::finalize_bm_run(active)?;
+                    self.bm_cache.insert(active.target_key, bm_out.clone());
+                    let sw = score_wip.take();
+                    self.finalize_grid_and_post(Some(bm_out), sw)?;
+                } else {
+                    self.prepare_next_request()?;
+                }
+            }
+            _ => {
+                return Err(ScoreError::InvalidArgument(format!(
+                    "ModelOutputs variant did not match expected ModelKind::{expected_kind:?}"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Cancel the active session immediately; any subsequent `next()` returns `NextAction::Cancelled`.
+    pub fn cancel(&mut self) {
+        self.pending_request = None;
+        self.state = EngineState::Cancelled;
+    }
+
+    /// Consume and return the completed [`PipelineResult`].
+    pub fn take_result(&mut self) -> ScoreResult<PipelineResult> {
+        match self.state {
+            EngineState::Done => {
+                self.state = EngineState::Taken;
+                self.final_result.take().ok_or_else(|| {
+                    ScoreError::InvalidArgument("Session completed without result".to_string())
+                })
+            }
+            EngineState::Cancelled => Err(ScoreError::InvalidArgument(
+                "Session was cancelled".to_string(),
+            )),
+            EngineState::Taken => Err(ScoreError::InvalidArgument(
+                "Session result has already been taken".to_string(),
+            )),
+            _ => Err(ScoreError::InvalidArgument(
+                "Session has not finished yet".to_string(),
+            )),
+        }
+    }
+
+    fn alloc_req_id(&mut self) -> RequestId {
+        let id = RequestId(self.next_request_seq);
+        self.next_request_seq += 1;
+        id
+    }
+
+    fn prepare_next_request(&mut self) -> ScoreResult<()> {
+        let req_id = self.alloc_req_id();
+        let req = match &self.state {
+            EngineState::RunModel1 { plan, batch_idx, .. } => {
+                let b = &plan.batches[*batch_idx];
+                ModelRequest {
+                    request_id: req_id,
+                    model_kind: ModelKind::Model1,
+                    contract_key: ModelKind::Model1.contract_key().to_string(),
+                    batch_size: b.pad_b,
+                    seq_len: plan.window_frames,
+                    feature_dim: plan.feature_dim,
+                    global_tokens: if plan.global_tokens > 0 {
+                        Some(plan.global_tokens)
+                    } else {
+                        None
+                    },
+                    global_dim: if plan.global_tokens > 0 {
+                        Some(self.runtime_config.feature_schema.model1_global_dim)
+                    } else {
+                        None
+                    },
+                    x: b.x.clone(),
+                    valid_mask: b.valid_mask.clone(),
+                    x_global: b.x_global.clone(),
+                    global_mask: b.global_mask.clone(),
+                }
+            }
+            EngineState::RunBeatMetreForCandidates {
+                active: Some(run), ..
+            }
+            | EngineState::RunFinalBeatMetre { active: run, .. } => {
+                let b = &run.plan.batches[run.batch_idx];
+                ModelRequest {
+                    request_id: req_id,
+                    model_kind: ModelKind::BeatMetre,
+                    contract_key: ModelKind::BeatMetre.contract_key().to_string(),
+                    batch_size: b.pad_b,
+                    seq_len: b.max_beats,
+                    feature_dim: b.feat_dim,
+                    global_tokens: None,
+                    global_dim: None,
+                    x: b.x_batch.clone(),
+                    valid_mask: b.mask_batch.clone(),
+                    x_global: None,
+                    global_mask: None,
+                }
+            }
+            EngineState::RunRerankPass1 { state, .. } => {
+                let wn = state.window_notes;
+                let (x_batch, m_batch) = self.build_rerank_batch_tensors(state)?;
+                ModelRequest {
+                    request_id: req_id,
+                    model_kind: ModelKind::Model2Pass1,
+                    contract_key: ModelKind::Model2Pass1.contract_key().to_string(),
+                    batch_size: state.pad_b,
+                    seq_len: wn,
+                    feature_dim: M2_PASS1_DIM,
+                    global_tokens: None,
+                    global_dim: None,
+                    x: x_batch,
+                    valid_mask: m_batch,
+                    x_global: None,
+                    global_mask: None,
+                }
+            }
+            EngineState::RunFinalPass1 { collect } => {
+                let b = &collect.plan.batches[collect.batch_idx];
+                ModelRequest {
+                    request_id: req_id,
+                    model_kind: ModelKind::Model2Pass1,
+                    contract_key: ModelKind::Model2Pass1.contract_key().to_string(),
+                    batch_size: b.pad_b,
+                    seq_len: M2_WINDOW_NOTES,
+                    feature_dim: M2_PASS1_DIM,
+                    global_tokens: None,
+                    global_dim: None,
+                    x: b.x.clone(),
+                    valid_mask: b.valid_mask.clone(),
+                    x_global: None,
+                    global_mask: None,
+                }
+            }
+            EngineState::RunFinalPass2 { state } => {
+                let b = &state.batches[state.batch_idx];
+                ModelRequest {
+                    request_id: req_id,
+                    model_kind: ModelKind::Model2Pass2,
+                    contract_key: ModelKind::Model2Pass2.contract_key().to_string(),
+                    batch_size: b.pad_b,
+                    seq_len: M2_WINDOW_NOTES,
+                    feature_dim: b.pass2_dim,
+                    global_tokens: None,
+                    global_dim: None,
+                    x: b.x.clone(),
+                    valid_mask: b.valid_mask.clone(),
+                    x_global: None,
+                    global_mask: None,
+                }
+            }
+            _ => return Ok(()),
+        };
+        self.pending_request = Some(req);
+        Ok(())
+    }
+
+    fn build_rerank_batch_tensors(
+        &self,
+        st: &RerankBatchState,
+    ) -> ScoreResult<(Vec<f32>, Vec<f32>)> {
+        let rerank_cfg = to_rerank_config(&self.runtime_config.rerank);
+        let disp_refs: Vec<score_rhythm::DisputedGridRef<'_>> = self
+            .cand_grids
+            .iter()
+            .zip(self.cand_kinds.iter())
+            .map(|(g, k)| score_rhythm::DisputedGridRef {
+                grid: g,
+                hypothesis_kind: Some(k.as_str()),
+            })
+            .collect();
+        let (windows, _) = if rerank_cfg.enable_disputed_windowing && self.cand_grids.len() >= 2 {
+            select_disputed_note_windows(
+                &self.work_notes,
+                &self.work_pedals,
+                &disp_refs,
+                rerank_cfg.window_notes,
+                rerank_cfg.max_windows,
+                rerank_cfg.disputed_window_min_notes,
+                rerank_cfg.disputed_window_weight,
+            )
+        } else {
+            (
+                select_representative_note_windows(
+                    &self.work_notes,
+                    &self.work_pedals,
+                    rerank_cfg.window_notes,
+                    rerank_cfg.max_windows,
+                ),
+                None,
+            )
+        };
+
+        let wn = st.window_notes;
+        let mut x_batch = Vec::with_capacity(st.pad_b * wn * M2_PASS1_DIM);
+        let mut m_batch = Vec::with_capacity(st.pad_b * wn);
+        let mut last_x: Option<Vec<f32>> = None;
+        let mut last_m: Option<Vec<f32>> = None;
+
+        for g in &self.cand_grids {
+            for win in &windows {
+                let n = win.notes.len().min(wn);
+                let sub = &win.notes[..n];
+                let ngi = extract_note_grid_inputs(sub, g);
+                let nwf = encode_note_window_features(
+                    sub,
+                    &win.pedals,
+                    &ngi.beat_positions,
+                    &ngi.beat_in_bar,
+                    &ngi.local_ibis,
+                    &ngi.pulse_grouping_ids,
+                    &ngi.quarters_per_beat,
+                    &ngi.grid_confidence,
+                    self.runtime_config.offset_semantics,
+                    wn,
+                )?;
+                x_batch.extend_from_slice(&nwf.features.data);
+                m_batch.extend_from_slice(&nwf.mask);
+                last_x = Some(nwf.features.data);
+                last_m = Some(nwf.mask);
+            }
+        }
+        if let (Some(lx), Some(lm)) = (&last_x, &last_m) {
+            for _ in st.total_b..st.pad_b {
+                x_batch.extend_from_slice(lx);
+                m_batch.extend_from_slice(lm);
+            }
+        }
+        Ok((x_batch, m_batch))
+    }
+
+    fn finish_empty_piece(&mut self) {
+        let empty_grid = BeatGridV2::new(
+            Vec::new(),
+            Vec::new(),
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 1,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 0.0,
+            }],
+            0,
+            120.0,
+            Vec::new(),
+            self.orig_locks.clone(),
+            BTreeMap::new(),
+        );
+        let meta = ScoreMetadata {
+            metre_segments: empty_grid.measure_time_signatures(),
+            metre_qpb_segments: vec![(0, 1, 1.0)],
+            pickup_quarters: 0.0,
+            trim_offset_sec: 0.0,
+            ..ScoreMetadata::default()
+        };
+        let score = if self.session_config.mode == SessionMode::GridOnly {
+            None
+        } else {
+            Some(Score {
+                beat_grid: empty_grid.clone(),
+                key_fifths: 0,
+                key_mode: "major".to_string(),
+                notes: Vec::new(),
+                pedal_lines: Vec::new(),
+                title: self.session_config.title.clone(),
+                composer: self.session_config.composer.clone(),
+                trim_offset_sec: 0.0,
+            })
+        };
+        let xml_bytes = if self.session_config.engrave_musicxml {
+            score.as_ref().and_then(|sc| {
+                let grid_inp = GridInput::from_v2(&sc.beat_grid);
+                let lmeta = LayoutMetadata {
+                    metre_segments: Some(&meta.metre_segments),
+                    metre_qpb_segments: Some(&meta.metre_qpb_segments),
+                    pickup_quarters: Some(0.0),
+                    bar_start_quarters: None,
+                };
+                engrave_score_to_musicxml_bytes(
+                    &sc.notes,
+                    &sc.pedal_lines,
+                    sc.key_fifths,
+                    &sc.key_mode,
+                    Some(&sc.title),
+                    Some(&sc.composer),
+                    &grid_inp,
+                    &lmeta,
+                    Some(&sc.beat_grid),
+                    &meta.to_engraving_metadata(),
+                    &self.session_config.engraving_options,
+                )
+                .ok()
+                .map(|o| o.xml_bytes)
+            })
+        } else {
+            None
+        };
+        self.final_result = Some(PipelineResult {
+            work_grid_v2: empty_grid.clone(),
+            grid_v2: empty_grid,
+            score,
+            metadata: meta,
+            work_notes: Vec::new(),
+            work_pedals: Vec::new(),
+            work_locks: self.orig_locks.clone(),
+            trim_offset_sec: 0.0,
+            m1_emissions: None,
+            final_bm: None,
+            cand_grids: Vec::new(),
+            cand_kinds: Vec::new(),
+            rerank_diagnostics: None,
+            requested_topk_rerank: self.session_config.topk_rerank,
+            effective_topk_rerank: 1,
+            rerank_executed: false,
+            rerank_method: "none".to_string(),
+            musicxml_bytes: xml_bytes,
+        });
+        self.state = EngineState::Done;
+        self.pending_request = None;
+    }
+
+    fn finish_empty_notes_with_grid(&mut self) -> ScoreResult<()> {
+        let work_grid = self.work_grid_v2.clone().unwrap();
+        let grid_v2 = work_grid.shift_time(self.trim_offset_sec)?;
+        let metre_qpb_segments: Vec<(i32, i32, f64)> = work_grid
+            .metre_segments
+            .iter()
+            .map(|s| (s.start_bar, s.end_bar, s.quarters_per_beat))
+            .collect();
+        let meta = ScoreMetadata {
+            model2_decoded: true,
+            model2_two_pass: true,
+            scale_probs: Some([0.0, 1.0, 0.0]),
+            num_segments: work_grid.metre_segments.len(),
+            metre_segments: grid_v2.measure_time_signatures(),
+            metre_qpb_segments,
+            pickup_quarters: grid_v2.beat_to_quarter(grid_v2.pickup_beats as f64),
+            trim_offset_sec: self.trim_offset_sec,
+            ..ScoreMetadata::default()
+        };
+        let score = Score {
+            beat_grid: grid_v2.clone(),
+            key_fifths: 0,
+            key_mode: "major".to_string(),
+            notes: Vec::new(),
+            pedal_lines: Vec::new(),
+            title: self.session_config.title.clone(),
+            composer: self.session_config.composer.clone(),
+            trim_offset_sec: self.trim_offset_sec,
+        };
+        let mut final_meta = meta;
+        if let Some(ref bm) = self.bm_cache.get(&beat_sequence_key(&work_grid.beats_sec)) {
+            let blc = build_beat_level_confidence(
+                &grid_v2,
+                &bm.octave_probs.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                bm.n_beats,
+                3,
+                None,
+            );
+            final_meta.beat_level_confidence = Some(blc);
+        }
+        let xml_bytes = if self.session_config.engrave_musicxml {
+            let grid_inp = GridInput::from_v2(&score.beat_grid);
+            let lmeta = LayoutMetadata {
+                metre_segments: Some(&final_meta.metre_segments),
+                metre_qpb_segments: Some(&final_meta.metre_qpb_segments),
+                pickup_quarters: Some(final_meta.pickup_quarters),
+                bar_start_quarters: None,
+            };
+            let out = engrave_score_to_musicxml_bytes(
+                &score.notes,
+                &score.pedal_lines,
+                score.key_fifths,
+                &score.key_mode,
+                Some(&score.title),
+                Some(&score.composer),
+                &grid_inp,
+                &lmeta,
+                Some(&score.beat_grid),
+                &final_meta.to_engraving_metadata(),
+                &self.session_config.engraving_options,
+            )
+            .map_err(|e| ScoreError::InvalidArgument(e.to_string()))?;
+            if let Some(rm) = out.updated_repeat_map {
+                final_meta.repeat_map = Some(rm);
+            }
+            Some(out.xml_bytes)
+        } else {
+            None
+        };
+        self.final_result = Some(PipelineResult {
+            work_grid_v2: work_grid,
+            grid_v2,
+            score: Some(score),
+            metadata: final_meta,
+            work_notes: Vec::new(),
+            work_pedals: Vec::new(),
+            work_locks: self.work_locks.clone(),
+            trim_offset_sec: self.trim_offset_sec,
+            m1_emissions: self.m1_emissions.clone(),
+            final_bm: None,
+            cand_grids: Vec::new(),
+            cand_kinds: Vec::new(),
+            rerank_diagnostics: None,
+            requested_topk_rerank: self.session_config.topk_rerank,
+            effective_topk_rerank: 1,
+            rerank_executed: false,
+            rerank_method: "none".to_string(),
+            musicxml_bytes: xml_bytes,
+        });
+        self.state = EngineState::Done;
+        self.pending_request = None;
+        Ok(())
+    }
+
+    fn enter_after_model1(&mut self) -> ScoreResult<()> {
+        if self.work_notes.is_empty()
+            && self
+                .m1_emissions
+                .as_ref()
+                .is_none_or(|e| e.total_frames == 0)
+        {
+            self.finish_empty_piece();
+            return Ok(());
+        }
+        let em = self.m1_emissions.as_ref().ok_or_else(|| {
+            ScoreError::InvalidArgument("M1 emissions missing before reconciliation".to_string())
+        })?;
+        let frame_horizon_sec = (em.total_frames as f64) * FRAME_HOP_SEC;
+        let max_note_t = self
+            .work_notes
+            .iter()
+            .map(|n| n.onset_sec.max(n.offset_sec))
+            .fold(0.0_f64, f64::max);
+        let max_ped_t = self
+            .work_pedals
+            .iter()
+            .map(|p| p.offset_sec)
+            .fold(0.0_f64, f64::max);
+        let content_horizon_sec =
+            max_note_t.max(max_ped_t) + self.session_config.tail_margin_sec.max(0.5);
+        let trimmed_horizon_sec = frame_horizon_sec.max(content_horizon_sec);
+
+        self.work_locks = if self.orig_locks.is_empty() {
+            Vec::new()
+        } else {
+            shift_user_locks(
+                &self.orig_locks,
+                -self.trim_offset_sec,
+                Some(trimmed_horizon_sec),
+            )?
+        };
+
+        let has_tempo_scale = self
+            .work_locks
+            .iter()
+            .any(|lk| lk.kind == LockKind::TempoScale);
+        let ev_len = em.total_frames;
+        let reconciler_cfg = to_reconciler_config(&self.runtime_config.reconciler);
+        let view = emissions_view(em);
+
+        if has_tempo_scale && ev_len >= 20 {
+            self.tempo_ref_grid = Some(
+                reconcile_beats_semi_markov(&view, &[], &reconciler_cfg, None)
+                    .map_err(map_rhythm_err)?,
+            );
+            self.req_tempo_ev = true;
+        } else {
+            self.tempo_ref_grid = None;
+            self.req_tempo_ev = false;
+        }
+
+        let use_topk = self.session_config.topk_rerank > 1
+            && (self.session_config.has_model2 || self.session_config.has_beat_metre);
+        let (raw_grids, raw_kinds): (Vec<BeatGridV2>, Vec<String>) = if use_topk {
+            let (hyps, _stats) = reconcile_beats_topk_with_stats(
+                &view,
+                if self.work_notes.is_empty() {
+                    None
+                } else {
+                    Some(&self.work_notes)
+                },
+                self.session_config.topk_rerank,
+                &self.work_locks,
+                &reconciler_cfg,
+                None,
+                true,
+            )
+            .map_err(map_rhythm_err)?;
+            hyps.into_iter().map(|h| (h.grid, h.kind)).unzip()
+        } else {
+            let g = reconcile_beats_semi_markov(&view, &self.work_locks, &reconciler_cfg, None)
+                .map_err(map_rhythm_err)?;
+            (vec![g], vec!["primary".to_string()])
+        };
+
+        let pre_sigs: Vec<PostBmGridSig> = raw_grids.iter().map(post_bm_grid_sig).collect();
+        self.cand_grids = raw_grids
+            .into_iter()
+            .map(|g| {
+                prepend_opening_beats_for_notes(
+                    &g,
+                    &self.work_notes,
+                    &self.work_locks,
+                    0.25,
+                    0.15,
+                    0.08,
+                    8,
+                    self.tempo_ref_grid.as_ref(),
+                    self.req_tempo_ev,
+                )
+            })
+            .collect();
+        self.cand_kinds = raw_kinds;
+
+        if self.session_config.has_beat_metre {
+            let collect_bm_scores = self.cand_grids.len() > 1;
+            let bm_scores = if collect_bm_scores {
+                Some(Vec::with_capacity(self.cand_grids.len()))
+            } else {
+                None
+            };
+            self.advance_bm_candidate_loop(0, pre_sigs, bm_scores)?;
+        } else {
+            self.after_beat_metre(pre_sigs, None)?;
+        }
+        Ok(())
+    }
+
+    fn plan_bm_run(&self, beats_sec: &[f64]) -> ScoreResult<BmCandidateRun> {
+        let em = self.m1_emissions.as_ref();
+        let m1_sum = em.map(|e| M1SummaryInput {
+            event_probs: Some((&e.event_probs, e.total_frames, NUM_EVENT_CLASSES)),
+            grouping_logits: Some((&e.grouping_logits, e.total_tokens, NUM_PULSE_GROUPINGS)),
+            written_ts_logits: Some((
+                &e.written_ts_logits,
+                e.total_tokens,
+                e.num_written_ts_classes,
+            )),
+            subbeat_probs: Some(&e.subbeat_probs),
+            ibi_probs: Some((&e.ibi_probs, e.total_frames, NUM_IBI_BINS)),
+            timeline_origin_sec: e.timeline_origin_sec,
+        });
+        let feat_dim = self.runtime_config.feature_schema.beat_metre_feature_dim;
+        let feats = extract_beat_sync_features(
+            &self.work_notes,
+            &self.work_pedals,
+            beats_sec,
+            m1_sum.as_ref(),
+            feat_dim,
+            0,
+        )?;
+        let max_beats = self
+            .runtime_config
+            .models
+            .get("beat_metre_transformer")
+            .and_then(|c| c.input_shapes.get("x"))
+            .and_then(|s| s.get(1))
+            .copied()
+            .unwrap_or(score_domain::vocabulary::BM_MAX_BEATS);
+        let plan = plan_beat_metre_windows(
+            &feats,
+            max_beats,
+            feat_dim,
+            self.session_config.beat_metre_batch_size,
+        )?;
+        Ok(BmCandidateRun {
+            plan,
+            batch_idx: 0,
+            db_windows: Vec::new(),
+            grp_windows: Vec::new(),
+            wts_windows: Vec::new(),
+            oct_windows: Vec::new(),
+            target_key: beat_sequence_key(beats_sec),
+        })
+    }
+
+    fn ingest_bm_batch(
+        run: &mut BmCandidateRun,
+        pad_b: usize,
+        downbeat_logits: &[f32],
+        grouping_logits: &[f32],
+        written_ts_logits: &[f32],
+        octave_logits: &[f32],
+    ) -> ScoreResult<()> {
+        let batch = &run.plan.batches[run.batch_idx];
+        let real_n = batch.real_n;
+        let mb = batch.max_beats;
+        check_exact_len("bm downbeat_logits", downbeat_logits.len(), pad_b * mb)?;
+        check_exact_len(
+            "bm grouping_logits",
+            grouping_logits.len(),
+            pad_b * mb * NUM_PULSE_GROUPINGS,
+        )?;
+        check_exact_len(
+            "bm written_ts_logits",
+            written_ts_logits.len(),
+            pad_b * mb * NUM_WRITTEN_TS,
+        )?;
+        check_exact_len("bm octave_logits", octave_logits.len(), pad_b * mb * 3)?;
+
+        for i in 0..real_n {
+            run.db_windows.push(
+                downbeat_logits[i * mb..(i + 1) * mb]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect(),
+            );
+            run.grp_windows.push(
+                grouping_logits[i * mb * NUM_PULSE_GROUPINGS..(i + 1) * mb * NUM_PULSE_GROUPINGS]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect(),
+            );
+            run.wts_windows.push(
+                written_ts_logits[i * mb * NUM_WRITTEN_TS..(i + 1) * mb * NUM_WRITTEN_TS]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect(),
+            );
+            run.oct_windows.push(
+                octave_logits[i * mb * 3..(i + 1) * mb * 3]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect(),
+            );
+        }
+        run.batch_idx += 1;
+        Ok(())
+    }
+
+    fn finalize_bm_run(run: &BmCandidateRun) -> ScoreResult<BeatMetreOutputsOwned> {
+        let db_refs: Vec<&[f64]> = run.db_windows.iter().map(Vec::as_slice).collect();
+        let grp_refs: Vec<&[f64]> = run.grp_windows.iter().map(Vec::as_slice).collect();
+        let wts_refs: Vec<&[f64]> = run.wts_windows.iter().map(Vec::as_slice).collect();
+        let oct_refs: Vec<&[f64]> = run.oct_windows.iter().map(Vec::as_slice).collect();
+        let stitched = stitch_beat_metre_predictions(
+            run.plan.n_beats,
+            run.plan.max_beats,
+            &run.plan.starts,
+            &db_refs,
+            &grp_refs,
+            &wts_refs,
+            &oct_refs,
+        )?;
+        Ok(bm_outputs_from_stitched(&stitched))
+    }
+
+    fn advance_bm_candidate_loop(
+        &mut self,
+        mut cand_idx: usize,
+        pre_sigs: Vec<PostBmGridSig>,
+        bm_scores: Option<Vec<f64>>,
+    ) -> ScoreResult<()> {
+        while cand_idx < self.cand_grids.len() {
+            let beats = &self.cand_grids[cand_idx].beats_sec;
+            let bkey = beat_sequence_key(beats);
+            if self.bm_cache.contains_key(&bkey) {
+                cand_idx += 1;
+                continue;
+            }
+            if beats.is_empty() {
+                let empty = stitch_beat_metre_predictions(
+                    0,
+                    score_domain::vocabulary::BM_MAX_BEATS,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )?;
+                self.bm_cache.insert(bkey, bm_outputs_from_stitched(&empty));
+                cand_idx += 1;
+                continue;
+            }
+            let run = self.plan_bm_run(beats)?;
+            if run.plan.batches.is_empty() {
+                let empty_bm = Self::finalize_bm_run(&run)?;
+                self.bm_cache.insert(bkey, empty_bm);
+                cand_idx += 1;
+                continue;
+            }
+            self.state = EngineState::RunBeatMetreForCandidates {
+                cand_idx,
+                pre_sigs,
+                bm_scores,
+                active: Some(run),
+            };
+            self.prepare_next_request()?;
+            return Ok(());
+        }
+
+        // All candidate grids now have cached BeatMetre predictions: refine & score them.
+        let mut refined_grids = Vec::with_capacity(self.cand_grids.len());
+        let mut out_bm_scores = bm_scores;
+        let refiner_cfg = to_bm_refiner_config(&self.runtime_config.beat_metre_refiner);
+
+        let em = self.m1_emissions.as_ref().unwrap();
+        let ts_change_f64: Vec<f64> = em.ts_change_probs.iter().map(|&v| v as f64).collect();
+        let wts_f64: Vec<f64> = em.written_ts_logits.iter().map(|&v| v as f64).collect();
+        let m1_ref = M1RefinerInputs {
+            ts_change_probs: Some(&ts_change_f64),
+            n_event_frames: Some(em.total_frames),
+            written_ts_logits: Some((&wts_f64, em.total_tokens, em.num_written_ts_classes)),
+            timeline_origin_sec: 0.0,
+        };
+
+        for (g, hyp) in self.cand_grids.iter().zip(self.cand_kinds.iter()) {
+            let bkey = beat_sequence_key(&g.beats_sec);
+            let bm = &self.bm_cache[&bkey];
+            let n_b = bm.n_beats;
+            let db_l: Vec<f64> = bm.downbeat_logits.iter().map(|&v| v as f64).collect();
+            let db_p: Vec<f64> = bm.downbeat_probs.iter().map(|&v| v as f64).collect();
+            let grp_l: Vec<f64> = bm.grouping_logits.iter().map(|&v| v as f64).collect();
+            let grp_p: Vec<f64> = bm.grouping_probs.iter().map(|&v| v as f64).collect();
+            let wts_l: Vec<f64> = bm.written_ts_logits.iter().map(|&v| v as f64).collect();
+            let wts_p: Vec<f64> = bm.written_ts_probs.iter().map(|&v| v as f64).collect();
+            let oct_l: Vec<f64> = bm.octave_logits.iter().map(|&v| v as f64).collect();
+            let oct_p: Vec<f64> = bm.octave_probs.iter().map(|&v| v as f64).collect();
+            let view = BeatMetrePredsView {
+                n_beats: n_b,
+                downbeat_logits: Some(&db_l),
+                downbeat_probs: Some(&db_p),
+                grouping_logits: Some((&grp_l, NUM_PULSE_GROUPINGS)),
+                grouping_probs: Some((&grp_p, NUM_PULSE_GROUPINGS)),
+                written_ts_logits: Some((&wts_l, NUM_WRITTEN_TS)),
+                written_ts_probs: Some((&wts_p, NUM_WRITTEN_TS)),
+                octave_logits: Some((&oct_l, 3)),
+                octave_probs: Some((&oct_p, 3)),
+            };
+
+            let mut g_ref =
+                if hyp.starts_with("written_ts_") || hyp.starts_with("grouping_") {
+                    g.clone()
+                } else {
+                    let mut gr = refine_grid_with_beat_metre(
+                        g,
+                        &view,
+                        &m1_ref,
+                        &self.work_locks,
+                        &refiner_cfg,
+                        Some(&self.work_notes),
+                        None,
+                    )
+                    .map_err(map_rhythm_err)?;
+                    gr.debug
+                        .insert("dp_score".to_string(), g.debug.get("dp_score").copied().unwrap_or(0.0));
+                    if let Some(&dpb) = g.debug.get("dp_score_per_beat") {
+                        gr.debug.insert("dp_score_per_beat".to_string(), dpb);
+                    }
+                    gr
+                };
+            if let Some(ref mut scs) = out_bm_scores {
+                scs.push(score_candidate_grid_with_beat_metre(
+                    &g_ref, &view, 1.0, 0.35, 0.50, 0.35,
+                ));
+            }
+            let _ = &mut g_ref;
+            refined_grids.push(g_ref);
+        }
+        self.cand_grids = refined_grids;
+        self.after_beat_metre(pre_sigs, out_bm_scores)
+    }
+
+    fn after_beat_metre(
+        &mut self,
+        pre_sigs: Vec<PostBmGridSig>,
+        mut bm_scores: Option<Vec<f64>>,
+    ) -> ScoreResult<()> {
+        if self.cand_grids.len() > 1 {
+            let reconciler_cfg = to_reconciler_config(&self.runtime_config.reconciler);
+            let em = self.m1_emissions.as_ref().unwrap();
+            let view = emissions_view(em);
+            for (ci, g_cand) in self.cand_grids.iter_mut().enumerate() {
+                if post_bm_grid_sig(g_cand) != pre_sigs[ci]
+                    || !g_cand.debug.contains_key("comparable_dp_score")
+                {
+                    let (comp_tot, comp_pb) =
+                        score_beatgrid_under_emissions(g_cand, &view, &reconciler_cfg, None)
+                            .map_err(map_rhythm_err)?;
+                    g_cand.debug.insert("comparable_dp_score".to_string(), comp_tot);
+                    g_cand
+                        .debug
+                        .insert("comparable_dp_score_per_beat".to_string(), comp_pb);
+                }
+            }
+
+            let mut dedup_grids: Vec<BeatGridV2> = Vec::with_capacity(self.cand_grids.len());
+            let mut dedup_kinds: Vec<String> = Vec::with_capacity(self.cand_grids.len());
+            let mut dedup_bm: Option<Vec<f64>> = bm_scores.as_ref().map(|_| Vec::new());
+            let mut seen_post: HashMap<PostBmGridSig, usize> = HashMap::new();
+
+            let old_grids = std::mem::take(&mut self.cand_grids);
+            let old_kinds = std::mem::take(&mut self.cand_kinds);
+            for (ci, (g_cand, k_cand)) in old_grids.into_iter().zip(old_kinds.into_iter()).enumerate() {
+                let sig = post_bm_grid_sig(&g_cand);
+                let bm_v = bm_scores.as_ref().map(|v| v[ci]).unwrap_or(0.0);
+                if let Some(&prev_pos) = seen_post.get(&sig) {
+                    let prev_bm = dedup_bm.as_ref().map(|v| v[prev_pos]).unwrap_or(0.0);
+                    let cur_dp = g_cand
+                        .debug
+                        .get("comparable_dp_score_per_beat")
+                        .copied()
+                        .or_else(|| g_cand.debug.get("dp_score_per_beat").copied())
+                        .unwrap_or(-1e9);
+                    let prev_dp = dedup_grids[prev_pos]
+                        .debug
+                        .get("comparable_dp_score_per_beat")
+                        .copied()
+                        .or_else(|| dedup_grids[prev_pos].debug.get("dp_score_per_beat").copied())
+                        .unwrap_or(-1e9);
+                    if (cur_dp + bm_v) > (prev_dp + prev_bm) + 1e-6 {
+                        dedup_grids[prev_pos] = g_cand;
+                        dedup_kinds[prev_pos] = k_cand;
+                        if let Some(ref mut db) = dedup_bm {
+                            db[prev_pos] = bm_v;
+                        }
+                    }
+                } else {
+                    let pos = dedup_grids.len();
+                    seen_post.insert(sig, pos);
+                    dedup_grids.push(g_cand);
+                    dedup_kinds.push(k_cand);
+                    if let Some(ref mut db) = dedup_bm {
+                        db.push(bm_v);
+                    }
+                }
+            }
+            self.cand_grids = dedup_grids;
+            self.cand_kinds = dedup_kinds;
+            bm_scores = dedup_bm;
+        }
+
+        if self.cand_grids.len() > 1 && self.session_config.has_model2 && !self.work_notes.is_empty() {
+            let rerank_cfg = to_rerank_config(&self.runtime_config.rerank);
+            let disp_refs: Vec<score_rhythm::DisputedGridRef<'_>> = self
+                .cand_grids
+                .iter()
+                .zip(self.cand_kinds.iter())
+                .map(|(g, k)| score_rhythm::DisputedGridRef {
+                    grid: g,
+                    hypothesis_kind: Some(k.as_str()),
+                })
+                .collect();
+            let (windows, window_weights) = if rerank_cfg.enable_disputed_windowing {
+                select_disputed_note_windows(
+                    &self.work_notes,
+                    &self.work_pedals,
+                    &disp_refs,
+                    rerank_cfg.window_notes,
+                    rerank_cfg.max_windows,
+                    rerank_cfg.disputed_window_min_notes,
+                    rerank_cfg.disputed_window_weight,
+                )
+            } else {
+                (
+                    select_representative_note_windows(
+                        &self.work_notes,
+                        &self.work_pedals,
+                        rerank_cfg.window_notes,
+                        rerank_cfg.max_windows,
+                    ),
+                    None,
+                )
+            };
+
+            let n_cands = self.cand_grids.len();
+            let n_wins = windows.len();
+            let wn = rerank_cfg.window_notes;
+            if n_wins == 0 {
+                self.work_grid_v2 = Some(self.cand_grids[0].clone());
+                self.rerank_executed = false;
+                self.rerank_method = "none".to_string();
+                self.effective_topk_rerank = 1;
+                return self.after_rerank();
+            }
+
+            let window_note_counts: Vec<f64> = windows
+                .iter()
+                .map(|w| w.notes.len().min(wn).max(1) as f64)
+                .collect();
+            let total_b = n_cands * n_wins;
+            let pad_b = if total_b <= 2 {
+                2
+            } else if total_b <= 4 {
+                4
+            } else if total_b <= 8 {
+                8
+            } else {
+                total_b.div_ceil(8) * 8
+            };
+
+            let mut valid_masks_f64 = Vec::with_capacity(total_b);
+            let mut snap_classes = Vec::with_capacity(total_b);
+            for g in &self.cand_grids {
+                for win in &windows {
+                    let n = win.notes.len().min(wn);
+                    let sub = &win.notes[..n];
+                    let ngi = extract_note_grid_inputs(sub, g);
+                    let mut mask_v = vec![0.0_f64; wn];
+                    let mut snap_v = vec![0_i64; wn];
+                    for i in 0..n {
+                        mask_v[i] = 1.0;
+                        let bp = ngi.beat_positions[i];
+                        snap_v[i] = nearest_onset_class(bp - round_ties_even(bp), false) as i64;
+                    }
+                    valid_masks_f64.push(mask_v);
+                    snap_classes.push(snap_v);
+                }
+            }
+            let dp_scores: Vec<f64> = self
+                .cand_grids
+                .iter()
+                .map(|g| {
+                    g.debug
+                        .get("comparable_dp_score_per_beat")
+                        .copied()
+                        .or_else(|| g.debug.get("dp_score_per_beat").copied())
+                        .or_else(|| g.debug.get("dp_score").copied())
+                        .unwrap_or(0.0)
+                })
+                .collect();
+
+            self.state = EngineState::RunRerankPass1 {
+                state: RerankBatchState {
+                    n_cands,
+                    n_wins,
+                    window_notes: wn,
+                    pad_b,
+                    total_b,
+                    window_note_counts,
+                    window_weights,
+                    valid_masks_f64,
+                    snap_classes,
+                    dp_scores,
+                },
+                bm_scores,
+            };
+            self.prepare_next_request()?;
+            return Ok(());
+        } else if self.cand_grids.len() > 1 {
+            if let Some(ref bms) = bm_scores {
+                let mut best_idx = 0usize;
+                let mut best_val = f64::NEG_INFINITY;
+                for (i, &v) in bms.iter().enumerate() {
+                    if v > best_val || (best_val == f64::NEG_INFINITY && i == 0) {
+                        best_val = v;
+                        best_idx = i;
+                    }
+                }
+                self.work_grid_v2 = Some(self.cand_grids[best_idx].clone());
+                self.rerank_executed = true;
+                self.rerank_method = "beat_metre_argmax".to_string();
+                self.effective_topk_rerank = self.cand_grids.len();
+            } else {
+                self.work_grid_v2 = Some(self.cand_grids[0].clone());
+                self.rerank_executed = false;
+                self.rerank_method = "none".to_string();
+                self.effective_topk_rerank = 1;
+            }
+        } else {
+            self.work_grid_v2 = Some(self.cand_grids[0].clone());
+            self.rerank_executed = false;
+            self.rerank_method = "none".to_string();
+            self.effective_topk_rerank = 1;
+        }
+
+        self.after_rerank()
+    }
+
+    fn after_rerank(&mut self) -> ScoreResult<()> {
+        let mut grid = self.work_grid_v2.take().unwrap();
+        if grid.beats_sec.is_empty() && !self.work_notes.is_empty() {
+            grid = build_short_piece_fallback_grid(&self.work_notes, &self.work_locks, grid.debug)
+                .map_err(map_rhythm_err)?;
+        }
+        if !self.work_locks.is_empty() && (!grid.beats_sec.is_empty() || !self.work_notes.is_empty())
+        {
+            let em = self.m1_emissions.as_ref();
+            let ibi_f64: Option<Vec<f64>> = em.map(|e| e.ibi_probs.iter().map(|&v| v as f64).collect());
+            if !respects_user_locks(
+                &grid,
+                &self.work_locks,
+                ibi_f64.as_deref(),
+                em.map(|e| e.total_frames).unwrap_or(0),
+                self.tempo_ref_grid.as_ref(),
+                self.req_tempo_ev,
+            ) {
+                return Err(ScoreError::InvalidArgument(
+                    "Inferred beatgrid failed user lock verification.".to_string(),
+                ));
+            }
+        }
+        self.work_grid_v2 = Some(grid);
+
+        if self.session_config.has_model2 && !self.work_notes.is_empty() {
+            self.start_final_model2_pass1()?;
+        } else {
+            self.maybe_start_final_bm(None)?;
+        }
+        Ok(())
+    }
+
+    fn start_final_model2_pass1(&mut self) -> ScoreResult<()> {
+        let grid = self.work_grid_v2.as_ref().unwrap();
+        let plan = build_model2_pass1_plan(
+            &self.work_notes,
+            &self.work_pedals,
+            grid,
+            self.runtime_config.offset_semantics,
+            M2_WINDOW_NOTES,
+            M2_STRIDE_NOTES,
+            self.session_config.model2_batch_size,
+        )?;
+        let no_batches = plan.batches.is_empty();
+        self.state = EngineState::RunFinalPass1 {
+            collect: Pass1Collect {
+                plan,
+                batch_idx: 0,
+                onset_windows: Vec::new(),
+                staff_windows: Vec::new(),
+                scale_windows: Vec::new(),
+                hidden_windows: Vec::new(),
+            },
+        };
+        if no_batches {
+            self.transition_pass1_to_pass2()?;
+        } else {
+            self.prepare_next_request()?;
+        }
+        Ok(())
+    }
+
+    fn transition_pass1_to_pass2(&mut self) -> ScoreResult<()> {
+        let collect = match std::mem::replace(&mut self.state, EngineState::Done) {
+            EngineState::RunFinalPass1 { collect } => collect,
+            _ => unreachable!(),
+        };
+        let n_total = self.work_notes.len();
+        let stitched_p1 = stitch_model2_pass1_predictions(
+            n_total,
+            &collect.plan.starts,
+            &collect.onset_windows,
+            &collect.staff_windows,
+            &collect.scale_windows,
+        )?;
+
+        let grid = self.work_grid_v2.as_ref().unwrap();
+        let ngi = extract_note_grid_inputs(&self.work_notes, grid);
+        let onset_cfg = OnsetDecodeConfig {
+            allow_negative_lead: true,
+            ..OnsetDecodeConfig::default()
+        };
+        let p1_onset = decode_onsets_structured(
+            &self.work_notes,
+            &ngi.beat_positions,
+            &stitched_p1.onset_logits,
+            grid,
+            &onset_cfg,
+        )?;
+        let nl = resolve_negative_lead_effective_grid(
+            grid,
+            &p1_onset.onset_beats,
+            &p1_onset.is_grace,
+            &p1_onset.beat_modes,
+            self.tempo_ref_grid.as_ref(),
+        )?;
+        let staff_ids =
+            decode_staves_viterbi(&self.work_notes, &nl.onset_beats, &stitched_p1.staff_logits)?;
+        let (kf, km) = estimate_key_signature(&self.work_notes);
+
+        let (extra_full, _) = build_pass2_extra_features(
+            &self.work_notes,
+            &nl.effective_grid,
+            &nl.onset_beats,
+            &staff_ids,
+            Some(kf),
+            Some(km),
+            None,
+            self.session_config.model2_extra_dim,
+            &self.work_pedals,
+            self.runtime_config.offset_semantics,
+            false,
+        )?;
+
+        let base_windows = if self.session_config.model2_shared_encoder {
+            &collect.hidden_windows
+        } else {
+            &collect.plan.x1_windows
+        };
+        let p2_batches = plan_model2_pass2_batches(
+            &collect.plan.starts,
+            base_windows,
+            &collect.plan.mask_windows,
+            &extra_full,
+            M2_WINDOW_NOTES,
+            self.session_config.model2_batch_size,
+        )?;
+        let full_vptr = self.session_config.model2_full_window_voice_pointer;
+        let v_lb_dim = if full_vptr {
+            M2_WINDOW_NOTES - 1
+        } else {
+            self.session_config.model2_voice_lookback
+        };
+
+        let no_batches = p2_batches.is_empty();
+        self.state = EngineState::RunFinalPass2 {
+            state: Pass2State {
+                eff_grid: nl.effective_grid,
+                onset_beats: nl.onset_beats,
+                is_grace_p1: p1_onset.is_grace,
+                beat_modes: nl.beat_modes,
+                staff_ids,
+                key_fifths_init: kf,
+                key_mode_init: km.to_string(),
+                scale_probs: stitched_p1.scale_probs,
+                full_vptr,
+                v_lb_dim,
+                starts: collect.plan.starts,
+                batches: p2_batches,
+                batch_idx: 0,
+                dur_windows: Vec::new(),
+                dur_log_windows: Vec::new(),
+                spell_windows: Vec::new(),
+                voice_windows: Vec::new(),
+                ottava_windows: None,
+            },
+        };
+        if no_batches {
+            self.finish_model2_decode()?;
+        } else {
+            self.prepare_next_request()?;
+        }
+        Ok(())
+    }
+
+    fn finish_model2_decode(&mut self) -> ScoreResult<()> {
+        let p2 = match std::mem::replace(&mut self.state, EngineState::Done) {
+            EngineState::RunFinalPass2 { state } => state,
+            _ => unreachable!(),
+        };
+
+        let n_total = self.work_notes.len();
+        let stitched_p2: Model2Pass2Stitched = stitch_model2_pass2_predictions(
+            n_total,
+            &p2.starts,
+            &p2.staff_ids,
+            p2.full_vptr,
+            p2.v_lb_dim,
+            &p2.dur_windows,
+            &p2.dur_log_windows,
+            &p2.spell_windows,
+            &p2.voice_windows,
+            p2.ottava_windows.as_deref(),
+        )?;
+
+        let eff_note_ids = make_collision_free_note_ids(&self.work_notes);
+        let (meas_arr, bib_arr, _, _) = p2.eff_grid.beats_to_bars_and_beats(&p2.onset_beats);
+        let q_on_q_arr = p2.eff_grid.beats_to_quarters(&p2.onset_beats);
+        let under_ped_arr = compute_under_pedal_flags(&self.work_notes, &self.work_pedals);
+
+        let mut qnotes = Vec::with_capacity(n_total);
+        for i in 0..n_total {
+            let nt = &self.work_notes[i];
+            let q_on_b = p2.onset_beats[i];
+            let b_mode = p2
+                .beat_modes
+                .get(&(q_on_b.floor() as i64))
+                .copied()
+                .unwrap_or(score_decode::BeatMode::Binary);
+            let subdiv = match b_mode {
+                score_decode::BeatMode::Ternary => 3,
+                score_decode::BeatMode::Binary => 4,
+            };
+            qnotes.push(QuantizedNote {
+                note_id: eff_note_ids[i].clone(),
+                pitch: nt.pitch,
+                onset_sec: nt.onset_sec,
+                offset_sec: nt.offset_sec,
+                velocity: nt.velocity,
+                onset_beat: q_on_b,
+                duration_beat: 1.0,
+                onset_quarter: q_on_q_arr[i],
+                duration_quarter: 1.0,
+                measure: meas_arr[i],
+                beat_in_measure: bib_arr[i],
+                subdivision: subdiv,
+                staff: p2.staff_ids[i] + 1,
+                voice: 1,
+                step: "C".to_string(),
+                alter: 0,
+                octave: 4,
+                is_grace: p2.is_grace_p1[i],
+                is_staccato: false,
+                under_pedal: under_ped_arr[i],
+            });
+        }
+
+        let staves_1_2: Vec<i32> = qnotes.iter().map(|q| q.staff).collect();
+        let v_spec_f64: Vec<f64> = stitched_p2.voice_spec_logp.iter().map(|&v| v as f64).collect();
+        let tables = prepare_voice_edge_tables(
+            n_total,
+            &staves_1_2,
+            Some(&v_spec_f64),
+            Some((&stitched_p2.voice_lookback_logp, p2.v_lb_dim)),
+            None,
+            Some(p2.full_vptr),
+            None,
+        )?;
+        let staff_ids_i64: Vec<i64> = p2.staff_ids.iter().map(|&s| s as i64).collect();
+        let mut coupled_cfg = CoupledDecodeConfig::default();
+        coupled_cfg.candidates.offset_semantics = self.runtime_config.offset_semantics;
+
+        decode_durations_and_voices_coupled(
+            &self.work_notes,
+            &p2.eff_grid,
+            &p2.onset_beats,
+            &staff_ids_i64,
+            &stitched_p2.duration_logits,
+            &stitched_p2.duration_log_q,
+            &p2.is_grace_p1,
+            &mut qnotes,
+            Some(&tables),
+            &self.work_pedals,
+            &coupled_cfg,
+        )?;
+
+        let key_segs = estimate_key_segments(
+            &qnotes,
+            &KeySegmentConfig {
+                initial_key: Some((p2.key_fifths_init, p2.key_mode_init.clone())),
+                ..KeySegmentConfig::default()
+            },
+        );
+        let (open_kf, open_km): (i32, String) = key_segs
+            .first()
+            .map(|s| (s.fifths, s.mode.clone()))
+            .unwrap_or((p2.key_fifths_init, p2.key_mode_init.clone()));
+        let note_kfs = if key_segs.len() > 1 {
+            Some(key_fifths_for_notes(&qnotes, &key_segs, open_kf))
+        } else {
+            None
+        };
+        let pitches: Vec<i32> = qnotes.iter().map(|q| q.pitch).collect();
+        let spellings = spell_pitches_ps13(&pitches, open_kf, note_kfs.as_deref(), 10, 40, 2.0)?;
+        for (qn, (st_ch, al, oc)) in qnotes.iter_mut().zip(spellings.into_iter()) {
+            qn.step = st_ch.to_string();
+            qn.alter = al;
+            qn.octave = oc;
+        }
+        fix_simultaneous_augmented_unisons(
+            &mut qnotes,
+            open_kf,
+            &open_km,
+            if key_segs.is_empty() {
+                None
+            } else {
+                Some(&key_segs)
+            },
+            DIVISIONS_PER_QUARTER,
+        );
+
+        let pedal_lines = simplify_pedals(
+            &self.work_pedals,
+            &p2.eff_grid.beats_sec,
+            p2.eff_grid.tempo_bpm_median,
+            p2.eff_grid.time_signature().quarters_per_beat(),
+            Some(&p2.eff_grid),
+            0.08,
+            0.12,
+        );
+        let metre_qpb_segments: Vec<(i32, i32, f64)> = p2
+            .eff_grid
+            .metre_segments
+            .iter()
+            .map(|s| (s.start_bar, s.end_bar, s.quarters_per_beat))
+            .collect();
+        let grid_inp = GridInput::from_v2(&p2.eff_grid);
+        let tempo_segments =
+            estimate_tempo_segments(&grid_inp, 4, 0.15, 0.060, Some(&metre_qpb_segments));
+        let bar_start_quarters: Vec<f64> = p2
+            .eff_grid
+            .downbeat_indices
+            .iter()
+            .map(|&db| p2.eff_grid.beat_to_quarter(db as f64))
+            .collect();
+
+        let note_ottava_probs = stitched_p2.ottava_probs.map(|ott_flat| {
+            let mut map = HashMap::with_capacity(n_total);
+            for i in 0..n_total {
+                map.insert(
+                    qnotes[i].note_id.clone(),
+                    [ott_flat[i * 3], ott_flat[i * 3 + 1], ott_flat[i * 3 + 2]],
+                );
+            }
+            map
+        });
+
+        let key_seg_tuples: Vec<(i32, i32, i32, String)> = key_segs
+            .into_iter()
+            .map(|s| (s.start_bar as i32, s.end_bar as i32, s.fifths, s.mode))
+            .collect();
+
+        let meta = ScoreMetadata {
+            model2_decoded: true,
+            model2_two_pass: true,
+            scale_probs: Some(p2.scale_probs),
+            num_segments: p2.eff_grid.metre_segments.len(),
+            metre_segments: p2.eff_grid.measure_time_signatures(),
+            metre_qpb_segments,
+            pickup_quarters: p2.eff_grid.beat_to_quarter(p2.eff_grid.pickup_beats as f64),
+            bar_start_quarters,
+            key_segments: key_seg_tuples,
+            tempo_segments,
+            note_ottava_probs,
+            ottava_config: if self.runtime_config.ottava != OttavaRuntimeConfig::default() {
+                Some(self.runtime_config.ottava.clone())
+            } else {
+                None
+            },
+            ..ScoreMetadata::default()
+        };
+
+        let score = Score {
+            beat_grid: p2.eff_grid.clone(),
+            key_fifths: open_kf,
+            key_mode: open_km,
+            notes: qnotes,
+            pedal_lines,
+            title: self.session_config.title.clone(),
+            composer: self.session_config.composer.clone(),
+            trim_offset_sec: 0.0,
+        };
+
+        if self.session_config.mode != SessionMode::DecodeWithGrid && !self.work_locks.is_empty() {
+            let em = self.m1_emissions.as_ref();
+            let ibi_f64: Option<Vec<f64>> = em.map(|e| e.ibi_probs.iter().map(|&v| v as f64).collect());
+            if !respects_user_locks(
+                &p2.eff_grid,
+                &self.work_locks,
+                ibi_f64.as_deref(),
+                em.map(|e| e.total_frames).unwrap_or(0),
+                self.tempo_ref_grid.as_ref(),
+                self.req_tempo_ev,
+            ) {
+                return Err(ScoreError::InvalidArgument(
+                    "Model 2 effective beatgrid failed user lock verification.".to_string(),
+                ));
+            }
+        }
+        self.work_grid_v2 = Some(p2.eff_grid);
+
+        if self.session_config.mode == SessionMode::GridOnly {
+            self.maybe_start_final_bm(Some((score, meta)))
+        } else if self.session_config.mode == SessionMode::DecodeWithGrid {
+            // DecodeWithGrid does not re-run BeatMetre unless requested; restore & return directly.
+            self.finalize_grid_and_post(None, Some((score, meta)))
+        } else {
+            self.maybe_start_final_bm(Some((score, meta)))
+        }
+    }
+
+    fn maybe_start_final_bm(
+        &mut self,
+        score_wip: Option<(Score, ScoreMetadata)>,
+    ) -> ScoreResult<()> {
+        let work_grid = self.work_grid_v2.as_ref().unwrap();
+        if self.session_config.has_beat_metre && !work_grid.beats_sec.is_empty() {
+            let bkey = beat_sequence_key(&work_grid.beats_sec);
+            if let Some(cached) = self.bm_cache.get(&bkey).cloned() {
+                return self.finalize_grid_and_post(Some(cached), score_wip);
+            }
+            let run = self.plan_bm_run(&work_grid.beats_sec)?;
+            if !run.plan.batches.is_empty() {
+                self.state = EngineState::RunFinalBeatMetre {
+                    active: run,
+                    score_wip,
+                };
+                self.prepare_next_request()?;
+                return Ok(());
+            }
+        }
+        self.finalize_grid_and_post(None, score_wip)
+    }
+
+    fn finalize_grid_and_post(
+        &mut self,
+        final_bm: Option<BeatMetreOutputsOwned>,
+        score_wip: Option<(Score, ScoreMetadata)>,
+    ) -> ScoreResult<()> {
+        let work_grid = self.work_grid_v2.clone().unwrap();
+        let grid_v2 = work_grid.shift_time(self.trim_offset_sec)?;
+        let restored_ref_grid = match &self.tempo_ref_grid {
+            Some(rg) => Some(rg.shift_time(self.trim_offset_sec)?),
+            None => None,
+        };
+        if !grid_v2.locks.is_empty() && (!grid_v2.beats_sec.is_empty() || !self.orig_notes.is_empty())
+        {
+            if !respects_user_locks(
+                &grid_v2,
+                &grid_v2.locks,
+                None,
+                0,
+                restored_ref_grid.as_ref(),
+                self.req_tempo_ev,
+            ) {
+                return Err(ScoreError::InvalidArgument(
+                    "Restored beatgrid failed user lock verification.".to_string(),
+                ));
+            }
+        }
+
+        let (final_score, mut final_meta) = if let Some((sc, mut meta)) = score_wip {
+            let (mut restored_sc, restored_meta) =
+                restore_score_timestamps_native(&sc, &meta, self.trim_offset_sec)?;
+            meta = restored_meta;
+            let grid_inp = GridInput::from_v2(&grid_v2);
+            let lmeta = LayoutMetadata {
+                metre_segments: if meta.metre_segments.is_empty() {
+                    None
+                } else {
+                    Some(&meta.metre_segments)
+                },
+                metre_qpb_segments: if meta.metre_qpb_segments.is_empty() {
+                    None
+                } else {
+                    Some(&meta.metre_qpb_segments)
+                },
+                pickup_quarters: Some(meta.pickup_quarters),
+                bar_start_quarters: if meta.bar_start_quarters.is_empty() {
+                    None
+                } else {
+                    Some(&meta.bar_start_quarters)
+                },
+            };
+            let mmap = build_measure_map(
+                &restored_sc.notes,
+                &restored_sc.pedal_lines,
+                &grid_inp,
+                Some(&grid_v2),
+                &lmeta,
+            );
+            if let Some(ref bm) = final_bm {
+                let oct_f64: Vec<f64> = bm.octave_probs.iter().map(|&v| v as f64).collect();
+                let span_rows: Vec<MeasureSpanRow> = mmap
+                    .iter()
+                    .map(|e| MeasureSpanRow {
+                        measure: e.measure,
+                        start_beat: e.start_beat,
+                        end_beat: e.end_beat,
+                    })
+                    .collect();
+                let blc = build_beat_level_confidence(
+                    &grid_v2,
+                    &oct_f64,
+                    bm.n_beats,
+                    3,
+                    Some(&span_rows),
+                );
+                meta.beat_level_confidence = Some(blc);
+            }
+            meta.measure_map = mmap;
+            restored_sc.beat_grid = grid_v2.clone();
+            (Some(restored_sc), meta)
+        } else {
+            (None, ScoreMetadata::default())
+        };
+
+        let xml_bytes = if self.session_config.engrave_musicxml {
+            if let Some(ref sc) = final_score {
+                let grid_inp = GridInput::from_v2(&sc.beat_grid);
+                let lmeta = LayoutMetadata {
+                    metre_segments: if final_meta.metre_segments.is_empty() {
+                        None
+                    } else {
+                        Some(&final_meta.metre_segments)
+                    },
+                    metre_qpb_segments: if final_meta.metre_qpb_segments.is_empty() {
+                        None
+                    } else {
+                        Some(&final_meta.metre_qpb_segments)
+                    },
+                    pickup_quarters: Some(final_meta.pickup_quarters),
+                    bar_start_quarters: if final_meta.bar_start_quarters.is_empty() {
+                        None
+                    } else {
+                        Some(&final_meta.bar_start_quarters)
+                    },
+                };
+                let eng = engrave_score_to_musicxml_bytes(
+                    &sc.notes,
+                    &sc.pedal_lines,
+                    sc.key_fifths,
+                    &sc.key_mode,
+                    if sc.title.is_empty() {
+                        None
+                    } else {
+                        Some(sc.title.as_str())
+                    },
+                    if sc.composer.is_empty() {
+                        None
+                    } else {
+                        Some(sc.composer.as_str())
+                    },
+                    &grid_inp,
+                    &lmeta,
+                    Some(&sc.beat_grid),
+                    &final_meta.to_engraving_metadata(),
+                    &self.session_config.engraving_options,
+                )
+                .map_err(|e| ScoreError::InvalidArgument(e.to_string()))?;
+                if let Some(rm) = eng.updated_repeat_map {
+                    final_meta.repeat_map = Some(rm);
+                }
+                Some(eng.xml_bytes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut out_em = self.m1_emissions.take();
+        if let Some(ref mut e) = out_em {
+            e.timeline_origin_sec = self.trim_offset_sec;
+        }
+        self.final_result = Some(PipelineResult {
+            work_grid_v2: work_grid,
+            grid_v2,
+            score: final_score,
+            metadata: final_meta,
+            work_notes: std::mem::take(&mut self.work_notes),
+            work_pedals: std::mem::take(&mut self.work_pedals),
+            work_locks: std::mem::take(&mut self.work_locks),
+            trim_offset_sec: self.trim_offset_sec,
+            m1_emissions: out_em,
+            final_bm,
+            cand_grids: std::mem::take(&mut self.cand_grids),
+            cand_kinds: std::mem::take(&mut self.cand_kinds),
+            rerank_diagnostics: self.rerank_diagnostics.take(),
+            requested_topk_rerank: self.session_config.topk_rerank,
+            effective_topk_rerank: self.effective_topk_rerank,
+            rerank_executed: self.rerank_executed,
+            rerank_method: std::mem::take(&mut self.rerank_method),
+            musicxml_bytes: xml_bytes,
+        });
+        self.state = EngineState::Done;
+        self.pending_request = None;
+        Ok(())
+    }
+}
+
+fn check_exact_len(name: &str, actual: usize, expected: usize) -> ScoreResult<()> {
+    if actual != expected {
+        return Err(ScoreError::InvalidArgument(format!(
+            "submitted '{name}' length {actual} != expected {expected}"
+        )));
+    }
+    Ok(())
+}
+
+/// Optional parsable `window_notes` helper re-exported for tests/callers.
+pub fn parsimony_window_count(n_notes: usize, max_windows: Option<usize>) -> usize {
+    plan_parsimony_windows(n_notes, max_windows).len()
+}

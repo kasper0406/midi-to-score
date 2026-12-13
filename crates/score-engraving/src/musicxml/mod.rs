@@ -378,6 +378,7 @@ mod tests {
             tempo_segments: None,
             explicit_clef_segments: None,
             note_ottava_probs: None,
+            ottava_config: None,
             repeat_map: Some(&rep),
         });
         let xml_bytes = write_musicxml(&doc).expect("write xml");

@@ -22,6 +22,7 @@ import numpy as np
 import optax
 from flax import nnx
 
+from .. import _native
 from ..asap_loader import list_asap_entries, load_annotations_json, load_asap_piece
 from ..musicxml import estimate_tempo_segments
 from ..pitch import (
@@ -44,6 +45,7 @@ from .m2_decode import (
     decode_onsets_structured,
     decode_staves_viterbi,
     extract_note_grid_inputs,
+    resolve_negative_lead_effective_grid,
 )
 from .model1_nnx import build_muon_optimizer, count_parameters
 from .model2_nnx import (
@@ -985,38 +987,14 @@ def _finalize_stitched_voice_log_probs(
     *,
     chunk_rows: int = 1024,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Normalize stitched relative voice logits (anchored to `new_voice`) once per note over legal classes.
-
-    Prevents window-boundary inflation of `new_voice` / `chord_mate` when a note sits near the start of
-    one overlapping window (few legal predecessors) and deep inside another (many legal predecessors).
-    Processes rows in chunks (`chunk_rows=1024`) so peak temporary memory stays constant O(1) wrt piece length.
-    """
-    n_total, v_lb_dim = acc_v_lb.shape
-    stitched_v_lb = np.full((n_total, v_lb_dim), -1e9, dtype=np.float32)
-    stitched_v_spec = np.empty((n_total, 2), dtype=np.float32)
-    if n_total == 0:
-        return stitched_v_lb, stitched_v_spec
-
-    step = max(1, int(chunk_rows))
-    for r0 in range(0, n_total, step):
-        r1 = min(n_total, r0 + step)
-        w_safe = np.maximum(w_node[r0:r1], 1e-6)
-        rel_spec = acc_v_spec[r0:r1] / w_safe[:, None]  # [C, 2]
-        w_lb_c = w_v_lb[r0:r1]
-        has_lag = w_lb_c > 0.0
-        rel_lb = np.where(has_lag, acc_v_lb[r0:r1] / np.maximum(1e-6, w_lb_c), -1e9)  # [C, v_lb_dim]
-
-        combined = np.concatenate([rel_lb, rel_spec], axis=-1)  # [C, v_lb_dim + 2]
-        valid_comb = np.concatenate([has_lag, np.ones((r1 - r0, 2), dtype=bool)], axis=-1)
-        row_max = np.max(np.where(valid_comb, combined, -1e9), axis=-1, keepdims=True)
-        exp_v = np.where(valid_comb, np.exp(np.clip(combined - row_max, -80.0, 0.0)), 0.0)
-        log_z = row_max + np.log(np.maximum(1e-30, np.sum(exp_v, axis=-1, keepdims=True)))
-        log_p = combined - log_z
-
-        stitched_v_lb[r0:r1] = np.where(has_lag, log_p[:, :v_lb_dim], -1e9).astype(np.float32)
-        stitched_v_spec[r0:r1] = log_p[:, v_lb_dim:].astype(np.float32)
-
-    return stitched_v_lb, stitched_v_spec
+    """Normalize stitched relative voice logits (anchored to `new_voice`) once per note over legal classes."""
+    return _native.m2_finalize_stitched_voice_log_probs(
+        np.asarray(acc_v_lb, dtype=np.float64),
+        np.asarray(w_v_lb, dtype=np.float64),
+        np.asarray(acc_v_spec, dtype=np.float64),
+        np.asarray(w_node, dtype=np.float64),
+        chunk_rows=max(1, int(chunk_rows)),
+    )
 
 
 def merge_model2_init_params(
@@ -1254,195 +1232,65 @@ def predict_piece_model2(
             return empty_res, {"scale_probs": [0.0, 1.0, 0.0], "num_notes": 0}
         return empty_res
 
-    b_pos, bib, ibis, g_ids, qpbs, confs = extract_note_grid_inputs(
-        ordered, pedals, grid, offset_semantics=offset_semantics
+    starts, x1_windows, m_windows, p1_batches = _native.m2_build_pass1_plan(
+        ordered,
+        pedals,
+        grid,
+        offset_semantics=float(offset_semantics),
+        window_notes=M2_WINDOW_NOTES,
+        stride_notes=M2_STRIDE_NOTES,
+        batch_size=int(batch_size),
     )
-
-    starts = list(range(0, max(1, n_total - M2_WINDOW_NOTES + 1), M2_STRIDE_NOTES))
-    if not starts or starts[-1] + M2_WINDOW_NOTES < n_total:
-        last_s = max(0, n_total - M2_WINDOW_NOTES)
-        if not starts or last_s != starts[-1]:
-            starts.append(last_s)
-
-    tri_w = np.minimum(
-        np.arange(1, M2_WINDOW_NOTES + 1, dtype=np.float32),
-        np.arange(M2_WINDOW_NOTES, 0, -1, dtype=np.float32),
-    )
-    tri_w = np.maximum(0.1, tri_w / (M2_WINDOW_NOTES * 0.5))
-
-    # Encode Pass-1 window features once (reused for Pass 2!)
-    x1_windows: List[np.ndarray] = []
-    m_windows: List[np.ndarray] = []
-    for s in starts:
-        e = min(n_total, s + M2_WINDOW_NOTES)
-        xw, mw = encode_note_window_features(
-            ordered[s:e],
-            pedals,
-            b_pos[s:e],
-            bib[s:e],
-            ibis[s:e],
-            g_ids[s:e],
-            qpbs[s:e],
-            confs[s:e],
-            offset_semantics=offset_semantics,
-        )
-        x1_windows.append(xw)
-        m_windows.append(mw)
 
     # ---- PASS 1: onset_logits, staff_logits, scale_logits (+ optional per-window hidden states) ----
-    acc_onset = np.zeros((n_total, NUM_ONSET_CLASSES), dtype=np.float64)
-    acc_staff = np.zeros((n_total, 2), dtype=np.float64)
-    w_node = np.zeros((n_total,), dtype=np.float64)
-    scale_logit_sum = np.zeros((3,), dtype=np.float64)
-    scale_w_sum = 0.0
     shared_enc = bool(getattr(model2.config, "shared_encoder", False))
     h1_windows: List[np.ndarray] = []
+    on_wins: List[np.ndarray] = []
+    st_wins: List[np.ndarray] = []
+    sc_wins: List[np.ndarray] = []
 
     use_pure_p1 = isinstance(model2.pass1, nnx.Module) and (predict_batch_pass1 is _ORIG_PREDICT_BATCH_PASS1)
     p1_gdef, p1_state = nnx.split(model2.pass1) if use_pure_p1 else (None, None)
-    for b0 in range(0, len(starts), batch_size):
-        b1 = min(len(starts), b0 + batch_size)
-        real_n = b1 - b0
-        xs = list(x1_windows[b0:b1])
-        ms = list(m_windows[b0:b1])
-        pad_b = batch_size
-        for b_cap in (1, 2, 4, 8, 12):
-            if real_n <= b_cap <= batch_size:
-                pad_b = b_cap
-                break
-        while len(xs) < pad_b:
-            xs.append(xs[-1])
-            ms.append(ms[-1])
-        x1_b = jnp.asarray(np.stack(xs))
-        m1_b = jnp.asarray(np.stack(ms))
+    for x1_arr, m1_arr, real_n, _pad_b in p1_batches:
+        x1_b = jnp.asarray(x1_arr)
+        m1_b = jnp.asarray(m1_arr)
         out1 = (
             _pure_predict_batch_pass1(p1_gdef, p1_state, x1_b, m1_b)
             if use_pure_p1
             else predict_batch_pass1(model2.pass1, x1_b, m1_b)
         )
-        on_np = np.asarray(out1["onset_logits"][:real_n], dtype=np.float32)
-        st_np = np.asarray(out1["staff_logits"][:real_n], dtype=np.float32)
-        sc_np = np.asarray(out1["scale_logits"][:real_n], dtype=np.float32)
+        on_wins.append(np.asarray(out1["onset_logits"], dtype=np.float32)[:real_n])
+        st_wins.append(np.asarray(out1["staff_logits"], dtype=np.float32)[:real_n])
+        sc_wins.append(np.asarray(out1["scale_logits"], dtype=np.float32)[:real_n])
         if shared_enc:
-            h_np = np.asarray(out1["hidden"][:real_n], dtype=np.float32)
+            h_np = np.asarray(out1["hidden"], dtype=np.float32)[:real_n]
             for idx_c in range(real_n):
                 h1_windows.append(h_np[idx_c])
 
-        for idx_c, s in enumerate(starts[b0:b1]):
-            cnt = min(M2_WINDOW_NOTES, n_total - s)
-            ww = tri_w[:cnt]
-            if s == 0:
-                ww = np.maximum(ww, 0.5)
-            if s + cnt >= n_total:
-                ww = np.maximum(ww, 0.5)
-            acc_onset[s : s + cnt] += on_np[idx_c, :cnt] * ww[:, None]
-            acc_staff[s : s + cnt] += st_np[idx_c, :cnt] * ww[:, None]
-            w_node[s : s + cnt] += ww
-            scale_logit_sum += sc_np[idx_c].astype(np.float64) * float(cnt)
-            scale_w_sum += float(cnt)
-
-    w_node = np.maximum(w_node, 1e-6)
-    stitched_onset = acc_onset / w_node[:, None]
-    stitched_staff = acc_staff / w_node[:, None]
-    del acc_onset, acc_staff, w_node
+    stitched_onset, stitched_staff, scale_probs = _native.m2_stitch_pass1_predictions(
+        n_total,
+        starts,
+        np.concatenate(on_wins, axis=0),
+        np.concatenate(st_wins, axis=0),
+        np.concatenate(sc_wins, axis=0),
+    )
     if shared_enc:
         x1_windows.clear()
-    mean_scale = scale_logit_sum / max(1.0, scale_w_sum)
-    mean_scale -= np.max(mean_scale)
-    scale_probs = np.exp(mean_scale)
-    scale_probs = (scale_probs / np.maximum(1e-12, np.sum(scale_probs))).astype(np.float32)
 
     # Structured Pass-1 decoding: chord-clustered onsets + beat subdivision DP + Viterbi physical staff
-    from .reconciler import _respects_user_locks
-
-    def _locks_overlap_opening_window(win_lo: float, win_hi: float) -> bool:
-        anchor_hi = (
-            max(win_hi, float(grid.beats_sec[grid.downbeat_indices[0]]) + 0.05)
-            if grid.downbeat_indices
-            else win_hi
-        )
-        for lk in grid.locks:
-            t0 = float(lk.time_sec)
-            if not math.isfinite(t0):
-                return True
-            if lk.kind in ("beat", "downbeat"):
-                if win_lo - 0.05 <= t0 <= anchor_hi:
-                    return True
-            elif lk.kind in ("grouping", "written_ts", "tempo_scale"):
-                t1 = float(lk.end_time_sec) if lk.end_time_sec is not None else 1e9
-                if not math.isfinite(t1):
-                    return True
-                if t1 > t0 + 1e-9 and t0 <= win_hi and t1 > win_lo + 1e-6:
-                    return True
-        return False
-
+    b_pos, _, _, _, _, _ = extract_note_grid_inputs(
+        ordered, pedals, grid, offset_semantics=offset_semantics
+    )
     onset_beats, is_grace_p1, onset_classes, beat_modes = decode_onsets_structured(
         ordered, b_pos, stitched_onset, grid, allow_negative_lead=True
     )
-    eff_grid = grid
-    non_grace_on = onset_beats[~is_grace_p1]
-    if (
-        non_grace_on.size > 0
-        and float(np.min(non_grace_on)) < -1e-4
-        and len(grid.beats_sec) >= 2
-    ):
-        lead_shift = min(4, int(math.ceil(-float(np.min(non_grace_on)) - 1e-4)))
-        if lead_shift > 0:
-            open_ibis = np.diff(np.asarray(grid.beats_sec[: min(8, len(grid.beats_sec))], dtype=np.float64))
-            valid_ibis = open_ibis[np.isfinite(open_ibis) & (open_ibis > 1e-3)]
-            ibi0 = (
-                float(np.clip(float(np.median(valid_ibis)), 0.15, 3.0))
-                if valid_ibis.size > 0
-                else float(np.clip(60.0 / max(float(grid.tempo_bpm_median), 20.0), 0.15, 3.0))
-            )
-            b0 = float(grid.beats_sec[0])
-            prep_beats = [b0 - ibi0 * (lead_shift - k) for k in range(lead_shift)]
-            if _locks_overlap_opening_window(float(prep_beats[0]), b0 + 0.05):
-                onset_beats = np.maximum(0.0, onset_beats)
-            else:
-                new_dbs = [int(di) + lead_shift for di in grid.downbeat_indices]
-                bpb0 = max(1, int(grid.segment_at_beat(0).beats_per_bar))
-                extra_bars = 0
-                if new_dbs:
-                    while new_dbs[0] >= bpb0:
-                        new_dbs.insert(0, new_dbs[0] - bpb0)
-                        extra_bars += 1
-                new_segs = list(grid.metre_segments)
-                if extra_bars > 0 and new_segs:
-                    from dataclasses import replace as _dc_replace
-
-                    new_segs = [
-                        _dc_replace(seg, start_bar=0, end_bar=seg.end_bar + extra_bars)
-                        if idx_s == 0
-                        else _dc_replace(seg, start_bar=seg.start_bar + extra_bars, end_bar=seg.end_bar + extra_bars)
-                        for idx_s, seg in enumerate(new_segs)
-                    ]
-                new_confs = ([0.5] * lead_shift + list(grid.beat_confidences)) if grid.beat_confidences else []
-                cand_eff_grid = BeatGridV2(
-                    beats_sec=prep_beats + list(grid.beats_sec),
-                    downbeat_indices=new_dbs,
-                    metre_segments=new_segs,
-                    pickup_beats=new_dbs[0] if new_dbs else 0,
-                    tempo_bpm_median=grid.tempo_bpm_median,
-                    beat_confidences=new_confs,
-                    locks=list(grid.locks),
-                    debug=dict(grid.debug),
-                )
-                if (not grid.locks) or _respects_user_locks(
-                    cand_eff_grid,
-                    grid.locks,
-                    reference_grid=tempo_reference_grid,
-                    require_tempo_evidence=(tempo_reference_grid is not None),
-                ):
-                    eff_grid = cand_eff_grid
-                    onset_beats = np.maximum(0.0, onset_beats + float(lead_shift))
-                    beat_modes = {int(k) + lead_shift: v for k, v in beat_modes.items()}
-                else:
-                    onset_beats = np.maximum(0.0, onset_beats)
-        else:
-            onset_beats = np.maximum(0.0, onset_beats)
-    else:
-        onset_beats = np.maximum(0.0, onset_beats)
+    eff_grid, onset_beats, beat_modes, _lead_shift = resolve_negative_lead_effective_grid(
+        grid,
+        onset_beats,
+        is_grace_p1,
+        beat_modes,
+        tempo_reference_grid=tempo_reference_grid,
+    )
     staff_ids = decode_staves_viterbi(ordered, onset_beats, stitched_staff)
 
     # Estimate global key signature once (used both for Pass-2 pitch-spelling context & ScoreResult)
@@ -1457,145 +1305,85 @@ def predict_piece_model2(
             extra_dim_p2 = int(p2_in_cfg) - int(getattr(getattr(model2.pass1, "config", None), "input_dim", M2_PASS1_DIM))
         else:
             extra_dim_p2 = M2_PASS2_EXTRA_DIM_V4
-    extra_full = build_pass2_extra_features(
+    extra_full = _native.m2_build_pass2_extra_features(
         ordered,
         eff_grid,
-        onset_beats,
-        staff_ids,
+        np.asarray(onset_beats, dtype=np.float64),
+        np.asarray(staff_ids, dtype=np.int32),
         key_fifths=kf,
         key_mode=km,
         window_size=None,
         extra_dim=extra_dim_p2,
         pedals=pedals,
-        offset_semantics=offset_semantics,
+        offset_semantics=float(offset_semantics),
+        return_aux=False,
     )
 
     # ---- PASS 2: duration_logits, duration_log_q, voice_logits, spelling_logits (+ optional ottava_logits) ----
     full_vptr = bool(getattr(model2.pass2.config, "full_window_voice_pointer", False))
     v_lb_dim = (M2_WINDOW_NOTES - 1) if full_vptr else int(getattr(model2.pass2.config, "voice_lookback", M2_VOICE_LOOKBACK))
-    v_spec_off = M2_WINDOW_NOTES if full_vptr else v_lb_dim
+    p2_batches = _native.m2_plan_pass2_batches(
+        starts,
+        h1_windows if shared_enc else x1_windows,
+        m_windows,
+        extra_full,
+        window_notes=M2_WINDOW_NOTES,
+        batch_size=int(batch_size),
+    )
 
-    acc_dur = np.zeros((n_total, NUM_DURATION_CLASSES), dtype=np.float64)
-    acc_dur_log = np.zeros((n_total,), dtype=np.float64)
-    acc_spell = np.zeros((n_total, NUM_SPELLING_STEPS), dtype=np.float64)
-    acc_ottava = np.zeros((n_total, NUM_OTTAVA_CLASSES), dtype=np.float64)
-    has_ottava_out = False
-    acc_v_spec = np.zeros((n_total, 2), dtype=np.float64)
-    acc_v_lb = np.zeros((n_total, v_lb_dim), dtype=np.float64)
-    w_v_lb = np.zeros((n_total, v_lb_dim), dtype=np.float64)
-    w_node2 = np.zeros((n_total,), dtype=np.float64)
-    if full_vptr:
-        full_li_512, full_lj_512 = np.tril_indices(M2_WINDOW_NOTES, k=-1)
-        full_didx_512 = full_li_512 - full_lj_512 - 1
-        valid_lag_mask = None
-    else:
-        valid_lag_mask = (
-            np.arange(M2_WINDOW_NOTES, dtype=np.int32)[:, None]
-            >= np.arange(1, v_lb_dim + 1, dtype=np.int32)[None, :]
-        )
+    du_wins: List[np.ndarray] = []
+    dl_wins: List[np.ndarray] = []
+    sp_wins: List[np.ndarray] = []
+    vo_wins: List[np.ndarray] = []
+    ott_wins: Optional[List[np.ndarray]] = []
 
     use_pure_p2 = isinstance(model2.pass2, nnx.Module) and (predict_batch_pass2 is _ORIG_PREDICT_BATCH_PASS2)
     p2_gdef, p2_state = nnx.split(model2.pass2) if use_pure_p2 else (None, None)
-    for b0 in range(0, len(starts), batch_size):
-        b1 = min(len(starts), b0 + batch_size)
-        real_n = b1 - b0
-        x2s: List[np.ndarray] = []
-        ms = list(m_windows[b0:b1])
-        for loc_i, s in enumerate(starts[b0:b1]):
-            cnt = min(M2_WINDOW_NOTES, n_total - s)
-            ex_pad = np.zeros((M2_WINDOW_NOTES, extra_full.shape[1]), dtype=np.float32)
-            ex_pad[:cnt] = extra_full[s : s + cnt]
-            if ex_pad.shape[1] >= M2_PASS2_EXTRA_DIM_V3 and cnt > 0:
-                ex_pad[:cnt, 31] = np.clip(extra_full[s : s + cnt, 31] - extra_full[s, 31], 0.0, 8.0)
-            base_w = h1_windows[b0 + loc_i] if shared_enc else x1_windows[b0 + loc_i]
-            x2s.append(np.concatenate([base_w, ex_pad], axis=-1))
-        pad_b = batch_size
-        for b_cap in (1, 2, 4, 8, 12):
-            if real_n <= b_cap <= batch_size:
-                pad_b = b_cap
-                break
-        while len(x2s) < pad_b:
-            x2s.append(x2s[-1])
-            ms.append(ms[-1])
-
-        x2_b = jnp.asarray(np.stack(x2s))
-        m2_b = jnp.asarray(np.stack(ms))
+    exp_v_dim = (M2_WINDOW_NOTES + 2) if full_vptr else (v_lb_dim + 2)
+    for x2_arr, m2_arr, real_n, _pad_b in p2_batches:
+        x2_b = jnp.asarray(x2_arr)
+        m2_b = jnp.asarray(m2_arr)
         out2 = (
             _pure_predict_batch_pass2(p2_gdef, p2_state, x2_b, m2_b)
             if use_pure_p2
             else predict_batch_pass2(model2.pass2, x2_b, m2_b)
         )
-        du_np = np.asarray(out2["duration_logits"][:real_n], dtype=np.float32)
-        dl_np = np.asarray(out2["duration_log_q"][:real_n], dtype=np.float32)
-        sp_np = np.asarray(out2["spelling_logits"][:real_n], dtype=np.float32)
-        vo_raw = np.asarray(out2["voice_logits"][:real_n], dtype=np.float64)
-        # Anchor logits to `new_voice` so overlapping windows share an identical additive log-odds scale
-        vo_rel = vo_raw - vo_raw[..., v_spec_off : v_spec_off + 1]
-        if "ottava_logits" in out2:
-            has_ottava_out = True
-            ott_raw = np.asarray(out2["ottava_logits"][:real_n], dtype=np.float64)
-            ott_m = ott_raw - np.max(ott_raw, axis=-1, keepdims=True)
-            ott_e = np.exp(ott_m)
-            ott_p_np = ott_e / np.maximum(1e-12, np.sum(ott_e, axis=-1, keepdims=True))
+        du_wins.append(np.asarray(out2["duration_logits"], dtype=np.float32)[:real_n])
+        dl_wins.append(np.asarray(out2["duration_log_q"], dtype=np.float32)[:real_n])
+        sp_wins.append(np.asarray(out2["spelling_logits"], dtype=np.float32)[:real_n])
+        vo_np = np.asarray(out2["voice_logits"], dtype=np.float32)[:real_n]
+        if not use_pure_p2 and vo_np.shape[-1] > exp_v_dim:
+            vo_np = np.ascontiguousarray(vo_np[..., :exp_v_dim])
+        vo_wins.append(vo_np)
+        if "ottava_logits" in out2 and ott_wins is not None:
+            ott_wins.append(np.asarray(out2["ottava_logits"], dtype=np.float32)[:real_n])
         else:
-            ott_p_np = None
-
-        for idx_c, s in enumerate(starts[b0:b1]):
-            cnt = min(M2_WINDOW_NOTES, n_total - s)
-            ww = tri_w[:cnt]
-            if s == 0:
-                ww = np.maximum(ww, 0.5)
-            if s + cnt >= n_total:
-                ww = np.maximum(ww, 0.5)
-            acc_dur[s : s + cnt] += du_np[idx_c, :cnt] * ww[:, None]
-            acc_dur_log[s : s + cnt] += dl_np[idx_c, :cnt] * ww
-            acc_spell[s : s + cnt] += sp_np[idx_c, :cnt] * ww[:, None]
-            if ott_p_np is not None:
-                acc_ottava[s : s + cnt] += ott_p_np[idx_c, :cnt] * ww[:, None]
-            acc_v_spec[s : s + cnt] += vo_rel[idx_c, :cnt, v_spec_off : v_spec_off + 2] * ww[:, None]
-            w_node2[s : s + cnt] += ww
-
-            if full_vptr:
-                if cnt > 1:
-                    if cnt == M2_WINDOW_NOTES:
-                        li, lj, d_idx = full_li_512, full_lj_512, full_didx_512
-                    else:
-                        li, lj = np.tril_indices(cnt, k=-1)
-                        d_idx = li - lj - 1
-                    w_edge = np.where(staff_ids[s + li] == staff_ids[s + lj], np.minimum(ww[li], ww[lj]), 0.0)
-                    acc_v_lb[s + li, d_idx] += vo_rel[idx_c, li, lj] * w_edge
-                    w_v_lb[s + li, d_idx] += w_edge
-            else:
-                assert valid_lag_mask is not None
-                w_lag = np.where(valid_lag_mask[:cnt], ww[:, None], 0.0)
-                for r in range(1, v_lb_dim + 1):
-                    if r < cnt:
-                        w_lag[r:, r - 1] = np.where(
-                            staff_ids[s + r : s + cnt] == staff_ids[s : s + cnt - r],
-                            w_lag[r:, r - 1],
-                            0.0,
-                        )
-                acc_v_lb[s : s + cnt] += vo_rel[idx_c, :cnt, :v_lb_dim] * w_lag
-                w_v_lb[s : s + cnt] += w_lag
+            ott_wins = None
 
     x1_windows.clear()
     h1_windows.clear()
     m_windows.clear()
     del extra_full
 
-    w_node2 = np.maximum(w_node2, 1e-6)
-    stitched_dur = acc_dur / w_node2[:, None]
-    stitched_dur_log = acc_dur_log / w_node2
-    stitched_spell = acc_spell / w_node2[:, None]
-    stitched_ott_probs: Optional[np.ndarray] = None
-    if has_ottava_out:
-        stitched_ott_raw = acc_ottava / w_node2[:, None]
-        stitched_ott_probs = stitched_ott_raw / np.maximum(1e-12, np.sum(stitched_ott_raw, axis=-1, keepdims=True))
-    del acc_dur, acc_dur_log, acc_spell, acc_ottava
-    stitched_v_lb, stitched_v_spec = _finalize_stitched_voice_log_probs(
-        acc_v_lb, w_v_lb, acc_v_spec, w_node2
+    (
+        stitched_dur,
+        stitched_dur_log,
+        stitched_spell,
+        stitched_ott_probs,
+        stitched_v_lb,
+        stitched_v_spec,
+    ) = _native.m2_stitch_pass2_predictions(
+        n_total,
+        starts,
+        np.asarray(staff_ids, dtype=np.int32),
+        full_vptr,
+        v_lb_dim,
+        np.concatenate(du_wins, axis=0),
+        np.concatenate(dl_wins, axis=0),
+        np.concatenate(sp_wins, axis=0),
+        np.concatenate(vo_wins, axis=0),
+        ottava_windows=(None if ott_wins is None else np.concatenate(ott_wins, axis=0)),
     )
-    del acc_v_lb, w_v_lb, acc_v_spec, w_node2
 
     # Coupled Pass-2 decoding: top-3 duration candidates -> 3-lane voice beam -> lane-aware pedal duration refinement
     # Ensure per-note IDs are collision-free when callers omit or duplicate `NoteEvent.note_id`
@@ -3232,52 +3020,11 @@ def _build_dev_window_pass2_extra(
     extra_dim: int,
 ) -> np.ndarray:
     """Build deterministic Pass-2 extra features for one static dev window with optional 64-note right lookahead."""
-    sub_n, sub_peds, sub_sem, g_use, _g_ora, _bp_sub, kf_i, km_i = meta[:8]
-    cnt = len(sub_n)
-    la_info = meta[8] if len(meta) >= 9 else None
-    if la_info is not None:
-        sub_n_la, bp_la = la_info[:2]
-        cnt_la = len(sub_n_la)
-        if cnt_la > cnt:
-            bp_tail = bp_la[cnt:]
-            ob_tail = np.maximum(0.0, np.rint(bp_tail * 4.0) / 4.0)
-            p_tail = np.array([nt.pitch for nt in sub_n_la[cnt:]], dtype=np.int32)
-            st_tail = (p_tail < 60).astype(np.int32)
-            ob_la = np.concatenate([ob_pred, ob_tail])
-            st_la = np.concatenate([st01_w, st_tail])
-        else:
-            ob_la = ob_pred
-            st_la = st01_w
-        ex_la = build_pass2_extra_features(
-            sub_n_la,
-            g_use,
-            ob_la,
-            st_la,
-            key_fifths=kf_i,
-            key_mode=km_i,
-            window_size=None,
-            extra_dim=int(extra_dim),
-            pedals=sub_peds,
-            offset_semantics=sub_sem,
-            return_aux=False,
-        )
-        ex_w = np.zeros((M2_WINDOW_NOTES, int(extra_dim)), dtype=np.float32)
-        if cnt > 0:
-            ex_w[:cnt] = ex_la[:cnt]
-            if int(extra_dim) >= M2_PASS2_EXTRA_DIM_V3:
-                ex_w[:cnt, 31] = np.clip(ex_w[:cnt, 31] - ex_w[0, 31], 0.0, 8.0)
-        return ex_w
-    return build_pass2_extra_features(
-        sub_n,
-        g_use,
-        ob_pred,
-        st01_w,
-        key_fifths=kf_i,
-        key_mode=km_i,
-        window_size=M2_WINDOW_NOTES,
-        extra_dim=int(extra_dim),
-        pedals=sub_peds,
-        offset_semantics=sub_sem,
+    return _native.m2_build_dev_window_pass2_extra(
+        meta,
+        np.asarray(ob_pred, dtype=np.float64),
+        np.asarray(st01_w, dtype=np.int32),
+        int(extra_dim),
     )
 
 

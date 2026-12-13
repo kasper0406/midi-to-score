@@ -135,6 +135,7 @@ pub struct EngravingInput<'a> {
     pub tempo_segments: Option<&'a [(i32, i32, f64)]>,
     pub explicit_clef_segments: Option<BTreeMap<i32, Vec<ClefSegment>>>,
     pub note_ottava_probs: Option<&'a HashMap<String, [f64; 3]>>,
+    pub ottava_config: Option<&'a OttavaConfig>,
     pub repeat_map: Option<&'a RepeatMapSpec>,
 }
 
@@ -871,13 +872,15 @@ where
         source_notes_opt,
     );
     let v_m_layout = layout.to_measure_layout();
+    let default_ottava_cfg = OttavaConfig::default();
+    let ottava_cfg = input.ottava_config.unwrap_or(&default_ottava_cfg);
     let ottava_spans_out = estimate_ottava_spans(
         &rec_qnotes,
         Some(&eff_clef_segs_for_ottava),
         &v_m_layout,
         Some(&visual_blocked_boundaries),
         input.note_ottava_probs,
-        &OttavaConfig::default(),
+        ottava_cfg,
     );
 
     assign_measure_accidentals(

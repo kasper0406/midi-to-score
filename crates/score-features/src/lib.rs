@@ -3,6 +3,9 @@
 pub mod beat_metre;
 pub mod m1;
 pub mod m2;
+#[path = "m2/pass2_extra.rs"]
+pub mod m2_pass2_extra;
+pub mod stitching;
 
 use crate::m1::frames::normalize_zero_f32;
 
@@ -85,6 +88,17 @@ pub use m1::{
 pub use m2::{
     encode_note_window_features, encode_note_window_features_for_grid, extract_note_grid_inputs,
     NoteGridInputs, NoteWindowFeatures,
+};
+pub use m2_pass2_extra::{
+    build_dev_window_pass2_extra, build_pass2_extra_features, slice_pass2_window_extras,
+    Pass2ExtraAux,
+};
+pub use stitching::{
+    batch_pad_bucket, build_model2_pass1_plan, finalize_stitched_voice_log_probs,
+    plan_model1_starts, plan_model1_windows, plan_model2_pass2_batches, plan_model2_starts,
+    stitch_model1_predictions, stitch_model2_pass1_predictions, stitch_model2_pass2_predictions,
+    Model1StitchedPredictions, Model1WindowBatch, Model1WindowOutputs, Model1WindowPlan,
+    Model2Pass1Batch, Model2Pass1Plan, Model2Pass1Stitched, Model2Pass2Batch, Model2Pass2Stitched,
 };
 
 #[cfg(test)]
