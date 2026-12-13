@@ -3,6 +3,8 @@
 pub mod dynamics;
 pub mod ornaments;
 pub mod ottava;
+pub mod clefs;
+pub mod tempo;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
