@@ -12,7 +12,7 @@ import pickle
 import time
 import warnings
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -521,11 +521,13 @@ def build_model2_window_targets(
         if ref_pulses_win is not None:
             # `ref_pulses_win` is already aligned in `grid` beat coordinates via time-domain mapping!
             ref_b_raw = np.asarray([ref_pulses_win[i] for i in valid_idx], dtype=np.float64)
+            ref_b_aligned = ref_b_raw
             delta_b = ref_b_raw - np.rint(bp_v)
         else:
             ref_b_raw = ref_on_q / qpb_v
             global_b_shift = float(np.median(ref_b_raw - bp_v))
-            delta_b = (ref_b_raw - global_b_shift) - np.rint(bp_v)
+            ref_b_aligned = ref_b_raw - global_b_shift
+            delta_b = ref_b_aligned - np.rint(bp_v)
 
         is_grace = ref_dur_q <= 0.02
         if local_dur_scales_win is not None:
@@ -554,16 +556,24 @@ def build_model2_window_targets(
         dur_log_q[v_arr] = np.log2(np.maximum(0.0625, scaled_dur_q)).astype(np.float32)
         staff_tgt[v_arr] = ref_staff
 
-        w_dur_v = np.where((~is_grace) & d_val & (scaled_dur_q >= 2.0), 1.5, 1.0)
+        w_dur_v = np.where((~is_grace) & d_val & (scaled_dur_q >= 2.0), 1.20, 1.0)
         if aux is not None:
             bar_v = np.asarray(aux["bar_rem_q"], dtype=np.float64)[v_arr]
             gap_v = np.asarray(aux["next_same_staff_gap_q"], dtype=np.float64)[v_arr]
             has_gap_v = np.asarray(aux["has_next_same"], dtype=bool)[v_arr]
             valid_cont = (~is_grace) & d_val
-            bar_ok = valid_cont & np.isfinite(bar_v) & (bar_v >= 0.0625) & (bar_v <= 7.95)
-            gap_ok = valid_cont & has_gap_v & np.isfinite(gap_v) & (gap_v >= 0.0625) & (gap_v <= 7.95)
+            scale_ok = (
+                (loc_sc >= 0.80) & (loc_sc <= 1.25)
+                if local_dur_scales_win is not None
+                else np.full((len(valid_idx),), 0.80 <= float(dur_scale_factor) <= 1.25, dtype=bool)
+            )
+            feat_ob_v = np.asarray(aux["ob"], dtype=np.float64)[v_arr] if "ob" in aux else bp_v
+            onset_ok = np.abs(ref_b_aligned - feat_ob_v) <= 0.35
+            grid_aligned_ok = scale_ok & onset_ok
+            bar_ok = valid_cont & grid_aligned_ok & np.isfinite(bar_v) & (bar_v >= 0.0625) & (bar_v <= 7.95)
+            gap_ok = valid_cont & grid_aligned_ok & has_gap_v & np.isfinite(gap_v) & (gap_v >= 0.0625) & (gap_v <= 7.95)
             cross_bar_v = bar_ok & (scaled_dur_q > (bar_v + 0.05))
-            w_dur_v = np.where(cross_bar_v, np.maximum(w_dur_v, 2.0), w_dur_v)
+            w_dur_v = np.where(cross_bar_v, np.maximum(w_dur_v, 1.40), w_dur_v)
             cont_bar_thr[v_arr] = np.where(bar_ok, bar_v, 0.0).astype(np.float32)
             cont_bar_tgt[v_arr] = np.where(cross_bar_v, 1.0, 0.0).astype(np.float32)
             cont_bar_mask[v_arr] = np.where(bar_ok, 1.0, 0.0).astype(np.float32)
@@ -587,14 +597,36 @@ def build_model2_window_targets(
                 ottava_cls[i] = ottava_shift_to_class(int(getattr(ref, "ottava_shift", 0)))
                 ottava_mask[i] = 1.0
 
-    # O(N) hash-table multi-positive voice affinity tracking per (staff, voice) + polyphonic weighting
-    staff_distinct_voices: Dict[int, Set[int]] = defaultdict(set)
+    # Local-window polyphony per (staff, +/-2.0 quarter notes) + true voice-split/switch weighting
+    is_local_poly = np.zeros((n,), dtype=bool)
+    by_staff_pts: Dict[int, List[Tuple[float, int, int]]] = defaultdict(list)
     for i in valid_idx:
         ref = score_refs_win[i]
         assert ref is not None
-        staff_distinct_voices[int(ref.staff)].add(int(ref.voice))
-    poly_staves = {s for s, vs in staff_distinct_voices.items() if len(vs) >= 2}
+        by_staff_pts[int(ref.staff)].append((float(ref.onset_quarter), int(ref.voice), i))
+    for pts in by_staff_pts.values():
+        if len(pts) < 2:
+            continue
+        pts.sort(key=lambda x: (x[0], x[2]))
+        voice_counts: Dict[int, int] = defaultdict(int)
+        left = 0
+        right = 0
+        m_pts = len(pts)
+        for cur_q, _cur_v, orig_i in pts:
+            while right < m_pts and pts[right][0] <= cur_q + 2.0 + 1e-9:
+                voice_counts[pts[right][1]] += 1
+                right += 1
+            while left < right and pts[left][0] < cur_q - 2.0 - 1e-9:
+                lv = pts[left][1]
+                voice_counts[lv] -= 1
+                if voice_counts[lv] <= 0:
+                    voice_counts.pop(lv, None)
+                left += 1
+            if len(voice_counts) >= 2:
+                is_local_poly[orig_i] = True
+
     last_voice_on_staff: Dict[int, int] = {}
+    seen_voices_by_staff: Dict[int, Set[int]] = defaultdict(set)
 
     voice_state: Dict[Tuple[int, int], Tuple[float, List[int], float, List[int]]] = {}
     max_lb = int(voice_lookback)
@@ -603,7 +635,9 @@ def build_model2_window_targets(
     for i in valid_idx:
         ref = score_refs_win[i]
         assert ref is not None
-        key = (ref.staff, ref.voice)
+        st_id = int(ref.staff)
+        vo_id = int(ref.voice)
+        key = (st_id, vo_id)
         cur_q = ref.onset_quarter
         st = voice_state.get(key)
         is_split_event = False
@@ -611,7 +645,7 @@ def build_model2_window_targets(
             voice_pos[i, nv_idx] = 1.0  # new_voice
             voice_mask[i] = 1.0
             voice_state[key] = (cur_q, [i], -1e9, [])
-            is_split_event = (int(ref.voice) > 1)
+            is_split_event = bool(seen_voices_by_staff[st_id])
         else:
             last_q, last_idxs, prev_q, prev_idxs = st
             if abs(cur_q - last_q) <= 1e-3:
@@ -655,13 +689,13 @@ def build_model2_window_targets(
                 if found_sv:
                     voice_mask[i] = 1.0
                 voice_state[key] = (cur_q, [i], last_q, last_idxs)
-            prev_sv = last_voice_on_staff.get(int(ref.staff))
-            if (prev_sv is not None and prev_sv != int(ref.voice)) or int(ref.voice) > 1:
-                is_split_event = True
-        last_voice_on_staff[int(ref.staff)] = int(ref.voice)
+            prev_sv = last_voice_on_staff.get(st_id)
+            is_split_event = prev_sv is not None and prev_sv != vo_id
+        last_voice_on_staff[st_id] = vo_id
+        seen_voices_by_staff[st_id].add(vo_id)
         if voice_mask[i] > 0.5:
             w_i = 1.0
-            if int(ref.staff) in poly_staves:
+            if is_local_poly[i]:
                 w_i *= pl_w
             if is_split_event:
                 w_i *= sp_w
@@ -717,11 +751,11 @@ def compute_model2_loss(
     deterministic: bool = False,
     rngs: Optional[nnx.Rngs] = None,
     freeze_pass1: bool = False,
-    dotted_dur_weight: float = 1.5,
-    dur_exp_log2_weight: float = 0.35,
-    ottava_loss_weight: float = 0.25,
-    ottava_class_weights: Tuple[float, float, float] = (1.0, 1.0, 1.0),
-    ottava_focal_gamma: float = 0.0,
+    dotted_dur_weight: float = 1.20,
+    dur_exp_log2_weight: float = 0.20,
+    ottava_loss_weight: float = 0.20,
+    ottava_class_weights: Tuple[float, float, float] = (1.0, 1.5, 3.0),
+    ottava_focal_gamma: float = 0.50,
 ) -> Tuple[jax.Array, Dict[str, jax.Array]]:
     """Compute joint Pass-1 + Pass-2 (or Pass-2-only when `freeze_pass1=True`) training loss."""
     cdtype = jnp.bfloat16 if model.config.compute_dtype == "bfloat16" else jnp.float32
@@ -776,9 +810,12 @@ def compute_model2_loss(
     if eff_dotted_w != 1.0:
         for dc in DOTTED_BINARY_DURATION_CLASSES:
             dotted_mask = jnp.maximum(dotted_mask, (d_cls == int(dc)).astype(jnp.float32))
-    dur_w = dmask * jnp.where(dotted_mask > 0.5, jnp.asarray(eff_dotted_w, dtype=jnp.float32), 1.0)
+    dotted_mult = jnp.where(dotted_mask > 0.5, jnp.asarray(eff_dotted_w, dtype=jnp.float32), 1.0)
     if "dur_sample_w" in batch:
-        dur_w = dur_w * jnp.maximum(0.0, batch["dur_sample_w"].astype(jnp.float32))
+        eff_mult = jnp.minimum(1.75, dotted_mult * jnp.maximum(0.0, batch["dur_sample_w"].astype(jnp.float32)))
+    else:
+        eff_mult = jnp.minimum(1.75, dotted_mult)
+    dur_w = dmask * eff_mult
     loss_dur_ce = jnp.sum(
         optax.softmax_cross_entropy_with_integer_labels(dur_logits_f32, d_cls) * dur_w
     ) / jnp.maximum(1.0, jnp.sum(dur_w))
@@ -849,7 +886,7 @@ def compute_model2_loss(
         loss_dur_ce
         + 0.25 * loss_dur_reg
         + float(dur_exp_log2_weight) * loss_dur_exp_log2
-        + 0.20 * loss_cont
+        + 0.08 * loss_cont
     )
 
     v_logits = out["voice_logits"].astype(jnp.float32)
@@ -914,7 +951,12 @@ def compute_model2_loss(
             focal = jnp.power(jnp.maximum(1e-4, 1.0 - pt), float(ottava_focal_gamma))
         else:
             focal = jnp.ones_like(o_ce)
-        loss_ottava = jnp.sum(o_ce * sample_cw * focal * omask) / jnp.maximum(1.0, jnp.sum(omask))
+        ottava_w_sum = jnp.sum(sample_cw * omask)
+        loss_ottava = jnp.where(
+            ottava_w_sum > 0.0,
+            jnp.sum(o_ce * sample_cw * focal * omask) / jnp.maximum(1e-6, ottava_w_sum),
+            jnp.asarray(0.0, dtype=jnp.float32),
+        )
 
     total = (
         (0.0 if freeze_pass1 else (1.0 * loss_onset + 0.5 * loss_staff + 0.25 * loss_scale))
@@ -2588,11 +2630,11 @@ def _m2_sample_one_fork(
     if src == "pdmx" and pdmx_scores:
         r_anc = float(local_rng.random())
         anc_score_idx: Optional[int] = None
-        if r_anc < 0.08 and pdmx_8vb_anchors:
+        if r_anc < 0.16 and pdmx_8vb_anchors:
             si, anc_arr = pdmx_8vb_anchors[int(local_rng.integers(0, len(pdmx_8vb_anchors)))]
             anc_score_idx = int(anc_arr[int(local_rng.integers(0, len(anc_arr)))])
             bars, snotes, _ = pdmx_scores[si]
-        elif r_anc < 0.14 and pdmx_hardneg_anchors:
+        elif r_anc < 0.20 and pdmx_hardneg_anchors:
             si, anc_arr = pdmx_hardneg_anchors[int(local_rng.integers(0, len(pdmx_hardneg_anchors)))]
             anc_score_idx = int(anc_arr[int(local_rng.integers(0, len(anc_arr)))])
             bars, snotes, _ = pdmx_scores[si]
@@ -2649,11 +2691,11 @@ def _m2_sample_one_fork(
     else:
         if src == "external" and train_ext_buckets:
             r_ext = float(local_rng.random())
-            if r_ext < 0.08 and ext_8vb_buckets:
+            if r_ext < 0.12 and ext_8vb_buckets:
                 ebkt = ext_8vb_buckets[int(local_rng.integers(0, len(ext_8vb_buckets)))]
                 item, anc_arr = ebkt[int(local_rng.integers(0, len(ebkt)))]
                 anc_perf_idx = int(anc_arr[int(local_rng.integers(0, len(anc_arr)))])
-            elif r_ext < 0.14 and ext_hardneg_buckets:
+            elif r_ext < 0.16 and ext_hardneg_buckets:
                 hbkt = ext_hardneg_buckets[int(local_rng.integers(0, len(ext_hardneg_buckets)))]
                 item, anc_arr = hbkt[int(local_rng.integers(0, len(hbkt)))]
                 anc_perf_idx = int(anc_arr[int(local_rng.integers(0, len(anc_arr)))])
@@ -2986,6 +3028,57 @@ def _combine_m2_dev_scores(
     if dp_cln is not None:
         return 0.65 * _s(dp_cln) + 0.35 * _s(dv_sel)
     return _s(dv_sel)
+
+
+@dataclass
+class _M2CheckpointCompetition:
+    """Track Step-0 baseline floor, guardrail-eligible best checkpoint, and top-5 snapshots."""
+
+    output_dir: Path
+    best_path: Path
+    last_path: Path
+    eval_cfg: Model2Config
+    best_eligible_score: float = -1.0
+    best_eligible_rec: Optional[Dict[str, Any]] = None
+    top5_snapshots: List[Tuple[float, int, Path]] = field(default_factory=list)
+    saved_this_run: bool = False
+    step0_rec: Optional[Dict[str, Any]] = None
+
+    def record(
+        self,
+        *,
+        step_idx: int,
+        sc: float,
+        g_pass: bool,
+        rec: Dict[str, Any],
+        extra_ckpt: Dict[str, Any],
+        ema_m: TwoPassNoteRefinerNNX,
+    ) -> None:
+        save_model2_checkpoint(self.last_path, ema_m, self.eval_cfg, extra_ckpt)
+
+        if step_idx == 0:
+            self.step0_rec = rec
+            self.best_eligible_score = float(sc)
+            self.best_eligible_rec = extra_ckpt
+            save_model2_checkpoint(self.best_path, ema_m, self.eval_cfg, extra_ckpt)
+            self.saved_this_run = True
+            return
+
+        if g_pass:
+            if len(self.top5_snapshots) < 5 or sc > min(x[0] for x in self.top5_snapshots):
+                snap_path = self.output_dir / f"model2_step_{step_idx:05d}.pkl"
+                save_model2_checkpoint(snap_path, ema_m, self.eval_cfg, extra_ckpt)
+                self.top5_snapshots.append((float(sc), int(step_idx), snap_path))
+                self.top5_snapshots.sort(key=lambda x: (-x[0], -x[1]))
+                while len(self.top5_snapshots) > 5:
+                    _, _, drop_p = self.top5_snapshots.pop()
+                    if drop_p.exists():
+                        drop_p.unlink()
+            if sc > self.best_eligible_score:
+                self.best_eligible_score = float(sc)
+                self.best_eligible_rec = extra_ckpt
+                save_model2_checkpoint(self.best_path, ema_m, self.eval_cfg, extra_ckpt)
+                self.saved_this_run = True
 
 
 def _check_step0_guardrails(
@@ -3982,13 +4075,13 @@ def train_model2(
     reserved_dev_8vb_manifest: Optional[Path] = None,
     split_policy_path: Optional[Path] = None,
     exclude_works_manifest: Optional[Path] = None,
-    dotted_dur_weight: float = 1.5,
-    dur_exp_log2_weight: float = 0.35,
-    ottava_loss_weight: float = 0.25,
-    ottava_class_weights: Tuple[float, float, float] = (1.0, 1.0, 1.0),
-    ottava_focal_gamma: float = 0.0,
-    voice_split_weight: float = 2.0,
-    voice_poly_weight: float = 1.5,
+    dotted_dur_weight: float = 1.20,
+    dur_exp_log2_weight: float = 0.20,
+    ottava_loss_weight: float = 0.20,
+    ottava_class_weights: Tuple[float, float, float] = (1.0, 1.5, 3.0),
+    ottava_focal_gamma: float = 0.50,
+    voice_split_weight: float = 1.0,
+    voice_poly_weight: float = 1.10,
     num_steps: int = 10000,
     warmup_steps: int = 500,
     batch_size: int = 64,
@@ -5038,12 +5131,6 @@ def train_model2(
     pf_thread = threading.Thread(target=_prefetch_worker, daemon=True)
     pf_thread.start()
 
-    best_eligible_score = -1.0
-    best_eligible_rec: Optional[Dict[str, Any]] = None
-    best_fallback_score = -1.0
-    best_fallback_rec: Optional[Dict[str, Any]] = None
-    best_fallback_np: Any = None
-    top5_snapshots: List[Tuple[float, int, Path]] = []
     for _stale_snap in output_dir.glob("model2_step_*.pkl"):
         _stale_snap.unlink(missing_ok=True)
     best_path = output_dir / "model2_best.pkl"
@@ -5052,8 +5139,12 @@ def train_model2(
     if history_path.exists():
         history_path.unlink()
     val_metrics_path = output_dir / "val_metrics.json"
-    saved_this_run = False
-    step0_rec: Optional[Dict[str, Any]] = None
+    ckpt_comp = _M2CheckpointCompetition(
+        output_dir=output_dir,
+        best_path=best_path,
+        last_path=last_path,
+        eval_cfg=eval_cfg,
+    )
     guardrail_active = bool(init_ckpt is not None and freeze_pass1)
     t0 = time.perf_counter()
     base_key = jax.random.PRNGKey(seed)
@@ -5074,8 +5165,6 @@ def train_model2(
         )
 
     def _evaluate_and_record(step_idx: int) -> None:
-        nonlocal best_eligible_score, best_eligible_rec, best_fallback_score, best_fallback_rec
-        nonlocal best_fallback_np, saved_this_run, step0_rec
         full_ema = _assemble_full_params(ema_state)
         dc = eval_static_dev(full_ema, static_dev_clean)
         dp_cln = eval_static_dev(full_ema, static_dev_clean_pred) if static_dev_clean_pred is not None else None
@@ -5097,7 +5186,7 @@ def train_model2(
         g_pass, g_reasons = (
             (True, [])
             if step_idx == 0
-            else _check_step0_guardrails(step0_rec, dp_aud, dp_cln, enabled=guardrail_active)
+            else _check_step0_guardrails(ckpt_comp.step0_rec, dp_aud, dp_cln, enabled=guardrail_active)
         )
         g_tag = "BASE" if step_idx == 0 else ("PASS" if g_pass else f"FAIL({','.join(g_reasons)})")
         print(
@@ -5126,40 +5215,22 @@ def train_model2(
             hf.flush()
 
         extra_ckpt = dict(rec)
-        if step0_rec is not None:
+        if ckpt_comp.step0_rec is not None:
             extra_ckpt["step0_baseline"] = {
-                "score": step0_rec["score"],
-                "dev_v040_pred": step0_rec["dev_v040_pred"],
-                "dev_clean_pred": step0_rec["dev_clean_pred"],
+                "score": ckpt_comp.step0_rec["score"],
+                "dev_v040_pred": ckpt_comp.step0_rec["dev_v040_pred"],
+                "dev_clean_pred": ckpt_comp.step0_rec["dev_clean_pred"],
             }
 
         ema_m = nnx.merge(eval_gd, full_ema, eval_rest)
-        save_model2_checkpoint(last_path, ema_m, eval_cfg, extra_ckpt)
-
-        if step_idx == 0:
-            step0_rec = rec
-            return
-
-        if sc > best_fallback_score:
-            best_fallback_score = sc
-            best_fallback_rec = extra_ckpt
-            best_fallback_np = jax.tree.map(np.asarray, full_ema)
-
-        if g_pass:
-            if len(top5_snapshots) < 5 or sc > min(x[0] for x in top5_snapshots):
-                snap_path = output_dir / f"model2_step_{step_idx:05d}.pkl"
-                save_model2_checkpoint(snap_path, ema_m, eval_cfg, extra_ckpt)
-                top5_snapshots.append((float(sc), int(step_idx), snap_path))
-                top5_snapshots.sort(key=lambda x: (-x[0], -x[1]))
-                while len(top5_snapshots) > 5:
-                    _, _, drop_p = top5_snapshots.pop()
-                    if drop_p.exists():
-                        drop_p.unlink()
-            if sc > best_eligible_score:
-                best_eligible_score = sc
-                best_eligible_rec = extra_ckpt
-                save_model2_checkpoint(best_path, ema_m, eval_cfg, extra_ckpt)
-                saved_this_run = True
+        ckpt_comp.record(
+            step_idx=step_idx,
+            sc=sc,
+            g_pass=g_pass,
+            rec=rec,
+            extra_ckpt=extra_ckpt,
+            ema_m=ema_m,
+        )
 
     try:
         _evaluate_and_record(0)
@@ -5199,24 +5270,11 @@ def train_model2(
         proc_pool.terminate()
         proc_pool.join()
 
-    winning_rec = best_eligible_rec
-    if (not saved_this_run) and best_fallback_np is not None and best_fallback_rec is not None:
-        fallback_extra = dict(best_fallback_rec)
-        fallback_extra["guardrail_pass"] = False
-        fallback_state = jax.tree.map(lambda a: jnp.asarray(a, dtype=jnp.float32), best_fallback_np)
-        fallback_m = nnx.merge(eval_gd, fallback_state, eval_rest)
-        save_model2_checkpoint(best_path, fallback_m, eval_cfg, fallback_extra)
-        winning_rec = fallback_extra
-        saved_this_run = True
-        print(
-            f"WARNING: No training step passed step-0 guardrails; saved best fallback step={fallback_extra['step']} to {best_path}.",
-            flush=True,
-        )
-
+    winning_rec = ckpt_comp.best_eligible_rec
     if winning_rec is not None:
         _atomic_write_text(val_metrics_path, json.dumps(winning_rec, indent=2))
 
-    if not saved_this_run or not best_path.is_file():
+    if not ckpt_comp.saved_this_run or not best_path.is_file():
         raise RuntimeError(f"Model 2 training did not produce a checkpoint in this run at {best_path}")
     if freeze_pass1 and p1_hash_pre is not None:
         p1_hash_post = _hash_nnx_param_tree(p1_frozen_state)
@@ -5312,12 +5370,12 @@ def main() -> None:
     p.add_argument("--reserved-dev-8vb-manifest", type=Path, default=None)
     p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
     p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional JSON manifest of extra canonical work_ids to exclude from training.")
-    p.add_argument("--dotted-dur-weight", type=float, default=1.5)
-    p.add_argument("--dur-exp-log2-weight", type=float, default=0.35)
-    p.add_argument("--ottava-loss-weight", type=float, default=0.25)
-    p.add_argument("--ottava-focal-gamma", type=float, default=0.0)
-    p.add_argument("--voice-split-weight", type=float, default=2.0)
-    p.add_argument("--voice-poly-weight", type=float, default=1.5)
+    p.add_argument("--dotted-dur-weight", type=float, default=1.20)
+    p.add_argument("--dur-exp-log2-weight", type=float, default=0.20)
+    p.add_argument("--ottava-loss-weight", type=float, default=0.20)
+    p.add_argument("--ottava-focal-gamma", type=float, default=0.50)
+    p.add_argument("--voice-split-weight", type=float, default=1.0)
+    p.add_argument("--voice-poly-weight", type=float, default=1.10)
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/model2_run"))
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--warmup-steps", type=int, default=500)

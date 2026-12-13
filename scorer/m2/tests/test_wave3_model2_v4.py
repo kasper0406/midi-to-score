@@ -30,6 +30,7 @@ from scorer.m2.pedal_utils import compute_effective_sounding_offsets, merge_peda
 from scorer.m2.pdmx_filter import compute_protected_works_fingerprint
 from scorer.m2.synth import ScoreBar, ScoreNote, synthesize_expressive_performance
 from scorer.m2.train_model2 import (
+    _M2CheckpointCompetition,
     _collect_reserved_dev_exclusions,
     _hash_nnx_param_tree,
     _resolve_and_validate_m2_arch_config,
@@ -287,8 +288,8 @@ def test_compute_model2_loss_survival_bce_and_grouped_voice_loss() -> None:
     grid = _make_grid(num_bars=4, bpm=120.0)
     # 4/4 at 120 bpm => 0.5 s/q:
     # - n0: on_q=0.0, dur=0.5q (short)
-    # - n1: on_q=2.0, dur=2.5q (bar_rem=2.0q -> crosses barline! dur_sample_w == 2.0)
-    # - n2: on_q=4.0, dur=2.0q (bar_rem=4.0q -> intra-bar >=2q! dur_sample_w == 1.5)
+    # - n1: on_q=2.0, dur=2.5q (bar_rem=2.0q -> crosses barline! dur_sample_w == 1.4)
+    # - n2: on_q=4.0, dur=2.0q (bar_rem=4.0q -> intra-bar >=2q! dur_sample_w == 1.2)
     notes = [
         NoteEvent(0.0, 0.25, 60, 80, "n0"),
         NoteEvent(1.0, 2.25, 64, 80, "n1"),
@@ -314,8 +315,8 @@ def test_compute_model2_loss_survival_bce_and_grouped_voice_loss() -> None:
         aux={k: v[:len(notes)] for k, v in aux.items()},
     )
     assert float(tw["dur_sample_w"][0]) == pytest.approx(1.0)
-    assert float(tw["dur_sample_w"][1]) == pytest.approx(2.0)
-    assert float(tw["dur_sample_w"][2]) == pytest.approx(1.5)
+    assert float(tw["dur_sample_w"][1]) == pytest.approx(1.4)
+    assert float(tw["dur_sample_w"][2]) == pytest.approx(1.2)
 
     # Construct 4 voice row types + degenerate survival splits (thr=8.0, thr=0.0) alongside active splits
     vm = np.zeros((1, M2_WINDOW_NOTES), dtype=np.float32)
@@ -387,6 +388,26 @@ def test_compute_model2_loss_survival_bce_and_grouped_voice_loss() -> None:
         -lsm[3, M2_WINDOW_NOTES],
     ]
     assert float(metrics["voice"]) == pytest.approx(float(np.mean(expected_rows)), rel=1e-4, abs=1e-4)
+
+    # Verify 0.08 * loss_cont weighting and 1.75 duration-weight cap
+    batch_nocont = {**batch, "cont_bar_mask": jnp.zeros_like(bar_m), "cont_gap_mask": jnp.zeros_like(bar_m)}
+    _, metrics_nocont = compute_model2_loss(model, batch_nocont, deterministic=True, freeze_pass1=False)
+    assert float(metrics_nocont["cont"]) == pytest.approx(0.0, abs=1e-6)
+    assert float(metrics["dur"] - metrics_nocont["dur"]) == pytest.approx(0.08 * float(metrics["cont"]), rel=1e-4, abs=1e-5)
+
+    batch_dot = {
+        **batch_nocont,
+        "dur_cls": jnp.asarray(np.array([[10, 13, 13, 13, 13] + [10] * (M2_WINDOW_NOTES - 5)], dtype=np.int32)),
+        "dur_sample_w": jnp.asarray(np.array([[1.0, 1.4, 1.4, 1.4, 1.4] + [1.0] * (M2_WINDOW_NOTES - 5)], dtype=np.float32)),
+    }
+    batch_dot_u = {**batch_dot, "dur_sample_w": jnp.ones((1, M2_WINDOW_NOTES), dtype=jnp.float32)}
+    _, m_cap = compute_model2_loss(model, batch_dot, deterministic=True, freeze_pass1=True, dotted_dur_weight=2.0)
+    _, m_eq = compute_model2_loss(model, batch_dot_u, deterministic=True, freeze_pass1=True, dotted_dur_weight=1.75)
+    _, m_above = compute_model2_loss(model, batch_dot_u, deterministic=True, freeze_pass1=True, dotted_dur_weight=2.80)
+    _, m_below = compute_model2_loss(model, batch_dot_u, deterministic=True, freeze_pass1=True, dotted_dur_weight=1.30)
+    assert float(m_cap["dur"]) == pytest.approx(float(m_eq["dur"]), rel=1e-5, abs=1e-5)
+    assert float(m_cap["dur"]) == pytest.approx(float(m_above["dur"]), rel=1e-5, abs=1e-5)
+    assert abs(float(m_cap["dur"]) - float(m_below["dur"])) > 1e-4
 
 
 def test_assign_voices_structured_posterior_survival_and_musical_time_decay() -> None:
@@ -999,3 +1020,269 @@ def test_probe_free_cached_transcription_lookup(tmp_path) -> None:
         )
         is None
     )
+
+
+def test_survival_masking_requires_grid_and_onset_alignment() -> None:
+    grid = _make_grid(num_bars=4, bpm=120.0)
+    notes = [
+        NoteEvent(0.5, 2.0, 60, 80, "g0"),   # on_q=1.0, dur=3.0q (bar_rem=3.0q)
+        NoteEvent(2.0, 3.5, 64, 80, "g1"),   # on_q=4.0, dur=3.0q (bar_rem=4.0q)
+        NoteEvent(3.0, 4.0, 67, 80, "g2"),   # on_q=6.0, dur=2.0q (bar_rem=2.0q)
+    ]
+    refs = [
+        ScoreNoteRef("s0", 60, 1.0, 3.0, 1.0, 3.0, 1, 1, "C", 0, 4),
+        ScoreNoteRef("s1", 64, 4.0, 3.0, 4.0, 3.0, 1, 1, "E", 0, 4),
+        ScoreNoteRef("s2", 67, 6.0, 2.0, 6.0, 2.0, 1, 1, "G", 0, 4),
+    ]
+    ob = np.array([1.0, 4.0, 6.0], dtype=np.float64)
+    st01 = np.zeros(len(notes), dtype=np.int32)
+    _, aux = build_pass2_extra_features(
+        notes, grid, ob, st01, window_size=M2_WINDOW_NOTES, extra_dim=M2_PASS2_EXTRA_DIM_V4, return_aux=True
+    )
+    aux_slice = {k: v[: len(notes)] for k, v in aux.items()}
+
+    # 1. Aligned grid (including offbeat 8th at ob=1.5) keeps survival masks active,
+    # while feature-onset error > 0.35 (even when raw bp aligns on integer beat) zeroes them.
+    notes_off = [
+        NoteEvent(0.75, 2.0, 60, 80, "off0"),   # on_q=1.5 (offbeat 8th! delta_b=-0.5 vs ob=1.5)
+        NoteEvent(1.00, 2.5, 64, 80, "oof1"),   # raw bp=2.0, ref=2.0, but bad OOF ob=1.0 -> err=1.0!
+        NoteEvent(2.00, 3.5, 67, 80, "ok2"),    # ob=4.0, ref=4.10 -> err=0.10 <= 0.35 -> kept!
+        NoteEvent(3.50, 4.5, 69, 80, "tail3"),  # provides next-same-staff gap target for ok2
+    ]
+    refs_off = [
+        ScoreNoteRef("so0", 60, 1.5, 2.5, 1.5, 2.5, 1, 1, "C", 0, 4),
+        ScoreNoteRef("so1", 64, 2.0, 3.0, 2.0, 3.0, 1, 1, "E", 0, 4),
+        ScoreNoteRef("so2", 67, 4.0, 3.0, 4.0, 3.0, 1, 1, "G", 0, 4),
+        ScoreNoteRef("so3", 69, 7.0, 2.0, 7.0, 2.0, 1, 1, "A", 0, 4),
+    ]
+    ob_feat = np.array([1.5, 1.0, 4.0, 7.0], dtype=np.float64)
+    bp_raw = np.array([1.5, 2.0, 4.0, 7.0], dtype=np.float64)
+    st01_off = np.zeros(len(notes_off), dtype=np.int32)
+    _, aux_off = build_pass2_extra_features(
+        notes_off, grid, ob_feat, st01_off, window_size=M2_WINDOW_NOTES, extra_dim=M2_PASS2_EXTRA_DIM_V4, return_aux=True
+    )
+    tw_off = build_model2_window_targets(
+        notes_off,
+        refs_off,
+        bp_raw,
+        np.ones(len(notes_off)),
+        ref_pulses_win=np.array([1.5, 2.0, 4.10, 7.0], dtype=np.float64),
+        local_dur_scales_win=np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float64),
+        local_dur_valid_win=np.array([True, True, True, True], dtype=bool),
+        aux={k: v[: len(notes_off)] for k, v in aux_off.items()},
+    )
+    assert float(tw_off["cont_bar_mask"][0]) == 1.0 and float(tw_off["cont_gap_mask"][0]) == 1.0
+    assert float(tw_off["cont_bar_mask"][1]) == 0.0 and float(tw_off["cont_gap_mask"][1]) == 0.0
+    assert float(tw_off["cont_bar_mask"][2]) == 1.0 and float(tw_off["cont_gap_mask"][2]) == 1.0
+
+    # 2. Scale outside [0.80, 1.25] (both local_dur_scales_win=0.5 and scalar dur_scale_factor=0.5) zeroes survival masks.
+    tw_loc_sc = build_model2_window_targets(
+        notes,
+        refs,
+        ob,
+        np.ones(len(notes)),
+        ref_pulses_win=ob,
+        local_dur_scales_win=np.array([0.5, 1.0, 2.0], dtype=np.float64),
+        local_dur_valid_win=np.array([True, True, True], dtype=bool),
+        aux=aux_slice,
+    )
+    assert float(tw_loc_sc["cont_bar_mask"][0]) == 0.0 and float(tw_loc_sc["cont_gap_mask"][0]) == 0.0
+    assert float(tw_loc_sc["cont_bar_mask"][1]) == 1.0 and float(tw_loc_sc["cont_gap_mask"][1]) == 1.0
+    assert float(tw_loc_sc["cont_bar_mask"][2]) == 0.0 and float(tw_loc_sc["cont_gap_mask"][2]) == 0.0
+
+    tw_glob_sc = build_model2_window_targets(
+        notes,
+        refs,
+        ob,
+        np.ones(len(notes)),
+        ref_pulses_win=ob,
+        dur_scale_factor=0.5,
+        aux=aux_slice,
+    )
+    assert np.all(tw_glob_sc["cont_bar_mask"][:3] == 0.0)
+    assert np.all(tw_glob_sc["cont_gap_mask"][:3] == 0.0)
+
+
+def test_local_polyphony_and_true_split_event_voice_weighting() -> None:
+    # Staff 1 tests distant homophony vs genuine split vs voice-2 continuation vs local polyphony;
+    # Staff 2 has exclusively voice==2 (never switched from another voice on staff 2).
+    refs = [
+        ScoreNoteRef("r0", 60, 0.0, 0.5, 0.0, 0.5, 1, 1, "C", 0, 4),   # staff 1 v1 (first) -> 1.0
+        ScoreNoteRef("r1", 62, 1.0, 0.5, 1.0, 0.5, 1, 1, "D", 0, 4),   # staff 1 v1 (3.0q away from v2) -> 1.0
+        ScoreNoteRef("r2", 64, 4.0, 0.5, 4.0, 0.5, 1, 2, "E", 0, 4),   # staff 1 v2 enters (>2q from r1 & r5) -> split only (2.5)
+        ScoreNoteRef("r3", 65, 5.0, 0.5, 5.0, 0.5, 1, 2, "F", 0, 4),   # staff 1 v2 continuation (>2q from r5) -> 1.0
+        ScoreNoteRef("r4", 67, 8.0, 0.5, 8.0, 0.5, 1, 2, "G", 0, 4),   # staff 1 v2 continuation (0.5q from r5) -> poly only (1.4)
+        ScoreNoteRef("r5", 72, 8.5, 0.5, 8.5, 0.5, 1, 1, "C", 0, 5),   # staff 1 switches v2->v1 near r4 -> split*poly (3.5)
+        ScoreNoteRef("b0", 48, 0.0, 0.5, 0.0, 0.5, 2, 2, "C", 0, 3),   # staff 2 v2 only (first on staff 2) -> 1.0
+        ScoreNoteRef("b1", 43, 1.0, 0.5, 1.0, 0.5, 2, 2, "G", 0, 2),   # staff 2 v2 continuation -> 1.0
+    ]
+    notes = [NoteEvent(r.onset_quarter * 0.5, (r.onset_quarter + 0.4) * 0.5, r.pitch, 80, f"n{k}") for k, r in enumerate(refs)]
+    ob = np.array([r.onset_quarter for r in refs], dtype=np.float64)
+
+    tw = build_model2_window_targets(
+        notes,
+        refs,
+        ob,
+        np.ones(len(notes)),
+        ref_pulses_win=ob,
+        voice_split_weight=2.5,
+        voice_poly_weight=1.4,
+    )
+    vw = tw["voice_weight"]
+    assert float(vw[0]) == pytest.approx(1.0)
+    assert float(vw[1]) == pytest.approx(1.0)
+    assert float(vw[2]) == pytest.approx(2.5)
+    assert float(vw[3]) == pytest.approx(1.0)
+    assert float(vw[4]) == pytest.approx(1.4)
+    assert float(vw[5]) == pytest.approx(2.5 * 1.4)
+    assert float(vw[6]) == pytest.approx(1.0)
+    assert float(vw[7]) == pytest.approx(1.0)
+
+
+def test_normalized_ottava_loss_weights_and_focal_gamma() -> None:
+    cfg = Model2Config(
+        d_model=32,
+        num_heads=4,
+        pass1_layers=1,
+        pass2_layers=1,
+        ffn_mult=2,
+        voice_dim=16,
+        full_window_voice_pointer=True,
+        pass2_input_dim=M2_PASS2_DIM_V4,
+        enable_ottava_head=True,
+        use_voice_rel_bias=True,
+        dropout_rate=0.0,
+        compute_dtype="float32",
+    )
+    model = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(17))
+    rng = np.random.default_rng(29)
+    x1 = jnp.asarray(rng.uniform(-0.3, 0.3, size=(1, M2_WINDOW_NOTES, M2_PASS1_DIM)).astype(np.float32))
+    x2 = jnp.asarray(rng.uniform(-0.3, 0.3, size=(1, M2_WINDOW_NOTES, M2_PASS2_DIM_V4)).astype(np.float32))
+    x2 = x2.at[:, :, M2_PASS1_DIM].set(0.0)
+    vm = jnp.zeros((1, M2_WINDOW_NOTES), dtype=jnp.float32).at[:, :3].set(1.0)
+    ocls = jnp.zeros((1, M2_WINDOW_NOTES), dtype=jnp.int32).at[:, 0].set(0).at[:, 1].set(1).at[:, 2].set(2)
+
+    batch = {
+        "x1": x1,
+        "x2": x2,
+        "valid_mask": vm,
+        "note_mask": vm,
+        "dur_mask": vm,
+        "onset_cls": jnp.zeros((1, M2_WINDOW_NOTES), dtype=jnp.int32),
+        "dur_cls": jnp.full((1, M2_WINDOW_NOTES), 10, dtype=jnp.int32),
+        "dur_log_q": jnp.zeros((1, M2_WINDOW_NOTES), dtype=jnp.float32),
+        "staff_tgt": jnp.zeros((1, M2_WINDOW_NOTES), dtype=jnp.int32),
+        "scale_tgt": jnp.array([1], dtype=jnp.int32),
+        "voice_pos": jnp.zeros((1, M2_WINDOW_NOTES, M2_WINDOW_NOTES + 2)).at[:, :, M2_WINDOW_NOTES].set(1.0),
+        "voice_mask": vm,
+        "voice_weight": vm,
+        "spelling_tgt": jnp.zeros((1, M2_WINDOW_NOTES), dtype=jnp.int32),
+        "spelling_mask": vm,
+        "ottava_cls": ocls,
+        "ottava_mask": vm,
+    }
+
+    cw = (1.0, 1.5, 3.0)
+    gamma = 0.50
+    _tot, aux = compute_model2_loss(
+        model,
+        batch,
+        deterministic=True,
+        ottava_loss_weight=0.20,
+        ottava_class_weights=cw,
+        ottava_focal_gamma=gamma,
+    )
+    out = model(x1, x2, vm, deterministic=True)
+    olog = np.asarray(out["ottava_logits"][0, :3], dtype=np.float64)
+    lsm = olog - np.max(olog, axis=-1, keepdims=True)
+    lsm = lsm - np.log(np.sum(np.exp(lsm), axis=-1, keepdims=True))
+    tgt = np.array([0, 1, 2], dtype=np.int64)
+    lp_t = lsm[np.arange(3), tgt]
+    ce = -lp_t
+    pt = np.exp(lp_t)
+    focal = np.power(np.maximum(1e-4, 1.0 - pt), gamma)
+    cw_arr = np.asarray(cw, dtype=np.float64)
+    expected_ott = float(np.sum(ce * cw_arr * focal) / max(1e-6, float(np.sum(cw_arr))))
+    assert float(aux["ottava"]) == pytest.approx(expected_ott, rel=1e-5, abs=1e-5)
+
+    # Uniformly scaling class weights preserves normalized loss magnitude cleanly,
+    # including fractional weights on a sparsely supervised (single-note) batch.
+    _tot_scaled, aux_scaled = compute_model2_loss(
+        model,
+        batch,
+        deterministic=True,
+        ottava_loss_weight=0.20,
+        ottava_class_weights=(2.0, 3.0, 6.0),
+        ottava_focal_gamma=gamma,
+    )
+    assert float(aux_scaled["ottava"]) == pytest.approx(float(aux["ottava"]), rel=1e-5, abs=1e-5)
+
+    vm_one = jnp.zeros((1, M2_WINDOW_NOTES), dtype=jnp.float32).at[0, 0].set(1.0)
+    batch_one = {**batch, "ottava_mask": vm_one}
+    _t1, a1 = compute_model2_loss(
+        model,
+        batch_one,
+        deterministic=True,
+        ottava_loss_weight=0.20,
+        ottava_class_weights=(1.0, 1.5, 3.0),
+        ottava_focal_gamma=gamma,
+    )
+    _t2, a2 = compute_model2_loss(
+        model,
+        batch_one,
+        deterministic=True,
+        ottava_loss_weight=0.20,
+        ottava_class_weights=(0.25, 0.375, 0.75),
+        ottava_focal_gamma=gamma,
+    )
+    assert float(a2["ottava"]) == pytest.approx(float(a1["ottava"]), rel=1e-5, abs=1e-5)
+
+
+def test_step0_checkpoint_competition_prevents_worse_overwrite(tmp_path: Path) -> None:
+    cfg = Model2Config(
+        d_model=32,
+        num_heads=4,
+        pass1_layers=1,
+        pass2_layers=1,
+        ffn_mult=2,
+        voice_dim=16,
+        full_window_voice_pointer=True,
+        pass2_input_dim=M2_PASS2_DIM_V4,
+        enable_ottava_head=True,
+        use_voice_rel_bias=True,
+        dropout_rate=0.0,
+        compute_dtype="float32",
+    )
+    m = TwoPassNoteRefinerNNX(cfg, rngs=nnx.Rngs(23))
+    _, full_ema, _ = nnx.split(m, nnx.Param, ...)
+
+    best_p = tmp_path / "model2_best.pkl"
+    last_p = tmp_path / "model2_last.pkl"
+    comp = _M2CheckpointCompetition(output_dir=tmp_path, best_path=best_p, last_path=last_p, eval_cfg=cfg)
+
+    def _rec(step: int, sc: float, g_pass: bool) -> dict:
+        return {"step": step, "score": sc, "guardrail_pass": g_pass}
+
+    # Step 0 sets the competitive baseline floor in model2_best.pkl
+    r0 = _rec(0, 0.80, True)
+    comp.record(step_idx=0, sc=0.80, g_pass=True, rec=r0, extra_ckpt=dict(r0), ema_m=m)
+    assert comp.saved_this_run is True
+    assert comp.step0_rec == r0
+    assert load_model2_checkpoint(best_p)[1]["step"] == 0
+
+    # Step 1 passes guardrails but scores lower -> MUST NOT overwrite Step 0
+    r1 = _rec(1, 0.78, True)
+    comp.record(step_idx=1, sc=0.78, g_pass=True, rec=r1, extra_ckpt=dict(r1), ema_m=m)
+    assert load_model2_checkpoint(best_p)[1]["step"] == 0
+    assert load_model2_checkpoint(last_p)[1]["step"] == 1
+
+    # Step 2 scores higher but fails guardrails -> MUST NOT overwrite Step 0
+    r2 = _rec(2, 0.86, False)
+    comp.record(step_idx=2, sc=0.86, g_pass=False, rec=r2, extra_ckpt=dict(r2), ema_m=m)
+    assert load_model2_checkpoint(best_p)[1]["step"] == 0
+
+    # Step 3 passes guardrails and beats Step 0 -> updates model2_best.pkl
+    r3 = _rec(3, 0.83, True)
+    comp.record(step_idx=3, sc=0.83, g_pass=True, rec=r3, extra_ckpt=dict(r3), ema_m=m)
+    assert load_model2_checkpoint(best_p)[1]["step"] == 3
+    assert comp.best_eligible_rec is not None and comp.best_eligible_rec["score"] == pytest.approx(0.83)

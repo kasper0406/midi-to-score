@@ -436,7 +436,6 @@ def _build_reconciled_qnotes_for_layout(
                 alter=int(b[5]),
                 octave=int(b[6]),
                 is_grace=bool(b[7]),
-                is_staccato=bool(b[8]),
                 under_pedal=bool(b[9]),
             )
         )

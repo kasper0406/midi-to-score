@@ -600,6 +600,7 @@ def build_pass2_extra_features(
     if n == 0:
         if return_aux:
             return extra, {
+                "ob": np.empty(0, dtype=np.float64),
                 "on_q": np.empty(0, dtype=np.float32),
                 "bar_rem_q": np.empty(0, dtype=np.float32),
                 "next_same_staff_gap_q": np.empty(0, dtype=np.float32),
@@ -1011,6 +1012,7 @@ def build_pass2_extra_features(
 
         if return_aux:
             return extra, {
+                "ob": ob.astype(np.float64),
                 "on_q": on_q.astype(np.float32),
                 "bar_rem_q": bar_rem_q.astype(np.float32),
                 "next_same_staff_gap_q": next_same_staff_gap_q.astype(np.float32),
