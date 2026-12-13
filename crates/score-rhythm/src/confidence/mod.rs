@@ -2,16 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use score_domain::grid::BeatGridV2;
 use score_domain::numeric::{cmp_f64_numpy, round_ties_even};
+use serde::{Deserialize, Serialize};
 
 /// Optional exported measure span row (`{measure, start_beat, end_beat}`) for beat-level confidence aggregation.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeasureSpanRow {
     pub measure: i32,
     pub start_beat: f64,
     pub end_beat: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SliceConfidence {
     pub p_half: f64,
     pub p_1x: f64,
@@ -20,13 +21,13 @@ pub struct SliceConfidence {
     pub suggested_beat_scale: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BarConfidence {
     pub measure: i32,
     pub summary: SliceConfidence,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SectionConfidence {
     pub start_measure: i32,
     pub end_measure: i32,
@@ -37,7 +38,7 @@ pub struct SectionConfidence {
     pub summary: SliceConfidence,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BeatLevelConfidence {
     pub overall: SliceConfidence,
     pub sections: Vec<SectionConfidence>,

@@ -291,19 +291,19 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
         "event_logits".to_string(),
         vec![1, M1_WINDOW_FRAMES, NUM_EVENT_CLASSES],
     );
-    m1_out.insert("subbeat_logits".to_string(), vec![1, M1_WINDOW_FRAMES]);
-    m1_out.insert("ibi_logits".to_string(), vec![1, M1_WINDOW_FRAMES, NUM_IBI_BINS]);
     m1_out.insert(
         "grouping_logits".to_string(),
         vec![1, M1_TOKENS, NUM_PULSE_GROUPINGS],
     );
+    m1_out.insert("ibi_logits".to_string(), vec![1, M1_WINDOW_FRAMES, NUM_IBI_BINS]);
+    m1_out.insert("phase_sc".to_string(), vec![1, M1_WINDOW_FRAMES, 2]);
+    m1_out.insert("subbeat_logits".to_string(), vec![1, M1_WINDOW_FRAMES]);
+    m1_out.insert("subframe".to_string(), vec![1, M1_WINDOW_FRAMES]);
+    m1_out.insert("ts_change_logits".to_string(), vec![1, M1_TOKENS]);
     m1_out.insert(
         "written_ts_logits".to_string(),
         vec![1, M1_TOKENS, NUM_WRITTEN_TS],
     );
-    m1_out.insert("phase_sc".to_string(), vec![1, M1_WINDOW_FRAMES, 2]);
-    m1_out.insert("subframe".to_string(), vec![1, M1_WINDOW_FRAMES]);
-    m1_out.insert("ts_change_logits".to_string(), vec![1, M1_TOKENS]);
     let mut m1_dt = BTreeMap::new();
     for k in m1_in.keys().chain(m1_out.keys()) {
         m1_dt.insert(k.clone(), "float32".to_string());
@@ -321,13 +321,13 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
             ],
             output_names: vec![
                 "event_logits".to_string(),
-                "subbeat_logits".to_string(),
-                "ibi_logits".to_string(),
                 "grouping_logits".to_string(),
-                "written_ts_logits".to_string(),
+                "ibi_logits".to_string(),
                 "phase_sc".to_string(),
+                "subbeat_logits".to_string(),
                 "subframe".to_string(),
                 "ts_change_logits".to_string(),
+                "written_ts_logits".to_string(),
             ],
             input_shapes: m1_in,
             output_shapes: m1_out,
@@ -345,11 +345,11 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
         "grouping_logits".to_string(),
         vec![1, BM_MAX_BEATS, NUM_PULSE_GROUPINGS],
     );
+    bm_out.insert("octave_logits".to_string(), vec![1, BM_MAX_BEATS, 3]);
     bm_out.insert(
         "written_ts_logits".to_string(),
         vec![1, BM_MAX_BEATS, NUM_WRITTEN_TS],
     );
-    bm_out.insert("octave_logits".to_string(), vec![1, BM_MAX_BEATS, 3]);
     let mut bm_dt = BTreeMap::new();
     for k in bm_in.keys().chain(bm_out.keys()) {
         bm_dt.insert(k.clone(), "float32".to_string());
@@ -363,8 +363,8 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
             output_names: vec![
                 "downbeat_logits".to_string(),
                 "grouping_logits".to_string(),
-                "written_ts_logits".to_string(),
                 "octave_logits".to_string(),
+                "written_ts_logits".to_string(),
             ],
             input_shapes: bm_in,
             output_shapes: bm_out,
@@ -381,8 +381,8 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
         "onset_logits".to_string(),
         vec![1, M2_WINDOW_NOTES, NUM_ONSET_CLASSES],
     );
-    p1_out.insert("staff_logits".to_string(), vec![1, M2_WINDOW_NOTES, 2]);
     p1_out.insert("scale_logits".to_string(), vec![1, 3]);
+    p1_out.insert("staff_logits".to_string(), vec![1, M2_WINDOW_NOTES, 2]);
     let mut p1_dt = BTreeMap::new();
     for k in p1_in.keys().chain(p1_out.keys()) {
         p1_dt.insert(k.clone(), "float32".to_string());
@@ -395,8 +395,8 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
             input_names: vec!["x".to_string(), "valid_mask".to_string()],
             output_names: vec![
                 "onset_logits".to_string(),
-                "staff_logits".to_string(),
                 "scale_logits".to_string(),
+                "staff_logits".to_string(),
             ],
             input_shapes: p1_in,
             output_shapes: p1_out,
@@ -410,22 +410,22 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
     p2_in.insert("x".to_string(), vec![1, M2_WINDOW_NOTES, p2_dim]);
     p2_in.insert("valid_mask".to_string(), vec![1, M2_WINDOW_NOTES]);
     let mut p2_out = BTreeMap::new();
+    p2_out.insert("duration_log_q".to_string(), vec![1, M2_WINDOW_NOTES]);
     p2_out.insert(
         "duration_logits".to_string(),
         vec![1, M2_WINDOW_NOTES, NUM_DURATION_CLASSES],
     );
-    p2_out.insert("duration_log_q".to_string(), vec![1, M2_WINDOW_NOTES]);
     p2_out.insert(
-        "voice_logits".to_string(),
-        vec![1, M2_WINDOW_NOTES, M2_WINDOW_NOTES + 2],
+        "ottava_logits".to_string(),
+        vec![1, M2_WINDOW_NOTES, NUM_OTTAVA_CLASSES],
     );
     p2_out.insert(
         "spelling_logits".to_string(),
         vec![1, M2_WINDOW_NOTES, NUM_SPELLING_STEPS],
     );
     p2_out.insert(
-        "ottava_logits".to_string(),
-        vec![1, M2_WINDOW_NOTES, NUM_OTTAVA_CLASSES],
+        "voice_logits".to_string(),
+        vec![1, M2_WINDOW_NOTES, M2_WINDOW_NOTES + 2],
     );
     let mut p2_dt = BTreeMap::new();
     for k in p2_in.keys().chain(p2_out.keys()) {
@@ -438,11 +438,11 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
             compute_precision: "float32".to_string(),
             input_names: vec!["x".to_string(), "valid_mask".to_string()],
             output_names: vec![
-                "duration_logits".to_string(),
                 "duration_log_q".to_string(),
-                "voice_logits".to_string(),
-                "spelling_logits".to_string(),
+                "duration_logits".to_string(),
                 "ottava_logits".to_string(),
+                "spelling_logits".to_string(),
+                "voice_logits".to_string(),
             ],
             input_shapes: p2_in,
             output_shapes: p2_out,
@@ -744,11 +744,27 @@ impl RuntimeConfig {
             check_finite_nonneg("ottava.neural_weight_8vb", v)?;
         }
 
+        for required in ["model1_beat_tracker", "model2_pass1", "model2_pass2"] {
+            if !self.models.contains_key(required) {
+                return Err(ScoreError::ConfigError(format!(
+                    "models missing required model '{required}'"
+                )));
+            }
+        }
+
         for (name, contract) in &self.models {
             if name.trim().is_empty() {
                 return Err(ScoreError::ConfigError(
                     "models map key must not be empty".to_string(),
                 ));
+            }
+            if !matches!(
+                name.as_str(),
+                "model1_beat_tracker" | "beat_metre_transformer" | "model2_pass1" | "model2_pass2"
+            ) {
+                return Err(ScoreError::ConfigError(format!(
+                    "models contains unknown model key '{name}'"
+                )));
             }
             if contract.file.trim().is_empty() {
                 return Err(ScoreError::ConfigError(format!(
@@ -775,6 +791,85 @@ impl RuntimeConfig {
                     "models.{name} must declare non-empty input_names and output_names"
                 )));
             }
+
+            let in_refs: Vec<&str> = contract.input_names.iter().map(String::as_str).collect();
+            let out_refs: Vec<&str> = contract.output_names.iter().map(String::as_str).collect();
+            let (valid_in, valid_out) = match name.as_str() {
+                "model1_beat_tracker" => (
+                    matches!(
+                        in_refs.as_slice(),
+                        ["x", "valid_mask"] | ["x", "valid_mask", "x_global", "global_mask"]
+                    ),
+                    matches!(
+                        out_refs.as_slice(),
+                        [
+                            "event_logits",
+                            "grouping_logits",
+                            "ibi_logits",
+                            "phase_sc",
+                            "subbeat_logits",
+                            "subframe",
+                            "ts_change_logits",
+                            "written_ts_logits"
+                        ]
+                    ),
+                ),
+                "beat_metre_transformer" => (
+                    matches!(
+                        in_refs.as_slice(),
+                        ["x", "valid_mask"] | ["x_beats", "valid_mask"]
+                    ),
+                    matches!(
+                        out_refs.as_slice(),
+                        [
+                            "downbeat_logits",
+                            "grouping_logits",
+                            "octave_logits",
+                            "written_ts_logits"
+                        ]
+                    ),
+                ),
+                "model2_pass1" => (
+                    matches!(in_refs.as_slice(), ["x", "valid_mask"]),
+                    matches!(
+                        out_refs.as_slice(),
+                        ["onset_logits", "scale_logits", "staff_logits"]
+                            | ["onset_logits", "scale_logits", "staff_logits", "hidden"]
+                    ),
+                ),
+                "model2_pass2" => (
+                    matches!(in_refs.as_slice(), ["x", "valid_mask"]),
+                    matches!(
+                        out_refs.as_slice(),
+                        [
+                            "duration_log_q",
+                            "duration_logits",
+                            "spelling_logits",
+                            "voice_logits"
+                        ] | [
+                            "duration_log_q",
+                            "duration_logits",
+                            "ottava_logits",
+                            "spelling_logits",
+                            "voice_logits"
+                        ]
+                    ),
+                ),
+                _ => (false, false),
+            };
+            if !valid_in {
+                return Err(ScoreError::ConfigError(format!(
+                    "models.{name}.input_names={:?} does not match any canonical variant",
+                    contract.input_names
+                )));
+            }
+            if !valid_out {
+                return Err(ScoreError::ConfigError(format!(
+                    "models.{name}.output_names={:?} does not match any canonical variant",
+                    contract.output_names
+                )));
+            }
+
             for inp in &contract.input_names {
                 let shape = contract.input_shapes.get(inp).ok_or_else(|| {
                     ScoreError::ConfigError(format!(
@@ -811,6 +906,52 @@ impl RuntimeConfig {
                     )));
                 }
             }
+            for (t_name, dt) in &contract.dtypes {
+                if !matches!(
+                    dt.as_str(),
+                    "float32" | "float16" | "bfloat16" | "int32" | "int64" | "bool"
+                ) {
+                    return Err(ScoreError::ConfigError(format!(
+                        "models.{name}.dtypes['{t_name}'] unsupported dtype '{dt}'"
+                    )));
+                }
+            }
+        }
+
+        if let Some(m1) = self.models.get("model1_beat_tracker") {
+            if let Some(&last_d) = m1.input_shapes.get("x").and_then(|s| s.last()) {
+                if last_d != self.feature_schema.model1_input_dim {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.model1_input_dim={} != models.model1_beat_tracker.input_shapes['x'][-1]={last_d}",
+                        self.feature_schema.model1_input_dim
+                    )));
+                }
+            }
+        }
+        if let Some(p1) = self.models.get("model2_pass1") {
+            if let Some(&last_d) = p1.input_shapes.get("x").and_then(|s| s.last()) {
+                if last_d != self.feature_schema.model2_pass1_dim {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.model2_pass1_dim={} != models.model2_pass1.input_shapes['x'][-1]={last_d}",
+                        self.feature_schema.model2_pass1_dim
+                    )));
+                }
+            }
+        }
+        if let Some(bm) = self.models.get("beat_metre_transformer") {
+            if let Some(&last_d) = bm
+                .input_shapes
+                .get("x_beats")
+                .or_else(|| bm.input_shapes.get("x"))
+                .and_then(|s| s.last())
+            {
+                if last_d != self.feature_schema.beat_metre_feature_dim {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.beat_metre_feature_dim={} != models.beat_metre_transformer input dim={last_d}",
+                        self.feature_schema.beat_metre_feature_dim
+                    )));
+                }
+            }
         }
 
         // Keep legacy-related dimension aliases tied to validated constants.
@@ -841,13 +982,34 @@ mod tests {
 
     #[test]
     fn invalid_schema_or_contract_rejected() {
-        let mut bad_ver = RuntimeConfig::default();
-        bad_ver.schema_version = 1;
+        let mut bad_ver = RuntimeConfig {
+            schema_version: 1,
+            ..Default::default()
+        };
         assert!(bad_ver.validate().is_err());
+        bad_ver.schema_version = 2;
+        assert!(bad_ver.validate().is_ok());
 
-        let mut bad_temp = RuntimeConfig::default();
-        bad_temp.model1.event_calib.event_temp = 0.0;
+        let bad_temp = RuntimeConfig {
+            model1: Model1RuntimeConfig {
+                event_calib: Model1EventCalibration {
+                    event_temp: 0.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         assert!(bad_temp.validate().is_err());
+
+        let mut swapped_m1 = RuntimeConfig::default();
+        let outs = &mut swapped_m1
+            .models
+            .get_mut("model1_beat_tracker")
+            .unwrap()
+            .output_names;
+        outs.swap(4, 5);
+        assert!(swapped_m1.validate().is_err());
 
         let mut fp16_cfg = RuntimeConfig::default();
         fp16_cfg

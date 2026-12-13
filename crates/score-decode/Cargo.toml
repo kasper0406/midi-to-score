@@ -8,5 +8,3 @@ license.workspace = true
 score-domain = { path = "../score-domain" }
 score-features = { path = "../score-features" }
 score-rhythm = { path = "../score-rhythm" }
-serde.workspace = true
-thiserror.workspace = true

@@ -1,0 +1,4 @@
+module CMidiToScore {
+    header "midi_to_score.h"
+    export *
+}

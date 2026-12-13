@@ -11,4 +11,5 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 score-domain = { path = "../score-domain" }
 score-engine = { path = "../score-engine" }
+serde.workspace = true
 serde_json.workspace = true

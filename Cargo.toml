@@ -11,9 +11,6 @@ members = [
     "crates/score-python",
     "crates/score-ffi",
 ]
-exclude = [
-    "scorer/rust_reconciler",
-]
 
 [workspace.package]
 version = "0.1.0"

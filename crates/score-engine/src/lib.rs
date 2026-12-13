@@ -10,10 +10,13 @@ use score_domain::grid::BeatGridV2;
 use score_domain::locks::UserOverrideLock;
 use score_domain::score::Score;
 use score_domain::{RuntimeConfig, ScoreError, ScoreResult};
-use score_engraving::{
-    engrave_score_to_musicxml_bytes, EngravedMusicXmlOutput, EngravingOptions,
-    EngravingPipelineMetadata, GridInput, LayoutMetadata,
+use score_engraving::{engrave_score_to_musicxml_bytes, GridInput, LayoutMetadata};
+pub use score_engraving::{
+    get_simplify_config, ClefSegment, EngravedMusicXmlOutput, EngravingOptions,
+    EngravingPipelineMetadata, MeasureMapEntry, OttavaConfig, RepeatConfig, RepeatMapPayload,
+    RolledChordConfig, SimplifyConfig,
 };
+pub use score_rhythm::{BeatLevelConfidence, CandidateRerankDiagnostic};
 
 pub use session::{parsimony_window_count, Session};
 pub use timeline::{

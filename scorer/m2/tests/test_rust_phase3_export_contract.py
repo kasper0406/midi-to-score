@@ -436,6 +436,16 @@ def test_build_ios_runtime_config_v2_schema_no_inspect_signature(monkeypatch: py
     with pytest.raises(ValueError, match="model1_input_dim"):
         validate_runtime_config(bad_fs)
 
+    missing_off = copy.deepcopy(cfg)
+    del missing_off["offset_semantics"]
+    with pytest.raises(ValueError, match="offset_semantics"):
+        validate_runtime_config(missing_off)
+
+    missing_temp = copy.deepcopy(cfg)
+    del missing_temp["model1"]["event_calib"]["event_temp"]
+    with pytest.raises(ValueError, match="event_temp"):
+        validate_runtime_config(missing_temp)
+
 
 def test_convert_coreml_contract_validator_rejects_missing_and_mismatched_specs(tmp_path: Path) -> None:
     """convert_coreml.py removes hardcoded fallbacks and rejects missing/mismatched specs loudly at startup."""

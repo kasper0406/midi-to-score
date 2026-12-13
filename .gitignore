@@ -21,7 +21,6 @@ scorer/results/
 
 # Rust build artifacts
 /target/
-scorer/rust_reconciler/target/
 *.so
 *.dylib
 *.dll

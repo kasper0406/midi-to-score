@@ -4,6 +4,7 @@ use score_domain::events::{NoteEvent, PedalInterval};
 use score_domain::grid::BeatGridV2;
 use score_domain::numeric::cmp_f64_numpy;
 use score_domain::vocabulary::{M2_WINDOW_NOTES, PULSE_GROUPING_NAMES};
+use serde::{Deserialize, Serialize};
 
 use crate::beat_metre::predictions::BeatMetrePredsView;
 use crate::reconcile::config::ReconcilerError;
@@ -58,7 +59,7 @@ impl Default for RerankConfig {
 }
 
 /// Transparent per-candidate scoring breakdown for validation and debugging.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CandidateRerankDiagnostic {
     pub rank: usize,
     pub candidate_index: usize,

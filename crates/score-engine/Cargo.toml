@@ -12,4 +12,3 @@ score-decode = { path = "../score-decode" }
 score-engraving = { path = "../score-engraving" }
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true

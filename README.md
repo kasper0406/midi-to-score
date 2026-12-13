@@ -1,6 +1,6 @@
 # Midi-to-Score
 
-**Midi-to-Score** is a **6.17M-parameter** (`~12.35 MB` FP16) factored neural symbolic piano sheet-music scorer in [JAX](https://github.com/jax-ml/jax) & [Flax NNX](https://flax.readthedocs.io/), paired with a shared **Rust semi-Markov Viterbi reconciler** (`scorer/rust_reconciler`, PyO3 + C ABI v5). Given solo-piano MIDI notes and sustain pedals — either clean MIDI or real-world audio transcriptions from [audio-to-midi](https://github.com/kasper0406/audio-to-midi) (`v0.5.0` `--finger-release` or acoustic `v0.4.0` / `v0.5.0`) — it jointly infers expressive beats, downbeats, multi-metre time signatures, quantized note onsets/durations (undoing sustain-pedal extension), grand-staff LH/RH assignment, within-staff voices, mid-piece **key-signature changes**, **section tempo changes**, **per-staff clef changes** (`G2 ↔ F4`), **pickup measures**, and audio-sync-preserving **silence trimming**, exporting MusicXML 3.1 validated against the MusicXML 3.1 DTD.
+**Midi-to-Score** is a **6.17M-parameter** (`~12.35 MB` FP16) factored neural symbolic piano sheet-music scorer in [JAX](https://github.com/jax-ml/jax) & [Flax NNX](https://flax.readthedocs.io/), paired with a unified **Rust scoring engine & C ABI workspace** (`crates/`, exposed to Python via `scorer._native` and to Swift/iOS via `crates/score-ffi` + `ios/MidiToScore/`). Given solo-piano MIDI notes and sustain pedals — either clean MIDI or real-world audio transcriptions from [audio-to-midi](https://github.com/kasper0406/audio-to-midi) (`v0.5.0` `--finger-release` or acoustic `v0.4.0` / `v0.5.0`) — it jointly infers expressive beats, downbeats, multi-metre time signatures, quantized note onsets/durations (undoing sustain-pedal extension), grand-staff LH/RH assignment, within-staff voices, mid-piece **key-signature changes**, **section tempo changes**, **per-staff clef changes** (`G2 ↔ F4`), **pickup measures**, and audio-sync-preserving **silence trimming**, exporting MusicXML 3.1 validated against the MusicXML 3.1 DTD.
 
 All four neural graphs export to clean, static-shape **StableHLO MLIR** (`0` `while`, `0` dynamic `gather`, `0` `scatter`, `0` `custom_call`) ready for on-device **Core ML / Apple Neural Engine** conversion, while the Rust reconciler solves a full 5-minute piece in milliseconds and supports interactive user overrides (downbeat locks, bar grouping, tempo scaling, fermatas) for iOS/iPadOS sheet editing.
 
@@ -40,14 +40,14 @@ On 7 unseen real-world piano recordings (concert recordings, film/pop, Liszt *La
 ```mermaid
 flowchart LR
     A["Solo Piano MIDI<br/>Silence Trim (0.35 s pre-roll)<br/>Preserves Pickups + Audio Sync"] --> B["Model 1 v8: Beat Tracker (4.26M)<br/>25 Hz Local (30.7 s, 284-ch w/ Cluster Periodicity)<br/>+ 1.56 Hz Pos-Aware Global (122.9 s, 64-ch)"]
-    B --> C["Rust Semi-Markov Reconciler<br/>(PyO3 + C ABI v5)<br/>Anchor-Tempo + Missed-Beat Penalty + Rubato ±5 Bins"]
+    B --> C["Unified Rust Engine (`crates/`)<br/>Semi-Markov Reconciler + State-Machine Session<br/>Anchor-Tempo + Missed-Beat Penalty + Rubato ±5 Bins"]
     C --> D["BeatMetreTransformer v4 (0.70M)<br/>Whole-Piece 1024-Beat (96-ch Contour/Rhythm/V→I)<br/>Dwell & Boundary-Gated Metre DP"]
     D --> E["Two-Pass Note Refiner v2 (1.22M)<br/>Pass 1 (0.52M): Onset · Staff · Scale<br/>→ Per-Staff OOF Features →<br/>Pass 2 (0.70M): Coupled Dur · 514-ch Voice Pointer · PS13"]
     E --> F["Deterministic Engraving Layer<br/>Mid-Piece Key / Tempo / Clef DP<br/>→ Validated MusicXML 3.1"]
 ```
 
 - **Model 1 v8 — `SymbolicBeatTrackerNNX` (`4,259,797` params):** `25 Hz` (`768` tokens) local RoPE Transformer over `284` channels (piano roll + 49-lag comb periodicity + 12-lag rubato-invariant onset-cluster periodicity + sub-harmonic ratios + bass/mid/treble register-separated IOI salience + tempo-adaptive chroma self-similarity) fused with a centered `122.88 s` (`192 × 64` max+mean) position-aware global phrase branch, trained on `1,057` real canonical works + `48%` rare-metre-balanced PDMX synthesis.
-- **Shared Rust Semi-Markov Reconciler (`scorer/rust_reconciler/`):** Candidate-thinned DP (`block_size=4`, `beam_width=32`) with anchor-tempo drift control, interior missed-beat penalty, built-in trailing-silence tail-stop, confidence-gated `±5`-bin rubato transitions, `subbeat_probs` interior scoring, `0.5×` subdivision-rejecting phase scoring, global bar-phase Viterbi alignment, Top-K diverse hypothesis extraction, and full `UserOverrideLock` support (`scorer_reconcile` C ABI v7).
+- **Unified Rust Workspace (`crates/`):** Modular Rust workspace (`score-domain`, `score-features`, `score-rhythm`, `score-decode`, `score-engraving`, `score-engine`, `score-baseline`, `score-python`, and Python-free `crates/score-ffi`) implementing feature extraction, candidate-thinned semi-Markov beat/metre reconciliation (`block_size=4`, `beam_width=32`, anchor-tempo drift control, interior missed-beat penalty, built-in trailing-silence tail-stop, confidence-gated `±5`-bin rubato transitions, global bar-phase Viterbi alignment, Top-K hypothesis reranking, `UserOverrideLock` support), Model 2 decoders, deterministic MusicXML 3.1 engraving, and resume-driven model scheduling.
 - **Global Metre & Phase — `BeatMetreTransformerNNX` v4 (`695,072` params):** 4-layer beat-synchronous RoPE Transformer over up to `1024` beats (`96` per-beat rhythmic/harmonic/accompaniment-contour/rhythm-histogram lag `1..16`, `V→I` bass arrival, pickup, and Model 1 posterior features), trained on real Model 1 v8 predicted grids across `1,057` works, driving a dwell-constrained (`min_dwell_bars=6`) & Model 1 `ts_change_probs` boundary-gated whole-piece downbeat, pulse-grouping, and written time-signature (`18` classes) Viterbi refiner.
 - **Two-Pass Model 2 v2 — `TwoPassNoteRefinerNNX` (`1,218,997` params, `d=144`, `FFN 2×`):**
   - **Pass 1 (`0.52M`):** 3-layer RoPE Transformer on `512`-note windows `[1, 512, 64]` → quantized onset (`29` classes, incl. `±1/12`), LH/RH staff, and `0.5×/1×/2×` written-scale check, decoded via chord-clustered beat-subdivision DP & physical hand-span Viterbi.
@@ -85,10 +85,9 @@ This creates:
 pip install jax
 pip install -r requirements.txt
 
-# 2. Build the unified Rust extension (`scorer._native`) and semi-Markov reconciler (requires Rust + maturin)
+# 2. Build the unified Rust extension (`scorer._native`) from the root workspace (requires Rust + maturin)
 pip install maturin
 maturin develop --release
-cd scorer/rust_reconciler && maturin develop --release
 ```
 
 ---
@@ -132,12 +131,21 @@ JAX_PLATFORMS=cpu python -m scorer.m2.export_nnx \
 | **Model 2 Pass 1 (`model2_pass1`)** | `x (1, 512, 64)`, `valid_mask (1, 512)` | `onset_logits (1, 512, 29)`, `scale_logits (1, 3)`, `staff_logits (1, 512, 2)` |
 | **Model 2 Pass 2 (`model2_pass2`)** | `x (1, 512, 84)`, `valid_mask (1, 512)` | `duration_log_q (1, 512)`, `duration_logits (1, 512, 25)`, `spelling_logits (1, 512, 7)`, `voice_logits (1, 512, 514)` |
 
-### Rust Reconciler C ABI (Swift / iOS)
+### Unified Rust C ABI & iOS 18 Swift Package (`crates/score-ffi` & `ios/MidiToScore`)
 
-`scorer/rust_reconciler/src/ffi.rs` exports `scorer_reconcile` (C ABI v7, exposing `anchor_tempo`, `missed_beat_weight`, `duration_normalize`, and built-in trailing-silence tail-stop) via `extern "C"` for building an iOS static library / `xcframework` (`aarch64-apple-ios`) with zero Python runtime dependency. Run Rust unit tests with:
+- `crates/score-ffi/` exports a complete, Python-free opaque-handle C ABI v1 (`crates/score-ffi/include/midi_to_score.h`) driving `score-engine` (`mts_engine_create`, `mts_session_from_events`, `mts_session_next` / `mts_session_submit`, `mts_session_take_result`, `mts_result_musicxml`, zero-model `mts_result_re_engrave_musicxml`, and refcounted `MTS_Buffer` tensor leasing).
+- `ios/MidiToScore/` provides the Swift 6 / iOS 18+ (`Core ML` + `SwiftPM`) wrapper (`MidiToScore`, `SessionRunner`, `CoreMLRunner`, `ScoreResult`, and `CMidiToScore`). On macOS with Xcode and Apple Rust targets installed (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`), build `ios/MidiToScore/ScoreFFI.xcframework` via:
 
 ```bash
-cd scorer/rust_reconciler && cargo test --no-default-features
+./scripts/build_xcframework.sh
+```
+
+Run all workspace Rust tests (`--offline` when cached) and the Linux C ABI smoke test:
+
+```bash
+cargo test --workspace
+cargo build --release -p score-ffi
+cc -Wall -Wextra -Werror -I crates/score-ffi/include crates/score-ffi/tests/c_abi_smoke.c target/release/libscore_ffi.a -lpthread -ldl -lm -o /tmp/mts_c_abi_smoke && /tmp/mts_c_abi_smoke && rm -f /tmp/mts_c_abi_smoke
 ```
 
 ### Tests

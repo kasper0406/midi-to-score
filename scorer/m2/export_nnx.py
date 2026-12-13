@@ -15,6 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
+from .. import _native
 from ..ottava import (
     DEFAULT_OTTAVA_BIAS_8VA,
     DEFAULT_OTTAVA_BIAS_8VB,
@@ -33,8 +34,6 @@ from .model2_nnx import (
     NoteRefinerPass2NNX,
     TwoPassNoteRefinerNNX,
 )
-from .reconciler import ReconcilerConfig
-from .rerank import RerankConfig
 from .vocab import (
     BM_FEATURE_DIM,
     BM_FEATURE_DIM_V4,
@@ -63,9 +62,16 @@ from .vocab import (
     NUM_WRITTEN_TS,
 )
 
-RUNTIME_CONFIG_SCHEMA_VERSION: int = 2
-RUNTIME_CONFIG_ENGINE_ABI: int = 1
-RUNTIME_CONFIG_MODEL_VERSION: str = "v0.5.0"
+
+def _rust_default_runtime_config() -> Dict[str, Any]:
+    """Load the authoritative schema-v2 RuntimeConfig defaults directly from Rust."""
+    return json.loads(_native.default_runtime_config_json())
+
+
+_RUST_RUNTIME_DEFAULTS: Dict[str, Any] = _rust_default_runtime_config()
+RUNTIME_CONFIG_SCHEMA_VERSION: int = int(_RUST_RUNTIME_DEFAULTS["schema_version"])
+RUNTIME_CONFIG_ENGINE_ABI: int = int(_RUST_RUNTIME_DEFAULTS["engine_abi"])
+RUNTIME_CONFIG_MODEL_VERSION: str = str(_RUST_RUNTIME_DEFAULTS["model_bundle_id"])
 
 _SUPPORTED_COMPUTE_PRECISIONS = frozenset(
     {"fp16", "float16", "fp16_default", "fp32", "float32", "fp32_explicit_required"}
@@ -153,23 +159,26 @@ MODEL_IO_CONTRACTS: Dict[str, Dict[str, Any]] = {
 }
 
 
+_BM_REFINER_RUST_DEFAULTS: Dict[str, Any] = dict(_RUST_RUNTIME_DEFAULTS["beat_metre_refiner"])
+
+
 @dataclass(frozen=True)
 class BeatMetreRefinerConfig:
-    """Authoritative BeatMetre post-DP refiner defaults matching Rust `BeatMetreRefinerConfig`."""
+    """Authoritative BeatMetre post-DP refiner defaults sourced from Rust `RuntimeConfig`."""
 
-    metre_change_cost: float = 120.0
-    written_ts_change_cost: float = 65.0
-    min_dwell_bars: int = 6
-    boundary_bonus: float = 10.0
-    strong_boundary_thresh: float = 0.25
-    written_ts_min_dwell_bars: int = 6
-    grouping_weight: float = 1.0
-    downbeat_weight: float = 1.2
-    bm_wts_weight: float = 0.75
-    wts_rel_weight: float = 0.5
-    joint_wts_change_frac: float = 0.25
-    incomplete_bar_switch_cost: float = 9.0
-    local_boundary_max_shift_bars: int = 2
+    metre_change_cost: float = float(_BM_REFINER_RUST_DEFAULTS["metre_change_cost"])
+    written_ts_change_cost: float = float(_BM_REFINER_RUST_DEFAULTS["written_ts_change_cost"])
+    min_dwell_bars: int = int(_BM_REFINER_RUST_DEFAULTS["min_dwell_bars"])
+    boundary_bonus: float = float(_BM_REFINER_RUST_DEFAULTS["boundary_bonus"])
+    strong_boundary_thresh: float = float(_BM_REFINER_RUST_DEFAULTS["strong_boundary_thresh"])
+    written_ts_min_dwell_bars: int = int(_BM_REFINER_RUST_DEFAULTS["written_ts_min_dwell_bars"])
+    grouping_weight: float = float(_BM_REFINER_RUST_DEFAULTS["grouping_weight"])
+    downbeat_weight: float = float(_BM_REFINER_RUST_DEFAULTS["downbeat_weight"])
+    bm_wts_weight: float = float(_BM_REFINER_RUST_DEFAULTS["bm_wts_weight"])
+    wts_rel_weight: float = float(_BM_REFINER_RUST_DEFAULTS["wts_rel_weight"])
+    joint_wts_change_frac: float = float(_BM_REFINER_RUST_DEFAULTS["joint_wts_change_frac"])
+    incomplete_bar_switch_cost: float = float(_BM_REFINER_RUST_DEFAULTS["incomplete_bar_switch_cost"])
+    local_boundary_max_shift_bars: int = int(_BM_REFINER_RUST_DEFAULTS["local_boundary_max_shift_bars"])
 
 
 @dataclass(frozen=True)
@@ -227,14 +236,13 @@ def _coerce_finite_float(val: Any, label: str) -> float:
     return out
 
 
-def _coerce_typed_dataclass_overlay(
-    cls: type,
+def _coerce_typed_section_overlay(
     defaults: Mapping[str, Any],
     override: Optional[Mapping[str, Any]],
     *,
     section_name: str,
 ) -> Dict[str, Any]:
-    """Overlay validated fields onto dataclass defaults without silent type corruption."""
+    """Overlay validated fields onto authoritative Rust section defaults without type corruption."""
     cfg = _to_jsonable(defaults)
     if override is None:
         return cfg
@@ -256,7 +264,6 @@ def _coerce_typed_dataclass_overlay(
             cfg[key] = _coerce_finite_float(raw_val, f"{section_name}.{key}")
         else:
             cfg[key] = _to_jsonable(raw_val)
-    cls(**cfg)
     return cfg
 
 
@@ -450,11 +457,11 @@ def _to_jsonable(obj: Any) -> Any:
 
 
 def _extract_beat_metre_refiner_defaults(bm_extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Return authoritative BeatMetre refiner defaults from `BeatMetreRefinerConfig` + optional overrides."""
+    """Return authoritative BeatMetre refiner defaults from Rust `RuntimeConfig` + optional overrides."""
+    rust_defaults = _rust_default_runtime_config()["beat_metre_refiner"]
     override = bm_extra.get("refiner_config") if isinstance(bm_extra, Mapping) else None
-    return _coerce_typed_dataclass_overlay(
-        BeatMetreRefinerConfig,
-        asdict(BeatMetreRefinerConfig()),
+    return _coerce_typed_section_overlay(
+        rust_defaults,
         override,
         section_name="beat_metre_refiner",
     )
@@ -481,18 +488,20 @@ def _validate_shape_dict(
 
 
 def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
-    """Strictly validate schema v2 `runtime_config.json` payload and return normalized dict."""
+    """Validate schema v2 `runtime_config.json` via authoritative Rust `RuntimeConfig` + Core ML export checks."""
     if not isinstance(cfg, Mapping):
         raise ValueError(f"runtime_config must be a mapping, got {type(cfg).__name__}")
+    rust_defaults = _rust_default_runtime_config()
     sv = cfg.get("schema_version")
-    if isinstance(sv, bool) or sv != RUNTIME_CONFIG_SCHEMA_VERSION:
-        raise ValueError(f"Unsupported runtime_config schema_version={sv!r}; expected {RUNTIME_CONFIG_SCHEMA_VERSION}")
+    if isinstance(sv, bool) or not isinstance(sv, (int, np.integer)) or int(sv) != int(rust_defaults["schema_version"]):
+        raise ValueError(
+            f"Unsupported runtime_config schema_version={sv!r}; expected {rust_defaults['schema_version']}"
+        )
     abi = cfg.get("engine_abi")
-    if isinstance(abi, bool) or abi != RUNTIME_CONFIG_ENGINE_ABI:
-        raise ValueError(f"Unsupported runtime_config engine_abi={abi!r}; expected {RUNTIME_CONFIG_ENGINE_ABI}")
-    off_val = _coerce_finite_float(cfg.get("offset_semantics"), "offset_semantics")
-    if off_val < 0.0:
-        raise ValueError(f"offset_semantics must be >= 0.0, got {off_val}")
+    if isinstance(abi, bool) or not isinstance(abi, (int, np.integer)) or int(abi) != int(rust_defaults["engine_abi"]):
+        raise ValueError(
+            f"Unsupported runtime_config engine_abi={abi!r}; expected {rust_defaults['engine_abi']}"
+        )
 
     fs = cfg.get("feature_schema")
     expected_fs_keys = {
@@ -508,6 +517,10 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
         )
     fs_vals = {k: _require_pos_int(fs[k], f"feature_schema.{k}") for k in expected_fs_keys}
 
+    if "offset_semantics" not in cfg:
+        raise ValueError("runtime_config missing required 'offset_semantics'")
+    _coerce_finite_float(cfg["offset_semantics"], "offset_semantics")
+
     for sec in ("model1", "reconciler", "beat_metre_refiner", "rerank", "ottava"):
         if not isinstance(cfg.get(sec), Mapping):
             raise ValueError(f"runtime_config missing required mapping section {sec!r}")
@@ -516,28 +529,21 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     ev_cal = m1_sec.get("event_calib")
     if not isinstance(ev_cal, Mapping):
         raise ValueError("model1.event_calib must be a mapping")
-    ev_temp = _coerce_finite_float(ev_cal.get("event_temp"), "model1.event_calib.event_temp")
-    if ev_temp <= 0.0:
-        raise ValueError(f"model1.event_calib.event_temp must be > 0, got {ev_temp}")
+    if "event_temp" not in ev_cal:
+        raise ValueError("model1.event_calib missing required 'event_temp'")
+    _coerce_finite_float(ev_cal["event_temp"], "model1.event_calib.event_temp")
     ev_bias = ev_cal.get("event_bias")
     if not isinstance(ev_bias, (list, tuple)) or len(ev_bias) != NUM_EVENT_CLASSES:
         raise ValueError(f"model1.event_calib.event_bias must be length {NUM_EVENT_CLASSES}, got {ev_bias!r}")
-    for i, b_val in enumerate(ev_bias):
-        _coerce_finite_float(b_val, f"model1.event_calib.event_bias[{i}]")
     if not isinstance(m1_sec.get("prior_logit_offsets"), Mapping):
         raise ValueError("model1.prior_logit_offsets must be a mapping")
-    _to_jsonable(m1_sec["prior_logit_offsets"])
 
-    for sec_name, dc_cls in (
-        ("reconciler", ReconcilerConfig),
-        ("beat_metre_refiner", BeatMetreRefinerConfig),
-        ("rerank", RerankConfig),
-    ):
+    for sec_name in ("reconciler", "beat_metre_refiner", "rerank"):
         sec_map = cfg[sec_name]
-        req_dc_keys = set(dc_cls.__dataclass_fields__.keys())
-        if not req_dc_keys.issubset(sec_map.keys()):
-            raise ValueError(f"{sec_name} missing required fields: {sorted(req_dc_keys - set(sec_map.keys()))}")
-        _coerce_typed_dataclass_overlay(dc_cls, asdict(dc_cls()), sec_map, section_name=sec_name)
+        req_keys = set(rust_defaults[sec_name].keys())
+        if not req_keys.issubset(sec_map.keys()):
+            raise ValueError(f"{sec_name} missing required fields: {sorted(req_keys - set(sec_map.keys()))}")
+        _coerce_typed_section_overlay(rust_defaults[sec_name], sec_map, section_name=sec_name)
 
     ottava_keys = {
         "neural_weight",
@@ -557,14 +563,6 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     models = cfg.get("models")
     if not isinstance(models, Mapping):
         raise ValueError("runtime_config.models must be a mapping")
-    required_models = [k for k, v in MODEL_IO_CONTRACTS.items() if v.get("required")]
-    missing_models = [k for k in required_models if k not in models]
-    if missing_models:
-        raise ValueError(f"runtime_config.models missing required models: {missing_models}")
-    unknown_models = [k for k in models if k not in MODEL_IO_CONTRACTS]
-    if unknown_models:
-        raise ValueError(f"runtime_config.models contains unknown model keys: {unknown_models}")
-
     parsed_shapes: Dict[str, Tuple[Dict[str, Tuple[int, ...]], Dict[str, Tuple[int, ...]]]] = {}
     for m_key, meta in models.items():
         if not isinstance(meta, Mapping):
@@ -581,7 +579,6 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
         missing_fields = [f for f in req_fields if f not in meta]
         if missing_fields:
             raise ValueError(f"models.{m_key} missing required contract fields: {missing_fields}")
-
         f_name = meta["file"]
         if (
             not isinstance(f_name, str)
@@ -591,43 +588,9 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
             or not f_name.endswith(".mlir")
         ):
             raise ValueError(f"models.{m_key}.file must be a safe relative *.mlir filename, got {f_name!r}")
-        prec = meta["compute_precision"]
-        if not isinstance(prec, str) or prec.strip().lower() not in _SUPPORTED_COMPUTE_PRECISIONS:
-            raise ValueError(f"models.{m_key}.compute_precision invalid: {prec!r}")
 
         in_names = meta["input_names"]
         out_names = meta["output_names"]
-        for lbl, seq in (("input_names", in_names), ("output_names", out_names)):
-            if (
-                not isinstance(seq, (list, tuple))
-                or not seq
-                or not all(isinstance(s, str) and bool(s) for s in seq)
-                or len(set(seq)) != len(seq)
-            ):
-                raise ValueError(f"models.{m_key}.{lbl} must be a non-empty list of unique strings, got {seq!r}")
-
-        contract_spec = MODEL_IO_CONTRACTS[m_key]
-        if "variants" in contract_spec:
-            allowed_in = {
-                tuple(v.get("input_names", contract_spec.get("input_names", ())))
-                for v in contract_spec["variants"].values()
-            }
-            allowed_out = {
-                tuple(v.get("output_names", contract_spec.get("output_names", ())))
-                for v in contract_spec["variants"].values()
-            }
-        else:
-            allowed_in = {tuple(contract_spec["input_names"])}
-            allowed_out = {tuple(contract_spec["output_names"])}
-        if tuple(in_names) not in allowed_in:
-            raise ValueError(
-                f"models.{m_key}.input_names={list(in_names)} does not match any canonical variant {sorted(allowed_in)}"
-            )
-        if tuple(out_names) not in allowed_out:
-            raise ValueError(
-                f"models.{m_key}.output_names={list(out_names)} does not match any canonical variant {sorted(allowed_out)}"
-            )
-
         in_sh = _validate_shape_dict(meta["input_shapes"], in_names, f"models.{m_key}.input_shapes")
         out_sh = _validate_shape_dict(meta["output_shapes"], out_names, f"models.{m_key}.output_shapes")
         parsed_shapes[m_key] = (in_sh, out_sh)
@@ -639,30 +602,20 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
                 f"models.{m_key}.dtypes must cover exact inputs+outputs {sorted(expected_tensors)}, got "
                 f"{sorted(dtypes_map.keys()) if isinstance(dtypes_map, Mapping) else type(dtypes_map).__name__}"
             )
-        for t_name, t_dt in dtypes_map.items():
-            if not isinstance(t_dt, str) or t_dt not in _SUPPORTED_CONTRACT_DTYPES:
-                raise ValueError(f"models.{m_key}.dtypes[{t_name!r}] unsupported dtype: {t_dt!r}")
 
-    # Cross-check feature_schema against model tensor shapes
-    m1_in_sh = parsed_shapes["model1_beat_tracker"][0]
-    if m1_in_sh["x"][-1] != fs_vals["model1_input_dim"]:
-        raise ValueError(
-            f"feature_schema.model1_input_dim={fs_vals['model1_input_dim']} != "
-            f"models.model1_beat_tracker.input_shapes['x'][-1]={m1_in_sh['x'][-1]}"
-        )
-    p1_in_sh, p1_out_sh = parsed_shapes["model2_pass1"]
-    if p1_in_sh["x"][-1] != fs_vals["model2_pass1_dim"]:
-        raise ValueError(
-            f"feature_schema.model2_pass1_dim={fs_vals['model2_pass1_dim']} != "
-            f"models.model2_pass1.input_shapes['x'][-1]={p1_in_sh['x'][-1]}"
-        )
+    # Single authoritative schema-v2 validation in Rust
+    json_payload = _to_jsonable(cfg)
+    _native.validate_runtime_config_json(json.dumps(json_payload, allow_nan=False))
+
+    # Export-bundle specific Core ML shape consistency for Pass 2 + BeatMetre `x_beats`
     if "beat_metre_transformer" in parsed_shapes:
         bm_in_sh = parsed_shapes["beat_metre_transformer"][0]
-        if bm_in_sh["x_beats"][-1] != fs_vals["beat_metre_feature_dim"]:
+        if "x_beats" not in bm_in_sh or bm_in_sh["x_beats"][-1] != fs_vals["beat_metre_feature_dim"]:
             raise ValueError(
                 f"feature_schema.beat_metre_feature_dim={fs_vals['beat_metre_feature_dim']} != "
-                f"models.beat_metre_transformer.input_shapes['x_beats'][-1]={bm_in_sh['x_beats'][-1]}"
+                f"models.beat_metre_transformer.input_shapes['x_beats'][-1]={bm_in_sh.get('x_beats')}"
             )
+    p1_out_sh = parsed_shapes["model2_pass1"][1]
     p2_in_sh = parsed_shapes["model2_pass2"][0]
     p2_base_dim = p1_out_sh["hidden"][-1] if "hidden" in p1_out_sh else fs_vals["model2_pass1_dim"]
     if p2_in_sh["x"][-1] != p2_base_dim + fs_vals["model2_pass2_extra_dim"]:
@@ -670,7 +623,7 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
             f"models.model2_pass2.input_shapes['x'][-1]={p2_in_sh['x'][-1]} != "
             f"base_dim({p2_base_dim}) + feature_schema.model2_pass2_extra_dim({fs_vals['model2_pass2_extra_dim']})"
         )
-    return dict(cfg)
+    return dict(json_payload)
 
 
 def build_ios_runtime_config(
@@ -682,66 +635,83 @@ def build_ios_runtime_config(
     bm: Optional[BeatMetreTransformerNNX] = None,
     bm_extra: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build validated schema-v2 iOS/Core ML runtime configuration (models, calibration, reconciler, refiner, rerank, ottava)."""
+    """Build validated schema-v2 iOS/Core ML runtime configuration backed by Rust `RuntimeConfig` defaults."""
+    rust_defaults = _rust_default_runtime_config()
     extra = m1_extra if isinstance(m1_extra, Mapping) else {}
     m2_ext = m2_extra if isinstance(m2_extra, Mapping) else {}
     bm_ext = bm_extra if isinstance(bm_extra, Mapping) else {}
     cal = extra.get("calibration") if isinstance(extra.get("calibration"), Mapping) else {}
 
-    # 1. Event calibration (temperature + 3-class logit bias)
+    # 1. Event calibration (temperature + 3-class logit bias seeded from Rust defaults)
+    rust_ev_cal = rust_defaults["model1"]["event_calib"]
     raw_event_calib = extra.get("event_calib")
     if not isinstance(raw_event_calib, Mapping):
         raw_event_calib = cal.get("event_calib") if isinstance(cal.get("event_calib"), Mapping) else None
     event_calib: Dict[str, Any] = _to_jsonable(raw_event_calib) if isinstance(raw_event_calib, Mapping) else {}
     if "event_temp" not in event_calib:
-        raw_temp = cal.get("event_temp", extra.get("event_temp", 1.0))
-        event_calib["event_temp"] = _coerce_finite_float(raw_temp if raw_temp is not None else 1.0, "event_temp")
+        raw_temp = cal.get("event_temp", extra.get("event_temp", rust_ev_cal["event_temp"]))
+        event_calib["event_temp"] = _coerce_finite_float(
+            rust_ev_cal["event_temp"] if raw_temp is None else raw_temp, "event_temp"
+        )
     else:
         event_calib["event_temp"] = _coerce_finite_float(event_calib["event_temp"], "event_temp")
     if "event_bias" not in event_calib:
-        raw_bias = cal.get("event_bias", extra.get("event_bias", [0.0, 0.0, 0.0]))
-        event_calib["event_bias"] = _to_jsonable(raw_bias) if raw_bias is not None else [0.0, 0.0, 0.0]
+        raw_bias = cal.get("event_bias", extra.get("event_bias", rust_ev_cal["event_bias"]))
+        event_calib["event_bias"] = (
+            _to_jsonable(raw_bias) if raw_bias is not None else list(rust_ev_cal["event_bias"])
+        )
 
-    # 2. Prior logit offsets (if present in checkpoint extra or calibration, else empty dict)
+    # 2. Prior logit offsets (if present in checkpoint extra or calibration, else Rust default)
     raw_prior = extra.get("prior_logit_offsets")
     if raw_prior is None:
         raw_prior = cal.get("prior_logit_offsets")
-    prior_logit_offsets = _to_jsonable(raw_prior) if raw_prior is not None else {}
+    prior_logit_offsets = (
+        _to_jsonable(raw_prior) if raw_prior is not None else dict(rust_defaults["model1"]["prior_logit_offsets"])
+    )
 
-    # 3. ReconcilerConfig defaults overlaid with calibrated checkpoint config
+    # 3. ReconcilerConfig defaults from Rust overlaid with calibrated checkpoint config
     raw_rec = cal.get("reconciler_config")
     if not isinstance(raw_rec, Mapping):
         raw_rec = extra.get("reconciler_config") if isinstance(extra.get("reconciler_config"), Mapping) else None
-    rec_cfg = _coerce_typed_dataclass_overlay(
-        ReconcilerConfig,
-        asdict(ReconcilerConfig()),
+    rec_cfg = _coerce_typed_section_overlay(
+        rust_defaults["reconciler"],
         raw_rec,
         section_name="reconciler",
     )
 
-    # 4. BeatMetre refiner defaults (structured dataclass + optional checkpoint override)
+    # 4. BeatMetre refiner defaults from Rust + optional checkpoint override
     bm_refiner_cfg = _extract_beat_metre_refiner_defaults(bm_ext)
 
-    # 5. Rerank config defaults overlaid with optional checkpoint override
+    # 5. Rerank config defaults from Rust overlaid with optional checkpoint override
     raw_rerank = m2_ext.get("rerank_config")
     if not isinstance(raw_rerank, Mapping):
         raw_rerank = extra.get("rerank_config") if isinstance(extra.get("rerank_config"), Mapping) else None
-    rerank_cfg = _coerce_typed_dataclass_overlay(
-        RerankConfig,
-        asdict(RerankConfig()),
+    rerank_cfg = _coerce_typed_section_overlay(
+        rust_defaults["rerank"],
         raw_rerank,
         section_name="rerank",
     )
 
-    # 6. Ottava defaults overlaid with optional Model 2 checkpoint override
+    # 6. Ottava defaults from Rust overlaid with resolved neural weights & optional Model 2 checkpoint override
+    rust_ottava = rust_defaults["ottava"]
     ottava_defaults: Dict[str, float] = {
-        "neural_weight": float(DEFAULT_OTTAVA_NEURAL_WEIGHT),
-        "neural_weight_8va": float(DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA),
-        "neural_weight_8vb": float(DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB),
-        "cost_8va": float(DEFAULT_OTTAVA_COST_8VA),
-        "cost_8vb": float(DEFAULT_OTTAVA_COST_8VB),
-        "bias_8va": float(DEFAULT_OTTAVA_BIAS_8VA),
-        "bias_8vb": float(DEFAULT_OTTAVA_BIAS_8VB),
+        "neural_weight": float(
+            DEFAULT_OTTAVA_NEURAL_WEIGHT if rust_ottava.get("neural_weight") is None else rust_ottava["neural_weight"]
+        ),
+        "neural_weight_8va": float(
+            DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA
+            if rust_ottava.get("neural_weight_8va") is None
+            else rust_ottava["neural_weight_8va"]
+        ),
+        "neural_weight_8vb": float(
+            DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB
+            if rust_ottava.get("neural_weight_8vb") is None
+            else rust_ottava["neural_weight_8vb"]
+        ),
+        "cost_8va": float(rust_ottava["cost_8va"]),
+        "cost_8vb": float(rust_ottava["cost_8vb"]),
+        "bias_8va": float(rust_ottava["bias_8va"]),
+        "bias_8vb": float(rust_ottava["bias_8vb"]),
     }
     raw_ottava = m2_ext.get("ottava") if isinstance(m2_ext.get("ottava"), Mapping) else m2_ext.get("ottava_config")
     if isinstance(raw_ottava, Mapping):
@@ -750,8 +720,10 @@ def build_ios_runtime_config(
                 ottava_defaults[k] = _coerce_finite_float(v, f"ottava.{k}")
 
     # 7. Offset semantics
-    raw_off_sem = m2_ext.get("offset_semantics", extra.get("offset_semantics", 0.0))
-    offset_semantics = _coerce_finite_float(0.0 if raw_off_sem is None else raw_off_sem, "offset_semantics")
+    raw_off_sem = m2_ext.get("offset_semantics", extra.get("offset_semantics", rust_defaults["offset_semantics"]))
+    offset_semantics = _coerce_finite_float(
+        rust_defaults["offset_semantics"] if raw_off_sem is None else raw_off_sem, "offset_semantics"
+    )
 
     # 8. Cross-check TwoPassNoteRefinerNNX internal consistency and resolve canonical I/O contracts
     shared_enc = bool(getattr(m2.config, "shared_encoder", False))
@@ -831,15 +803,20 @@ def build_ios_runtime_config(
 
     feature_schema = {
         "model1_input_dim": int(m1.config.input_dim),
-        "beat_metre_feature_dim": int(bm.config.feature_dim) if bm is not None else int(BM_FEATURE_DIM_V4),
+        "beat_metre_feature_dim": (
+            int(bm.config.feature_dim)
+            if bm is not None
+            else int(rust_defaults["feature_schema"]["beat_metre_feature_dim"])
+        ),
         "model2_pass1_dim": int(m2.pass1.config.input_dim),
         "model2_pass2_extra_dim": int(m2.pass2.config.pass2_extra_dim),
     }
 
     runtime_cfg = {
-        "schema_version": RUNTIME_CONFIG_SCHEMA_VERSION,
-        "engine_abi": RUNTIME_CONFIG_ENGINE_ABI,
-        "model_version": RUNTIME_CONFIG_MODEL_VERSION,
+        "schema_version": int(rust_defaults["schema_version"]),
+        "engine_abi": int(rust_defaults["engine_abi"]),
+        "model_bundle_id": str(rust_defaults["model_bundle_id"]),
+        "model_version": str(rust_defaults["model_bundle_id"]),
         "offset_semantics": offset_semantics,
         "feature_schema": feature_schema,
         "model1": {

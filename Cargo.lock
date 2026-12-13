@@ -258,8 +258,6 @@ version = "0.1.0"
 dependencies = [
  "score-decode",
  "score-domain",
- "score-engraving",
- "thiserror",
 ]
 
 [[package]]
@@ -269,8 +267,6 @@ dependencies = [
  "score-domain",
  "score-features",
  "score-rhythm",
- "serde",
- "thiserror",
 ]
 
 [[package]]
@@ -292,7 +288,6 @@ dependencies = [
  "score-rhythm",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -310,8 +305,6 @@ name = "score-features"
 version = "0.1.0"
 dependencies = [
  "score-domain",
- "serde",
- "thiserror",
 ]
 
 [[package]]
@@ -320,6 +313,7 @@ version = "0.1.0"
 dependencies = [
  "score-domain",
  "score-engine",
+ "serde",
  "serde_json",
 ]
 
