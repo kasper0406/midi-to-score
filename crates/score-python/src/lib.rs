@@ -32,6 +32,7 @@ mod features;
 mod rhythm;
 mod pitch_baseline;
 mod engraving_interp;
+mod beat_metre_rerank;
 
 const NATIVE_ABI_VERSION: u32 = 1;
 
@@ -710,5 +711,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     rhythm::register(m)?;
     pitch_baseline::register(m)?;
     engraving_interp::register(m)?;
+    beat_metre_rerank::register(m)?;
     Ok(())
 }

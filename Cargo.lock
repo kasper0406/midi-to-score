@@ -344,6 +344,7 @@ name = "score-rhythm"
 version = "0.1.0"
 dependencies = [
  "score-domain",
+ "score-features",
  "serde",
  "thiserror",
 ]

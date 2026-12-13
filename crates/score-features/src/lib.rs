@@ -1,5 +1,6 @@
 //! Feature builders and overlap window stitching for Model 1, BeatMetre, and Model 2.
 
+pub mod beat_metre;
 pub mod m1;
 pub mod m2;
 
@@ -68,6 +69,12 @@ impl MatrixF32 {
     }
 }
 
+pub use beat_metre::{
+    bidirectional_lag_cosine, extract_beat_sync_features, fill_m1_summary_features,
+    normalize_timeline_origin_sec, plan_beat_metre_windows, round_decimal_9, softmax_rows_f32,
+    softmax_rows_f64_to_f32, stitch_beat_metre_predictions, wts_denom_buckets,
+    BeatMetrePredictions, BeatMetreWindowBatch, BeatMetreWindowPlan, M1SummaryInput,
+};
 pub use m1::{
     build_model1_targets, compute_cluster_index_periodicity, compute_stream_ioi_and_bt,
     encode_piece_frames, extract_global_context_frames, ibi_sec_to_soft_target,
@@ -464,5 +471,111 @@ mod tests {
             "expected half-frame lag=16 similarity 0.5 at frame 176, got {}",
             x_ioi.get(176, 269)
         );
+    }
+
+    #[test]
+    fn beat_metre_features_m1_summary_and_window_stitching() {
+        use score_domain::vocabulary::{
+            BM_FEATURE_DIM, BM_FEATURE_DIM_V4, NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS,
+        };
+        let beats: Vec<f64> = (0..14).map(|i| 0.25 + 0.5 * (i as f64)).collect();
+        let mut notes = Vec::new();
+        for (i, &b) in beats.iter().enumerate() {
+            for (j, &off) in [0.0_f64, 0.25].iter().enumerate() {
+                notes.push(NoteEvent {
+                    onset_sec: b + off,
+                    offset_sec: b + off + 0.12,
+                    pitch: 48 + (((i + j) % 24) as i32),
+                    velocity: 70 + ((j * 10) as i32),
+                    note_id: format!("n_{i}_{j}"),
+                });
+            }
+        }
+        let pedals = vec![PedalInterval {
+            onset_sec: 0.2,
+            offset_sec: 2.0,
+            value: 0.85,
+        }];
+
+        // 1. Bidirectional lag cosine symmetry and zero-norm safety
+        let sim = bidirectional_lag_cosine(&[1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 4, 2, &[1, 2, 10])
+            .unwrap();
+        assert_eq!(sim.rows, 4);
+        assert_eq!(sim.cols, 3);
+        assert!((sim.get(0, 0) - 1.0).abs() < 1e-6);
+        assert_eq!(sim.get(3, 2), 0.0);
+
+        // 2. Beat-sync feature extraction (48 & 96 dims) + M1 summary + opening decay shift
+        let mut ev_p = vec![0.1_f32; 500 * 3];
+        for f in 0..500 {
+            ev_p[f * 3 + 2] = 0.8;
+        }
+        let mut grp_lg = vec![0.0_f32; 250 * NUM_PULSE_GROUPINGS];
+        for t in 0..250 {
+            grp_lg[t * NUM_PULSE_GROUPINGS + 2] = 3.0;
+        }
+        let wts_lg = vec![0.0_f32; 250 * NUM_WRITTEN_TS];
+        let sb_p = vec![0.5_f32; 500];
+        let ibi_p = vec![1.0_f32 / (NUM_IBI_BINS as f32); 500 * NUM_IBI_BINS];
+        let m1_in = M1SummaryInput {
+            event_probs: Some((&ev_p, 500, 3)),
+            grouping_logits: Some((&grp_lg, 250, NUM_PULSE_GROUPINGS)),
+            written_ts_logits: Some((&wts_lg, 250, NUM_WRITTEN_TS)),
+            subbeat_probs: Some(&sb_p),
+            ibi_probs: Some((&ibi_p, 500, NUM_IBI_BINS)),
+            timeline_origin_sec: 0.25,
+        };
+        let feats_v3 =
+            extract_beat_sync_features(&notes, &pedals, &beats, Some(&m1_in), BM_FEATURE_DIM, 2)
+                .unwrap();
+        let feats_v4 = extract_beat_sync_features(
+            &notes,
+            &pedals,
+            &beats,
+            Some(&m1_in),
+            BM_FEATURE_DIM_V4,
+            2,
+        )
+        .unwrap();
+        assert_eq!(feats_v3.rows, 14);
+        assert_eq!(feats_v3.cols, 48);
+        assert_eq!(feats_v4.cols, 96);
+        assert_eq!(feats_v4.get(0, 32), 1.0);
+        assert!((feats_v4.get(0, 33) - 0.8).abs() < 1e-6);
+        assert_eq!(feats_v4.get(0, 93), 0.0);
+        assert!((feats_v4.get(0, 73) - (-2.0_f32 / 4.0).exp()).abs() < 1e-6);
+
+        // 3. Window planning + Hann overlap stitching reconstruction on constant logits
+        let plan = plan_beat_metre_windows(&feats_v3, 8, 48, 2).unwrap();
+        assert_eq!(plan.starts, vec![0, 4, 6]);
+        assert_eq!(plan.batches.len(), 2);
+        assert_eq!(plan.batches[0].pad_b, 2);
+        assert_eq!(plan.batches[1].pad_b, 1);
+
+        let n_win = plan.starts.len();
+        let db_w = vec![1.25_f64; 8];
+        let grp_w = vec![0.5_f64; 8 * NUM_PULSE_GROUPINGS];
+        let wts_w = vec![0.25_f64; 8 * NUM_WRITTEN_TS];
+        let oct_w = vec![0.0_f64; 8 * 3];
+        let db_refs: Vec<&[f64]> = vec![db_w.as_slice(); n_win];
+        let grp_refs: Vec<&[f64]> = vec![grp_w.as_slice(); n_win];
+        let wts_refs: Vec<&[f64]> = vec![wts_w.as_slice(); n_win];
+        let oct_refs: Vec<&[f64]> = vec![oct_w.as_slice(); n_win];
+        let preds = stitch_beat_metre_predictions(
+            14,
+            8,
+            &plan.starts,
+            &db_refs,
+            &grp_refs,
+            &wts_refs,
+            &oct_refs,
+        )
+        .unwrap();
+        assert_eq!(preds.downbeat_logits.len(), 14);
+        for &v in &preds.downbeat_logits {
+            assert!((v - 1.25_f32).abs() < 1e-5);
+        }
+        assert_eq!(preds.octave_probs.rows, 14);
+        assert!((preds.octave_probs.get(0, 1) - (1.0_f32 / 3.0)).abs() < 1e-6);
     }
 }

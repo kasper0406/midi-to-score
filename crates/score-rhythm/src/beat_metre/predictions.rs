@@ -1,0 +1,177 @@
+//! BeatMetre prediction normalization, softmax/log-softmax helpers, and Model 1 change-peak extraction.
+
+use score_domain::numeric::{round_decimal_12, round_ties_even};
+use score_domain::vocabulary::{FRAME_RATE_HZ, M1_STRIDE};
+use score_features::{normalize_timeline_origin_sec, round_decimal_9};
+
+/// Active pulse groupings explored in BeatMetre bar-phase Viterbi (`0..=5, 7`).
+pub const BM_DP_GROUPINGS: [usize; 7] = [0, 1, 2, 3, 4, 5, 7];
+
+/// Beat-level tempo-octave state `0.5x` (beats are half as dense as 1x).
+pub const OCTAVE_HALF: usize = 0;
+/// Beat-level tempo-octave state `1.0x` (correct metrical beat level).
+pub const OCTAVE_ONE: usize = 1;
+/// Beat-level tempo-octave state `2.0x` (beats are twice as dense as 1x).
+pub const OCTAVE_DOUBLE: usize = 2;
+
+/// Borrowed view over BeatMetre neural outputs (accepting logits and/or precomputed probs).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BeatMetrePredsView<'a> {
+    pub n_beats: usize,
+    pub downbeat_logits: Option<&'a [f64]>,
+    pub downbeat_probs: Option<&'a [f64]>,
+    pub grouping_logits: Option<(&'a [f64], usize)>,
+    pub grouping_probs: Option<(&'a [f64], usize)>,
+    pub written_ts_logits: Option<(&'a [f64], usize)>,
+    pub written_ts_probs: Option<(&'a [f64], usize)>,
+    pub octave_logits: Option<(&'a [f64], usize)>,
+    pub octave_probs: Option<(&'a [f64], usize)>,
+}
+
+/// Optional Model 1 emissions consumed by BeatMetre refinement (`ts_change_probs`, `written_ts_logits`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct M1RefinerInputs<'a> {
+    pub ts_change_probs: Option<&'a [f64]>,
+    pub n_event_frames: Option<usize>,
+    pub written_ts_logits: Option<(&'a [f64], usize, usize)>,
+    pub timeline_origin_sec: f64,
+}
+
+/// Row-wise numerically stable log-softmax over `[n_rows, n_cols]` `f64` logits.
+pub fn log_softmax_rows_f64(logits: &[f64], n_rows: usize, n_cols: usize) -> Vec<f64> {
+    if n_rows == 0 || n_cols == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0.0_f64; n_rows * n_cols];
+    for r in 0..n_rows {
+        let base = r * n_cols;
+        let mut max_v = f64::NEG_INFINITY;
+        for c in 0..n_cols {
+            let v = logits[base + c];
+            if v > max_v || v.is_nan() {
+                max_v = v;
+            }
+        }
+        let mut sum_e = 0.0_f64;
+        for c in 0..n_cols {
+            sum_e += (logits[base + c] - max_v).exp();
+        }
+        let log_sum = sum_e.ln();
+        for c in 0..n_cols {
+            out[base + c] = (logits[base + c] - max_v) - log_sum;
+        }
+    }
+    out
+}
+
+/// Row-wise numerically stable softmax over `[n_rows, n_cols]` `f64` logits.
+pub fn softmax_rows_f64(logits: &[f64], n_rows: usize, n_cols: usize) -> Vec<f64> {
+    if n_rows == 0 || n_cols == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0.0_f64; n_rows * n_cols];
+    for r in 0..n_rows {
+        let base = r * n_cols;
+        let mut max_v = f64::NEG_INFINITY;
+        for c in 0..n_cols {
+            let v = logits[base + c];
+            if v > max_v || v.is_nan() {
+                max_v = v;
+            }
+        }
+        let mut sum_e = 0.0_f64;
+        for c in 0..n_cols {
+            let e = (logits[base + c] - max_v).exp();
+            out[base + c] = e;
+            sum_e += e;
+        }
+        let denom = sum_e.max(1e-12);
+        for c in 0..n_cols {
+            out[base + c] /= denom;
+        }
+    }
+    out
+}
+
+/// Resolve `[n_beats]` downbeat probabilities from `downbeat_probs` or sigmoid of `downbeat_logits`.
+pub fn resolve_downbeat_probs(preds: &BeatMetrePredsView<'_>) -> Option<(Vec<f64>, usize)> {
+    if let Some(p) = preds.downbeat_probs {
+        return Some((p.to_vec(), p.len()));
+    }
+    if let Some(lg) = preds.downbeat_logits {
+        let probs = lg
+            .iter()
+            .map(|&v| {
+                let c = v.clamp(-30.0, 30.0);
+                1.0 / (1.0 + (-c).exp())
+            })
+            .collect();
+        return Some((probs, lg.len()));
+    }
+    None
+}
+
+/// Resolve `[rows, cols]` probability matrix from `probs` or softmax of `logits`.
+pub fn resolve_probs_2d(
+    probs: Option<(&[f64], usize)>,
+    logits: Option<(&[f64], usize)>,
+) -> Option<(Vec<f64>, usize, usize)> {
+    if let Some((p, cols)) = probs {
+        if cols > 0 && p.len() % cols == 0 {
+            return Some((p.to_vec(), p.len() / cols, cols));
+        }
+    }
+    if let Some((lg, cols)) = logits {
+        if cols > 0 && lg.len() % cols == 0 {
+            let rows = lg.len() / cols;
+            return Some((softmax_rows_f64(lg, rows, cols), rows, cols));
+        }
+    }
+    None
+}
+
+/// Extract per-beat local max Model 1 `ts_change_probs` within ±0.20 s of each beat.
+pub fn extract_beat_ts_change_peaks(
+    beats_sec: &[f64],
+    ts_change_probs: Option<&[f64]>,
+    n_event_frames: Option<usize>,
+    timeline_origin_sec: f64,
+) -> Vec<f64> {
+    let n_b = beats_sec.len();
+    if n_b == 0 {
+        return Vec::new();
+    }
+    let Some(chg_arr) = ts_change_probs.filter(|s| !s.is_empty()) else {
+        return vec![0.02; n_b];
+    };
+
+    let n_tok = chg_arr.len();
+    let tok_stride = match n_event_frames.filter(|&n| n > 0) {
+        Some(n_f) => (round_ties_even((n_f as f64) / (n_tok as f64)) as usize).max(1),
+        None => M1_STRIDE,
+    };
+    let tok_hop = (tok_stride as f64) / FRAME_RATE_HZ;
+    let rad = (round_ties_even(0.20 / tok_hop.max(1e-4)) as usize).max(2) as isize;
+    let m1_origin = normalize_timeline_origin_sec(Some(timeline_origin_sec));
+
+    let mut peaks = Vec::with_capacity(n_b);
+    for &bt in beats_sec {
+        let bt_m1 = round_decimal_12((bt - m1_origin).max(0.0));
+        let c = round_ties_even(round_decimal_9(bt_m1 / tok_hop)) as isize;
+        let lo = (c - rad).max(0) as usize;
+        let hi = (c + rad + 1).min(n_tok as isize);
+        if hi > lo as isize {
+            let hi_u = hi as usize;
+            let mut m = f64::NEG_INFINITY;
+            for &v in &chg_arr[lo..hi_u] {
+                if v > m || v.is_nan() {
+                    m = v;
+                }
+            }
+            peaks.push(m.clamp(0.0, 1.0));
+        } else {
+            peaks.push(0.01);
+        }
+    }
+    peaks
+}
