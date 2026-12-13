@@ -33,6 +33,7 @@ mod rhythm;
 mod pitch_baseline;
 mod engraving_interp;
 mod beat_metre_rerank;
+mod m2_decode;
 
 const NATIVE_ABI_VERSION: u32 = 1;
 
@@ -712,5 +713,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pitch_baseline::register(m)?;
     engraving_interp::register(m)?;
     beat_metre_rerank::register(m)?;
+    m2_decode::register(m)?;
     Ok(())
 }
