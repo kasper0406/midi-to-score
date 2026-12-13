@@ -348,6 +348,17 @@ mod tests {
         assert!(cfg.models.contains_key("model1_beat_tracker"));
         let eng = Engine::try_new(cfg).expect("valid engine");
         assert_eq!(eng.schema_version(), 2);
+
+        // Explicit full_window_voice_pointer=false takes precedence over ambiguous [1, 512, 514] voice_logits shape
+        let mut lookback_ambig = RuntimeConfig::default();
+        lookback_ambig
+            .models
+            .get_mut("model2_pass2")
+            .unwrap()
+            .full_window_voice_pointer = Some(false);
+        let sc_ambig = SessionConfig::from_runtime_config(&lookback_ambig);
+        assert!(!sc_ambig.model2_full_window_voice_pointer);
+        assert_eq!(sc_ambig.model2_voice_lookback, M2_WINDOW_NOTES);
     }
 
     #[test]

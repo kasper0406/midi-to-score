@@ -282,23 +282,52 @@ impl SessionConfig {
         let g_tok = cfg
             .models
             .get("model1_beat_tracker")
-            .and_then(|c| c.input_shapes.get("x_global"))
-            .and_then(|s| s.get(1))
-            .copied()
+            .map(|c| {
+                c.input_shapes
+                    .get("x_global")
+                    .and_then(|s| s.get(1))
+                    .copied()
+                    .unwrap_or(0)
+            })
             .unwrap_or(M1_GLOBAL_TOKENS);
+        let p1_hidden_dim = cfg
+            .models
+            .get("model2_pass1")
+            .and_then(|c| c.output_shapes.get("hidden"))
+            .and_then(|s| s.last())
+            .copied();
+        let model2_shared_encoder = p1_hidden_dim.is_some();
+        let model2_d_model = p1_hidden_dim.unwrap_or(192);
+        let p2_contract = cfg.models.get("model2_pass2");
+        let p2_voice_shape = p2_contract.and_then(|c| c.output_shapes.get("voice_logits"));
+        let p2_v_dim =
+            p2_voice_shape.and_then(|sh| (sh.len() >= 3 && sh[2] >= 2).then_some(sh[2]));
+        let model2_full_window_voice_pointer = p2_contract
+            .and_then(|c| c.full_window_voice_pointer)
+            .unwrap_or_else(|| {
+                !matches!(
+                    (p2_voice_shape, p2_v_dim),
+                    (Some(sh), Some(v)) if v != sh[1] + 2
+                )
+            });
+        let model2_voice_lookback = if model2_full_window_voice_pointer {
+            M2_VOICE_LOOKBACK
+        } else {
+            p2_v_dim.map(|v| v - 2).unwrap_or(M2_VOICE_LOOKBACK)
+        };
         Self {
             mode: SessionMode::FullScore,
             topk_rerank: 1,
-            has_beat_metre: true,
+            has_beat_metre: cfg.models.contains_key("beat_metre_transformer"),
             has_model2: true,
             model1_batch_size: 8,
             model1_global_tokens: g_tok,
             beat_metre_batch_size: 4,
             model2_batch_size: 16,
-            model2_shared_encoder: false,
-            model2_d_model: 192,
-            model2_full_window_voice_pointer: true,
-            model2_voice_lookback: M2_VOICE_LOOKBACK,
+            model2_shared_encoder,
+            model2_d_model,
+            model2_full_window_voice_pointer,
+            model2_voice_lookback,
             model2_extra_dim: cfg.feature_schema.model2_pass2_extra_dim,
             lead_margin_sec: score_domain::silence::DEFAULT_LEAD_MARGIN_SEC,
             tail_margin_sec: score_domain::silence::DEFAULT_TAIL_MARGIN_SEC,

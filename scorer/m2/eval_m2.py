@@ -357,6 +357,7 @@ def _build_runtime_config_v2(
             full_vptr = bool(getattr(p2_cfg, "full_window_voice_pointer", True)) if p2_cfg is not None else True
             v_lb = int(getattr(p2_cfg, "voice_lookback", M2_VOICE_LOOKBACK) or M2_VOICE_LOOKBACK)
             v_dim = (M2_WINDOW_NOTES + 2) if full_vptr else (v_lb + 2)
+            p2_m["full_window_voice_pointer"] = full_vptr
             if isinstance(osh.get("voice_logits"), list) and len(osh["voice_logits"]) == 3:
                 osh["voice_logits"][2] = v_dim
             if m2_cfg is not None and not bool(getattr(m2_cfg, "enable_ottava_head", True)):

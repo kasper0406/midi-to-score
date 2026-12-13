@@ -781,3 +781,21 @@ def test_engine_preserves_runtime_dims_shape_checks_ottava_rerank_and_clefs():
     assert shared_cfg["models"]["model2_pass1"]["output_shapes"]["hidden"] == [1, M2_WINDOW_NOTES, 32]
     assert shared_cfg["models"]["model2_pass2"]["input_shapes"]["x"] == [1, M2_WINDOW_NOTES, 32 + 33]
     assert "ottava_logits" not in shared_cfg["models"]["model2_pass2"]["output_names"]
+
+    # 6. Native engraving accepts JSON-decoded list-valued segment metadata cleanly
+    list_meta_res = ScoreResult(
+        beat_grid=res_def.beat_grid,
+        key_fifths=res_def.key_fifths,
+        key_mode=res_def.key_mode,
+        notes=res_def.notes,
+        pedal_lines=res_def.pedal_lines,
+        metadata={
+            "metre_segments": [[0, 4, [4, 4]]],
+            "metre_qpb_segments": [[0, 4, 1.0]],
+            "key_segments": [[0, 4, 1, "major"]],
+            "tempo_segments": [[0, 4, 96.0]],
+        },
+    )
+    list_xml = _prepare_musicxml_render_bytes(list_meta_res).decode("utf-8")
+    assert "<sound tempo=\"96\"" in list_xml
+    assert "<fifths>1</fifths>" in list_xml

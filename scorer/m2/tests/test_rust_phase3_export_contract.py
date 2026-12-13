@@ -804,3 +804,221 @@ def test_convert_coreml_main_converts_all_four_models_ios18_mocked(tmp_path: Pat
         manifest = json.loads((out_dir / pkg_name / "Manifest.json").read_text(encoding="utf-8"))
         assert manifest["inputs"] == rcfg["models"][m_key]["input_names"]
         assert manifest["outputs"] == rcfg["models"][m_key]["output_names"]
+
+
+def test_export_runtime_config_v2_interoperates_with_rust_native_engine() -> None:
+    """Exported schema-v2 runtime_config.json validates in Rust and configures NativeEngine sessions cleanly."""
+    from scorer.m2.vocab import (
+        M2_PASS2_DIM_V3,
+        M2_WINDOW_NOTES,
+        NUM_DURATION_CLASSES,
+        NUM_EVENT_CLASSES,
+        NUM_IBI_BINS,
+        NUM_ONSET_CLASSES,
+        NUM_OTTAVA_CLASSES,
+        NUM_PULSE_GROUPINGS,
+        NUM_SPELLING_STEPS,
+        NUM_WRITTEN_TS,
+    )
+    from scorer.types import NoteEvent, PedalInterval
+
+    rngs = nnx.Rngs(7)
+    m1 = SymbolicBeatTrackerNNX(
+        Model1Config(
+            input_dim=M1_INPUT_DIM_V7,
+            skip_dim=16,
+            d_model=16,
+            num_heads=2,
+            num_layers=1,
+            ffn_mult=2,
+            dropout_rate=0.0,
+            global_tokens=96,
+            global_dim=M1_GLOBAL_DIM,
+            cross_pos_dim=16,
+        ),
+        rngs=rngs,
+    )
+    bm = BeatMetreTransformerNNX(
+        BeatMetreConfig(
+            max_beats=256,
+            feature_dim=BM_FEATURE_DIM_V4,
+            d_model=16,
+            num_heads=2,
+            num_layers=1,
+            ffn_mult=2,
+            dropout_rate=0.0,
+        ),
+        rngs=rngs,
+    )
+    m2_shared = TwoPassNoteRefinerNNX(
+        Model2Config(
+            window_notes=M2_WINDOW_NOTES,
+            d_model=32,
+            num_heads=2,
+            pass1_layers=1,
+            pass2_layers=1,
+            ffn_mult=2,
+            voice_dim=8,
+            full_window_voice_pointer=True,
+            shared_encoder=True,
+            enable_ottava_head=True,
+            use_voice_rel_bias=True,
+            pass2_input_dim=32 + 38,
+            dropout_rate=0.0,
+        ),
+        rngs=rngs,
+    )
+
+    rcfg = build_ios_runtime_config(m1, None, m2_shared, bm=bm)
+    canon = json.loads(_native.validate_runtime_config_json(json.dumps(rcfg)))
+    assert canon["models"]["model1_beat_tracker"]["compute_precision"] == "fp16"
+    assert canon["models"]["beat_metre_transformer"]["compute_precision"] == "fp32"
+
+    notes = [
+        NoteEvent(0.5 + 0.5 * i, 0.9 + 0.5 * i, 60 + (i % 5), 80, f"n_{i}")
+        for i in range(24)
+    ]
+    pedals = [PedalInterval(0.5, 4.0, 1.0)]
+
+    eng = _native.NativeEngine(json.dumps(rcfg))
+    sess = eng.session_from_events(notes, pedals)
+    req_m1 = sess.next()
+    assert req_m1["model_kind"] == "model1"
+    assert req_m1["x_global"].shape[1] == 96
+    bs1, sl1 = req_m1["batch_size"], req_m1["seq_len"]
+    ev = np.zeros((bs1, sl1, NUM_EVENT_CLASSES), dtype=np.float32)
+    ev[:, ::25, 1] = 5.0
+    ev[:, ::100, 2] = 6.0
+    ibi = np.full((bs1, sl1, NUM_IBI_BINS), -5.0, dtype=np.float32)
+    ibi[:, :, 20] = 5.0
+    sess.submit(
+        req_m1["request_id"],
+        {
+            "event_logits": ev,
+            "ibi_logits": ibi,
+            "phase_sc": np.zeros((bs1, sl1, 2), dtype=np.float32),
+            "subframe": np.zeros((bs1, sl1), dtype=np.float32),
+            "grouping_logits": np.zeros((bs1, sl1 // 2, NUM_PULSE_GROUPINGS), dtype=np.float32),
+            "written_ts_logits": np.zeros((bs1, sl1 // 2, NUM_WRITTEN_TS), dtype=np.float32),
+            "ts_change_logits": np.full((bs1, sl1 // 2), -5.0, dtype=np.float32),
+        },
+    )
+
+    req_bm = sess.next()
+    assert req_bm["model_kind"] == "beat_metre"
+    assert req_bm["seq_len"] == 256
+    bsb, slb = req_bm["batch_size"], req_bm["seq_len"]
+    sess.submit(
+        req_bm["request_id"],
+        {
+            "downbeat_logits": np.zeros((bsb, slb), dtype=np.float32),
+            "grouping_logits": np.zeros((bsb, slb, NUM_PULSE_GROUPINGS), dtype=np.float32),
+            "written_ts_logits": np.zeros((bsb, slb, NUM_WRITTEN_TS), dtype=np.float32),
+            "octave_logits": np.zeros((bsb, slb, 3), dtype=np.float32),
+        },
+    )
+
+    req_p1 = sess.next()
+    assert req_p1["model_kind"] == "model2_pass1"
+    bp1, sp1 = req_p1["batch_size"], req_p1["seq_len"]
+    sess.submit(
+        req_p1["request_id"],
+        {
+            "onset_logits": np.zeros((bp1, sp1, NUM_ONSET_CLASSES), dtype=np.float32),
+            "staff_logits": np.zeros((bp1, sp1, 2), dtype=np.float32),
+            "scale_logits": np.zeros((bp1, 3), dtype=np.float32),
+            "hidden": np.zeros((bp1, sp1, 32), dtype=np.float32),
+        },
+    )
+
+    req_p2 = sess.next()
+    assert req_p2["model_kind"] == "model2_pass2"
+    assert req_p2["feature_dim"] == 32 + 38
+    bp2, sp2 = req_p2["batch_size"], req_p2["seq_len"]
+    sess.submit(
+        req_p2["request_id"],
+        {
+            "duration_logits": np.zeros((bp2, sp2, NUM_DURATION_CLASSES), dtype=np.float32),
+            "duration_log_q": np.zeros((bp2, sp2), dtype=np.float32),
+            "spelling_logits": np.zeros((bp2, sp2, NUM_SPELLING_STEPS), dtype=np.float32),
+            "voice_logits": np.zeros((bp2, sp2, M2_WINDOW_NOTES + 2), dtype=np.float32),
+            "ottava_logits": np.zeros((bp2, sp2, NUM_OTTAVA_CLASSES), dtype=np.float32),
+        },
+    )
+    assert sess.next() is None
+    res_dict = sess.take_result()
+    assert res_dict["score"] is not None
+
+    # Also verify local-only Model 1 + bm=None + lookback-32 Model 2 interoperates cleanly
+    m1_loc = SymbolicBeatTrackerNNX(
+        Model1Config(input_dim=M1_INPUT_DIM, skip_dim=16, d_model=16, num_heads=2, num_layers=1, global_tokens=0),
+        rngs=rngs,
+    )
+    m2_lb = TwoPassNoteRefinerNNX(
+        Model2Config(
+            window_notes=M2_WINDOW_NOTES,
+            d_model=32,
+            num_heads=2,
+            pass1_layers=1,
+            pass2_layers=1,
+            ffn_mult=2,
+            voice_dim=8,
+            full_window_voice_pointer=False,
+            voice_lookback=32,
+            shared_encoder=False,
+            enable_ottava_head=False,
+            pass2_input_dim=M2_PASS2_DIM_V3,
+        ),
+        rngs=rngs,
+    )
+    rcfg_loc = build_ios_runtime_config(m1_loc, None, m2_lb, bm=None)
+    eng_loc = _native.NativeEngine(json.dumps(rcfg_loc))
+    sess_loc = eng_loc.session_from_events(notes, pedals)
+    req_loc = sess_loc.next()
+    assert req_loc["model_kind"] == "model1"
+    assert req_loc["x_global"] is None
+    assert req_loc["global_mask"] is None
+    bsl, sll = req_loc["batch_size"], req_loc["seq_len"]
+    ev_loc = np.zeros((bsl, sll, NUM_EVENT_CLASSES), dtype=np.float32)
+    ev_loc[:, ::25, 1] = 5.0
+    ev_loc[:, ::100, 2] = 6.0
+    ibi_loc = np.full((bsl, sll, NUM_IBI_BINS), -5.0, dtype=np.float32)
+    ibi_loc[:, :, 20] = 5.0
+    sess_loc.submit(
+        req_loc["request_id"],
+        {
+            "event_logits": ev_loc,
+            "ibi_logits": ibi_loc,
+            "phase_sc": np.zeros((bsl, sll, 2), dtype=np.float32),
+            "subframe": np.zeros((bsl, sll), dtype=np.float32),
+            "grouping_logits": np.zeros((bsl, sll // 2, NUM_PULSE_GROUPINGS), dtype=np.float32),
+            "written_ts_logits": np.zeros((bsl, sll // 2, NUM_WRITTEN_TS), dtype=np.float32),
+            "ts_change_logits": np.full((bsl, sll // 2), -5.0, dtype=np.float32),
+        },
+    )
+    # bm=None skips beat_metre and moves straight to model2_pass1
+    req_loc_p1 = sess_loc.next()
+    assert req_loc_p1["model_kind"] == "model2_pass1"
+    b1, s1 = req_loc_p1["batch_size"], req_loc_p1["seq_len"]
+    sess_loc.submit(
+        req_loc_p1["request_id"],
+        {
+            "onset_logits": np.zeros((b1, s1, NUM_ONSET_CLASSES), dtype=np.float32),
+            "staff_logits": np.zeros((b1, s1, 2), dtype=np.float32),
+            "scale_logits": np.zeros((b1, 3), dtype=np.float32),
+        },
+    )
+    req_loc_p2 = sess_loc.next()
+    assert req_loc_p2["model_kind"] == "model2_pass2"
+    assert req_loc_p2["feature_dim"] == M2_PASS2_DIM_V3
+    b2, s2 = req_loc_p2["batch_size"], req_loc_p2["seq_len"]
+    sess_loc.submit(
+        req_loc_p2["request_id"],
+        {
+            "duration_logits": np.zeros((b2, s2, NUM_DURATION_CLASSES), dtype=np.float32),
+            "duration_log_q": np.zeros((b2, s2), dtype=np.float32),
+            "spelling_logits": np.zeros((b2, s2, NUM_SPELLING_STEPS), dtype=np.float32),
+            "voice_logits": np.zeros((b2, s2, 34), dtype=np.float32),
+        },
+    )
+    assert sess_loc.next() is None

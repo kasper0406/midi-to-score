@@ -1638,7 +1638,11 @@ impl Session {
             .runtime_config
             .models
             .get("beat_metre_transformer")
-            .and_then(|c| c.input_shapes.get("x"))
+            .and_then(|c| {
+                c.input_shapes
+                    .get("x")
+                    .or_else(|| c.input_shapes.get("x_beats"))
+            })
             .and_then(|s| s.get(1))
             .copied()
             .unwrap_or(score_domain::vocabulary::BM_MAX_BEATS);

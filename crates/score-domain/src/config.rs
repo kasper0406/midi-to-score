@@ -45,6 +45,8 @@ pub struct ModelContract {
     pub input_shapes: BTreeMap<String, Vec<usize>>,
     pub output_shapes: BTreeMap<String, Vec<usize>>,
     pub dtypes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_window_voice_pointer: Option<bool>,
 }
 
 impl Default for ModelContract {
@@ -57,6 +59,7 @@ impl Default for ModelContract {
             input_shapes: BTreeMap::new(),
             output_shapes: BTreeMap::new(),
             dtypes: BTreeMap::new(),
+            full_window_voice_pointer: None,
         }
     }
 }
@@ -329,6 +332,7 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
             input_shapes: m1_in,
             output_shapes: m1_out,
             dtypes: m1_dt,
+            full_window_voice_pointer: None,
         },
     );
 
@@ -365,6 +369,7 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
             input_shapes: bm_in,
             output_shapes: bm_out,
             dtypes: bm_dt,
+            full_window_voice_pointer: None,
         },
     );
 
@@ -396,6 +401,7 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
             input_shapes: p1_in,
             output_shapes: p1_out,
             dtypes: p1_dt,
+            full_window_voice_pointer: None,
         },
     );
 
@@ -441,6 +447,7 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
             input_shapes: p2_in,
             output_shapes: p2_out,
             dtypes: p2_dt,
+            full_window_voice_pointer: None,
         },
     );
 
@@ -749,8 +756,14 @@ impl RuntimeConfig {
                 )));
             }
             if !matches!(
-                contract.compute_precision.as_str(),
-                "float32" | "float16" | "bfloat16"
+                contract.compute_precision.trim().to_ascii_lowercase().as_str(),
+                "float32"
+                    | "float16"
+                    | "bfloat16"
+                    | "fp32"
+                    | "fp16"
+                    | "fp16_default"
+                    | "fp32_explicit_required"
             ) {
                 return Err(ScoreError::ConfigError(format!(
                     "models.{name}.compute_precision unsupported: {}",
@@ -835,6 +848,21 @@ mod tests {
         let mut bad_temp = RuntimeConfig::default();
         bad_temp.model1.event_calib.event_temp = 0.0;
         assert!(bad_temp.validate().is_err());
+
+        let mut fp16_cfg = RuntimeConfig::default();
+        fp16_cfg
+            .models
+            .get_mut("model1_beat_tracker")
+            .unwrap()
+            .compute_precision = "fp16".to_string();
+        fp16_cfg
+            .models
+            .get_mut("beat_metre_transformer")
+            .unwrap()
+            .compute_precision = "fp32".to_string();
+        fp16_cfg
+            .validate()
+            .expect("Core ML fp16/fp32 precision aliases should validate");
 
         let mut bad_contract = RuntimeConfig::default();
         bad_contract

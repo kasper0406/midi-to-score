@@ -7,7 +7,7 @@ use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyRe
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyMapping, PyTuple};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyMapping, PyString, PyTuple};
 
 use score_domain::config::OttavaRuntimeConfig;
 use score_domain::events::{NoteEvent, PedalLine, QuantizedNote, TimeSignature};
@@ -314,12 +314,52 @@ fn grid_to_raw_tuple(py: Python<'_>, grid: &BeatGridV2) -> PyResult<GridRawTuple
     ))
 }
 
+fn extract_segment_rows<T>(
+    seq: &Bound<'_, PyAny>,
+    expected_len: usize,
+    field: &str,
+    mut parse: impl FnMut(&[Bound<'_, PyAny>]) -> PyResult<T>,
+) -> PyResult<Option<Vec<T>>> {
+    if seq.is_none() {
+        return Ok(None);
+    }
+    let mut vec = Vec::new();
+    for row in seq.try_iter()? {
+        let items: Vec<Bound<'_, PyAny>> = row?.try_iter()?.collect::<PyResult<_>>()?;
+        if items.len() != expected_len {
+            return Err(PyValueError::new_err(format!(
+                "{field} item must have {expected_len} entries, got {}",
+                items.len()
+            )));
+        }
+        vec.push(parse(&items)?);
+    }
+    Ok(if vec.is_empty() { None } else { Some(vec) })
+}
+
 fn extract_ts_any(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<TimeSignature> {
     if let Ok((n, d)) = obj.extract::<(i32, i32)>() {
         return Ok(TimeSignature {
             numerator: n,
             denominator: d,
         });
+    }
+    if !obj.is_instance_of::<PyString>()
+        && !obj.is_instance_of::<PyBytes>()
+        && obj.downcast::<PyMapping>().is_err()
+    {
+        if let Ok(iter) = obj.try_iter() {
+            if let Ok(items) = iter.collect::<PyResult<Vec<_>>>() {
+                if items.len() == 2 {
+                    if let (Ok(n), Ok(d)) = (items[0].extract::<i32>(), items[1].extract::<i32>()) {
+                        return Ok(TimeSignature {
+                            numerator: n,
+                            denominator: d,
+                        });
+                    }
+                }
+            }
+        }
     }
     if let Ok(d) = obj.downcast::<PyMapping>() {
         if let (Ok(n), Ok(den)) = (
@@ -897,24 +937,23 @@ fn extract_score_for_engraving(
 
     if let Some(d) = meta_dict {
         if let Ok(Some(ms)) = d.get_item(intern!(py, "metre_segments")) {
-            if !ms.is_none() {
-                let mut vec = Vec::new();
-                for row in ms.try_iter()? {
-                    let r = row?;
-                    let sb: i32 = r.get_item(0)?.extract()?;
-                    let eb: i32 = r.get_item(1)?.extract()?;
-                    let ts = extract_ts_any(py, &r.get_item(2)?)?;
-                    vec.push((sb, eb, ts));
-                }
-                if !vec.is_empty() {
-                    pipeline_meta.metre_segments = Some(vec);
-                }
-            }
+            pipeline_meta.metre_segments = extract_segment_rows(&ms, 3, "metre_segments", |it| {
+                Ok((
+                    it[0].extract::<i32>()?,
+                    it[1].extract::<i32>()?,
+                    extract_ts_any(py, &it[2])?,
+                ))
+            })?;
         }
         if let Ok(Some(mq)) = d.get_item(intern!(py, "metre_qpb_segments")) {
-            if !mq.is_none() {
-                pipeline_meta.metre_qpb_segments = Some(mq.extract()?);
-            }
+            pipeline_meta.metre_qpb_segments =
+                extract_segment_rows(&mq, 3, "metre_qpb_segments", |it| {
+                    Ok((
+                        it[0].extract::<i32>()?,
+                        it[1].extract::<i32>()?,
+                        it[2].extract::<f64>()?.max(0.0625),
+                    ))
+                })?;
         }
         if let Ok(Some(pq)) = d.get_item(intern!(py, "pickup_quarters")) {
             if !pq.is_none() {
@@ -922,19 +961,32 @@ fn extract_score_for_engraving(
             }
         }
         if let Ok(Some(bsq)) = d.get_item(intern!(py, "bar_start_quarters")) {
-            if !bsq.is_none() {
+            if !bsq.is_none()
+                && !bsq.is_instance_of::<PyString>()
+                && !bsq.is_instance_of::<PyBytes>()
+            {
                 pipeline_meta.bar_start_quarters = Some(bsq.extract()?);
             }
         }
         if let Ok(Some(ks)) = d.get_item(intern!(py, "key_segments")) {
-            if !ks.is_none() {
-                pipeline_meta.key_segments = Some(ks.extract()?);
-            }
+            pipeline_meta.key_segments = extract_segment_rows(&ks, 4, "key_segments", |it| {
+                Ok((
+                    it[0].extract::<i32>()?,
+                    it[1].extract::<i32>()?,
+                    it[2].extract::<i32>()?,
+                    it[3].extract::<String>()?,
+                ))
+            })?;
         }
         if let Ok(Some(ts_s)) = d.get_item(intern!(py, "tempo_segments")) {
-            if !ts_s.is_none() {
-                pipeline_meta.tempo_segments = Some(ts_s.extract()?);
-            }
+            pipeline_meta.tempo_segments =
+                extract_segment_rows(&ts_s, 3, "tempo_segments", |it| {
+                    Ok((
+                        it[0].extract::<i32>()?,
+                        it[1].extract::<i32>()?,
+                        it[2].extract::<f64>()?,
+                    ))
+                })?;
         }
         if pipeline_meta.note_ottava_probs.is_none() {
             if let Ok(Some(mo)) = d.get_item(intern!(py, "note_ottava_probs")) {
@@ -2143,7 +2195,7 @@ fn build_session_config_from_py(
     cfg: &RuntimeConfig,
     mode: SessionMode,
     topk_rerank: usize,
-    has_beat_metre: bool,
+    has_beat_metre: Option<bool>,
     has_model2: bool,
     model1_batch_size: usize,
     model1_global_tokens: Option<usize>,
@@ -2164,7 +2216,9 @@ fn build_session_config_from_py(
     let mut sc = SessionConfig::from_runtime_config(cfg);
     sc.mode = mode;
     sc.topk_rerank = topk_rerank.max(1);
-    sc.has_beat_metre = has_beat_metre;
+    if let Some(v) = has_beat_metre {
+        sc.has_beat_metre = v;
+    }
     sc.has_model2 = has_model2;
     sc.model1_batch_size = model1_batch_size.max(1);
     if let Some(v) = model1_global_tokens {
@@ -2764,7 +2818,7 @@ impl NativeEngine {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    #[pyo3(signature = (notes, pedals, locks=None, *, topk_rerank=1, has_beat_metre=true, has_model2=true, model1_batch_size=8, model1_global_tokens=None, beat_metre_batch_size=4, model2_batch_size=16, model2_shared_encoder=None, model2_d_model=None, model2_full_window_voice_pointer=None, model2_voice_lookback=None, model2_extra_dim=None, lead_margin_sec=score_domain::silence::DEFAULT_LEAD_MARGIN_SEC, tail_margin_sec=score_domain::silence::DEFAULT_TAIL_MARGIN_SEC, trim_silence=true, engrave_musicxml=false, title="", composer=""))]
+    #[pyo3(signature = (notes, pedals, locks=None, *, topk_rerank=1, has_beat_metre=None, has_model2=true, model1_batch_size=8, model1_global_tokens=None, beat_metre_batch_size=4, model2_batch_size=16, model2_shared_encoder=None, model2_d_model=None, model2_full_window_voice_pointer=None, model2_voice_lookback=None, model2_extra_dim=None, lead_margin_sec=score_domain::silence::DEFAULT_LEAD_MARGIN_SEC, tail_margin_sec=score_domain::silence::DEFAULT_TAIL_MARGIN_SEC, trim_silence=true, engrave_musicxml=false, title="", composer=""))]
     #[allow(clippy::too_many_arguments)]
     fn session_from_events(
         &self,
@@ -2773,7 +2827,7 @@ impl NativeEngine {
         pedals: Option<&Bound<'_, PyAny>>,
         locks: Option<&Bound<'_, PyAny>>,
         topk_rerank: usize,
-        has_beat_metre: bool,
+        has_beat_metre: Option<bool>,
         has_model2: bool,
         model1_batch_size: usize,
         model1_global_tokens: Option<usize>,
@@ -2826,7 +2880,7 @@ impl NativeEngine {
         Ok(NativeSession { inner: sess })
     }
 
-    #[pyo3(signature = (notes, pedals, locks=None, *, topk_rerank=1, has_beat_metre=true, has_model2=true, model1_batch_size=8, model1_global_tokens=None, beat_metre_batch_size=4, model2_batch_size=16, model2_shared_encoder=None, model2_d_model=None, model2_full_window_voice_pointer=None, model2_voice_lookback=None, model2_extra_dim=None, lead_margin_sec=score_domain::silence::DEFAULT_LEAD_MARGIN_SEC, tail_margin_sec=score_domain::silence::DEFAULT_TAIL_MARGIN_SEC, trim_silence=true, engrave_musicxml=false, title="", composer=""))]
+    #[pyo3(signature = (notes, pedals, locks=None, *, topk_rerank=1, has_beat_metre=None, has_model2=true, model1_batch_size=8, model1_global_tokens=None, beat_metre_batch_size=4, model2_batch_size=16, model2_shared_encoder=None, model2_d_model=None, model2_full_window_voice_pointer=None, model2_voice_lookback=None, model2_extra_dim=None, lead_margin_sec=score_domain::silence::DEFAULT_LEAD_MARGIN_SEC, tail_margin_sec=score_domain::silence::DEFAULT_TAIL_MARGIN_SEC, trim_silence=true, engrave_musicxml=false, title="", composer=""))]
     #[allow(clippy::too_many_arguments)]
     fn session_infer_grid(
         &self,
@@ -2835,7 +2889,7 @@ impl NativeEngine {
         pedals: Option<&Bound<'_, PyAny>>,
         locks: Option<&Bound<'_, PyAny>>,
         topk_rerank: usize,
-        has_beat_metre: bool,
+        has_beat_metre: Option<bool>,
         has_model2: bool,
         model1_batch_size: usize,
         model1_global_tokens: Option<usize>,
@@ -2888,7 +2942,7 @@ impl NativeEngine {
         Ok(NativeSession { inner: sess })
     }
 
-    #[pyo3(signature = (notes, pedals, emissions, locks=None, *, mode="full_score", topk_rerank=1, has_beat_metre=true, has_model2=true, beat_metre_batch_size=4, model2_batch_size=16, model2_shared_encoder=None, model2_d_model=None, model2_full_window_voice_pointer=None, model2_voice_lookback=None, model2_extra_dim=None, lead_margin_sec=score_domain::silence::DEFAULT_LEAD_MARGIN_SEC, tail_margin_sec=score_domain::silence::DEFAULT_TAIL_MARGIN_SEC, engrave_musicxml=false, title="", composer=""))]
+    #[pyo3(signature = (notes, pedals, emissions, locks=None, *, mode="full_score", topk_rerank=1, has_beat_metre=None, has_model2=true, beat_metre_batch_size=4, model2_batch_size=16, model2_shared_encoder=None, model2_d_model=None, model2_full_window_voice_pointer=None, model2_voice_lookback=None, model2_extra_dim=None, lead_margin_sec=score_domain::silence::DEFAULT_LEAD_MARGIN_SEC, tail_margin_sec=score_domain::silence::DEFAULT_TAIL_MARGIN_SEC, engrave_musicxml=false, title="", composer=""))]
     #[allow(clippy::too_many_arguments)]
     fn session_from_emissions(
         &self,
@@ -2899,7 +2953,7 @@ impl NativeEngine {
         locks: Option<&Bound<'_, PyAny>>,
         mode: &str,
         topk_rerank: usize,
-        has_beat_metre: bool,
+        has_beat_metre: Option<bool>,
         has_model2: bool,
         beat_metre_batch_size: usize,
         model2_batch_size: usize,
@@ -2985,7 +3039,7 @@ impl NativeEngine {
             &self.inner.config,
             SessionMode::DecodeWithGrid,
             1,
-            false,
+            Some(false),
             true,
             8,
             None,
