@@ -799,3 +799,24 @@ def test_engine_preserves_runtime_dims_shape_checks_ottava_rerank_and_clefs():
     list_xml = _prepare_musicxml_render_bytes(list_meta_res).decode("utf-8")
     assert "<sound tempo=\"96\"" in list_xml
     assert "<fifths>1</fifths>" in list_xml
+
+
+def test_session_model_kwargs_defaults_model1_batch_size_by_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `_session_model_kwargs` picks batch_size=1 on CPU and 8 on non-CPU accelerators."""
+
+    class _Dev:
+        def __init__(self, platform: str) -> None:
+            self.platform = platform
+
+    monkeypatch.setattr(eval_m2.jax, "devices", lambda: [_Dev("cpu")])
+    assert _session_model_kwargs(include_trim_silence=True)["model1_batch_size"] == 1
+    assert "model1_batch_size" not in _session_model_kwargs(include_trim_silence=False)
+
+    monkeypatch.setattr(eval_m2.jax, "devices", lambda: [_Dev("gpu")])
+    assert _session_model_kwargs(include_trim_silence=True)["model1_batch_size"] == 8
+
+    def _boom():
+        raise RuntimeError("backend init error")
+
+    monkeypatch.setattr(eval_m2.jax, "devices", _boom)
+    assert _session_model_kwargs(include_trim_silence=True)["model1_batch_size"] == 8

@@ -399,6 +399,17 @@ def _build_runtime_config_v2(
     return _native.validate_runtime_config_json(json.dumps(cfg))
 
 
+def _default_model1_batch_size() -> int:
+    """Use batch_size=1 on CPU for higher throughput with exact parity, and 8 on accelerators."""
+    try:
+        devs = jax.devices()
+        if devs and str(getattr(devs[0], "platform", "")).lower() == "cpu":
+            return 1
+    except Exception:
+        pass
+    return 8
+
+
 def _session_model_kwargs(
     *,
     model1=None,
@@ -436,7 +447,7 @@ def _session_model_kwargs(
         "composer": str(composer),
     }
     if include_trim_silence:
-        kwargs["model1_batch_size"] = 8
+        kwargs["model1_batch_size"] = _default_model1_batch_size()
         kwargs["model1_global_tokens"] = (
             int(getattr(getattr(model1, "config", None), "global_tokens", 192))
             if model1 is not None
@@ -901,7 +912,7 @@ def _run_production_pipeline(
         work_emissions = predict_piece_model1(
             model1,
             x_full,
-            batch_size=8,
+            batch_size=_default_model1_batch_size(),
             event_temp=ev_temp,
             event_bias=ev_bias_arr,
         )
