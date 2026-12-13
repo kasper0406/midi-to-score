@@ -206,9 +206,14 @@ def test_full_window_voice_pointer_stablehlo_audit_and_fp16_parity():
     mask2 = np.zeros((1, M2_WINDOW_NOTES), dtype=np.float32)
     mask2[:, :160] = 1.0
 
-    # Eager vs StableHLO numeric parity
+    # Eager vs StableHLO numeric parity (explicit ordered tuple output matching MODEL_IO_CONTRACTS)
+    from scorer.m2.export_nnx import resolve_model_io_contract
+
     direct = m2.pass2(jnp.asarray(x2), jnp.asarray(mask2), deterministic=True)
-    exported_out = exp.call(jnp.asarray(x2), jnp.asarray(mask2))
+    p2_contract = resolve_model_io_contract(m2.pass2)
+    exported_tuple = exp.call(jnp.asarray(x2), jnp.asarray(mask2))
+    assert isinstance(exported_tuple, tuple)
+    exported_out = dict(zip(p2_contract.output_names, exported_tuple))
     assert exported_out["voice_logits"].shape == (1, M2_WINDOW_NOTES, M2_WINDOW_NOTES + 2)
     for k in direct:
         np.testing.assert_allclose(np.asarray(exported_out[k]), np.asarray(direct[k]), rtol=1e-4, atol=1e-5)

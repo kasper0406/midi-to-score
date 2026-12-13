@@ -552,8 +552,13 @@ def test_model1_two_scale_global_context_stablehlo_and_stitching(tmp_path):
     save_nnx_checkpoint(ckpt_p, model, cfg, {"ok": True})
     reloaded, meta = load_model1_checkpoint(ckpt_p)
     assert reloaded.config == cfg and meta == {"ok": True}
+    from scorer.m2.export_nnx import resolve_model_io_contract
+
     direct = reloaded(jnp.asarray(x1), jnp.asarray(m1), jnp.asarray(xg), jnp.asarray(gm), deterministic=True)
-    exported_out = exp.call(jnp.asarray(x1), jnp.asarray(m1), jnp.asarray(xg), jnp.asarray(gm))
+    m1_contract = resolve_model_io_contract(reloaded)
+    exported_tuple = exp.call(jnp.asarray(x1), jnp.asarray(m1), jnp.asarray(xg), jnp.asarray(gm))
+    assert isinstance(exported_tuple, tuple)
+    exported_out = dict(zip(m1_contract.output_names, exported_tuple))
     for k, v in direct.items():
         np.testing.assert_allclose(np.asarray(exported_out[k]), np.asarray(v), rtol=1e-4, atol=1e-5)
 
