@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Convert exported StableHLO .mlir graphs to Core ML .mlpackage bundles via stablehlo-coreml.
 
+Strictly consumes and validates the schema-v2 `runtime_config.json` `models` contract at startup
+against every StableHLO `.mlir` `@main` signature before invoking Core ML conversion.
+
 Requires macOS / Core ML tooling environment with `coremltools` and `stablehlo-coreml` installed:
     pip install coremltools stablehlo-coreml
 
@@ -12,71 +15,428 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
-MODEL1_INPUT_NAMES = ["x", "valid_mask", "x_global", "global_mask"]
-MODEL1_OUTPUT_NAMES = [
-    "event_logits",
-    "grouping_logits",
-    "ibi_logits",
-    "phase_sc",
-    "subbeat_logits",
-    "subframe",
-    "ts_change_logits",
-    "written_ts_logits",
-]
+SCHEMA_VERSION_REQUIRED: int = 2
+ENGINE_ABI_REQUIRED: int = 1
 
-BEAT_METRE_INPUT_NAMES = ["x_beats", "valid_mask"]
-BEAT_METRE_OUTPUT_NAMES = [
-    "downbeat_logits",
-    "grouping_logits",
-    "octave_logits",
-    "written_ts_logits",
-]
+_MODEL_ORDER: Tuple[str, ...] = (
+    "model1_beat_tracker",
+    "beat_metre_transformer",
+    "model2_pass1",
+    "model2_pass2",
+)
+_REQUIRED_MODELS: Tuple[str, ...] = (
+    "model1_beat_tracker",
+    "model2_pass1",
+    "model2_pass2",
+)
+_COREML_PACKAGE_NAMES: Dict[str, str] = {
+    "model1_beat_tracker": "MidiToScore_BeatTracker.mlpackage",
+    "beat_metre_transformer": "MidiToScore_BeatMetre.mlpackage",
+    "model2_pass1": "MidiToScore_NoteRefinerPass1.mlpackage",
+    "model2_pass2": "MidiToScore_NoteRefinerPass2.mlpackage",
+}
+_CANONICAL_MODEL_IO_VARIANTS: Dict[str, Dict[str, Tuple[Tuple[str, ...], ...]]] = {
+    "model1_beat_tracker": {
+        "input_names": (
+            ("x", "valid_mask"),
+            ("x", "valid_mask", "x_global", "global_mask"),
+        ),
+        "output_names": (
+            (
+                "event_logits",
+                "grouping_logits",
+                "ibi_logits",
+                "phase_sc",
+                "subbeat_logits",
+                "subframe",
+                "ts_change_logits",
+                "written_ts_logits",
+            ),
+        ),
+    },
+    "beat_metre_transformer": {
+        "input_names": (("x_beats", "valid_mask"),),
+        "output_names": (
+            ("downbeat_logits", "grouping_logits", "octave_logits", "written_ts_logits"),
+        ),
+    },
+    "model2_pass1": {
+        "input_names": (("x", "valid_mask"),),
+        "output_names": (
+            ("onset_logits", "scale_logits", "staff_logits"),
+            ("onset_logits", "scale_logits", "staff_logits", "hidden"),
+        ),
+    },
+    "model2_pass2": {
+        "input_names": (("x", "valid_mask"),),
+        "output_names": (
+            ("duration_log_q", "duration_logits", "spelling_logits", "voice_logits"),
+            ("duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"),
+        ),
+    },
+}
+_FP16_PRECISIONS = frozenset({"fp16", "float16", "fp16_default"})
+_FP32_PRECISIONS = frozenset({"fp32", "float32", "fp32_explicit_required"})
+_SUPPORTED_DTYPES = frozenset({"float32", "float16", "bfloat16", "int32", "int64", "bool"})
+_MLIR_ELEM_TYPE_TO_DTYPE: Dict[str, str] = {
+    "f32": "float32",
+    "f16": "float16",
+    "bf16": "bfloat16",
+    "i32": "int32",
+    "i64": "int64",
+    "i1": "bool",
+}
 
-MODEL2_PASS1_INPUT_NAMES = ["x", "valid_mask"]
-MODEL2_PASS1_OUTPUT_NAMES = [
-    "onset_logits",
-    "scale_logits",
-    "staff_logits",
-]
 
-MODEL2_PASS2_INPUT_NAMES = ["x", "valid_mask"]
-MODEL2_PASS2_OUTPUT_NAMES = [
-    "duration_log_q",
-    "duration_logits",
-    "spelling_logits",
-    "voice_logits",
-]
+def _require_pos_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError(f"{label} must be a positive integer, got {val!r}")
+    return int(val)
 
 
-def _resolve_model_io_names(
-    mlir_dir: Path,
-    model_key: str,
-    default_inputs: Sequence[str],
-    default_outputs: Sequence[str],
-) -> Tuple[List[str], List[str]]:
-    """Resolve model tensor names from `runtime_config.json` when available, else use defaults."""
-    in_names = list(default_inputs)
-    out_names = list(default_outputs)
+def _require_safe_rel_filename(val: Any, label: str, *, suffix: str) -> str:
+    if (
+        not isinstance(val, str)
+        or not val
+        or "/" in val
+        or "\\" in val
+        or Path(val).name != val
+        or val in (".", "..")
+        or not val.endswith(suffix)
+    ):
+        raise ValueError(f"{label} must be a safe relative *{suffix} filename, got {val!r}")
+    return val
+
+
+def _parse_compute_precision(raw_prec: Any, model_key: str) -> bool:
+    if not isinstance(raw_prec, str):
+        raise ValueError(f"models.{model_key}.compute_precision must be a string, got {raw_prec!r}")
+    prec = raw_prec.strip().lower()
+    if prec in _FP16_PRECISIONS:
+        return True
+    if prec in _FP32_PRECISIONS:
+        return False
+    raise ValueError(
+        f"Unsupported models.{model_key}.compute_precision={raw_prec!r}; "
+        f"expected one of {sorted(_FP16_PRECISIONS | _FP32_PRECISIONS)}"
+    )
+
+
+def _validate_name_list(val: Any, label: str) -> List[str]:
+    if (
+        not isinstance(val, list)
+        or not val
+        or not all(isinstance(x, str) and bool(x) for x in val)
+        or len(set(val)) != len(val)
+    ):
+        raise ValueError(f"{label} must be a non-empty list of unique non-empty strings, got {val!r}")
+    return [str(x) for x in val]
+
+
+def _validate_shape_map(
+    shapes_obj: Any,
+    expected_names: Sequence[str],
+    label: str,
+) -> Dict[str, List[int]]:
+    if not isinstance(shapes_obj, Mapping):
+        raise ValueError(f"{label} must be a mapping keyed by tensor name")
+    if set(shapes_obj.keys()) != set(expected_names):
+        raise ValueError(
+            f"{label} keys mismatch: got {sorted(shapes_obj.keys())}, expected {sorted(expected_names)}"
+        )
+    out: Dict[str, List[int]] = {}
+    for name in expected_names:
+        raw_sh = shapes_obj[name]
+        if not isinstance(raw_sh, list) or not raw_sh:
+            raise ValueError(f"{label}[{name!r}] must be a non-empty list of positive ints, got {raw_sh!r}")
+        out[name] = [_require_pos_int(d, f"{label}[{name!r}] dim") for d in raw_sh]
+    return out
+
+
+def _validate_dtypes_map(
+    dtypes_obj: Any,
+    input_names: Sequence[str],
+    output_names: Sequence[str],
+    label: str,
+) -> Dict[str, str]:
+    expected_names = set(input_names) | set(output_names)
+    if not isinstance(dtypes_obj, Mapping) or set(dtypes_obj.keys()) != expected_names:
+        raise ValueError(
+            f"{label} must map exact inputs+outputs {sorted(expected_names)}, got "
+            f"{sorted(dtypes_obj.keys()) if isinstance(dtypes_obj, Mapping) else type(dtypes_obj).__name__}"
+        )
+    out: Dict[str, str] = {}
+    for name in (*input_names, *output_names):
+        dt = dtypes_obj[name]
+        if not isinstance(dt, str) or dt not in _SUPPORTED_DTYPES:
+            raise ValueError(f"{label}[{name!r}] unsupported dtype {dt!r}; expected one of {sorted(_SUPPORTED_DTYPES)}")
+        out[name] = dt
+    return out
+
+
+def load_and_validate_runtime_config(mlir_dir: Path) -> Dict[str, Any]:
+    """Load `runtime_config.json` from `mlir_dir` and enforce the complete schema-v2 contract."""
     cfg_path = mlir_dir / "runtime_config.json"
     if not cfg_path.is_file():
-        return in_names, out_names
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    models = cfg.get("models", {})
-    if not isinstance(models, dict):
-        return in_names, out_names
-    meta = models.get(model_key, {})
-    if not isinstance(meta, dict):
-        return in_names, out_names
-    raw_in = meta.get("input_names")
-    if isinstance(raw_in, list) and raw_in and all(isinstance(x, str) and bool(x) for x in raw_in):
-        in_names = [str(x) for x in raw_in]
-    raw_out = meta.get("output_names")
-    if isinstance(raw_out, list) and raw_out and all(isinstance(x, str) and bool(x) for x in raw_out):
-        out_names = [str(x) for x in raw_out]
-    return in_names, out_names
+        raise FileNotFoundError(f"Missing required runtime_config.json in {mlir_dir}")
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {cfg_path}: {exc}") from exc
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{cfg_path} must contain a JSON object, got {type(cfg).__name__}")
+
+    sv = cfg.get("schema_version")
+    if isinstance(sv, bool) or sv != SCHEMA_VERSION_REQUIRED:
+        raise ValueError(
+            f"{cfg_path}: unsupported schema_version={sv!r}; expected {SCHEMA_VERSION_REQUIRED}"
+        )
+    abi = cfg.get("engine_abi")
+    if isinstance(abi, bool) or abi != ENGINE_ABI_REQUIRED:
+        raise ValueError(f"{cfg_path}: unsupported engine_abi={abi!r}; expected {ENGINE_ABI_REQUIRED}")
+
+    off_sem = cfg.get("offset_semantics")
+    if isinstance(off_sem, bool) or not isinstance(off_sem, (int, float)) or not math.isfinite(float(off_sem)):
+        raise ValueError(f"{cfg_path}: offset_semantics must be a finite number, got {off_sem!r}")
+
+    fs = cfg.get("feature_schema")
+    expected_fs_keys = {
+        "model1_input_dim",
+        "beat_metre_feature_dim",
+        "model2_pass1_dim",
+        "model2_pass2_extra_dim",
+    }
+    if not isinstance(fs, Mapping) or set(fs.keys()) != expected_fs_keys:
+        raise ValueError(
+            f"{cfg_path}: feature_schema must contain exact keys {sorted(expected_fs_keys)}, got "
+            f"{sorted(fs.keys()) if isinstance(fs, Mapping) else type(fs).__name__}"
+        )
+    fs_vals = {k: _require_pos_int(fs[k], f"feature_schema.{k}") for k in expected_fs_keys}
+
+    for sec in ("model1", "reconciler", "beat_metre_refiner", "rerank", "ottava"):
+        if not isinstance(cfg.get(sec), Mapping):
+            raise ValueError(f"{cfg_path}: missing required section {sec!r}")
+
+    models = cfg.get("models")
+    if not isinstance(models, Mapping):
+        raise ValueError(f"{cfg_path}: missing or invalid 'models' mapping")
+
+    missing_required = [k for k in _REQUIRED_MODELS if k not in models]
+    if missing_required:
+        raise ValueError(f"{cfg_path}: models missing required entries: {missing_required}")
+    unknown = [k for k in models if k not in _COREML_PACKAGE_NAMES]
+    if unknown:
+        raise ValueError(f"{cfg_path}: models contains unsupported model key(s): {unknown}")
+
+    if "beat_metre_transformer" not in models and (mlir_dir / "beat_metre_transformer.mlir").is_file():
+        raise ValueError(
+            f"{mlir_dir / 'beat_metre_transformer.mlir'} exists on disk but 'beat_metre_transformer' "
+            "is missing from runtime_config.json models"
+        )
+
+    parsed_shapes: Dict[str, Tuple[Dict[str, List[int]], Dict[str, List[int]]]] = {}
+    seen_files: Dict[str, str] = {}
+    seen_packages: Dict[str, str] = {}
+    for model_key, meta in models.items():
+        if not isinstance(meta, Mapping):
+            raise ValueError(f"{cfg_path}: models.{model_key} must be an object")
+        req_fields = (
+            "file",
+            "compute_precision",
+            "input_names",
+            "output_names",
+            "input_shapes",
+            "output_shapes",
+            "dtypes",
+        )
+        missing_fields = [f for f in req_fields if f not in meta]
+        if missing_fields:
+            raise ValueError(f"{cfg_path}: models.{model_key} missing required contract fields: {missing_fields}")
+
+        mlir_file = _require_safe_rel_filename(meta["file"], f"models.{model_key}.file", suffix=".mlir")
+        if mlir_file in seen_files:
+            raise ValueError(
+                f"{cfg_path}: duplicate StableHLO source file {mlir_file!r} for models.{model_key} "
+                f"and models.{seen_files[mlir_file]}"
+            )
+        seen_files[mlir_file] = model_key
+        if not (mlir_dir / mlir_file).is_file():
+            raise FileNotFoundError(f"StableHLO graph missing for models.{model_key}: {mlir_dir / mlir_file}")
+
+        pkg_name = _COREML_PACKAGE_NAMES[model_key]
+        if "coreml_package" in meta and meta["coreml_package"] is not None:
+            pkg_name = _require_safe_rel_filename(
+                meta["coreml_package"], f"models.{model_key}.coreml_package", suffix=".mlpackage"
+            )
+        if pkg_name in seen_packages:
+            raise ValueError(
+                f"{cfg_path}: duplicate Core ML package destination {pkg_name!r} for models.{model_key} "
+                f"and models.{seen_packages[pkg_name]}"
+            )
+        seen_packages[pkg_name] = model_key
+        _parse_compute_precision(meta["compute_precision"], model_key)
+
+        in_names = _validate_name_list(meta["input_names"], f"models.{model_key}.input_names")
+        out_names = _validate_name_list(meta["output_names"], f"models.{model_key}.output_names")
+        canonical = _CANONICAL_MODEL_IO_VARIANTS[model_key]
+        if tuple(in_names) not in canonical["input_names"]:
+            raise ValueError(
+                f"{cfg_path}: models.{model_key}.input_names={in_names} does not match any canonical "
+                f"ordered input contract {[list(v) for v in canonical['input_names']]}"
+            )
+        if tuple(out_names) not in canonical["output_names"]:
+            raise ValueError(
+                f"{cfg_path}: models.{model_key}.output_names={out_names} does not match any canonical "
+                f"ordered output contract {[list(v) for v in canonical['output_names']]}"
+            )
+        in_shapes = _validate_shape_map(meta["input_shapes"], in_names, f"models.{model_key}.input_shapes")
+        out_shapes = _validate_shape_map(meta["output_shapes"], out_names, f"models.{model_key}.output_shapes")
+        _validate_dtypes_map(meta["dtypes"], in_names, out_names, f"models.{model_key}.dtypes")
+        parsed_shapes[model_key] = (in_shapes, out_shapes)
+
+    m1_in_sh = parsed_shapes["model1_beat_tracker"][0]
+    if "x" not in m1_in_sh or m1_in_sh["x"][-1] != fs_vals["model1_input_dim"]:
+        raise ValueError(
+            f"{cfg_path}: models.model1_beat_tracker input 'x' dim mismatches feature_schema.model1_input_dim="
+            f"{fs_vals['model1_input_dim']}"
+        )
+    p1_in_sh, p1_out_sh = parsed_shapes["model2_pass1"]
+    if "x" not in p1_in_sh or p1_in_sh["x"][-1] != fs_vals["model2_pass1_dim"]:
+        raise ValueError(
+            f"{cfg_path}: models.model2_pass1 input 'x' dim mismatches feature_schema.model2_pass1_dim="
+            f"{fs_vals['model2_pass1_dim']}"
+        )
+    if "beat_metre_transformer" in parsed_shapes:
+        bm_in_sh = parsed_shapes["beat_metre_transformer"][0]
+        if "x_beats" not in bm_in_sh or bm_in_sh["x_beats"][-1] != fs_vals["beat_metre_feature_dim"]:
+            raise ValueError(
+                f"{cfg_path}: models.beat_metre_transformer input 'x_beats' dim mismatches "
+                f"feature_schema.beat_metre_feature_dim={fs_vals['beat_metre_feature_dim']}"
+            )
+    p2_in_sh = parsed_shapes["model2_pass2"][0]
+    p2_base_dim = p1_out_sh["hidden"][-1] if "hidden" in p1_out_sh else fs_vals["model2_pass1_dim"]
+    if "x" not in p2_in_sh or p2_in_sh["x"][-1] != p2_base_dim + fs_vals["model2_pass2_extra_dim"]:
+        raise ValueError(
+            f"{cfg_path}: models.model2_pass2 input 'x' dim={p2_in_sh.get('x')} != "
+            f"base_dim({p2_base_dim}) + feature_schema.model2_pass2_extra_dim({fs_vals['model2_pass2_extra_dim']})"
+        )
+
+    return cfg
+
+
+def _extract_mlir_main_signature(mlir_path: Path) -> Tuple[List[Tuple[List[int], str]], List[Tuple[List[int], str]]]:
+    """Parse a StableHLO `.mlir` file and return `([(shape, dtype), ...], [(shape, dtype), ...])` for `@main`."""
+    from jax._src.interpreters import mlir as jax_mlir
+    from jax._src.lib.mlir import ir
+
+    mlir_text = mlir_path.read_text(encoding="utf-8")
+    if not mlir_text.strip():
+        raise ValueError(f"{mlir_path.name}: StableHLO MLIR file is empty")
+    context = jax_mlir.make_ir_context()
+    try:
+        hlo_module = ir.Module.parse(mlir_text, context=context)
+    except Exception as exc:
+        raise ValueError(f"{mlir_path.name}: failed to parse StableHLO MLIR: {exc}") from exc
+
+    main_op = None
+    for op in hlo_module.body.operations:
+        if op.operation.name == "func.func" and getattr(op, "sym_name", None) is not None:
+            if op.sym_name.value == "main":
+                main_op = op
+                break
+    if main_op is None:
+        raise ValueError(f"{mlir_path.name}: missing `func.func @main` in StableHLO MLIR")
+
+    func_type = ir.FunctionType(main_op.function_type.value)
+
+    def _unpack_types(mlir_types: Sequence[Any], kind: str) -> List[Tuple[List[int], str]]:
+        out: List[Tuple[List[int], str]] = []
+        for idx, t in enumerate(mlir_types):
+            try:
+                rt = ir.RankedTensorType(t)
+            except Exception as exc:
+                raise ValueError(f"{mlir_path.name}: {kind}[{idx}] is not a ranked tensor: {t}") from exc
+            elem_str = str(rt.element_type)
+            if elem_str not in _MLIR_ELEM_TYPE_TO_DTYPE:
+                raise ValueError(f"{mlir_path.name}: {kind}[{idx}] unsupported MLIR dtype {elem_str!r}")
+            shape = [int(d) for d in rt.shape]
+            if any(d <= 0 for d in shape):
+                raise ValueError(f"{mlir_path.name}: {kind}[{idx}] must have static positive shape, got {shape}")
+            out.append((shape, _MLIR_ELEM_TYPE_TO_DTYPE[elem_str]))
+        return out
+
+    return _unpack_types(func_type.inputs, "input"), _unpack_types(func_type.results, "output")
+
+
+def validate_mlir_against_contract(
+    mlir_path: Path,
+    *,
+    input_names: Sequence[str],
+    output_names: Sequence[str],
+    input_shapes: Mapping[str, Sequence[int]],
+    output_shapes: Mapping[str, Sequence[int]],
+    dtypes: Mapping[str, str],
+) -> None:
+    """Validate that StableHLO `@main` tensor arity, shapes, and dtypes match the JSON contract strictly."""
+    actual_inputs, actual_outputs = _extract_mlir_main_signature(mlir_path)
+    if len(actual_inputs) != len(input_names):
+        raise ValueError(
+            f"{mlir_path.name}: contract declares {len(input_names)} inputs {list(input_names)}, "
+            f"but MLIR @main has {len(actual_inputs)} inputs"
+        )
+    if len(actual_outputs) != len(output_names):
+        raise ValueError(
+            f"{mlir_path.name}: contract declares {len(output_names)} outputs {list(output_names)}, "
+            f"but MLIR @main has {len(actual_outputs)} outputs"
+        )
+
+    for idx, (name, (act_shape, act_dtype)) in enumerate(zip(input_names, actual_inputs)):
+        exp_shape = [int(d) for d in input_shapes[name]]
+        exp_dtype = str(dtypes[name])
+        if act_shape != exp_shape:
+            raise ValueError(
+                f"{mlir_path.name}: input[{idx}] ({name}) shape mismatch: MLIR={act_shape} != contract={exp_shape}"
+            )
+        if act_dtype != exp_dtype:
+            raise ValueError(
+                f"{mlir_path.name}: input[{idx}] ({name}) dtype mismatch: MLIR={act_dtype!r} != contract={exp_dtype!r}"
+            )
+
+    for idx, (name, (act_shape, act_dtype)) in enumerate(zip(output_names, actual_outputs)):
+        exp_shape = [int(d) for d in output_shapes[name]]
+        exp_dtype = str(dtypes[name])
+        if act_shape != exp_shape:
+            raise ValueError(
+                f"{mlir_path.name}: output[{idx}] ({name}) shape mismatch: MLIR={act_shape} != contract={exp_shape}"
+            )
+        if act_dtype != exp_dtype:
+            raise ValueError(
+                f"{mlir_path.name}: output[{idx}] ({name}) dtype mismatch: MLIR={act_dtype!r} != contract={exp_dtype!r}"
+            )
+
+
+def _rename_features_collision_safe(
+    ct_module: Any,
+    spec: Any,
+    cur_names: Sequence[str],
+    target_names: Sequence[str],
+    prefix: str,
+) -> None:
+    if list(cur_names) == list(target_names):
+        return
+    if len(set(cur_names) & set(target_names)) == 0:
+        for old, new in zip(cur_names, target_names):
+            ct_module.utils.rename_feature(spec, old, new)
+        return
+    tmp_names = [f"{prefix}_{i}" for i in range(len(cur_names))]
+    for old, tmp in zip(cur_names, tmp_names):
+        ct_module.utils.rename_feature(spec, old, tmp)
+    for tmp, new in zip(tmp_names, target_names):
+        ct_module.utils.rename_feature(spec, tmp, new)
 
 
 def convert_mlir_to_mlpackage(
@@ -85,8 +445,20 @@ def convert_mlir_to_mlpackage(
     *,
     input_names: Sequence[str],
     output_names: Sequence[str],
+    input_shapes: Mapping[str, Sequence[int]],
+    output_shapes: Mapping[str, Sequence[int]],
+    dtypes: Mapping[str, str],
     fp16: bool = True,
 ) -> None:
+    validate_mlir_against_contract(
+        mlir_path,
+        input_names=input_names,
+        output_names=output_names,
+        input_shapes=input_shapes,
+        output_shapes=output_shapes,
+        dtypes=dtypes,
+    )
+
     import coremltools as ct
     from jax._src.interpreters import mlir as jax_mlir
     from jax._src.lib.mlir import ir
@@ -116,10 +488,8 @@ def convert_mlir_to_mlpackage(
     if len(cur_outputs) != len(output_names):
         raise ValueError(f"{mlir_path.name}: expected {len(output_names)} outputs, got {len(cur_outputs)}")
 
-    for old, new in zip(cur_inputs, input_names):
-        ct.utils.rename_feature(spec, old, new)
-    for old, new in zip(cur_outputs, output_names):
-        ct.utils.rename_feature(spec, old, new)
+    _rename_features_collision_safe(ct, spec, cur_inputs, input_names, "__mts_tmp_in")
+    _rename_features_collision_safe(ct, spec, cur_outputs, output_names, "__mts_tmp_out")
 
     weights_dir = mlmodel.weights_dir
     if getattr(mlmodel, "__proxy__", None) is not None:
@@ -130,60 +500,44 @@ def convert_mlir_to_mlpackage(
     print(f"Saved Core ML bundle: {output_path}")
 
 
-_MODEL_SPECS = (
-    ("model1_beat_tracker.mlir", "MidiToScore_BeatTracker.mlpackage", MODEL1_INPUT_NAMES, MODEL1_OUTPUT_NAMES, True, True),
-    ("beat_metre_transformer.mlir", "MidiToScore_BeatMetre.mlpackage", BEAT_METRE_INPUT_NAMES, BEAT_METRE_OUTPUT_NAMES, False, False),
-    ("model2_pass1.mlir", "MidiToScore_NoteRefinerPass1.mlpackage", MODEL2_PASS1_INPUT_NAMES, MODEL2_PASS1_OUTPUT_NAMES, True, True),
-    ("model2_pass2.mlir", "MidiToScore_NoteRefinerPass2.mlpackage", MODEL2_PASS2_INPUT_NAMES, MODEL2_PASS2_OUTPUT_NAMES, True, True),
-)
+def resolve_conversion_plan(mlir_dir: Path, *, force_fp32: bool = False) -> List[Dict[str, Any]]:
+    """Validate `runtime_config.json` + all StableHLO `.mlir` graphs and return concrete conversion entries."""
+    cfg = load_and_validate_runtime_config(mlir_dir)
+    models = cfg["models"]
 
-
-def _resolve_model_fp16(
-    mlir_dir: Path,
-    model_key: str,
-    *,
-    default_fp16: bool,
-    force_fp32: bool,
-) -> bool:
-    """Resolve model precision from `--fp32`, `runtime_config.json` compute_precision, or per-model default."""
-    if force_fp32:
-        return False
-    cfg_path = mlir_dir / "runtime_config.json"
-    if cfg_path.is_file():
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        meta = cfg.get("models", {}).get(model_key, {}) if isinstance(cfg.get("models"), dict) else {}
-        if isinstance(meta, dict):
-            raw_prec = meta.get("compute_precision")
-            if isinstance(raw_prec, str):
-                prec = raw_prec.strip().lower()
-                if prec in ("fp32", "float32", "fp32_explicit_required"):
-                    return False
-                if prec in ("fp16", "float16", "fp16_default"):
-                    return True
-    return bool(default_fp16)
-
-
-def resolve_conversion_plan(mlir_dir: Path, *, force_fp32: bool = False) -> List[dict]:
-    """Return concrete Core ML conversion entries (inputs, outputs, fp16 flag) for existing `.mlir` graphs."""
-    plan: List[dict] = []
-    for mlir_name, pkg_name, in_names, out_names, _req, default_fp16 in _MODEL_SPECS:
-        mp = mlir_dir / mlir_name
-        if not mp.is_file():
+    plan: List[Dict[str, Any]] = []
+    for model_key in _MODEL_ORDER:
+        if model_key not in models:
             continue
-        eff_in, eff_out = _resolve_model_io_names(mlir_dir, mp.stem, in_names, out_names)
-        eff_fp16 = _resolve_model_fp16(
-            mlir_dir,
-            mp.stem,
-            default_fp16=default_fp16,
-            force_fp32=force_fp32,
+        meta = models[model_key]
+        mp = mlir_dir / str(meta["file"])
+        in_names = [str(x) for x in meta["input_names"]]
+        out_names = [str(x) for x in meta["output_names"]]
+        in_shapes = {k: [int(d) for d in v] for k, v in meta["input_shapes"].items()}
+        out_shapes = {k: [int(d) for d in v] for k, v in meta["output_shapes"].items()}
+        dtypes = {str(k): str(v) for k, v in meta["dtypes"].items()}
+
+        validate_mlir_against_contract(
+            mp,
+            input_names=in_names,
+            output_names=out_names,
+            input_shapes=in_shapes,
+            output_shapes=out_shapes,
+            dtypes=dtypes,
         )
+
+        pkg_name = str(meta.get("coreml_package") or _COREML_PACKAGE_NAMES[model_key])
+        eff_fp16 = False if force_fp32 else _parse_compute_precision(meta["compute_precision"], model_key)
         plan.append(
             {
                 "mlir_path": mp,
                 "pkg_name": pkg_name,
-                "model_key": mp.stem,
-                "input_names": eff_in,
-                "output_names": eff_out,
+                "model_key": model_key,
+                "input_names": in_names,
+                "output_names": out_names,
+                "input_shapes": in_shapes,
+                "output_shapes": out_shapes,
+                "dtypes": dtypes,
                 "fp16": eff_fp16,
             }
         )
@@ -198,15 +552,16 @@ def main() -> None:
     p.add_argument("--fp32", action="store_true", help="Keep FP32 compute instead of FP16.")
     args = p.parse_args()
 
-    missing = [mlir_name for mlir_name, _, _, _, req, _ in _MODEL_SPECS if req and not (args.mlir_dir / mlir_name).is_file()]
-    if missing:
-        raise FileNotFoundError(f"Required StableHLO graph(s) missing in {args.mlir_dir}: {', '.join(missing)}")
-    for item in resolve_conversion_plan(args.mlir_dir, force_fp32=bool(args.fp32)):
+    plan = resolve_conversion_plan(args.mlir_dir, force_fp32=bool(args.fp32))
+    for item in plan:
         convert_mlir_to_mlpackage(
             item["mlir_path"],
             args.output_dir / item["pkg_name"],
             input_names=item["input_names"],
             output_names=item["output_names"],
+            input_shapes=item["input_shapes"],
+            output_shapes=item["output_shapes"],
+            dtypes=item["dtypes"],
             fp16=bool(item["fp16"]),
         )
 

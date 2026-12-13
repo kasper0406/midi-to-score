@@ -1266,24 +1266,59 @@ def test_pedal_sweep_duplicate_ids_rel_bias_cfg_and_ottava_label_edge_cases(tmp_
 def test_convert_coreml_resolves_v3_and_legacy_output_names(tmp_path: Path) -> None:
     import convert_coreml as ccm
 
-    # Legacy behavior when runtime_config.json is absent
-    in_leg, out_leg = ccm._resolve_model_io_names(
-        tmp_path, "model2_pass2", ccm.MODEL2_PASS2_INPUT_NAMES, ccm.MODEL2_PASS2_OUTPUT_NAMES
-    )
-    assert in_leg == ccm.MODEL2_PASS2_INPUT_NAMES
-    assert out_leg == ["duration_log_q", "duration_logits", "spelling_logits", "voice_logits"]
+    # Missing runtime_config.json MUST fail loudly (no hardcoded fallback I/O lists)
+    with pytest.raises(FileNotFoundError, match="runtime_config.json"):
+        ccm.resolve_conversion_plan(tmp_path)
 
-    # v3 behavior when runtime_config.json provides output_names including ottava_logits
-    v3_out = ["duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"]
-    (tmp_path / "runtime_config.json").write_text(
-        json.dumps({"models": {"model2_pass2": {"output_names": v3_out}}}),
-        encoding="utf-8",
+    m1 = SymbolicBeatTrackerNNX(
+        Model1Config(window_frames=16, input_dim=M1_INPUT_DIM, d_model=16, num_heads=2, num_layers=1, dropout_rate=0.0),
+        rngs=nnx.Rngs(0),
     )
-    in_v3, out_v3 = ccm._resolve_model_io_names(
-        tmp_path, "model2_pass2", ccm.MODEL2_PASS2_INPUT_NAMES, ccm.MODEL2_PASS2_OUTPUT_NAMES
-    )
-    assert in_v3 == ccm.MODEL2_PASS2_INPUT_NAMES
-    assert out_v3 == v3_out
+    for tag, enable_ott, p2_dim, exp_out in (
+        (
+            "v2_no_ottava",
+            False,
+            M2_PASS2_DIM,
+            ["duration_log_q", "duration_logits", "spelling_logits", "voice_logits"],
+        ),
+        (
+            "v3_with_ottava",
+            True,
+            M2_PASS2_DIM_V3,
+            ["duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"],
+        ),
+    ):
+        d = tmp_path / tag
+        d.mkdir(parents=True, exist_ok=True)
+        m2 = TwoPassNoteRefinerNNX(
+            Model2Config(
+                window_notes=8,
+                d_model=16,
+                num_heads=2,
+                pass1_layers=1,
+                pass2_layers=1,
+                ffn_mult=2,
+                voice_dim=8,
+                full_window_voice_pointer=True,
+                enable_ottava_head=enable_ott,
+                use_voice_rel_bias=enable_ott,
+                pass2_input_dim=p2_dim,
+                dropout_rate=0.0,
+            ),
+            rngs=nnx.Rngs(1),
+        )
+        _, mlir1 = export_nnx_to_stablehlo(m1, (1, 16, M1_INPUT_DIM), (1, 16), dtype=jnp.float32, platform="cpu")
+        _, mlir2_p1 = export_nnx_to_stablehlo(m2.pass1, (1, 8, M2_PASS1_DIM), (1, 8), dtype=jnp.float32, platform="cpu")
+        _, mlir2_p2 = export_nnx_to_stablehlo(m2.pass2, (1, 8, p2_dim), (1, 8), dtype=jnp.float32, platform="cpu")
+        (d / "model1_beat_tracker.mlir").write_text(mlir1, encoding="utf-8")
+        (d / "model2_pass1.mlir").write_text(mlir2_p1, encoding="utf-8")
+        (d / "model2_pass2.mlir").write_text(mlir2_p2, encoding="utf-8")
+        rcfg = build_ios_runtime_config(m1, None, m2)
+        (d / "runtime_config.json").write_text(json.dumps(rcfg, indent=2), encoding="utf-8")
+
+        plan = {e["model_key"]: e for e in ccm.resolve_conversion_plan(d)}
+        assert plan["model2_pass2"]["input_names"] == ["x", "valid_mask"]
+        assert plan["model2_pass2"]["output_names"] == exp_out
 
 
 def test_load_oof_prod_grid_cache_accepts_1a_provenance_schema(tmp_path: Path) -> None:

@@ -1210,14 +1210,50 @@ def _live_phase0_artifacts_readable() -> bool:
 
 
 def test_convert_coreml_precision_contract(tmp_path: Path) -> None:
-    """P1 #5: beat_metre_transformer defaults to fp16=False while M1/M2 default to fp16=True."""
-    for fname in (
-        "model1_beat_tracker.mlir",
-        "beat_metre_transformer.mlir",
-        "model2_pass1.mlir",
-        "model2_pass2.mlir",
-    ):
-        (tmp_path / fname).write_text("// dummy mlir\n", encoding="utf-8")
+    """P1 #5: beat_metre_transformer defaults to fp16=False while M1/M2 default to fp16=True (validated v2 contract)."""
+    import jax.numpy as jnp
+    from scorer.m2.export_nnx import build_ios_runtime_config, export_nnx_to_stablehlo
+    from scorer.m2.model1_nnx import Model1Config, SymbolicBeatTrackerNNX
+    from scorer.m2.model2_nnx import Model2Config, TwoPassNoteRefinerNNX
+    from scorer.m2.vocab import BM_FEATURE_DIM, M1_INPUT_DIM, M2_PASS1_DIM, M2_PASS2_DIM_V4
+
+    m1 = SymbolicBeatTrackerNNX(
+        Model1Config(window_frames=16, input_dim=M1_INPUT_DIM, d_model=16, num_heads=2, num_layers=1, dropout_rate=0.0),
+        rngs=nnx.Rngs(0),
+    )
+    bm = BeatMetreTransformerNNX(
+        BeatMetreConfig(max_beats=8, feature_dim=BM_FEATURE_DIM, d_model=16, num_heads=2, num_layers=1, dropout_rate=0.0),
+        rngs=nnx.Rngs(1),
+    )
+    m2 = TwoPassNoteRefinerNNX(
+        Model2Config(
+            window_notes=8,
+            d_model=16,
+            num_heads=2,
+            pass1_layers=1,
+            pass2_layers=1,
+            ffn_mult=2,
+            voice_dim=8,
+            pass2_input_dim=M2_PASS2_DIM_V4,
+            dropout_rate=0.0,
+        ),
+        rngs=nnx.Rngs(2),
+    )
+    _, mlir1 = export_nnx_to_stablehlo(m1, (1, 16, M1_INPUT_DIM), (1, 16), dtype=jnp.float32, platform="cpu")
+    _, mlir_bm = export_nnx_to_stablehlo(bm, (1, 8, BM_FEATURE_DIM), (1, 8), dtype=jnp.float32, platform="cpu")
+    _, mlir2_p1 = export_nnx_to_stablehlo(m2.pass1, (1, 8, M2_PASS1_DIM), (1, 8), dtype=jnp.float32, platform="cpu")
+    _, mlir2_p2 = export_nnx_to_stablehlo(m2.pass2, (1, 8, M2_PASS2_DIM_V4), (1, 8), dtype=jnp.float32, platform="cpu")
+    (tmp_path / "model1_beat_tracker.mlir").write_text(mlir1, encoding="utf-8")
+    (tmp_path / "beat_metre_transformer.mlir").write_text(mlir_bm, encoding="utf-8")
+    (tmp_path / "model2_pass1.mlir").write_text(mlir2_p1, encoding="utf-8")
+    (tmp_path / "model2_pass2.mlir").write_text(mlir2_p2, encoding="utf-8")
+
+    # Missing runtime_config.json MUST fail loudly
+    with pytest.raises(FileNotFoundError, match="runtime_config.json"):
+        convert_coreml.resolve_conversion_plan(tmp_path, force_fp32=False)
+
+    rcfg = build_ios_runtime_config(m1, None, m2, bm=bm)
+    (tmp_path / "runtime_config.json").write_text(json.dumps(rcfg, indent=2), encoding="utf-8")
 
     default_plan = {entry["model_key"]: entry for entry in convert_coreml.resolve_conversion_plan(tmp_path, force_fp32=False)}
     assert default_plan["beat_metre_transformer"]["fp16"] is False
@@ -1228,18 +1264,11 @@ def test_convert_coreml_precision_contract(tmp_path: Path) -> None:
     forced_plan = {entry["model_key"]: entry for entry in convert_coreml.resolve_conversion_plan(tmp_path, force_fp32=True)}
     assert all(entry["fp16"] is False for entry in forced_plan.values())
 
-    # Honors models.<key>.compute_precision in runtime_config.json when present
-    (tmp_path / "runtime_config.json").write_text(
-        json.dumps(
-            {
-                "models": {
-                    "beat_metre_transformer": {"compute_precision": "fp16"},
-                    "model2_pass2": {"compute_precision": "fp32"},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
+    # Honors models.<key>.compute_precision overrides in validated v2 runtime_config.json
+    rcfg["models"]["beat_metre_transformer"]["compute_precision"] = "fp16"
+    rcfg["models"]["model2_pass2"]["compute_precision"] = "fp32"
+    (tmp_path / "runtime_config.json").write_text(json.dumps(rcfg, indent=2), encoding="utf-8")
+
     cfg_plan = {entry["model_key"]: entry for entry in convert_coreml.resolve_conversion_plan(tmp_path, force_fp32=False)}
     assert cfg_plan["beat_metre_transformer"]["fp16"] is True
     assert cfg_plan["model2_pass2"]["fp16"] is False
