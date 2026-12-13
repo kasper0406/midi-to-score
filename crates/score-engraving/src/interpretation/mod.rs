@@ -1,10 +1,12 @@
 //! Musical interpretation modules (`dynamics`, `ottava`, `ornaments`) and shared measure layout.
 
+pub mod clefs;
 pub mod dynamics;
 pub mod ornaments;
 pub mod ottava;
 pub mod repeats;
 pub mod simplify;
+pub mod tempo;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

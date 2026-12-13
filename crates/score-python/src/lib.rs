@@ -35,6 +35,7 @@ mod engraving_interp;
 mod beat_metre_rerank;
 mod m2_decode;
 mod engraving_repeats_simplify;
+mod musicxml;
 
 const NATIVE_ABI_VERSION: u32 = 1;
 
@@ -716,5 +717,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     beat_metre_rerank::register(m)?;
     m2_decode::register(m)?;
     engraving_repeats_simplify::register(m)?;
+    musicxml::register(m)?;
     Ok(())
 }
