@@ -526,4 +526,48 @@ mod tests {
         let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
         assert!(!xml.contains("<octave-shift"));
     }
+
+    #[test]
+    fn session_supports_bm_v7_128_dim_features_and_ts_change_probs() {
+        use score_domain::vocabulary::{BM_FEATURE_DIM_V7, BM_MAX_BEATS};
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.feature_schema.beat_metre_feature_dim = BM_FEATURE_DIM_V7;
+        if let Some(bm) = cfg.models.get_mut("beat_metre_transformer") {
+            bm.input_shapes
+                .insert("x".to_string(), vec![1, BM_MAX_BEATS, BM_FEATURE_DIM_V7]);
+        }
+        cfg.validate().unwrap();
+        let scfg = SessionConfig::from_runtime_config(&cfg);
+        let (notes, pedals) = make_synthetic_notes();
+        let mut sess = Session::from_events(cfg, scfg, notes, pedals, Vec::new()).unwrap();
+
+        let mut saw_bm_128 = false;
+        loop {
+            match sess.next().unwrap() {
+                NextAction::Done => break,
+                NextAction::Cancelled => panic!("unexpected cancel"),
+                NextAction::RunModel(req) => {
+                    if req.model_kind == ModelKind::BeatMetre {
+                        saw_bm_128 = true;
+                        assert_eq!(req.seq_len, BM_MAX_BEATS);
+                        assert_eq!(req.feature_dim, BM_FEATURE_DIM_V7);
+                        assert_eq!(
+                            req.x.len(),
+                            req.batch_size * BM_MAX_BEATS * BM_FEATURE_DIM_V7
+                        );
+                        // Verify first valid beat sets col[116] (has_m1_ts_change) == 1.0 and 18-class WTS cols 96..113 sum to ~1.0
+                        assert_eq!(req.x[116], 1.0);
+                        let wts_sum: f32 = req.x[96..114].iter().sum();
+                        assert!((wts_sum - 1.0).abs() < 1e-4, "wts_sum={wts_sum}");
+                    }
+                    let out = make_dummy_output(&req);
+                    sess.submit(req.request_id, out).unwrap();
+                }
+            }
+        }
+        assert!(saw_bm_128);
+        let res = sess.take_result().unwrap();
+        assert!(!res.grid_v2.beats_sec.is_empty());
+    }
 }

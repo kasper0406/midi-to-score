@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -581,4 +582,389 @@ def compute_repeat_writing_inconsistency(
         "voice_inconsistent_rate": float(voice_inc / denom) if total_repeated > 0 else 0.0,
         "bar_pos_inconsistent_rate": float(pos_inc / denom) if total_repeated > 0 else 0.0,
         "any_inconsistent_rate": float(any_inc / denom) if total_repeated > 0 else 0.0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Campaign-Exact Beat-Coordinate Transition Evaluation Helpers
+# ---------------------------------------------------------------------------
+def _prf_counts(tp: int, fp: int, fn: int) -> Dict[str, Any]:
+    p = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    r = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = 2.0 * p * r / (p + r) if (p + r) > 0 else 0.0
+    return {"tp": int(tp), "fp": int(fp), "fn": int(fn), "p": float(p), "r": float(r), "f1": float(f1)}
+
+
+def time_to_beat_coord(t_sec: float, ref_beats: Sequence[float] | np.ndarray) -> float:
+    """Map an arbitrary wall-clock timestamp `t_sec` into fractional reference beat index coordinates."""
+    rbeats = np.asarray(ref_beats, dtype=np.float64)
+    n = len(rbeats)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(t_sec - rbeats[0]) / 0.5
+    if t_sec <= rbeats[0]:
+        return float(t_sec - rbeats[0]) / max(1e-6, float(rbeats[1] - rbeats[0]))
+    if t_sec >= rbeats[-1]:
+        return float(n - 1) + float(t_sec - rbeats[-1]) / max(1e-6, float(rbeats[-1] - rbeats[-2]))
+    idx = int(np.searchsorted(rbeats, t_sec, side="right")) - 1
+    idx = max(0, min(n - 2, idx))
+    dt = max(1e-6, float(rbeats[idx + 1] - rbeats[idx]))
+    return float(idx) + float(t_sec - rbeats[idx]) / dt
+
+
+def extract_campaign_ref_transitions(
+    piece_or_ts: Any,
+    beats_sec: Optional[Sequence[float] | np.ndarray] = None,
+) -> List[Dict[str, Any]]:
+    """Extract reference written time-signature transitions in beat coordinates (`cur_w != prev_w`)."""
+    if isinstance(piece_or_ts, Mapping):
+        time_signatures = piece_or_ts["time_signatures"]
+        rbeats = np.asarray(piece_or_ts["beats_sec"] if beats_sec is None else beats_sec, dtype=np.float64)
+    elif hasattr(piece_or_ts, "time_signatures") and hasattr(piece_or_ts, "beats_sec"):
+        time_signatures = piece_or_ts.time_signatures
+        rbeats = np.asarray(piece_or_ts.beats_sec if beats_sec is None else beats_sec, dtype=np.float64)
+    else:
+        time_signatures = piece_or_ts
+        rbeats = np.asarray([] if beats_sec is None else beats_sec, dtype=np.float64)
+
+    sorted_ts = sorted(time_signatures, key=lambda x: x[0])
+    if len(sorted_ts) <= 1:
+        return []
+    out: List[Dict[str, Any]] = []
+    prev_w = int(ts_to_written_id(sorted_ts[0][1]))
+    prev_g = int(ts_to_pulse_grouping_id(sorted_ts[0][1], annotated_bpb=sorted_ts[0][2]))
+    for ts_t, ts_o, bpb in sorted_ts[1:]:
+        cur_w = int(ts_to_written_id(ts_o))
+        cur_g = int(ts_to_pulse_grouping_id(ts_o, annotated_bpb=bpb))
+        if cur_w != prev_w:
+            out.append(
+                {
+                    "time_sec": float(ts_t),
+                    "beat_coord": time_to_beat_coord(float(ts_t), rbeats),
+                    "from_w": prev_w,
+                    "to_w": cur_w,
+                    "from_g": prev_g,
+                    "to_g": cur_g,
+                }
+            )
+            prev_w = cur_w
+            prev_g = cur_g
+    return out
+
+
+def extract_campaign_est_transitions(
+    grid_perf: BeatGridV2,
+    ref_beats: Sequence[float] | np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Extract predicted written time-signature transitions in reference beat coordinates."""
+    rbeats = np.asarray(ref_beats, dtype=np.float64)
+    dbs = grid_perf.downbeats_sec
+    segs = grid_perf.metre_segments
+    out: List[Dict[str, Any]] = []
+    for i in range(1, len(segs)):
+        prev_s = segs[i - 1]
+        cur_s = segs[i]
+        if int(cur_s.written_ts_id) != int(prev_s.written_ts_id) and 0 <= int(cur_s.start_bar) < len(dbs):
+            t_sec = float(dbs[int(cur_s.start_bar)])
+            out.append(
+                {
+                    "time_sec": t_sec,
+                    "beat_coord": time_to_beat_coord(t_sec, rbeats),
+                    "from_w": int(prev_s.written_ts_id),
+                    "to_w": int(cur_s.written_ts_id),
+                    "from_g": int(prev_s.pulse_grouping_id),
+                    "to_g": int(cur_s.pulse_grouping_id),
+                }
+            )
+    return out
+
+
+def match_campaign_transitions_beat_coords(
+    ref_trs: Sequence[Mapping[str, Any]],
+    est_trs: Sequence[Mapping[str, Any]],
+    *,
+    tol_beats: float = 1.05,
+    require_written_to: bool = True,
+) -> Tuple[int, int, int, List[Tuple[int, int, float]]]:
+    """One-to-one nearest beat-coordinate transition matching within `tol_beats` (`±1.05b`)."""
+    used_est: Set[int] = set()
+    matches: List[Tuple[int, int, float]] = []
+    for ri, rt in enumerate(ref_trs):
+        best_j = -1
+        best_d = float(tol_beats) + 1.0
+        for ej, et in enumerate(est_trs):
+            if ej in used_est:
+                continue
+            if require_written_to and int(et["to_w"]) != int(rt["to_w"]):
+                continue
+            d = abs(float(et["beat_coord"]) - float(rt["beat_coord"]))
+            if d <= float(tol_beats) and d < best_d:
+                best_d = d
+                best_j = ej
+        if best_j >= 0:
+            used_est.add(best_j)
+            matches.append((ri, best_j, float(est_trs[best_j]["beat_coord"]) - float(rt["beat_coord"])))
+    tp = len(matches)
+    fn = len(ref_trs) - tp
+    fp = len(est_trs) - tp
+    return tp, fp, fn, matches
+
+
+def compute_written_to_counts(
+    time_signatures: Sequence[Tuple[float, Any, Any]],
+    ref_grid: BeatGridV2,
+    est_db: Sequence[float],
+    med_ibi_ref: float,
+) -> Tuple[int, int, int]:
+    """Return `(hits, n_ref, n_pred)` matching `(time_sec, destination written_ts_id)` transitions."""
+    sorted_ts = sorted(time_signatures, key=lambda x: x[0])
+    ref_w_chg: List[Tuple[float, int]] = []
+    if sorted_ts:
+        prev_rw = int(ts_to_written_id(sorted_ts[0][1]))
+        for ts_t, ts_obj, *_rest in sorted_ts[1:]:
+            cur_rw = int(ts_to_written_id(ts_obj))
+            if cur_rw != prev_rw:
+                ref_w_chg.append((float(ts_t), cur_rw))
+                prev_rw = cur_rw
+
+    est_w_chg: List[Tuple[float, int]] = []
+    for seg_i in range(1, len(ref_grid.metre_segments)):
+        prev_seg = ref_grid.metre_segments[seg_i - 1]
+        cur_seg = ref_grid.metre_segments[seg_i]
+        if int(cur_seg.written_ts_id) != int(prev_seg.written_ts_id) and 0 <= cur_seg.start_bar < len(est_db):
+            est_w_chg.append((float(est_db[cur_seg.start_bar]), int(cur_seg.written_ts_id)))
+
+    tol_w = 0.5 * float(med_ibi_ref)
+    used_ew: Set[int] = set()
+    hits = 0
+    for rc_t, rc_w in ref_w_chg:
+        best_j = -1
+        best_d = tol_w + 1.0
+        for j_e, (ec_t, ec_w) in enumerate(est_w_chg):
+            if j_e in used_ew or ec_w != rc_w:
+                continue
+            d_ew = abs(ec_t - rc_t)
+            if d_ew <= tol_w and d_ew < best_d:
+                best_d = d_ew
+                best_j = j_e
+        if best_j >= 0:
+            used_ew.add(best_j)
+            hits += 1
+    return hits, len(ref_w_chg), len(est_w_chg)
+
+
+def evaluate_campaign_grid_item(
+    *,
+    work_id: str,
+    beats_sec: Sequence[float] | np.ndarray,
+    downbeats_sec: Sequence[float] | np.ndarray,
+    time_signatures: Sequence[Tuple[float, Any, Any]],
+    est_grid_perf: BeatGridV2,
+    piece_id: str = "",
+    input_source: str = "",
+    primary_time_signature: Optional[TimeSignature] = None,
+    ref_grid_for_db: Optional[Sequence[float] | np.ndarray] = None,
+    tol_beats: float = 1.05,
+) -> Dict[str, Any]:
+    """Evaluate one predicted `BeatGridV2` using the exact campaign BeatMetre & ±1.05b transition metrics."""
+    import mir_eval
+
+    rbeats = np.asarray(beats_sec, dtype=np.float64)
+    ref_db = np.asarray(downbeats_sec if ref_grid_for_db is None else ref_grid_for_db, dtype=np.float64)
+    est_db = np.asarray(est_grid_perf.downbeats_sec, dtype=np.float64)
+    sorted_ts = sorted(time_signatures, key=lambda x: x[0]) if time_signatures else []
+    if primary_time_signature is not None:
+        ref_ts = primary_time_signature
+    elif sorted_ts:
+        ref_ts = sorted_ts[0][1]
+    else:
+        ref_ts = TimeSignature(4, 4)
+
+    pred_ts = est_grid_perf.time_signature
+    ts_exact = float((pred_ts.numerator == ref_ts.numerator) and (pred_ts.denominator == ref_ts.denominator))
+    db_f1 = (
+        float(mir_eval.beat.f_measure(ref_db, est_db, f_measure_threshold=0.07))
+        if (len(ref_db) >= 1 and len(est_db) >= 1)
+        else 0.0
+    )
+    mdiag = compute_metre_diagnostics(beats_sec, time_signatures, est_grid_perf)
+    ref_trs = extract_campaign_ref_transitions(time_signatures, rbeats)
+    est_trs = extract_campaign_est_transitions(est_grid_perf, rbeats)
+
+    med_ibi_ref = float(np.median(np.diff(rbeats))) if len(rbeats) > 1 else 0.5
+    off_hits, off_n_ref, off_n_pred = compute_written_to_counts(
+        time_signatures, est_grid_perf, est_grid_perf.downbeats_sec, med_ibi_ref
+    )
+    wt_tp, wt_fp, wt_fn, _wt_m = match_campaign_transitions_beat_coords(
+        ref_trs, est_trs, tol_beats=tol_beats, require_written_to=True
+    )
+    bo_tp, bo_fp, bo_fn, bo_m = match_campaign_transitions_beat_coords(
+        ref_trs, est_trs, tol_beats=tol_beats, require_written_to=False
+    )
+
+    pre_ok = 0
+    pre_tot = 0
+    post_ok = 0
+    post_tot = 0
+    wrong_dst = 0
+    hit_boundaries = {ri for ri, _ej, _dt in bo_m}
+    hit_est_map = {ri: ej for ri, ej, _dt in bo_m}
+    if ref_trs and sorted_ts:
+        for ri, rt in enumerate(ref_trs):
+            if ri in hit_boundaries:
+                ej = hit_est_map[ri]
+                if est_trs[ej]["to_w"] != rt["to_w"]:
+                    wrong_dst += 1
+        for bi, bt in enumerate(rbeats):
+            cur_ref_w = int(ts_to_written_id(sorted_ts[0][1]))
+            for ts_t, ts_o, _bpb in sorted_ts:
+                if float(ts_t) <= float(bt) + 1e-3:
+                    cur_ref_w = int(ts_to_written_id(ts_o))
+                else:
+                    break
+            _, _, seg, _ = est_grid_perf.sec_to_bar_and_beat(float(bt))
+            is_ok = int(seg.written_ts_id) == cur_ref_w
+            for rt in ref_trs:
+                db = float(bi) - float(rt["beat_coord"])
+                if -12.0 <= db < 0.0:
+                    pre_tot += 1
+                    pre_ok += int(is_ok)
+                elif 0.0 <= db < 12.0:
+                    post_tot += 1
+                    post_ok += int(is_ok)
+
+    is_scriabin = "scriabin" in str(work_id).lower()
+    is_multi = len(ref_trs) > 0
+    return {
+        "piece_id": str(piece_id),
+        "work_id": str(work_id),
+        "input_source": str(input_source),
+        "is_multi_ts": is_multi,
+        "is_scriabin": is_scriabin,
+        "n_ref_beats": int(len(rbeats)),
+        "n_ref_bars": int(len(ref_db)),
+        "ts_exact": ts_exact,
+        "db_f1": db_f1,
+        "grp_acc": float(mdiag.pulse_grouping_acc),
+        "wts_acc": float(mdiag.written_ts_acc),
+        "off_wt_hits": int(off_hits),
+        "off_wt_ref": int(off_n_ref),
+        "off_wt_pred": int(off_n_pred),
+        "wt_tp": int(wt_tp),
+        "wt_fp": int(wt_fp),
+        "wt_fn": int(wt_fn),
+        "bo_tp": int(bo_tp),
+        "bo_fp": int(bo_fp),
+        "bo_fn": int(bo_fn),
+        "wrong_dst": int(wrong_dst),
+        "pre_ok": int(pre_ok),
+        "pre_tot": int(pre_tot),
+        "post_ok": int(post_ok),
+        "post_tot": int(post_tot),
+        "n_est_trans": int(len(est_trs)),
+        "n_ref_trans": int(len(ref_trs)),
+    }
+
+
+def summarize_campaign_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Summarize evaluated campaign rows into work-macro metrics, beat-coord F1, and const false switches."""
+    if not rows:
+        return {}
+    n = len(rows)
+    ts_ex_frac = float(np.mean([r["ts_exact"] for r in rows]))
+    db_f1_frac = float(np.mean([r["db_f1"] for r in rows]))
+    grp_frac = float(np.mean([r["grp_acc"] for r in rows]))
+    wts_frac = float(np.mean([r["wts_acc"] for r in rows]))
+
+    off_tp = sum(int(r["off_wt_hits"]) for r in rows)
+    off_ref = sum(int(r["off_wt_ref"]) for r in rows)
+    off_pred = sum(int(r["off_wt_pred"]) for r in rows)
+    off_f1 = _prf_counts(off_tp, max(0, off_pred - off_tp), max(0, off_ref - off_tp))
+
+    wt_tp = sum(int(r["wt_tp"]) for r in rows)
+    wt_fp = sum(int(r["wt_fp"]) for r in rows)
+    wt_fn = sum(int(r["wt_fn"]) for r in rows)
+    wt_prf = _prf_counts(wt_tp, wt_fp, wt_fn)
+
+    bo_tp = sum(int(r["bo_tp"]) for r in rows)
+    bo_fp = sum(int(r["bo_fp"]) for r in rows)
+    bo_fn = sum(int(r["bo_fn"]) for r in rows)
+    bo_prf = _prf_counts(bo_tp, bo_fp, bo_fn)
+
+    const_rows = [r for r in rows if not r["is_multi_ts"]]
+    const_false_trans = sum(int(r["n_est_trans"]) for r in const_rows)
+    const_beats = sum(int(r["n_ref_beats"]) for r in const_rows)
+    const_bars = sum(int(r.get("n_ref_bars", 0)) for r in const_rows)
+    const_false_per_100b = (100.0 * const_false_trans / const_beats) if const_beats > 0 else 0.0
+    const_false_per_100bars = (100.0 * const_false_trans / const_bars) if const_bars > 0 else 0.0
+    const_false_pieces = sum(1 for r in const_rows if int(r["n_est_trans"]) > 0)
+
+    by_work: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_work[str(r["work_id"])].append(r)
+    wm_ts_ex = float(np.mean([np.mean([x["ts_exact"] for x in xs]) for xs in by_work.values()]))
+    wm_db_f1 = float(np.mean([np.mean([x["db_f1"] for x in xs]) for xs in by_work.values()]))
+    wm_grp = float(np.mean([np.mean([x["grp_acc"] for x in xs]) for xs in by_work.values()]))
+    wm_wts = float(np.mean([np.mean([x["wts_acc"] for x in xs]) for xs in by_work.values()]))
+
+    def _sub_summary(sub: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        if not sub:
+            return {}
+        sw_tp = sum(int(r["wt_tp"]) for r in sub)
+        sw_fp = sum(int(r["wt_fp"]) for r in sub)
+        sw_fn = sum(int(r["wt_fn"]) for r in sub)
+        sb_tp = sum(int(r["bo_tp"]) for r in sub)
+        sb_fp = sum(int(r["bo_fp"]) for r in sub)
+        sb_fn = sum(int(r["bo_fn"]) for r in sub)
+        pre_tot = sum(int(r["pre_tot"]) for r in sub)
+        post_tot = sum(int(r["post_tot"]) for r in sub)
+        return {
+            "n": len(sub),
+            "ts_ex": float(np.mean([r["ts_exact"] for r in sub])),
+            "db_f1": float(np.mean([r["db_f1"] for r in sub])),
+            "grp": float(np.mean([r["grp_acc"] for r in sub])),
+            "wts": float(np.mean([r["wts_acc"] for r in sub])),
+            "wt_f1": _prf_counts(sw_tp, sw_fp, sw_fn)["f1"],
+            "wt_tp": sw_tp,
+            "wt_fp": sw_fp,
+            "wt_fn": sw_fn,
+            "bo_f1": _prf_counts(sb_tp, sb_fp, sb_fn)["f1"],
+            "bo_recall": sb_tp / (sb_tp + sb_fn) if (sb_tp + sb_fn) > 0 else 0.0,
+            "wrong_dst": sum(int(r["wrong_dst"]) for r in sub),
+            "pre_wts_acc": sum(int(r["pre_ok"]) for r in sub) / pre_tot if pre_tot > 0 else 0.0,
+            "post_wts_acc": sum(int(r["post_ok"]) for r in sub) / post_tot if post_tot > 0 else 0.0,
+        }
+
+    multi_ns = [r for r in rows if r["is_multi_ts"] and not r["is_scriabin"]]
+    multi_sc = [r for r in rows if r["is_multi_ts"] and r["is_scriabin"]]
+    return {
+        "n": n,
+        "ts_ex_frac": ts_ex_frac,
+        "db_f1_frac": db_f1_frac,
+        "grp_frac": grp_frac,
+        "wts_frac": wts_frac,
+        "wm_ts_ex": wm_ts_ex,
+        "wm_db_f1": wm_db_f1,
+        "wm_grp": wm_grp,
+        "wm_wts": wm_wts,
+        "wm_ts_ex_pct": 100.0 * wm_ts_ex,
+        "wm_db_f1_pct": 100.0 * wm_db_f1,
+        "wm_grp_pct": 100.0 * wm_grp,
+        "wm_wts_pct": 100.0 * wm_wts,
+        "official_wt_f1": off_f1["f1"],
+        "official_wt": off_f1,
+        "beatcoord_wt": wt_prf,
+        "beatcoord_bo": bo_prf,
+        "all_wt_f1": wt_prf["f1"],
+        "bo_f1": bo_prf["f1"],
+        "const_false_per_100b": const_false_per_100b,
+        "const_false_per_100bars": const_false_per_100bars,
+        "const_false_trans": const_false_trans,
+        "const_false_pieces": const_false_pieces,
+        "const_n": len(const_rows),
+        "const": _sub_summary(const_rows),
+        "multi_all": _sub_summary([r for r in rows if r["is_multi_ts"]]),
+        "multi_non_scriabin": _sub_summary(multi_ns),
+        "multi_scriabin": _sub_summary(multi_sc),
     }

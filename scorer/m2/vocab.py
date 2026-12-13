@@ -34,6 +34,7 @@ M1_GLOBAL_DIM: int = 64  # max+mean pooled global phrase summary (preserves impu
 BM_MAX_BEATS: int = 1024  # Static Core ML length (~8-15 min piece in one pass)
 BM_FEATURE_DIM: int = 48  # v3 default: per-beat IBI, chroma self-sim (lags 1..8), bass/density/pedal + M1 summaries
 BM_FEATURE_DIM_V4: int = 96  # v4 expanded: + accompaniment/rhythm lags (1..16), V->I, pickups, IOI entropy x IBI, M1 subbeat/IBI
+BM_FEATURE_DIM_V7: int = 128  # v7 transition-aware: + 18-class M1 WTS, M1 ts_change peak/prominence/flag, M1 & symbolic L/R contrasts, opening ramp
 
 # 3-way frame event classes: guarantees downbeat subset of beat
 EVENT_NO_EVENT: int = 0

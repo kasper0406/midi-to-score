@@ -537,6 +537,7 @@ mod tests {
             written_ts_logits: Some((&wts_lg, 250, NUM_WRITTEN_TS)),
             subbeat_probs: Some(&sb_p),
             ibi_probs: Some((&ibi_p, 500, NUM_IBI_BINS)),
+            ts_change_probs: None,
             timeline_origin_sec: 0.25,
         };
         let feats_v3 =
@@ -591,5 +592,249 @@ mod tests {
         }
         assert_eq!(preds.octave_probs.rows, 14);
         assert!((preds.octave_probs.get(0, 1) - (1.0_f32 / 3.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn beat_metre_v7_128_features_parity_edge_lengths_and_invariants() {
+        use score_domain::vocabulary::{
+            BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7, FRAME_RATE_HZ, M1_STRIDE, NUM_PULSE_GROUPINGS,
+            NUM_WRITTEN_TS,
+        };
+
+        // 1. Edge sequence lengths (0, 1, 2, 7, 8, 15, 16, 1024, 1025)
+        for &n_len in &[0_usize, 1, 2, 7, 8, 15, 16, 1024, 1025] {
+            let beats: Vec<f64> = (0..n_len).map(|i| 0.5 * (i as f64)).collect();
+            let mut notes = Vec::with_capacity(n_len);
+            for (i, &b) in beats.iter().enumerate() {
+                notes.push(NoteEvent {
+                    onset_sec: b,
+                    offset_sec: b + 0.25,
+                    pitch: 60 + ((i % 12) as i32),
+                    velocity: 80,
+                    note_id: format!("n_{i}"),
+                });
+            }
+            let n_tok = n_len.max(4) * 8;
+            let ev_p = vec![0.3_f32; (n_tok * M1_STRIDE) * 3];
+            let grp_lg = vec![0.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+            let wts_lg = vec![0.0_f32; n_tok * NUM_WRITTEN_TS];
+            let ts_chg = vec![0.1_f32; n_tok];
+            let m1_in = M1SummaryInput {
+                event_probs: Some((&ev_p, n_tok * M1_STRIDE, 3)),
+                grouping_logits: Some((&grp_lg, n_tok, NUM_PULSE_GROUPINGS)),
+                written_ts_logits: Some((&wts_lg, n_tok, NUM_WRITTEN_TS)),
+                subbeat_probs: None,
+                ibi_probs: None,
+                ts_change_probs: Some(&ts_chg),
+                timeline_origin_sec: 0.0,
+            };
+            let feats_v4 = extract_beat_sync_features(
+                &notes,
+                &[],
+                &beats,
+                Some(&m1_in),
+                BM_FEATURE_DIM_V4,
+                0,
+            )
+            .unwrap();
+            let feats_v7 = extract_beat_sync_features(
+                &notes,
+                &[],
+                &beats,
+                Some(&m1_in),
+                BM_FEATURE_DIM_V7,
+                0,
+            )
+            .unwrap();
+            assert_eq!(feats_v7.rows, n_len);
+            assert_eq!(feats_v7.cols, 128);
+            for i in 0..n_len {
+                for c in 0..128 {
+                    assert!(feats_v7.get(i, c).is_finite());
+                }
+                for c in 0..96 {
+                    assert_eq!(
+                        feats_v7.get(i, c).to_bits(),
+                        feats_v4.get(i, c).to_bits(),
+                        "v4/v7 mismatch at row={i} col={c} for n_len={n_len}"
+                    );
+                }
+            }
+        }
+
+        // 2. Bucket sums of 96..113 match 45..47, regime shift contrasts & opening ramp
+        let n_b = 20;
+        let origin = 1.0_f64;
+        let beats: Vec<f64> = (0..n_b).map(|i| origin + 0.5 * (i as f64)).collect();
+        let mut notes = Vec::new();
+        for (i, &b) in beats.iter().enumerate() {
+            let n_sub = if i < 10 { 1 } else { 4 };
+            let pc_base = if i < 10 { 60 } else { 61 };
+            for s in 0..n_sub {
+                notes.push(NoteEvent {
+                    onset_sec: b + (s as f64) * (0.5 / (n_sub as f64)),
+                    offset_sec: b + (s as f64) * (0.5 / (n_sub as f64)) + 0.1,
+                    pitch: pc_base + ((s % 2) as i32),
+                    velocity: 80,
+                    note_id: format!("m_{i}_{s}"),
+                });
+            }
+        }
+        // n_tok covers first 16 beats (0.0..8.0s at 0.04s/tok = 200 tokens -> max_tok_t = 7.96s)
+        // Beat 19 (9.5s) sits well beyond token end to test out-of-range guard -> col[114] == 0.0
+        let n_tok = 200_usize;
+        let n_f = n_tok * M1_STRIDE;
+        let ev_p = vec![0.25_f32; n_f * 3];
+        let mut grp_lg = vec![-3.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        let mut wts_lg = vec![-3.0_f32; n_tok * NUM_WRITTEN_TS];
+        let mut ts_chg = vec![0.0_f32; n_tok];
+        let tok_10 = 125_usize; // 5.0s / (2 / 50Hz) = 125
+        for t in 0..n_tok {
+            if t < tok_10 {
+                // Before beat 10 (5.0s -> tok 125): grouping 2, WTS 1
+                grp_lg[t * NUM_PULSE_GROUPINGS + 2] = 4.0;
+                wts_lg[t * NUM_WRITTEN_TS + 1] = 4.0;
+            } else {
+                // From beat 10 onward: grouping 3, WTS 6
+                grp_lg[t * NUM_PULSE_GROUPINGS + 3] = 4.0;
+                wts_lg[t * NUM_WRITTEN_TS + 6] = 4.0;
+            }
+        }
+        // Spike at beat 10 (tok 125), plus trailing spike at last token 199 and NaN/clamping checks
+        ts_chg[tok_10] = 1.4; // should clamp to 1.0
+        ts_chg[tok_10 + 1] = f32::NAN;
+        ts_chg[tok_10 - 1] = -0.2; // should clamp to 0.0
+        ts_chg[n_tok - 1] = 0.9; // should NOT leak into out-of-range beat 19
+        let tok_hop = (M1_STRIDE as f64) / FRAME_RATE_HZ;
+        assert!(beats[19] - origin > ((n_tok - 1) as f64) * tok_hop + 0.50 + tok_hop);
+
+        let m1_full = M1SummaryInput {
+            event_probs: Some((&ev_p, n_f, 3)),
+            grouping_logits: Some((&grp_lg, n_tok, NUM_PULSE_GROUPINGS)),
+            written_ts_logits: Some((&wts_lg, n_tok, NUM_WRITTEN_TS)),
+            subbeat_probs: None,
+            ibi_probs: None,
+            ts_change_probs: Some(&ts_chg),
+            timeline_origin_sec: origin,
+        };
+        let feats_v4 = extract_beat_sync_features(
+            &notes,
+            &[],
+            &beats,
+            Some(&m1_full),
+            BM_FEATURE_DIM_V4,
+            5,
+        )
+        .unwrap();
+        let feats_v7 = extract_beat_sync_features(
+            &notes,
+            &[],
+            &beats,
+            Some(&m1_full),
+            BM_FEATURE_DIM_V7,
+            5,
+        )
+        .unwrap();
+
+        let buckets = wts_denom_buckets();
+        for i in 0..n_b {
+            for c in 0..96 {
+                assert_eq!(feats_v7.get(i, c).to_bits(), feats_v4.get(i, c).to_bits());
+            }
+            for b_i in 0..3 {
+                let mut sum_cls = 0.0_f64;
+                for &cls_id in &buckets[b_i] {
+                    sum_cls += feats_v7.get(i, 96 + cls_id) as f64;
+                }
+                assert!(
+                    (sum_cls - (feats_v7.get(i, 45 + b_i) as f64)).abs() < 1e-5,
+                    "bucket {b_i} mismatch at beat {i}"
+                );
+            }
+            assert_eq!(feats_v7.get(i, 116), 1.0);
+            let exp_ramp = (((i + 5) as f64) / 32.0).min(1.0) as f32;
+            assert!((feats_v7.get(i, 127) - exp_ramp).abs() < 1e-6);
+        }
+        // Check out-of-range beat 19 is strictly 0.0 (never clamped to tok 99)
+        assert_eq!(feats_v7.get(19, 114), 0.0);
+        // Check beat 10 has clamped peak 1.0 and prominence 1.0
+        assert_eq!(feats_v7.get(10, 114), 1.0);
+        assert_eq!(feats_v7.get(10, 115), 1.0);
+        // Check beat 0 has zero L/R boundary contrasts (|L| == 0)
+        for c in 117..=126 {
+            assert_eq!(feats_v7.get(0, c), 0.0);
+        }
+        // Check M1 & symbolic boundary signals peak cleanly and match exact L/R window math at beat 10
+        assert!(feats_v7.get(10, 117) > 0.7);
+        assert!(feats_v7.get(10, 119) > 0.7);
+        assert!(feats_v7.get(10, 121) > 0.2);
+        assert!(feats_v7.get(10, 123) > 0.1);
+        assert!(feats_v7.get(10, 125) > 0.2);
+        let mean_col = |col: usize, lo: usize, hi: usize| -> f64 {
+            ((lo..hi).map(|idx| feats_v7.get(idx, col) as f64).sum::<f64>()) / ((hi - lo) as f64)
+        };
+        let exp_121 = (mean_col(21, 10, 14) - mean_col(21, 6, 10)).clamp(-2.0, 2.0) as f32;
+        let exp_123 = (mean_col(4, 10, 14) - mean_col(4, 6, 10)).clamp(-2.0, 2.0) as f32;
+        let exp_124 = (mean_col(4, 10, 18) - mean_col(4, 2, 10)).clamp(-2.0, 2.0) as f32;
+        let exp_126 = (mean_col(0, 10, 14) - mean_col(0, 6, 10)).clamp(-1.5, 1.5) as f32;
+        assert!((feats_v7.get(10, 121) - exp_121).abs() < 1e-6);
+        assert!((feats_v7.get(10, 123) - exp_123).abs() < 1e-6);
+        assert!((feats_v7.get(10, 124) - exp_124).abs() < 1e-6);
+        assert!((feats_v7.get(10, 126) - exp_126).abs() < 1e-6);
+
+        // 3. Prominence strict exclusion of [i-1, i, i+1]
+        let mut ts_adj = vec![0.0_f32; n_tok];
+        // Place huge peaks ONLY at beat 9 (4.5s -> tok 112), beat 10 (5.0s -> tok 125), and beat 11 (5.5s -> tok 137)
+        ts_adj[112] = 0.8;
+        ts_adj[125] = 0.8;
+        ts_adj[137] = 0.8;
+        let m1_adj = M1SummaryInput {
+            ts_change_probs: Some(&ts_adj),
+            timeline_origin_sec: origin,
+            ..Default::default()
+        };
+        let feats_adj =
+            extract_beat_sync_features(&notes, &[], &beats, Some(&m1_adj), BM_FEATURE_DIM_V7, 0)
+                .unwrap();
+        // Adjacent peak at beat 9 MUST be excluded from beat 10 baseline => prominence at beat 10 stays 0.8
+        assert!((feats_adj.get(10, 114) - 0.8).abs() < 1e-6);
+        assert!((feats_adj.get(10, 115) - 0.8).abs() < 1e-6);
+        // Also missing written_ts_logits / grouping_logits leave 96..113 & 117..120 strictly 0.0, while 116 == 1.0
+        for c in 96..114 {
+            assert_eq!(feats_adj.get(10, c), 0.0);
+        }
+        for c in 117..=120 {
+            assert_eq!(feats_adj.get(10, c), 0.0);
+        }
+        assert_eq!(feats_adj.get(10, 116), 1.0);
+
+        // 4. Missing ts_change_probs keeps 114..116 at 0.0 independently while written_ts populates 96..113,119..120
+        let m1_no_chg = M1SummaryInput {
+            written_ts_logits: Some((&wts_lg, n_tok, NUM_WRITTEN_TS)),
+            timeline_origin_sec: origin,
+            ..Default::default()
+        };
+        let feats_no_chg = extract_beat_sync_features(
+            &notes,
+            &[],
+            &beats,
+            Some(&m1_no_chg),
+            BM_FEATURE_DIM_V7,
+            0,
+        )
+        .unwrap();
+        assert_eq!(feats_no_chg.get(10, 114), 0.0);
+        assert_eq!(feats_no_chg.get(10, 115), 0.0);
+        assert_eq!(feats_no_chg.get(10, 116), 0.0);
+        assert!(feats_no_chg.get(10, 119) > 0.7);
+
+        // 5. No m1_preds still populates symbolic 121..127 and keeps M1 96..120 strictly 0.0
+        let feats_sym =
+            extract_beat_sync_features(&notes, &[], &beats, None, BM_FEATURE_DIM_V7, 0).unwrap();
+        for c in 96..121 {
+            assert_eq!(feats_sym.get(10, c), 0.0);
+        }
+        assert!(feats_sym.get(10, 121) > 0.5);
+        assert_eq!(feats_sym.get(0, 127), 0.0);
     }
 }

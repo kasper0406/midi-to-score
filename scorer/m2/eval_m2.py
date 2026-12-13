@@ -107,6 +107,9 @@ from .train_model2 import (
     load_model2_checkpoint,
 )
 from .vocab import (
+    BM_FEATURE_DIM,
+    BM_FEATURE_DIM_V4,
+    BM_FEATURE_DIM_V7,
     FRAME_HOP_SEC,
     M1_INPUT_DIM,
     M1_INPUT_DIM_V7,
@@ -251,7 +254,7 @@ def _is_standard_model_dims(
     if beat_metre_model is not None:
         cfg_bm = getattr(beat_metre_model, "config", None)
         bm_dim = int(getattr(cfg_bm, "feature_dim", 96) or 96)
-        if bm_dim not in (48, 96):
+        if bm_dim not in (BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7):
             return False
     if model2 is not None:
         p1_cfg = getattr(getattr(model2, "pass1", None), "config", None)
@@ -318,10 +321,11 @@ def _build_runtime_config_v2(
         if isinstance(models_map.get("beat_metre_transformer"), dict):
             bm_m = models_map["beat_metre_transformer"]
             ish = bm_m.get("input_shapes", {})
-            if isinstance(ish.get("x"), list) and len(ish["x"]) == 3:
-                if bm_max_beats > 0:
-                    ish["x"][1] = bm_max_beats
-                ish["x"][2] = fs["beat_metre_feature_dim"]
+            for in_key in ("x", "x_beats"):
+                if isinstance(ish.get(in_key), list) and len(ish[in_key]) == 3:
+                    if bm_max_beats > 0:
+                        ish[in_key][1] = bm_max_beats
+                    ish[in_key][2] = fs["beat_metre_feature_dim"]
             if bm_max_beats > 0 and isinstance(ish.get("valid_mask"), list) and len(ish["valid_mask"]) == 2:
                 ish["valid_mask"][1] = bm_max_beats
             if bm_max_beats > 0:

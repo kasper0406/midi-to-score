@@ -16,6 +16,7 @@ pub const M1_GLOBAL_DIM: usize = 64;
 pub const BM_MAX_BEATS: usize = 1024;
 pub const BM_FEATURE_DIM: usize = 48;
 pub const BM_FEATURE_DIM_V4: usize = 96;
+pub const BM_FEATURE_DIM_V7: usize = 128;
 
 pub const EVENT_NO_EVENT: usize = 0;
 pub const EVENT_OTHER_BEAT: usize = 1;

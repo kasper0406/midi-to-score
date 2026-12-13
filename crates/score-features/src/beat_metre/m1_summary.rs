@@ -1,9 +1,9 @@
-//! Model 1 prediction summary pooling into BeatMetre feature channels (`32..47` and `90..95`).
+//! Model 1 prediction summary pooling into BeatMetre feature channels (`32..47`, `90..95`, and `96..120`).
 
-use score_domain::numeric::{round_decimal_12, round_ties_even};
+use score_domain::numeric::{median_f64, round_decimal_12, round_ties_even};
 use score_domain::vocabulary::{
-    ibi_bin_centers_f32, BM_FEATURE_DIM, BM_FEATURE_DIM_V4, FRAME_RATE_HZ, IBI_BASE_SEC,
-    IBI_BINS_PER_OCTAVE, M1_STRIDE, NUM_IBI_BINS, WRITTEN_TS_NAMES,
+    ibi_bin_centers_f32, BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7, FRAME_RATE_HZ,
+    IBI_BASE_SEC, IBI_BINS_PER_OCTAVE, M1_STRIDE, NUM_IBI_BINS, WRITTEN_TS_NAMES,
 };
 use score_domain::{ScoreError, ScoreResult};
 
@@ -17,7 +17,101 @@ pub struct M1SummaryInput<'a> {
     pub written_ts_logits: Option<(&'a [f32], usize, usize)>,
     pub subbeat_probs: Option<&'a [f32]>,
     pub ibi_probs: Option<(&'a [f32], usize, usize)>,
+    pub ts_change_probs: Option<&'a [f32]>,
     pub timeline_origin_sec: f64,
+}
+
+/// Half-open beat window bounds `(l_lo, l_hi, r_lo, r_hi, support)` for L/R change contrasts.
+#[inline]
+pub(crate) fn half_open_lr_bounds(
+    i: usize,
+    k: usize,
+    n_b: usize,
+) -> Option<(usize, usize, usize, usize, f64)> {
+    if k == 0 || i == 0 || i >= n_b {
+        return None;
+    }
+    let l_lo = i.saturating_sub(k);
+    let l_hi = i;
+    let r_lo = i;
+    let r_hi = (i + k).min(n_b);
+    let n_l = l_hi - l_lo;
+    let n_r = r_hi - r_lo;
+    if n_l == 0 || n_r == 0 {
+        return None;
+    }
+    let support = (n_l.min(n_r) as f64) / (k as f64);
+    Some((l_lo, l_hi, r_lo, r_hi, support))
+}
+
+/// Support-weighted scalar difference `((mean_R - mean_L) * support).clamp(lo, hi)` at lag `k`.
+pub(crate) fn compute_lr_scalar_contrast(
+    feats: &MatrixF32,
+    col: usize,
+    k: usize,
+    lo: f64,
+    hi: f64,
+) -> Vec<f32> {
+    let n_b = feats.rows;
+    let mut out = vec![0.0_f32; n_b];
+    if n_b < 2 || col >= feats.cols || k == 0 {
+        return out;
+    }
+    let mut cs = vec![0.0_f64; n_b + 1];
+    for i in 0..n_b {
+        let v = feats.get(i, col) as f64;
+        cs[i + 1] = cs[i] + if v.is_finite() { v } else { 0.0 };
+    }
+    for i in 0..n_b {
+        if let Some((l_lo, l_hi, r_lo, r_hi, support)) = half_open_lr_bounds(i, k, n_b) {
+            let mean_l = (cs[l_hi] - cs[l_lo]) / ((l_hi - l_lo) as f64);
+            let mean_r = (cs[r_hi] - cs[r_lo]) / ((r_hi - r_lo) as f64);
+            out[i] = ((mean_r - mean_l) * support).clamp(lo, hi) as f32;
+        }
+    }
+    out
+}
+
+/// Support-weighted total variation distance `0.5 * ||mean_L - mean_R||_1 * support` over probability slice.
+fn compute_lr_tv_distances(
+    feats: &MatrixF32,
+    col_start: usize,
+    col_count: usize,
+    k: usize,
+) -> Vec<f32> {
+    let n_b = feats.rows;
+    let mut out = vec![0.0_f32; n_b];
+    if n_b < 2 || col_count == 0 || col_start + col_count > feats.cols || k == 0 {
+        return out;
+    }
+    let mut cs = vec![0.0_f64; (n_b + 1) * col_count];
+    for i in 0..n_b {
+        let row = &feats.data[i * feats.cols + col_start..i * feats.cols + col_start + col_count];
+        let prev = i * col_count;
+        let cur = (i + 1) * col_count;
+        for c in 0..col_count {
+            let v = row[c] as f64;
+            cs[cur + c] = cs[prev + c] + if v.is_finite() { v } else { 0.0 };
+        }
+    }
+    for i in 0..n_b {
+        if let Some((l_lo, l_hi, r_lo, r_hi, support)) = half_open_lr_bounds(i, k, n_b) {
+            let inv_l = 1.0 / ((l_hi - l_lo) as f64);
+            let inv_r = 1.0 / ((r_hi - r_lo) as f64);
+            let l_lo_base = l_lo * col_count;
+            let l_hi_base = l_hi * col_count;
+            let r_lo_base = r_lo * col_count;
+            let r_hi_base = r_hi * col_count;
+            let mut l1 = 0.0_f64;
+            for c in 0..col_count {
+                let ml = (cs[l_hi_base + c] - cs[l_lo_base + c]) * inv_l;
+                let mr = (cs[r_hi_base + c] - cs[r_lo_base + c]) * inv_r;
+                l1 += (ml - mr).abs();
+            }
+            out[i] = (0.5 * l1 * support) as f32;
+        }
+    }
+    out
 }
 
 /// Round to 9 decimal places using round-half-to-even, matching Python `np.round(x, 9)`.
@@ -125,7 +219,7 @@ fn frame_idx_for_time(t_sec: f64, n_f: usize) -> usize {
     f.clamp(0, (n_f - 1) as isize) as usize
 }
 
-/// Populate BeatMetre feature channels `32..47` (+ `90..95` when `feats.cols >= 96`) from Model 1 predictions.
+/// Populate BeatMetre feature channels `32..47` (+ `90..95` when `>= 96`, `96..120` when `>= 128`) from Model 1 predictions.
 pub fn fill_m1_summary_features(
     feats: &mut MatrixF32,
     beats_sec: &[f64],
@@ -197,8 +291,10 @@ pub fn fill_m1_summary_features(
         _ => 0,
     };
 
+    let mut has_m1_grp = false;
     if let Some((grp_lg, n_t, n_c)) = m1.grouping_logits {
         if n_t > 0 && n_c > 0 {
+            has_m1_grp = true;
             let grp_p = softmax_rows_f32(grp_lg, n_t, n_c)?;
             let tok_stride = if n_f > 0 {
                 (round_ties_even((n_f as f64) / (n_t as f64)) as usize).max(1)
@@ -227,8 +323,10 @@ pub fn fill_m1_summary_features(
         }
     }
 
+    let mut has_m1_wts = false;
     if let Some((wts_lg, n_t, n_c)) = m1.written_ts_logits {
         if n_t > 0 && n_c > 0 {
+            has_m1_wts = true;
             let wts_p = softmax_rows_f32(wts_lg, n_t, n_c)?;
             let tok_stride = if n_f > 0 {
                 (round_ties_even((n_f as f64) / (n_t as f64)) as usize).max(1)
@@ -249,6 +347,21 @@ pub fn fill_m1_summary_features(
                     cs_w[(t + 1) * 3 + b_i] = cs_w[t * 3 + b_i] + sum_b;
                 }
             }
+            let copy_wts_c = n_c.min(18);
+            let cs_w_full = if feats.cols >= BM_FEATURE_DIM_V7 && copy_wts_c > 0 {
+                let mut cs = vec![0.0_f64; (n_t + 1) * copy_wts_c];
+                for t in 0..n_t {
+                    let src = &wts_p[t * n_c..(t + 1) * n_c];
+                    let prev = t * copy_wts_c;
+                    let cur = (t + 1) * copy_wts_c;
+                    for c in 0..copy_wts_c {
+                        cs[cur + c] = cs[prev + c] + (src[c] as f64);
+                    }
+                }
+                Some(cs)
+            } else {
+                None
+            };
             for i in 0..n_b {
                 let (t_lo, t_hi) = tok_span_for_beat(b_m1[i], ibis[i], tok_stride, n_t);
                 let inv_cnt = 1.0 / ((t_hi - t_lo) as f64);
@@ -256,6 +369,12 @@ pub fn fill_m1_summary_features(
                 for b_i in 0..3 {
                     row[45 + b_i] =
                         ((cs_w[t_hi * 3 + b_i] - cs_w[t_lo * 3 + b_i]) * inv_cnt) as f32;
+                }
+                if let Some(ref cs) = cs_w_full {
+                    for c in 0..copy_wts_c {
+                        row[96 + c] = ((cs[t_hi * copy_wts_c + c] - cs[t_lo * copy_wts_c + c])
+                            * inv_cnt) as f32;
+                    }
                 }
             }
         }
@@ -317,6 +436,89 @@ pub fn fill_m1_summary_features(
                         row[col_off] = (cs_row[hi_k] - cs_row[lo_k]).clamp(0.0, 1.0) as f32;
                     }
                 }
+            }
+        }
+    }
+
+    if feats.cols >= BM_FEATURE_DIM_V7 {
+        let mut peaks = vec![0.0_f64; n_b];
+        let has_ts_chg = m1.ts_change_probs.is_some_and(|s| !s.is_empty());
+        if let Some(chg_p) = m1.ts_change_probs.filter(|s| !s.is_empty()) {
+            let n_tok = chg_p.len();
+            let tok_stride = if n_f > 0 {
+                (round_ties_even((n_f as f64) / (n_tok as f64)) as usize).max(1)
+            } else {
+                M1_STRIDE
+            };
+            let tok_hop = (tok_stride as f64) / FRAME_RATE_HZ;
+            let scale = FRAME_RATE_HZ / (tok_stride as f64);
+            let max_tok_t = ((n_tok - 1) as f64) * tok_hop;
+            for i in 0..n_b {
+                let half_win = (0.45 * ibis[i]).max(0.20).clamp(0.20, 0.50);
+                if !b_m1[i].is_finite() || b_m1[i] > max_tok_t + half_win + tok_hop {
+                    continue;
+                }
+                let t_lo_f = round_decimal_9((b_m1[i] - half_win) * scale).floor();
+                let t_lo = t_lo_f.clamp(0.0, n_tok as f64) as usize;
+                let t_hi_f = round_decimal_9((b_m1[i] + half_win) * scale).ceil();
+                let t_hi = t_hi_f.clamp(0.0, n_tok as f64) as usize;
+                if t_lo < t_hi && t_lo < n_tok {
+                    let mut max_v: Option<f64> = None;
+                    for &raw in &chg_p[t_lo..t_hi] {
+                        let v = raw as f64;
+                        if v.is_finite() {
+                            let vc = v.clamp(0.0, 1.0);
+                            max_v = Some(match max_v {
+                                Some(prev) => prev.max(vc),
+                                None => vc,
+                            });
+                        }
+                    }
+                    if let Some(mv) = max_v {
+                        peaks[i] = mv;
+                    }
+                }
+            }
+        }
+        for i in 0..n_b {
+            let row = feats.row_mut(i);
+            row[114] = peaks[i] as f32;
+            row[116] = if has_ts_chg { 1.0 } else { 0.0 };
+        }
+        let mut surr = Vec::with_capacity(10);
+        for i in 0..n_b {
+            surr.clear();
+            let l_lo = i.saturating_sub(6);
+            let l_hi = i.saturating_sub(1);
+            for j in l_lo..l_hi {
+                surr.push(peaks[j]);
+            }
+            let r_lo = (i + 2).min(n_b);
+            let r_hi = (i + 7).min(n_b);
+            for j in r_lo..r_hi {
+                surr.push(peaks[j]);
+            }
+            let base = if surr.is_empty() {
+                0.0
+            } else {
+                median_f64(&surr)?
+            };
+            feats.set(i, 115, (peaks[i] - base).clamp(0.0, 1.0) as f32);
+        }
+        if has_m1_grp {
+            let tv4 = compute_lr_tv_distances(feats, 35, 10, 4);
+            let tv8 = compute_lr_tv_distances(feats, 35, 10, 8);
+            for i in 0..n_b {
+                feats.set(i, 117, tv4[i]);
+                feats.set(i, 118, tv8[i]);
+            }
+        }
+        if has_m1_wts {
+            let tv4 = compute_lr_tv_distances(feats, 96, 18, 4);
+            let tv8 = compute_lr_tv_distances(feats, 96, 18, 8);
+            for i in 0..n_b {
+                feats.set(i, 119, tv4[i]);
+                feats.set(i, 120, tv8[i]);
             }
         }
     }

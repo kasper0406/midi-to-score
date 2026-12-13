@@ -49,6 +49,7 @@ from .model1_nnx import (
 from .vocab import (
     BM_FEATURE_DIM,
     BM_FEATURE_DIM_V4,
+    BM_FEATURE_DIM_V7,
     BM_MAX_BEATS,
     FRAME_RATE_HZ,
     IBI_BASE_SEC,
@@ -87,7 +88,7 @@ OCTAVE_DOUBLE: int = 2 # Beats are 2.0x too fast (tracking subdivisions)
 @dataclass(frozen=True)
 class BeatMetreConfig:
     max_beats: int = BM_MAX_BEATS       # 1024
-    feature_dim: int = BM_FEATURE_DIM   # 48
+    feature_dim: int = BM_FEATURE_DIM   # 48 (v3), 96 (v4), or 128 (v7)
     d_model: int = 128
     num_heads: int = 4
     num_layers: int = 4
@@ -95,10 +96,28 @@ class BeatMetreConfig:
     dropout_rate: float = 0.15
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
+    global_feature_dim: int = 0         # 0 -> feature_dim; for v7: 96 (trunk consumes x[..., :96])
+    local_residual_dim: int = 0         # 0 = legacy BM v5; 64 = v7 Core ML-safe directional L/R branch
+
+
+BM_MAX_SEGS: int = 24
+BM_MAX_POS_BNDS: int = 16
+BM_MAX_NEG_BNDS: int = 16
+
+
+def _build_compat_grp_wts_mask() -> np.ndarray:
+    mask = np.zeros((NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS), dtype=np.float32)
+    for g in range(NUM_PULSE_GROUPINGS):
+        for w in compatible_written_ts_ids(g):
+            mask[g, w] = 1.0
+    return mask
+
+
+_COMPAT_GRP_WTS_MASK: np.ndarray = _build_compat_grp_wts_mask()
 
 
 class BeatMetreTransformerNNX(nnx.Module):
-    """Static-shape Core ML–safe 4-layer RoPE Beat-Synchronous Transformer (~0.68M params)."""
+    """Static-shape Core ML–safe 4-layer RoPE Beat-Synchronous Transformer (+ optional v7 local residual branch)."""
 
     def __init__(self, config: BeatMetreConfig = BeatMetreConfig(), *, rngs: nnx.Rngs) -> None:
         self.config = config
@@ -106,8 +125,15 @@ class BeatMetreTransformerNNX(nnx.Module):
         cdtype = resolve_jnp_dtype(config.compute_dtype)
         norm_dtype = jnp.float32 if cdtype == jnp.bfloat16 else None
         self.compute_dtype = cdtype
+        eff_global_dim = (
+            int(config.global_feature_dim)
+            if int(config.global_feature_dim) > 0
+            else int(config.feature_dim)
+        )
+        self.global_feature_dim = eff_global_dim
+        self.local_residual_dim = max(0, int(config.local_residual_dim))
 
-        self.in_proj = nnx.Linear(config.feature_dim, d, use_bias=True, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.in_proj = nnx.Linear(eff_global_dim, d, use_bias=True, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.in_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
         self.in_mlp = nnx.Linear(d, d, use_bias=True, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
 
@@ -131,6 +157,48 @@ class BeatMetreTransformerNNX(nnx.Module):
         self.written_ts_head = nnx.Linear(d, NUM_WRITTEN_TS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.octave_head = nnx.Linear(d, 3, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
 
+        if self.local_residual_dim > 0:
+            rdim = self.local_residual_dim
+            pdim = max(16, rdim // 2)
+            h_hid = max(64, rdim * 2)
+            z_dim = rdim + 9 * pdim + d
+            self.local_in_proj = nnx.Linear(
+                config.feature_dim, rdim, use_bias=True, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs
+            )
+            self.local_in_norm = nnx.LayerNorm(rdim, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
+            self.local_pool_proj = nnx.Linear(
+                rdim, pdim, use_bias=True, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs
+            )
+            self.local_mlp1 = nnx.Linear(
+                z_dim, h_hid, use_bias=True, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs
+            )
+            self.local_norm1 = nnx.LayerNorm(h_hid, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
+            self.local_drop = nnx.Dropout(rate=config.dropout_rate, rngs=rngs)
+            self.local_mlp2 = nnx.Linear(
+                h_hid, rdim, use_bias=True, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs
+            )
+            self.local_norm2 = nnx.LayerNorm(rdim, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
+            self.local_grp_head = nnx.Linear(
+                rdim,
+                NUM_PULSE_GROUPINGS,
+                use_bias=True,
+                dtype=cdtype,
+                param_dtype=jnp.float32,
+                kernel_init=nnx.initializers.zeros,
+                bias_init=nnx.initializers.zeros,
+                rngs=rngs,
+            )
+            self.local_wts_head = nnx.Linear(
+                rdim,
+                NUM_WRITTEN_TS,
+                use_bias=True,
+                dtype=cdtype,
+                param_dtype=jnp.float32,
+                kernel_init=nnx.initializers.zeros,
+                bias_init=nnx.initializers.zeros,
+                rngs=rngs,
+            )
+
         cos, sin = precompute_rope_cos_sin(
             config.max_beats, d // config.num_heads, theta=config.base_rope_theta
         )
@@ -144,39 +212,87 @@ class BeatMetreTransformerNNX(nnx.Module):
         *,
         deterministic: bool = True,
         rngs: nnx.Rngs | None = None,
+        global_deterministic: Optional[bool] = None,
+        stop_global_grad: bool = False,
     ) -> Dict[str, jax.Array]:
         """Forward pass.
 
         Args:
-            x_beats: `[B, 1024, 48]` beat-synchronous symbolic + optional Model 1 feature tensor.
-            valid_mask: `[B, 1024]` float/bool validity mask (`1` valid beat, `0` pad).
+            x_beats: `[B, T, feature_dim]` beat-synchronous symbolic + optional Model 1 feature tensor.
+            valid_mask: `[B, T]` float/bool validity mask (`1` valid beat, `0` pad).
+            global_deterministic: Optional dropout control for the global trunk (`None -> deterministic`).
+            stop_global_grad: When `True`, stop gradients from the residual branch into global hidden `h`.
         """
         b = x_beats.shape[0]
+        seq_len = x_beats.shape[1]
         dt = x_beats.dtype
         mask_b = valid_mask > 0.5
         mask_f = mask_b.astype(dt)
         x = jnp.where(mask_b[:, :, None], x_beats, jnp.zeros_like(x_beats))
+        x_g = x[..., : self.global_feature_dim] if self.global_feature_dim < self.config.feature_dim else x
+        g_det = bool(deterministic if global_deterministic is None else global_deterministic)
+        g_rngs = None if g_det else rngs
 
         # Guarantee at least one True key per row for NaN-free softmax on empty inputs (zero scatter ops)
         has_any = jnp.any(mask_b, axis=1, keepdims=True)
         m0_safe = jnp.where(has_any, mask_b[:, :1], jnp.ones((b, 1), dtype=jnp.bool_))
         mask_safe = jnp.concatenate([m0_safe, mask_b[:, 1:]], axis=1)
 
-        h = jax.nn.gelu(self.in_norm(self.in_proj(x)).astype(dt))
+        h = jax.nn.gelu(self.in_norm(self.in_proj(x_g)).astype(dt))
         h = self.in_mlp(h)
         h = jnp.where(mask_b[:, :, None], h, jnp.zeros_like(h))
 
         cos = self.rope_cos[...]
         sin = self.rope_sin[...]
         for block in self.blocks:
-            h = block(h, mask_safe, cos, sin, deterministic=deterministic, rngs=rngs)
+            h = block(h, mask_safe, cos, sin, deterministic=g_det, rngs=g_rngs)
 
         h = self.out_norm(h).astype(dt) * mask_f[:, :, None]
+        db_lg = self.downbeat_head(h)[..., 0]
+        grp_lg = self.grouping_head(h)
+        wts_lg = self.written_ts_head(h)
+        oct_lg = self.octave_head(h)
+
+        if self.local_residual_dim > 0:
+            # Astra Variant B Core ML-safe Masked Directional L/R Pooling Branch (pure pad + fixed slices)
+            u = jax.nn.gelu(self.local_in_norm(self.local_in_proj(x)).astype(dt)) * mask_f[:, :, None]
+            p = self.local_pool_proj(u) * mask_f[:, :, None]
+            p_pad = jnp.pad(p, ((0, 0), (8, 8), (0, 0)))
+            m_pad = jnp.pad(mask_f, ((0, 0), (8, 8)))
+            one_dt = jnp.asarray(1.0, dtype=dt)
+            pool_feats = [u]
+            for k in (2, 4, 8):
+                l_sum = jnp.zeros_like(p)
+                l_cnt = jnp.zeros((b, seq_len), dtype=dt)
+                r_sum = jnp.zeros_like(p)
+                r_cnt = jnp.zeros((b, seq_len), dtype=dt)
+                for off in range(1, k + 1):
+                    ls = 8 - off
+                    l_sum = l_sum + p_pad[:, ls : ls + seq_len, :]
+                    l_cnt = l_cnt + m_pad[:, ls : ls + seq_len]
+                for off in range(0, k):
+                    rs = 8 + off
+                    r_sum = r_sum + p_pad[:, rs : rs + seq_len, :]
+                    r_cnt = r_cnt + m_pad[:, rs : rs + seq_len]
+                l_valid = (l_cnt > 0.5).astype(dt)[:, :, None] * mask_f[:, :, None]
+                r_valid = (r_cnt > 0.5).astype(dt)[:, :, None] * mask_f[:, :, None]
+                l_mean = (l_sum / jnp.maximum(one_dt, l_cnt[:, :, None])) * l_valid
+                r_mean = (r_sum / jnp.maximum(one_dt, r_cnt[:, :, None])) * r_valid
+                pool_feats.extend([l_mean, r_mean, (r_mean - l_mean) * mask_f[:, :, None]])
+
+            h_ctx = jax.lax.stop_gradient(h) if stop_global_grad else h
+            z = jnp.concatenate(pool_feats + [h_ctx], axis=-1)
+            r = jax.nn.gelu(self.local_norm1(self.local_mlp1(z)).astype(dt)) * mask_f[:, :, None]
+            r = self.local_drop(r, deterministic=deterministic, rngs=rngs) * mask_f[:, :, None]
+            r = jax.nn.gelu(self.local_norm2(self.local_mlp2(r)).astype(dt)) * mask_f[:, :, None]
+            grp_lg = grp_lg + self.local_grp_head(r) * mask_f[:, :, None]
+            wts_lg = wts_lg + self.local_wts_head(r) * mask_f[:, :, None]
+
         return {
-            "downbeat_logits": self.downbeat_head(h)[..., 0],     # [B, 1024]
-            "grouping_logits": self.grouping_head(h),             # [B, 1024, 10]
-            "written_ts_logits": self.written_ts_head(h),         # [B, 1024, 18]
-            "octave_logits": self.octave_head(h),                 # [B, 1024, 3]
+            "downbeat_logits": db_lg,     # [B, T]
+            "grouping_logits": grp_lg,    # [B, T, 10]
+            "written_ts_logits": wts_lg,  # [B, T, 18]
+            "octave_logits": oct_lg,      # [B, T, 3]
         }
 
 
@@ -251,7 +367,7 @@ def _fill_m1_summary_features(
     beats_sec: np.ndarray,
     m1_preds: Dict[str, np.ndarray],
 ) -> None:
-    """Populate channels `32..47` (+ `90..95` for 96-dim v4) from Model 1 frame/token predictions."""
+    """Populate channels `32..47` (+ `90..95` for 96-dim v4, `96..120` for 128-dim v7) from Model 1 predictions."""
     if len(beats_sec) == 0 or m1_preds is None:
         return
     _native.features_fill_m1_summary_features(
@@ -631,6 +747,8 @@ def save_beat_metre_checkpoint(path: Path, model: BeatMetreTransformerNNX, confi
         dropout_rate=config.dropout_rate,
         base_rope_theta=config.base_rope_theta,
         compute_dtype="float32",
+        global_feature_dim=int(config.global_feature_dim),
+        local_residual_dim=int(config.local_residual_dim),
     )
     payload = {"config": asdict(export_cfg), "params": params_np, "extra": extra}
     tmp = path.with_suffix(".tmp")
@@ -658,6 +776,163 @@ def load_beat_metre_checkpoint(path: Path) -> Tuple[BeatMetreTransformerNNX, dic
     nnx.replace_by_pure_dict(params, loaded)
     model = nnx.merge(graphdef, params, rest)
     return model, extra
+
+
+def _merge_matching_param_dict(
+    dst: dict,
+    src: Mapping[Any, Any],
+    prefix: str = "",
+    *,
+    allow_missing_top_prefixes: Tuple[str, ...] = ("local_",),
+) -> None:
+    """Recursively copy matching array leaves from `src` into `dst` (for v5->v7a & v7a->v7b warm-start)."""
+    if prefix:
+        extra_keys = sorted(str(k) for k in src.keys() if k not in dst)
+        if extra_keys:
+            raise ValueError(
+                f"Checkpoint param subtree {prefix!r} has unexpected keys not in target: {extra_keys}"
+            )
+    for k, dv in dst.items():
+        p_name = f"{prefix}.{k}" if prefix else str(k)
+        if k not in src:
+            if (not prefix) and any(str(k).startswith(pfx) for pfx in allow_missing_top_prefixes):
+                continue
+            raise ValueError(f"--init-from-ckpt missing required global parameter {p_name!r}")
+        sv = src[k]
+        if isinstance(dv, dict):
+            if not isinstance(sv, Mapping):
+                raise ValueError(f"Checkpoint param subtree {p_name!r} expected dict, got {type(sv).__name__}")
+            _merge_matching_param_dict(dv, sv, prefix=p_name, allow_missing_top_prefixes=())
+        else:
+            arr = np.asarray(sv, dtype=np.float32)
+            if tuple(arr.shape) != tuple(dv.shape):
+                raise ValueError(
+                    f"Checkpoint param {p_name!r} shape mismatch: checkpoint {arr.shape} vs target {tuple(dv.shape)}"
+                )
+            dst[k] = jnp.asarray(arr, dtype=jnp.float32)
+
+
+def load_or_init_beat_metre_v7(
+    init_from_ckpt: Optional[Path],
+    target_cfg: BeatMetreConfig,
+    *,
+    rngs: nnx.Rngs,
+) -> Tuple[BeatMetreTransformerNNX, dict]:
+    """Initialize a BeatMetre model cleanly or warm-start global (v5) / full (v7a) weights from `init_from_ckpt`."""
+    model = BeatMetreTransformerNNX(target_cfg, rngs=rngs)
+    if init_from_ckpt is None:
+        return model, {}
+    with Path(init_from_ckpt).open("rb") as f:
+        payload = pickle.load(f)
+    src_cfg = payload.get("config", {}) or {}
+    src_global_dim = int(src_cfg.get("global_feature_dim") or src_cfg.get("feature_dim", 0) or 0)
+    tgt_global_dim = (
+        int(target_cfg.global_feature_dim) if int(target_cfg.global_feature_dim) > 0 else int(target_cfg.feature_dim)
+    )
+    if src_global_dim != tgt_global_dim:
+        raise ValueError(
+            f"--init-from-ckpt global feature dim {src_global_dim} != target global dim {tgt_global_dim}"
+        )
+    if "num_layers" in src_cfg and int(src_cfg["num_layers"]) != int(target_cfg.num_layers):
+        raise ValueError(
+            f"--init-from-ckpt num_layers {int(src_cfg['num_layers'])} != target num_layers {int(target_cfg.num_layers)}"
+        )
+    graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+    dst_pure = nnx.to_pure_dict(params)
+    raw_src = {k: v for k, v in payload["params"].items() if k not in _RETIRED_BM_PARAM_KEYS}
+    _merge_matching_param_dict(dst_pure, raw_src)
+    nnx.replace_by_pure_dict(params, dst_pure)
+    model = nnx.merge(graphdef, params, rest)
+    return model, dict(payload.get("extra", {}) or {})
+
+
+def _param_path_parts(path: Sequence[Any]) -> Tuple[str, ...]:
+    parts: List[str] = []
+    for elem in path:
+        if hasattr(elem, "name") and elem.name is not None:
+            parts.append(str(elem.name))
+        elif hasattr(elem, "key") and elem.key is not None:
+            parts.append(str(elem.key))
+        elif hasattr(elem, "idx") and elem.idx is not None:
+            parts.append(str(elem.idx))
+        else:
+            parts.append(str(elem))
+    return tuple(parts)
+
+
+def build_beat_metre_stage_optimizer(
+    params_state: Any,
+    *,
+    train_stage: str,
+    schedule: optax.Schedule,
+    num_layers: int,
+    trunk_ft_scale: float = 0.30,
+    weight_decay: float = 1e-2,
+    grad_clip_norm: float = 1.0,
+) -> Tuple[optax.GradientTransformation, Any]:
+    """Build stage-specific optimizer & exact leaf label tree (`trainable` / `trunk_ft` / `frozen`)."""
+    stage = str(train_stage).strip().lower()
+    if stage not in ("scratch", "v7a", "v7b"):
+        raise ValueError(f"Unsupported train_stage={train_stage!r} (expected scratch|v7a|v7b)")
+
+    last_block_key = str(max(0, int(num_layers) - 1))
+
+    def _classify(path: Sequence[Any], _leaf: Any) -> str:
+        parts = _param_path_parts(path)
+        top = parts[0] if parts else ""
+        if stage == "scratch":
+            return "trainable"
+        if top.startswith("local_"):
+            return "trainable"
+        if stage == "v7a":
+            return "frozen"
+        # stage == "v7b": unfreeze local_* + blocks[-1], out_norm, grouping_head, written_ts_head
+        if top in ("out_norm", "grouping_head", "written_ts_head"):
+            return "trunk_ft"
+        if top == "blocks" and len(parts) > 1 and parts[1] == last_block_key:
+            return "trunk_ft"
+        return "frozen"
+
+    param_labels = jax.tree_util.tree_map_with_path(_classify, params_state)
+    if not any(lbl != "frozen" for lbl in jax.tree_util.tree_leaves(param_labels)):
+        raise ValueError(f"train_stage={stage!r} produced zero trainable parameters")
+    if stage == "scratch":
+        return build_muon_optimizer(schedule, weight_decay=2e-2, grad_clip_norm=grad_clip_norm), param_labels
+
+    local_tx = optax.chain(
+        optax.clip_by_global_norm(float(grad_clip_norm)),
+        optax.adamw(learning_rate=schedule, weight_decay=float(weight_decay)),
+    )
+    if stage == "v7a":
+        tx = optax.multi_transform(
+            {"trainable": local_tx, "frozen": optax.set_to_zero()},
+            param_labels,
+        )
+        return tx, param_labels
+
+    def _trunk_sched(count: Any) -> Any:
+        return float(trunk_ft_scale) * schedule(count)
+
+    trunk_tx = optax.chain(
+        optax.clip_by_global_norm(float(grad_clip_norm)),
+        optax.adamw(learning_rate=_trunk_sched, weight_decay=float(weight_decay)),
+    )
+    tx = optax.multi_transform(
+        {"trainable": local_tx, "trunk_ft": trunk_tx, "frozen": optax.set_to_zero()},
+        param_labels,
+    )
+    return tx, param_labels
+
+
+def _probs_sym_js(pa: jax.Array, pb: jax.Array) -> jax.Array:
+    """Symmetric Jensen-Shannon divergence between probability vectors `[..., C]`."""
+    pa_f = pa.astype(jnp.float32)
+    pb_f = pb.astype(jnp.float32)
+    pa_s = jnp.maximum(1e-7, pa_f)
+    pb_s = jnp.maximum(1e-7, pb_f)
+    m_s = jnp.maximum(1e-7, 0.5 * (pa_f + pb_f))
+    log_m = jnp.log(m_s)
+    return 0.5 * (jnp.sum(pa_f * (jnp.log(pa_s) - log_m), axis=-1) + jnp.sum(pb_f * (jnp.log(pb_s) - log_m), axis=-1))
 
 
 def _symmetric_js_divergence(
@@ -689,8 +964,17 @@ def compute_beat_metre_loss(
     w_grouping: Optional[float] = None,
     w_written_ts: Optional[float] = None,
     w_octave: Optional[float] = None,
+    w_seg: float = 0.0,
+    w_bnd: float = 0.0,
+    w_neg_bnd: float = 0.0,
+    bnd_margin: float = 0.5,
+    w_kl_anchor: float = 0.0,
+    ref_out: Optional[Dict[str, jax.Array]] = None,
+    global_deterministic: Optional[bool] = None,
+    stop_global_grad: bool = False,
+    return_v7_metrics: bool = False,
 ) -> Tuple[jax.Array, Dict[str, jax.Array]]:
-    """Multi-task loss for BeatMetreTransformerNNX (beat emission heads & jitter consistency JS)."""
+    """Multi-task loss for BeatMetreTransformerNNX (per-beat heads, segment balance, +/- boundaries, & jitter)."""
     cdtype = model.compute_dtype if model.compute_dtype is not None else jnp.float32
     eff_w_db = float(1.00 if w_downbeat is None else w_downbeat)
     eff_w_grp = float(0.70 if w_grouping is None else w_grouping)
@@ -701,7 +985,14 @@ def compute_beat_metre_loss(
     v_mask = batch["valid_mask"].astype(jnp.float32)
     m_mask = batch["metre_mask"].astype(jnp.float32) * v_mask  # 1 only on true aligned 1x beats
     o_mask = (batch["octave_mask"].astype(jnp.float32) if "octave_mask" in batch else v_mask) * v_mask
-    out = model(x, v_mask, deterministic=deterministic, rngs=rngs)
+    out = model(
+        x,
+        v_mask,
+        deterministic=deterministic,
+        rngs=rngs,
+        global_deterministic=global_deterministic,
+        stop_global_grad=stop_global_grad,
+    )
 
     # 1. Downbeat phase BCE (mildly balanced pos weight = 2.0 so 3/4 and 4/4 downbeats stay crisp)
     db_lg = out["downbeat_logits"].astype(jnp.float32)
@@ -725,19 +1016,37 @@ def compute_beat_metre_loss(
     loss_wts = jnp.sum(wts_ce * m_mask) / jnp.maximum(1.0, jnp.sum(m_mask))
 
     # 4. Tempo-octave classification (0.5x / 1x / 2x) over valid octave-labeled beats
+    oct_lg = out["octave_logits"].astype(jnp.float32)
     oct_oh = jax.nn.one_hot(batch["octave"], 3)
     oct_sm = oct_oh * 0.96 + (0.04 / 3.0)
-    oct_ce = optax.softmax_cross_entropy(out["octave_logits"].astype(jnp.float32), oct_sm)
+    oct_ce = optax.softmax_cross_entropy(oct_lg, oct_sm)
     loss_oct = jnp.sum(oct_ce * o_mask) / jnp.maximum(1.0, jnp.sum(o_mask))
 
-    # 5. Optional paired audio-jitter consistency regularization on grouping & written_ts logits
+    # 5. Optional paired audio-jitter consistency regularization (always deterministic=True on both clean & jitter!)
     loss_jit = jnp.asarray(0.0, dtype=jnp.float32)
     j_weight = float(jitter_consistency_weight)
     if j_weight > 0.0 and "x_beats_jitter" in batch:
+        out_c_det = (
+            out
+            if (deterministic and (global_deterministic is None or bool(global_deterministic)))
+            else model(
+                x,
+                v_mask,
+                deterministic=True,
+                global_deterministic=True,
+                stop_global_grad=stop_global_grad,
+            )
+        )
         x_j = batch["x_beats_jitter"].astype(cdtype)
-        out_j = model(x_j, v_mask, deterministic=deterministic, rngs=rngs)
-        js_grp = _symmetric_js_divergence(out["grouping_logits"], out_j["grouping_logits"], m_mask)
-        js_wts = _symmetric_js_divergence(out["written_ts_logits"], out_j["written_ts_logits"], m_mask)
+        out_j_det = model(
+            x_j,
+            v_mask,
+            deterministic=True,
+            global_deterministic=True,
+            stop_global_grad=stop_global_grad,
+        )
+        js_grp = _symmetric_js_divergence(out_c_det["grouping_logits"], out_j_det["grouping_logits"], m_mask)
+        js_wts = _symmetric_js_divergence(out_c_det["written_ts_logits"], out_j_det["written_ts_logits"], m_mask)
         loss_jit = 0.5 * (js_grp + js_wts)
 
     total = (
@@ -747,7 +1056,8 @@ def compute_beat_metre_loss(
         + eff_w_oct * loss_oct
         + j_weight * loss_jit
     )
-    return total, {
+
+    aux: Dict[str, jax.Array] = {
         "total": total,
         "downbeat": loss_db,
         "grouping": loss_grp,
@@ -755,6 +1065,142 @@ def compute_beat_metre_loss(
         "octave": loss_oct,
         "jitter_consistency": loss_jit,
     }
+
+    want_v7_aux = bool(
+        return_v7_metrics
+        or float(w_seg) > 0.0
+        or float(w_bnd) > 0.0
+        or float(w_neg_bnd) > 0.0
+        or float(w_kl_anchor) > 0.0
+    )
+    if not want_v7_aux:
+        return total, aux
+
+    # 6. L_seg: Per-piece normalized segment-balanced CE (strictly over segments with >=2 valid aligned beats)
+    loss_seg = jnp.asarray(0.0, dtype=jnp.float32)
+    if float(w_seg) > 0.0 and "seg_ids" in batch and "seg_valid" in batch and "seg_weights" in batch:
+        seg_ids = batch["seg_ids"].astype(jnp.int32)
+        seg_valid = batch["seg_valid"].astype(jnp.float32)
+        seg_weights = batch["seg_weights"].astype(jnp.float32)
+        s_range = jnp.arange(BM_MAX_SEGS, dtype=jnp.int32)[None, None, :]
+        seg_mask = (seg_ids[:, :, None] == s_range).astype(jnp.float32) * m_mask[:, :, None]
+        seg_cnt = jnp.sum(seg_mask, axis=1)
+        beat_ce = 0.5 * (grp_ce + wts_ce)
+        seg_ce_mean = jnp.sum(beat_ce[:, :, None] * seg_mask, axis=1) / jnp.maximum(1.0, seg_cnt)
+        w_bs = seg_valid * seg_weights * (seg_cnt >= 1.5).astype(jnp.float32)
+        w_piece = jnp.sum(w_bs, axis=1)
+        has_piece = (w_piece > 0.5).astype(jnp.float32)
+        piece_seg_ce = jnp.sum(seg_ce_mean * w_bs, axis=1) / jnp.maximum(1e-6, w_piece)
+        loss_seg = jnp.sum(piece_seg_ce * has_piece) / jnp.maximum(1.0, jnp.sum(has_piece))
+
+    # 7. L_bnd: Destination-specific clipped-window log_softmax hinge (written always when w_old!=w_new; grouping ONLY when g_old!=g_new)
+    loss_bnd = jnp.asarray(0.0, dtype=jnp.float32)
+    seq_len = x.shape[1]
+    beat_idx = jnp.arange(seq_len, dtype=jnp.int32)[None, None, :]
+    log_p_grp = jax.nn.log_softmax(grp_lg, axis=-1)
+    log_p_wts = jax.nn.log_softmax(wts_lg, axis=-1)
+    if float(w_bnd) > 0.0 and "pos_bnds" in batch:
+        pb = batch["pos_bnds"].astype(jnp.int32)
+        p_pre_lo, p_pre_hi = pb[..., 0], pb[..., 1]
+        p_post_lo, p_post_hi = pb[..., 2], pb[..., 3]
+        g_old, g_new = pb[..., 4], pb[..., 5]
+        w_old, w_new = pb[..., 6], pb[..., 7]
+        p_valid = (pb[..., 8] > 0).astype(jnp.float32)
+
+        pre_m = ((beat_idx >= p_pre_lo[:, :, None]) & (beat_idx < p_pre_hi[:, :, None])).astype(jnp.float32) * m_mask[:, None, :]
+        post_m = ((beat_idx >= p_post_lo[:, :, None]) & (beat_idx < p_post_hi[:, :, None])).astype(jnp.float32) * m_mask[:, None, :]
+        pre_cnt = jnp.sum(pre_m, axis=-1)
+        post_cnt = jnp.sum(post_m, axis=-1)
+        both_ok = p_valid * ((pre_cnt >= 1.5) & (post_cnt >= 1.5)).astype(jnp.float32)
+
+        # Clipped-window mean log_softmax
+        lp_pre_w = jnp.einsum("bnc,bkn->bkc", log_p_wts, pre_m) / jnp.maximum(1.0, pre_cnt[:, :, None])
+        lp_post_w = jnp.einsum("bnc,bkn->bkc", log_p_wts, post_m) / jnp.maximum(1.0, post_cnt[:, :, None])
+        oh_w_old = jax.nn.one_hot(w_old, NUM_WRITTEN_TS)
+        oh_w_new = jax.nn.one_hot(w_new, NUM_WRITTEN_TS)
+        pre_diff_w = jnp.sum(lp_pre_w * (oh_w_old - oh_w_new), axis=-1)
+        post_diff_w = jnp.sum(lp_post_w * (oh_w_new - oh_w_old), axis=-1)
+        hinge_w = 0.5 * (jax.nn.relu(float(bnd_margin) - pre_diff_w) + jax.nn.relu(float(bnd_margin) - post_diff_w))
+        w_act = both_ok * (w_old != w_new).astype(jnp.float32)
+
+        lp_pre_g = jnp.einsum("bnc,bkn->bkc", log_p_grp, pre_m) / jnp.maximum(1.0, pre_cnt[:, :, None])
+        lp_post_g = jnp.einsum("bnc,bkn->bkc", log_p_grp, post_m) / jnp.maximum(1.0, post_cnt[:, :, None])
+        oh_g_old = jax.nn.one_hot(g_old, NUM_PULSE_GROUPINGS)
+        oh_g_new = jax.nn.one_hot(g_new, NUM_PULSE_GROUPINGS)
+        pre_diff_g = jnp.sum(lp_pre_g * (oh_g_old - oh_g_new), axis=-1)
+        post_diff_g = jnp.sum(lp_post_g * (oh_g_new - oh_g_old), axis=-1)
+        hinge_g = 0.5 * (jax.nn.relu(float(bnd_margin) - pre_diff_g) + jax.nn.relu(float(bnd_margin) - post_diff_g))
+        g_act = both_ok * (g_old != g_new).astype(jnp.float32)
+
+        loss_bnd = (jnp.sum(hinge_w * w_act) + jnp.sum(hinge_g * g_act)) / jnp.maximum(
+            1.0, jnp.sum(w_act) + jnp.sum(g_act)
+        )
+
+    # 8. L_neg_bnd: Symmetric JS between masked-mean pre and post distributions at hard-negative downbeats
+    loss_neg_bnd = jnp.asarray(0.0, dtype=jnp.float32)
+    p_grp = jnp.exp(log_p_grp)
+    p_wts = jnp.exp(log_p_wts)
+    if float(w_neg_bnd) > 0.0 and "neg_bnds" in batch:
+        nb = batch["neg_bnds"].astype(jnp.int32)
+        n_pre_lo, n_pre_hi = nb[..., 0], nb[..., 1]
+        n_post_lo, n_post_hi = nb[..., 2], nb[..., 3]
+        n_valid = (nb[..., 4] > 0).astype(jnp.float32)
+
+        n_pre_m = ((beat_idx >= n_pre_lo[:, :, None]) & (beat_idx < n_pre_hi[:, :, None])).astype(jnp.float32) * m_mask[:, None, :]
+        n_post_m = ((beat_idx >= n_post_lo[:, :, None]) & (beat_idx < n_post_hi[:, :, None])).astype(jnp.float32) * m_mask[:, None, :]
+        n_pre_cnt = jnp.sum(n_pre_m, axis=-1)
+        n_post_cnt = jnp.sum(n_post_m, axis=-1)
+        n_ok = n_valid * ((n_pre_cnt >= 1.5) & (n_post_cnt >= 1.5)).astype(jnp.float32)
+
+        p_pre_g = jnp.einsum("bnc,bkn->bkc", p_grp, n_pre_m) / jnp.maximum(1.0, n_pre_cnt[:, :, None])
+        p_post_g = jnp.einsum("bnc,bkn->bkc", p_grp, n_post_m) / jnp.maximum(1.0, n_post_cnt[:, :, None])
+        p_pre_w = jnp.einsum("bnc,bkn->bkc", p_wts, n_pre_m) / jnp.maximum(1.0, n_pre_cnt[:, :, None])
+        p_post_w = jnp.einsum("bnc,bkn->bkc", p_wts, n_post_m) / jnp.maximum(1.0, n_post_cnt[:, :, None])
+        js_neg = 0.5 * (_probs_sym_js(p_pre_g, p_post_g) + _probs_sym_js(p_pre_w, p_post_w))
+        loss_neg_bnd = jnp.sum(js_neg * n_ok) / jnp.maximum(1.0, jnp.sum(n_ok))
+
+    # 9. v7b KL anchor toward reference v5 downbeat & octave predictions over valid mask
+    loss_kl_anchor = jnp.asarray(0.0, dtype=jnp.float32)
+    if float(w_kl_anchor) > 0.0 and ref_out is not None:
+        ref_db_p = jax.lax.stop_gradient(jax.nn.sigmoid(ref_out["downbeat_logits"].astype(jnp.float32)))
+        log_cur_db = jax.nn.log_sigmoid(db_lg)
+        log_cur_not_db = jax.nn.log_sigmoid(-db_lg)
+        kl_db = ref_db_p * (jnp.log(jnp.maximum(1e-7, ref_db_p)) - log_cur_db) + (1.0 - ref_db_p) * (
+            jnp.log(jnp.maximum(1e-7, 1.0 - ref_db_p)) - log_cur_not_db
+        )
+        log_ref_oct = jax.lax.stop_gradient(jax.nn.log_softmax(ref_out["octave_logits"].astype(jnp.float32), axis=-1))
+        ref_oct_p = jnp.exp(log_ref_oct)
+        log_cur_oct = jax.nn.log_softmax(oct_lg, axis=-1)
+        kl_oct = jnp.sum(ref_oct_p * (log_ref_oct - log_cur_oct), axis=-1)
+        loss_kl_anchor = 0.5 * (
+            jnp.sum(kl_db * v_mask) / jnp.maximum(1.0, jnp.sum(v_mask))
+            + jnp.sum(kl_oct * v_mask) / jnp.maximum(1.0, jnp.sum(v_mask))
+        )
+
+    # Non-backpropped logging metrics: unsmoothed WTS NLL & incompatible (grouping, written_ts) mass
+    wts_nll_vec = optax.softmax_cross_entropy_with_integer_labels(wts_lg, batch["written_ts"].astype(jnp.int32))
+    raw_wts_nll = jax.lax.stop_gradient(jnp.sum(wts_nll_vec * m_mask) / jnp.maximum(1.0, jnp.sum(m_mask)))
+    compat_tbl = jnp.asarray(_COMPAT_GRP_WTS_MASK, dtype=jnp.float32)
+    compat_p = jnp.einsum("bng,gw,bnw->bn", p_grp, compat_tbl, p_wts)
+    incompat_mass = jax.lax.stop_gradient(
+        jnp.sum((1.0 - compat_p) * m_mask) / jnp.maximum(1.0, jnp.sum(m_mask))
+    )
+
+    total_v7 = (
+        total
+        + float(w_seg) * loss_seg
+        + float(w_bnd) * loss_bnd
+        + float(w_neg_bnd) * loss_neg_bnd
+        + float(w_kl_anchor) * loss_kl_anchor
+    )
+    aux["total"] = total_v7
+    aux["seg_ce"] = loss_seg
+    aux["bnd_hinge"] = loss_bnd
+    aux["neg_bnd_js"] = loss_neg_bnd
+    aux["kl_anchor"] = loss_kl_anchor
+    aux["wts_raw_nll"] = raw_wts_nll
+    aux["incompat_mass"] = incompat_mass
+    return total_v7, aux
 
 
 # ---------------------------------------------------------------------------
@@ -1184,6 +1630,191 @@ def _empty_bm_example(max_beats: int = BM_MAX_BEATS, feature_dim: int = BM_FEATU
         "grouping": np.zeros((max_beats,), dtype=np.int32),
         "written_ts": np.zeros((max_beats,), dtype=np.int32),
         "octave": np.ones((max_beats,), dtype=np.int32),
+        "seg_ids": np.full((max_beats,), -1, dtype=np.int32),
+        "seg_valid": np.zeros((BM_MAX_SEGS,), dtype=np.float32),
+        "seg_weights": np.ones((BM_MAX_SEGS,), dtype=np.float32),
+        "pos_bnds": np.zeros((BM_MAX_POS_BNDS, 9), dtype=np.int32),
+        "neg_bnds": np.zeros((BM_MAX_NEG_BNDS, 5), dtype=np.int32),
+    }
+
+
+def _copy_m1_channels_to_jitter(feats_jit: Optional[np.ndarray], feats: np.ndarray) -> None:
+    """Synchronize all Model 1 channels (`32:48`, `90:96`, `96:121`) from clean to jittered features."""
+    if feats_jit is None or feats.shape[1] < BM_FEATURE_DIM:
+        return
+    feats_jit[:, 32:48] = feats[:, 32:48]
+    if feats.shape[1] >= BM_FEATURE_DIM_V4:
+        feats_jit[:, 90:96] = feats[:, 90:96]
+    if feats.shape[1] >= BM_FEATURE_DIM_V7:
+        feats_jit[:, 96:121] = feats[:, 96:121]
+
+
+def _regularize_m1_preds_for_training(
+    m1_preds: Mapping[str, Any],
+    rng: np.random.Generator,
+    *,
+    ts_change_dropout: float = 0.25,
+    temp_range: Tuple[float, float] = (1.0, 2.0),
+    logit_noise_std: float = 0.25,
+) -> Dict[str, Any]:
+    """Return a shallow, non-mutating copy of `m1_preds` with mild logit softening/noise & ts_change dropout."""
+    out = dict(m1_preds)
+    if rng.random() < float(ts_change_dropout):
+        out["ts_change_probs"] = None
+    temp = float(rng.uniform(float(temp_range[0]), float(temp_range[1])))
+    inv_t = 1.0 / max(1e-3, temp)
+    sigma = max(0.0, float(logit_noise_std))
+    for lg_key in ("grouping_logits", "written_ts_logits"):
+        raw = out.get(lg_key)
+        if raw is not None:
+            arr = np.asarray(raw, dtype=np.float32)
+            scaled = arr * inv_t
+            if sigma > 0.0:
+                scaled = scaled + rng.normal(0.0, sigma, size=arr.shape).astype(np.float32)
+            out[lg_key] = scaled.astype(np.float32)
+    return out
+
+
+def _extract_segment_and_boundary_metadata(
+    ln: int,
+    max_beats: int,
+    start_beat_index: int,
+    m_use: np.ndarray,
+    db_use: np.ndarray,
+    grp_use: np.ndarray,
+    wts_use: np.ndarray,
+    projected_cuts_full: Sequence[int],
+    *,
+    feats: Optional[np.ndarray] = None,
+    is_true_piece_start: bool = True,
+) -> Dict[str, np.ndarray]:
+    """Extract segment balance IDs/weights and clipped +/- transition boundary windows without crossing masks."""
+    seg_ids = np.full((max_beats,), -1, dtype=np.int32)
+    seg_valid = np.zeros((BM_MAX_SEGS,), dtype=np.float32)
+    seg_weights = np.ones((BM_MAX_SEGS,), dtype=np.float32)
+    pos_bnds = np.zeros((BM_MAX_POS_BNDS, 9), dtype=np.int32)
+    neg_bnds = np.zeros((BM_MAX_NEG_BNDS, 5), dtype=np.int32)
+    if ln < 2:
+        return {
+            "seg_ids": seg_ids,
+            "seg_valid": seg_valid,
+            "seg_weights": seg_weights,
+            "pos_bnds": pos_bnds,
+            "neg_bnds": neg_bnds,
+        }
+
+    s_off = int(start_beat_index)
+    all_cuts_local = sorted({int(c) - s_off for c in projected_cuts_full})
+    cuts_in = [c for c in all_cuts_local if 0 < c < ln]
+    bounds = [0] + cuts_in + [ln]
+
+    seg_ranges: List[Tuple[int, int, int]] = []
+    for k in range(min(BM_MAX_SEGS, len(bounds) - 1)):
+        s_lo = int(bounds[k])
+        s_hi = int(bounds[k + 1])
+        if s_hi <= s_lo:
+            continue
+        v_rel = np.flatnonzero(m_use[s_lo:s_hi] > 0.5)
+        n_val = int(len(v_rel))
+        if n_val > 0:
+            seg_ids[s_lo + v_rel] = k
+        if n_val >= 2:
+            seg_valid[k] = 1.0
+            if k == 0 and s_off == 0 and bool(is_true_piece_start):
+                seg_weights[k] = 1.5
+        seg_ranges.append((k, s_lo, s_hi))
+
+    pos_cnt = 0
+    for idx in range(len(seg_ranges) - 1):
+        if pos_cnt >= BM_MAX_POS_BNDS:
+            break
+        _, s_prev_lo, cut = seg_ranges[idx]
+        _, post_s_lo, s_next_hi = seg_ranges[idx + 1]
+        if post_s_lo != cut:
+            continue
+        pre_lo = max(s_prev_lo, cut - 8)
+        pre_hi = cut
+        post_lo = cut
+        post_hi = min(s_next_hi, cut + 8)
+        pre_v = pre_lo + np.flatnonzero(m_use[pre_lo:pre_hi] > 0.5)
+        post_v = post_lo + np.flatnonzero(m_use[post_lo:post_hi] > 0.5)
+        if len(pre_v) < 2 or len(post_v) < 2:
+            continue
+        g_old = int(np.bincount(grp_use[pre_v]).argmax())
+        g_new = int(np.bincount(grp_use[post_v]).argmax())
+        w_old = int(np.bincount(wts_use[pre_v]).argmax())
+        w_new = int(np.bincount(wts_use[post_v]).argmax())
+        if g_old == g_new and w_old == w_new:
+            continue
+        pos_bnds[pos_cnt] = [pre_lo, pre_hi, post_lo, post_hi, g_old, g_new, w_old, w_new, 1]
+        pos_cnt += 1
+
+    neg_cands: List[Tuple[float, int, int, int, int, int]] = []
+    n_feats_cols = int(feats.shape[1]) if feats is not None else 0
+    for _k, s_lo, s_hi in seg_ranges:
+        for d in range(s_lo + 2, s_hi - 1):
+            if db_use[d] <= 0.5 or m_use[d] <= 0.5:
+                continue
+            if any(abs(d - c) < 8 for c in all_cuts_local):
+                continue
+            pre_lo = max(s_lo, d - 8)
+            pre_hi = d
+            post_lo = d
+            post_hi = min(s_hi, d + 8)
+            pre_v = pre_lo + np.flatnonzero(m_use[pre_lo:pre_hi] > 0.5)
+            post_v = post_lo + np.flatnonzero(m_use[post_lo:post_hi] > 0.5)
+            if len(pre_v) < 2 or len(post_v) < 2:
+                continue
+            g0 = int(grp_use[pre_v[0]])
+            w0 = int(wts_use[pre_v[0]])
+            if (
+                np.any(grp_use[pre_v] != g0)
+                or np.any(grp_use[post_v] != g0)
+                or np.any(wts_use[pre_v] != w0)
+                or np.any(wts_use[post_v] != w0)
+            ):
+                continue
+            if feats is not None and n_feats_cols >= BM_FEATURE_DIM_V7:
+                c_score = float(
+                    abs(feats[d, 121])
+                    + abs(feats[d, 123])
+                    + max(0.0, float(feats[d, 125]))
+                    + max(0.0, float(feats[d, 114]))
+                    + max(0.0, float(feats[d, 117]))
+                    + max(0.0, float(feats[d, 119]))
+                )
+            elif feats is not None and n_feats_cols >= BM_FEATURE_DIM_V4:
+                c_score = float(abs(feats[d, 82]) + abs(feats[d, 83]) + max(0.0, float(feats[d, 86])))
+            else:
+                c_score = 0.0
+            neg_cands.append((c_score, d, pre_lo, pre_hi, post_lo, post_hi))
+
+    if neg_cands:
+        neg_cands.sort(key=lambda t: (-t[0], t[1]))
+        chosen: List[Tuple[float, int, int, int, int, int]] = []
+        chosen_ds: List[int] = []
+        for cand in neg_cands:
+            if all(abs(cand[1] - prev_d) >= 4 for prev_d in chosen_ds):
+                chosen.append(cand)
+                chosen_ds.append(cand[1])
+                if len(chosen) >= BM_MAX_NEG_BNDS:
+                    break
+        if len(chosen) < BM_MAX_NEG_BNDS:
+            used_set = set(chosen_ds)
+            for cand in neg_cands:
+                if cand[1] not in used_set:
+                    chosen.append(cand)
+                    if len(chosen) >= BM_MAX_NEG_BNDS:
+                        break
+        for idx, (_cs, _d, pre_lo, pre_hi, post_lo, post_hi) in enumerate(chosen[:BM_MAX_NEG_BNDS]):
+            neg_bnds[idx] = [pre_lo, pre_hi, post_lo, post_hi, 1]
+
+    return {
+        "seg_ids": seg_ids,
+        "seg_valid": seg_valid,
+        "seg_weights": seg_weights,
+        "pos_bnds": pos_bnds,
+        "neg_bnds": neg_bnds,
     }
 
 
@@ -1270,6 +1901,9 @@ def _build_augmented_bm_example(
     rubato_aug_prob: float = 0.0,
     emit_jitter_pair: bool = False,
     jitter_onset_ms: float = 11.0,
+    is_piece_start: bool = True,
+    regularize_m1: Optional[bool] = None,
+    ts_change_dropout: float = 0.25,
 ) -> Dict[str, np.ndarray]:
     """Build one padded `[max_beats, feature_dim]` BeatMetre training/eval example with whole/local 0.5x/2x augs & `bR` masking."""
     m1_preds_use = m1_preds
@@ -1435,8 +2069,9 @@ def _build_augmented_bm_example(
         aug_peds = list(pedals)
         b_jit = b_use
 
+    eff_start_beat_idx = int(s_i) if bool(is_piece_start) else max(32, int(s_i))
     feats = extract_beat_sync_features(
-        aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
+        aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=eff_start_beat_idx
     )
     feats_jit: Optional[np.ndarray] = None
     if emit_jitter_pair:
@@ -1444,17 +2079,25 @@ def _build_augmented_bm_example(
             aug_notes, aug_peds, rng, onset_jitter_ms=float(jitter_onset_ms)
         )
         feats_jit = extract_beat_sync_features(
-            jit_notes, jit_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
+            jit_notes, jit_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=eff_start_beat_idx
         )
 
+    eff_reg_m1 = bool(int(feature_dim) >= BM_FEATURE_DIM_V7) if regularize_m1 is None else bool(regularize_m1)
     if m1_preds_use is not None:
         # Use REAL Model 1 emissions indexed at aligned pre-stretch timestamps `b_use`
-        # (with `m1_dropout` during training so standalone symbolic inference stays sharp!)
+        # (with `m1_dropout` + mild logit regularization during v7 training)
         if (not augment) or (rng.random() >= m1_dropout):
-            _fill_m1_summary_features(feats, b_use, m1_preds_use)
-    elif augment and rng.random() < 0.40:
-        # On 40% of synthetic/standalone samples (across ALL octave classes 0.5x/1x/2x so channel 32
-        # never leaks the 1x label!), synthesize realistic noisy Model 1 summary channels (32..47).
+            m1_eff = (
+                _regularize_m1_preds_for_training(
+                    m1_preds_use, rng, ts_change_dropout=float(ts_change_dropout)
+                )
+                if (augment and eff_reg_m1)
+                else m1_preds_use
+            )
+            _fill_m1_summary_features(feats, b_use, m1_eff)
+    elif augment and int(feature_dim) < BM_FEATURE_DIM_V7 and rng.random() < 0.40:
+        # On 40% of synthetic/standalone samples (legacy <128-dim ONLY; disabled for v7 >=128!),
+        # synthesize noisy Model 1 summary channels (32..47).
         n_cur = len(b_jit)
         feats[:, 32] = 1.0
         if m_valid and oct_arr is None:
@@ -1476,10 +2119,7 @@ def _build_augmented_bm_example(
         for b_i, bucket in enumerate(_WTS_DENOM_BUCKETS):
             feats[:, 45 + b_i] = np.sum(w_noisy[:, list(bucket)], axis=-1).astype(np.float32)
 
-    if feats_jit is not None:
-        feats_jit[:, 32:48] = feats[:, 32:48]
-        if feats.shape[1] >= 96:
-            feats_jit[:, 90:96] = feats[:, 90:96]
+    _copy_m1_channels_to_jitter(feats_jit, feats)
 
     ln = len(b_jit)
     x_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
@@ -1500,6 +2140,18 @@ def _build_augmented_bm_example(
         grp_pad[:ln] = grp_use
         wts_pad[:ln] = wts_use
     oct_pad[:ln] = oct_arr if oct_arr is not None else oct_cls
+    meta_b = _extract_segment_and_boundary_metadata(
+        ln,
+        max_beats,
+        s_i,
+        m_pad[:ln],
+        db_pad[:ln],
+        grp_pad[:ln],
+        wts_pad[:ln],
+        trans_indices if m_valid else (),
+        feats=feats,
+        is_true_piece_start=bool(is_piece_start),
+    )
     out_ex: Dict[str, np.ndarray] = {
         "x_beats": x_pad,
         "valid_mask": v_pad,
@@ -1509,6 +2161,7 @@ def _build_augmented_bm_example(
         "grouping": grp_pad,
         "written_ts": wts_pad,
         "octave": oct_pad,
+        **meta_b,
     }
     if feats_jit is not None:
         xj_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
@@ -1528,11 +2181,14 @@ def _build_real_grid_bm_example(
     boundary_crop_prob: float = 0.0,
     emit_jitter_pair: bool = False,
     jitter_onset_ms: float = 11.0,
+    regularize_m1: Optional[bool] = None,
+    ts_change_dropout: float = 0.25,
 ) -> Dict[str, np.ndarray]:
     """Build one padded training example from a REAL Model 1 + Rust predicted grid + real Model 1 emissions."""
     pred_grid: Optional[BeatGridV2] = item.get("pred_grid")
     m1_preds: Optional[Dict[str, np.ndarray]] = item.get("m1_preds")
     if pred_grid is None or len(pred_grid.beats_sec) < 4:
+        fallback_drop = 0.50 if int(feature_dim) >= BM_FEATURE_DIM_V7 else 0.30
         return _build_augmented_bm_example(
             item["notes"],
             item["pedals"],
@@ -1542,13 +2198,15 @@ def _build_real_grid_bm_example(
             rng,
             beat_types=item.get("beat_types"),
             m1_preds=m1_preds,
-            m1_dropout=0.30,
+            m1_dropout=fallback_drop,
             max_beats=max_beats,
             feature_dim=feature_dim,
             augment=True,
             boundary_crop_prob=boundary_crop_prob,
             emit_jitter_pair=emit_jitter_pair,
             jitter_onset_ms=jitter_onset_ms,
+            regularize_m1=regularize_m1,
+            ts_change_dropout=ts_change_dropout,
         )
 
     b_arr = np.asarray(pred_grid.beats_sec, dtype=np.float64)
@@ -1576,7 +2234,8 @@ def _build_real_grid_bm_example(
     )
 
     n_tot = len(b_use)
-    trans_indices = [e_chg for _r_chg, e_chg in align_details.get("projected_transitions", [])]
+    proj_cuts_full = [int(e_chg) for _r_chg, e_chg in align_details.get("projected_transitions", [])]
+    trans_indices = list(proj_cuts_full)
     if not trans_indices:
         trans_indices = [
             i for i in range(1, n_tot)
@@ -1636,12 +2295,17 @@ def _build_real_grid_bm_example(
         feats_jit = extract_beat_sync_features(
             jit_notes, jit_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
         )
+    eff_reg_m1 = bool(int(feature_dim) >= BM_FEATURE_DIM_V7) if regularize_m1 is None else bool(regularize_m1)
     if m1_preds is not None and rng.random() >= m1_dropout:
-        _fill_m1_summary_features(feats, b_use, m1_preds)
-    if feats_jit is not None:
-        feats_jit[:, 32:48] = feats[:, 32:48]
-        if feats.shape[1] >= 96:
-            feats_jit[:, 90:96] = feats[:, 90:96]
+        m1_eff = (
+            _regularize_m1_preds_for_training(
+                m1_preds, rng, ts_change_dropout=float(ts_change_dropout)
+            )
+            if eff_reg_m1
+            else m1_preds
+        )
+        _fill_m1_summary_features(feats, b_use, m1_eff)
+    _copy_m1_channels_to_jitter(feats_jit, feats)
 
     ln = len(b_jit)
     x_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
@@ -1661,6 +2325,18 @@ def _build_real_grid_bm_example(
     grp_pad[:ln] = grp_use
     wts_pad[:ln] = wts_use
     oct_pad[:ln] = oct_use
+    meta_b = _extract_segment_and_boundary_metadata(
+        ln,
+        max_beats,
+        s_i,
+        m_pad[:ln],
+        db_pad[:ln],
+        grp_pad[:ln],
+        wts_pad[:ln],
+        proj_cuts_full,
+        feats=feats,
+        is_true_piece_start=bool(r_res >= 0.20),
+    )
     out_ex: Dict[str, np.ndarray] = {
         "x_beats": x_pad,
         "valid_mask": v_pad,
@@ -1670,6 +2346,7 @@ def _build_real_grid_bm_example(
         "grouping": grp_pad,
         "written_ts": wts_pad,
         "octave": oct_pad,
+        **meta_b,
     }
     if feats_jit is not None:
         xj_pad = np.zeros((max_beats, feature_dim), dtype=np.float32)
@@ -2067,6 +2744,29 @@ def _precompute_or_load_m1_cache(
 _BM_FORK_CTX: Dict[str, object] = {}
 
 
+def _item_has_multi_ts(item: Mapping[str, Any]) -> bool:
+    ts_list = sorted(item.get("time_signatures", []) or [], key=lambda x: x[0])
+    if len(ts_list) <= 1:
+        return False
+    prev_w = int(ts_to_written_id(ts_list[0][1]))
+    prev_g = int(ts_to_pulse_grouping_id(ts_list[0][1], annotated_bpb=ts_list[0][2]))
+    for _t, ts_o, bpb in ts_list[1:]:
+        cur_w = int(ts_to_written_id(ts_o))
+        cur_g = int(ts_to_pulse_grouping_id(ts_o, annotated_bpb=bpb))
+        if cur_w != prev_w or cur_g != prev_g:
+            return True
+    return False
+
+
+def _filter_multi_ts_work_buckets(work_buckets: Sequence[Sequence[dict]]) -> List[List[dict]]:
+    out: List[List[dict]] = []
+    for bkt in work_buckets:
+        mts_items = [it for it in bkt if _item_has_multi_ts(it)]
+        if mts_items:
+            out.append(mts_items)
+    return out
+
+
 def _sample_bm_batch(
     oracle_work_buckets: Sequence[Sequence[dict]],
     real_grid_work_buckets: Sequence[Sequence[dict]],
@@ -2085,6 +2785,10 @@ def _sample_bm_batch(
     rubato_aug_prob: float = 0.0,
     jitter_consistency_weight: float = 0.0,
     jitter_onset_ms: float = 11.0,
+    oracle_multi_ts_buckets: Optional[Sequence[Sequence[dict]]] = None,
+    real_grid_multi_ts_buckets: Optional[Sequence[Sequence[dict]]] = None,
+    multi_ts_sample_prob: float = 0.0,
+    regularize_m1: Optional[bool] = None,
 ) -> Dict[str, np.ndarray]:
     """Sample one work-balanced `[B, 1024, feature_dim]` batch mixing real predicted grids, ASAP oracle+M1, and PDMX."""
     from .synth import synthesize_expressive_performance
@@ -2105,23 +2809,33 @@ def _sample_bm_batch(
     names = [n for n, _ in avail]
     probs = [w / tot_w for _, w in avail]
     emit_jitter = bool(float(jitter_consistency_weight) > 0.0)
+    is_v7 = int(feature_dim) >= BM_FEATURE_DIM_V7
+    real_m1_drop = 0.35 if is_v7 else 0.15
+    ora_m1_drop = 0.50 if is_v7 else 0.30
+    mts_prob = max(0.0, min(1.0, float(multi_ts_sample_prob)))
 
     exs: List[Dict[str, np.ndarray]] = []
+    src_ids: List[int] = []
     for _ in range(batch_size):
         src = str(rng.choice(names, p=probs))
         if src == "real_grid":
-            bkt = real_grid_work_buckets[int(rng.integers(0, len(real_grid_work_buckets)))]
+            src_ids.append(0)
+            use_mts = bool(real_grid_multi_ts_buckets) and (mts_prob > 0.0) and (rng.random() < mts_prob)
+            pool_r = real_grid_multi_ts_buckets if use_mts else real_grid_work_buckets
+            bkt = pool_r[int(rng.integers(0, len(pool_r)))]
             it = bkt[int(rng.integers(0, len(bkt)))]
             ex = _build_real_grid_bm_example(
                 it,
                 rng,
                 feature_dim=feature_dim,
-                m1_dropout=0.15,
+                m1_dropout=real_m1_drop,
                 boundary_crop_prob=boundary_crop_prob,
                 emit_jitter_pair=emit_jitter,
                 jitter_onset_ms=jitter_onset_ms,
+                regularize_m1=regularize_m1,
             )
         elif src == "pdmx":
+            src_ids.append(2)
             if pdmx_rare_indices and pdmx_common_indices:
                 if rng.random() < float(rare_metre_prob):
                     p_idx = int(pdmx_rare_indices[int(rng.integers(0, len(pdmx_rare_indices)))])
@@ -2131,7 +2845,8 @@ def _sample_bm_batch(
                 p_idx = int(pdmx_rare_indices[int(rng.integers(0, len(pdmx_rare_indices)))])
             else:
                 p_idx = int(rng.integers(0, len(pdmx_scores)))
-            bars, snotes, _ = pdmx_scores[p_idx]
+            bars_orig, snotes, _ = pdmx_scores[p_idx]
+            bars = bars_orig
             eff_pdmx_win: Optional[float] = pdmx_window_sec
             if boundary_crop_prob > 0.0 and rng.random() < float(boundary_crop_prob):
                 from .train_model1 import get_pdmx_eligible_transition_quarters, slice_score_window_centered
@@ -2158,6 +2873,9 @@ def _sample_bm_batch(
                 perf = synthesize_expressive_performance(
                     bars, snotes, rng, rubato_bank=rubato_bank, target_window_sec=eff_pdmx_win
                 )
+            is_full_opening = bool(
+                bars_orig and bars and (bars[0] is bars_orig[0]) and len(perf.downbeats_sec) >= len(bars_orig)
+            )
             ex = _build_augmented_bm_example(
                 perf.notes,
                 perf.pedals,
@@ -2172,9 +2890,14 @@ def _sample_bm_batch(
                 rubato_aug_prob=0.0,
                 emit_jitter_pair=emit_jitter,
                 jitter_onset_ms=jitter_onset_ms,
+                is_piece_start=is_full_opening,
+                regularize_m1=regularize_m1,
             )
         else:
-            bkt = oracle_work_buckets[int(rng.integers(0, len(oracle_work_buckets)))]
+            src_ids.append(1)
+            use_mts = bool(oracle_multi_ts_buckets) and (mts_prob > 0.0) and (rng.random() < mts_prob)
+            pool_o = oracle_multi_ts_buckets if use_mts else oracle_work_buckets
+            bkt = pool_o[int(rng.integers(0, len(pool_o)))]
             it = bkt[int(rng.integers(0, len(bkt)))]
             ex = _build_augmented_bm_example(
                 it["notes"],
@@ -2185,18 +2908,19 @@ def _sample_bm_batch(
                 rng,
                 beat_types=it.get("beat_types"),
                 m1_preds=it.get("m1_preds"),
-                m1_dropout=0.30,
+                m1_dropout=ora_m1_drop,
                 feature_dim=feature_dim,
                 augment=True,
                 boundary_crop_prob=boundary_crop_prob,
-                # Keep real ASAP/external human timing intact and preserve exact 30% M1-dropout rate;
-                # synthetic 1C trajectory rubato is applied only on PDMX scores above.
                 rubato_aug_prob=0.0,
                 emit_jitter_pair=emit_jitter,
                 jitter_onset_ms=jitter_onset_ms,
+                regularize_m1=regularize_m1,
             )
         exs.append(ex)
-    return {k: np.stack([e[k] for e in exs], axis=0) for k in exs[0]}
+    out = {k: np.stack([e[k] for e in exs], axis=0) for k in exs[0]}
+    out["source_id"] = np.asarray(src_ids, dtype=np.int32)
+    return out
 
 
 def _bm_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float], float, int]) -> Dict[str, np.ndarray]:
@@ -2218,6 +2942,10 @@ def _bm_fork_worker(args_tuple: Tuple[int, int, int, Tuple[float, float, float],
         rubato_aug_prob=float(_BM_FORK_CTX.get("rubato_aug_prob", 0.0)),  # type: ignore[arg-type]
         jitter_consistency_weight=float(_BM_FORK_CTX.get("jitter_consistency_weight", 0.0)),  # type: ignore[arg-type]
         jitter_onset_ms=float(_BM_FORK_CTX.get("jitter_onset_ms", 11.0)),  # type: ignore[arg-type]
+        oracle_multi_ts_buckets=_BM_FORK_CTX.get("oracle_multi_ts_buckets"),  # type: ignore[arg-type]
+        real_grid_multi_ts_buckets=_BM_FORK_CTX.get("real_grid_multi_ts_buckets"),  # type: ignore[arg-type]
+        multi_ts_sample_prob=float(_BM_FORK_CTX.get("multi_ts_sample_prob", 0.0)),  # type: ignore[arg-type]
+        regularize_m1=_BM_FORK_CTX.get("regularize_m1"),  # type: ignore[arg-type]
     )
 
 
@@ -3456,6 +4184,14 @@ def _work_macro_mean(by_work: Dict[str, List[float]]) -> float:
     return float(np.mean([float(np.mean(vs)) for vs in by_work.values() if vs]))
 
 
+from .diagnostics import (
+    compute_written_to_counts,
+    evaluate_campaign_grid_item,
+    extract_campaign_ref_transitions,
+    summarize_campaign_rows,
+)
+
+
 def _compute_written_to_counts(
     time_signatures: Sequence[Tuple[float, Any, Any]],
     ref_grid: BeatGridV2,
@@ -3463,40 +4199,55 @@ def _compute_written_to_counts(
     med_ibi_ref: float,
 ) -> Tuple[int, int, int]:
     """Return `(hits, n_ref, n_pred)` matching `(time_sec, destination written_ts_id)` transitions."""
-    sorted_ts = sorted(time_signatures, key=lambda x: x[0])
-    ref_w_chg: List[Tuple[float, int]] = []
-    if sorted_ts:
-        prev_rw = int(ts_to_written_id(sorted_ts[0][1]))
-        for ts_t, ts_obj, *_rest in sorted_ts[1:]:
-            cur_rw = int(ts_to_written_id(ts_obj))
-            if cur_rw != prev_rw:
-                ref_w_chg.append((float(ts_t), cur_rw))
-                prev_rw = cur_rw
+    return compute_written_to_counts(time_signatures, ref_grid, est_db, med_ibi_ref)
 
-    est_w_chg: List[Tuple[float, int]] = []
-    for seg_i in range(1, len(ref_grid.metre_segments)):
-        prev_seg = ref_grid.metre_segments[seg_i - 1]
-        cur_seg = ref_grid.metre_segments[seg_i]
-        if int(cur_seg.written_ts_id) != int(prev_seg.written_ts_id) and 0 <= cur_seg.start_bar < len(est_db):
-            est_w_chg.append((float(est_db[cur_seg.start_bar]), int(cur_seg.written_ts_id)))
 
-    tol_w = 0.5 * float(med_ibi_ref)
-    used_ew: set[int] = set()
-    hits = 0
-    for rc_t, rc_w in ref_w_chg:
-        best_j = -1
-        best_d = tol_w + 1.0
-        for j_e, (ec_t, ec_w) in enumerate(est_w_chg):
-            if j_e in used_ew or ec_w != rc_w:
-                continue
-            d_ew = abs(ec_t - rc_t)
-            if d_ew <= tol_w and d_ew < best_d:
-                best_d = d_ew
-                best_j = j_e
-        if best_j >= 0:
-            used_ew.add(best_j)
-            hits += 1
-    return hits, len(ref_w_chg), len(est_w_chg)
+def _compat_top1_top3_and_nll(
+    bm_p: Mapping[str, np.ndarray],
+    pg_db_t: np.ndarray,
+    pg_wts_t: np.ndarray,
+    pg_m_mask: np.ndarray,
+    pg_oct_t: np.ndarray,
+    pg_oct_m: np.ndarray,
+) -> Dict[str, Any]:
+    """Compute raw aligned-beat DB F1, Oct acc, WTS acc/top3/NLL, and incompatible mass."""
+    m = pg_m_mask > 0.5
+    n_m = int(np.sum(m))
+    db_p = bm_p["downbeat_probs"] >= 0.5
+    tp = float(np.sum((db_p > 0.5) & (pg_db_t > 0.5) & m))
+    fp = float(np.sum((db_p > 0.5) & (pg_db_t < 0.5) & m))
+    fn = float(np.sum((db_p < 0.5) & (pg_db_t > 0.5) & m))
+    db_f1 = (2.0 * tp) / max(1.0, 2.0 * tp + fp + fn) if n_m > 0 else 0.0
+
+    om = pg_oct_m > 0.5
+    oct_acc = float(np.mean(np.argmax(bm_p["octave_logits"], axis=-1)[om] == pg_oct_t[om])) if np.any(om) else 0.0
+
+    wts_lg = np.asarray(bm_p["written_ts_logits"], dtype=np.float64)
+    wts_p = np.asarray(bm_p["written_ts_probs"], dtype=np.float64)
+    grp_p = np.asarray(bm_p["grouping_probs"], dtype=np.float64)
+    if n_m > 0:
+        w_m = pg_wts_t[m]
+        lg_m = wts_lg[m]
+        wts_pred = np.argmax(lg_m, axis=-1)
+        wts_acc = float(np.mean(wts_pred == w_m))
+        top3 = np.argpartition(lg_m, -3, axis=-1)[:, -3:]
+        wts_top3 = float(np.mean(np.any(top3 == w_m[:, None], axis=-1)))
+        lse = np.max(lg_m, axis=-1, keepdims=True) + np.log(np.sum(np.exp(lg_m - np.max(lg_m, axis=-1, keepdims=True)), axis=-1, keepdims=True))
+        nll = -(lg_m[np.arange(n_m), w_m] - lse[:, 0])
+        wts_nll = float(np.mean(nll))
+        compat_p = np.einsum("ng,gw,nw->n", grp_p[m], _COMPAT_GRP_WTS_MASK, wts_p[m])
+        incompat_mass = float(np.mean(1.0 - compat_p))
+    else:
+        wts_acc, wts_top3, wts_nll, incompat_mass = 0.0, 0.0, 0.0, 0.0
+    return {
+        "n_aligned": n_m,
+        "raw_db_f1": db_f1,
+        "raw_oct_acc": oct_acc,
+        "raw_wts_acc": wts_acc,
+        "raw_wts_top3": wts_top3,
+        "raw_wts_nll": wts_nll,
+        "incompat_mass": incompat_mass,
+    }
 
 
 def train_beat_metre(
@@ -3519,16 +4270,22 @@ def train_beat_metre(
     batch_size: int = 32,
     grad_accum: int = 1,
     num_workers: int = 8,
-    use_bf16: bool = True,
+    use_bf16: Optional[bool] = None,
     lr: float = 1.5e-3,
     eval_every: int = 300,
     pdmx_mix: float = 0.35,
     max_pdmx_scores: int = 12000,
     pdmx_window_sec: float = 240.0,
     feature_dim: int = BM_FEATURE_DIM,
-    boundary_crop_prob: float = 0.0,
+    global_feature_dim: Optional[int] = None,
+    local_residual_dim: Optional[int] = None,
+    train_stage: str = "scratch",
+    init_from_ckpt: Optional[Path] = None,
+    real_grid_mix: Optional[float] = None,
+    multi_ts_sample_prob: Optional[float] = None,
+    boundary_crop_prob: Optional[float] = None,
     rubato_aug_prob: float = 0.0,
-    jitter_consistency_weight: float = 0.0,
+    jitter_consistency_weight: Optional[float] = None,
     jitter_onset_ms: float = 11.0,
     filter_pdmx_multi_ts: bool = False,
     min_segment_bars: int = 2,
@@ -3540,6 +4297,11 @@ def train_beat_metre(
     w_grouping: Optional[float] = None,
     w_written_ts: Optional[float] = None,
     w_octave: Optional[float] = None,
+    w_seg: Optional[float] = None,
+    w_bnd: Optional[float] = None,
+    w_neg_bnd: Optional[float] = None,
+    bnd_margin: float = 0.5,
+    w_kl_anchor: Optional[float] = None,
     seed: int = 42,
 ) -> Path:
     """Fast GPU training for `BeatMetreTransformerNNX` on real Model 1 grids + `(n)ASAP` + PDMX.
@@ -3566,6 +4328,21 @@ def train_beat_metre(
     from .diagnostics import compute_metre_diagnostics
     from .synth import extract_rubato_bank
     from .train_model1 import load_pdmx_multi_ts_scores, load_pdmx_scores
+
+    stage = str(train_stage).strip().lower()
+    if stage not in ("scratch", "v7a", "v7b"):
+        raise ValueError(f"Unsupported train_stage={train_stage!r}")
+    is_v7_stage = stage in ("v7a", "v7b")
+    eff_local_res_dim = (
+        (64 if (is_v7_stage and int(feature_dim) >= BM_FEATURE_DIM_V7) else 0)
+        if local_residual_dim is None
+        else int(local_residual_dim)
+    )
+    if stage == "v7a" and (int(feature_dim) < BM_FEATURE_DIM_V7 or eff_local_res_dim <= 0):
+        raise ValueError(
+            f"train_stage='v7a' requires feature_dim >= {BM_FEATURE_DIM_V7} and local_residual_dim > 0 "
+            f"(got feature_dim={feature_dim}, local_residual_dim={eff_local_res_dim})"
+        )
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3731,10 +4508,12 @@ def train_beat_metre(
 
     dev_primary_items = dev_v050_items if dev_v050_items else (dev_v040_items if dev_v040_items else dev_clean_items)
     dev_primary_tag = "v050" if dev_v050_items else ("v040" if dev_v040_items else "clean")
+    dev_audio_items = dev_v050_items if dev_v050_items else dev_v040_items
+    dev_all_items = list(dev_v050_items) + list(dev_v040_items) + list(dev_clean_items)
 
     # 2. If Model 1 checkpoint or precompute seed cache is provided, load/precompute real M1 emissions + Rust grids!
     # When oof_grid_cache is active, restrict checkpoint precompute to dev items so train never sees in-sample M1 grids.
-    all_for_m1 = list(dev_primary_items) if oof_grid_cache is not None else (list(train_items) + list(dev_primary_items))
+    all_for_m1 = dev_all_items if oof_grid_cache is not None else (list(train_items) + dev_all_items)
     if model1_ckpt is not None:
         if not Path(model1_ckpt).is_file():
             raise FileNotFoundError(f"Model 1 checkpoint not found: {model1_ckpt}")
@@ -3789,11 +4568,35 @@ def train_beat_metre(
         if it.get("pred_grid") is not None and len(it["pred_grid"].beats_sec) >= 4:
             real_grid_by_work.setdefault(it["work_id"], []).append(it)
 
+    eff_use_bf16 = (stage == "scratch" and int(feature_dim) < BM_FEATURE_DIM_V7) if use_bf16 is None else bool(use_bf16)
+    eff_global_dim = (
+        (BM_FEATURE_DIM_V4 if (is_v7_stage and int(feature_dim) >= BM_FEATURE_DIM_V7) else 0)
+        if global_feature_dim is None
+        else int(global_feature_dim)
+    )
+    eff_boundary_crop_prob = (0.65 if is_v7_stage else 0.0) if boundary_crop_prob is None else float(boundary_crop_prob)
+    eff_jitter_weight = (0.03 if is_v7_stage else 0.0) if jitter_consistency_weight is None else float(jitter_consistency_weight)
+    eff_multi_ts_prob = (0.35 if is_v7_stage else 0.0) if multi_ts_sample_prob is None else float(multi_ts_sample_prob)
+    eff_reg_m1 = bool(int(feature_dim) >= BM_FEATURE_DIM_V7)
+
+    eff_w_db = (0.0 if stage == "v7a" else 1.00) if w_downbeat is None else float(w_downbeat)
+    eff_w_grp = 0.70 if w_grouping is None else float(w_grouping)
+    eff_w_wts = (0.60 if is_v7_stage else 0.50) if w_written_ts is None else float(w_written_ts)
+    eff_w_oct = (0.0 if stage == "v7a" else 0.65) if w_octave is None else float(w_octave)
+    eff_w_seg = (0.35 if is_v7_stage else 0.0) if w_seg is None else float(w_seg)
+    eff_w_bnd = (0.25 if is_v7_stage else 0.0) if w_bnd is None else float(w_bnd)
+    eff_w_neg_bnd = (0.15 if is_v7_stage else 0.0) if w_neg_bnd is None else float(w_neg_bnd)
+    eff_w_kl_anchor = (0.05 if stage == "v7b" else 0.0) if w_kl_anchor is None else float(w_kl_anchor)
+
     oracle_work_buckets = list(oracle_by_work.values())
     real_grid_work_buckets = list(real_grid_by_work.values())
+    oracle_multi_ts_buckets = _filter_multi_ts_work_buckets(oracle_work_buckets)
+    real_grid_multi_ts_buckets = _filter_multi_ts_work_buckets(real_grid_work_buckets)
     rubato_bank = extract_rubato_bank(rubato_beats)
     if pdmx_clean_dir is not None and Path(pdmx_clean_dir).is_dir():
         if filter_pdmx_multi_ts:
+            from .train_model1 import extract_pdmx_ts_segments
+
             pdmx_scores = load_pdmx_multi_ts_scores(
                 pdmx_clean_dir,
                 manifest_path=manifest_path,
@@ -3804,6 +4607,36 @@ def train_beat_metre(
                 split_policy_path=split_policy_path,
                 exclude_works_manifest=exclude_works_manifest,
             )
+            is_mts_flags = [len(extract_pdmx_ts_segments(b)) >= 2 for b, _, _ in pdmx_scores]
+            multi_cnt = sum(is_mts_flags)
+            target_multi = min(len(pdmx_scores) // 4 + 50, max_pdmx_scores // 4) if max_pdmx_scores > 0 else 0
+            if multi_cnt < target_multi and max_pdmx_scores > 0:
+                extra_mts = load_pdmx_multi_ts_scores(
+                    pdmx_clean_dir,
+                    manifest_path=manifest_path,
+                    max_scores=target_multi,
+                    min_segment_bars=int(min_segment_bars),
+                    dedup=True,
+                    multi_ts_only=True,
+                    split_policy_path=split_policy_path,
+                    exclude_works_manifest=exclude_works_manifest,
+                )
+                seen_sigs = {(len(b), len(sn), b[0].ts_num if b else 0, b[-1].ts_den if b else 0) for b, sn, _ in pdmx_scores}
+                single_indices = [i for i, flag in enumerate(is_mts_flags) if not flag]
+                for ent in extra_mts:
+                    if multi_cnt >= target_multi:
+                        break
+                    sig = (len(ent[0]), len(ent[1]), ent[0][0].ts_num if ent[0] else 0, ent[0][-1].ts_den if ent[0] else 0)
+                    if sig in seen_sigs:
+                        continue
+                    if len(pdmx_scores) < max_pdmx_scores:
+                        pdmx_scores.append(ent)
+                    elif single_indices:
+                        pdmx_scores[single_indices.pop()] = ent
+                    else:
+                        break
+                    seen_sigs.add(sig)
+                    multi_cnt += 1
         else:
             pdmx_scores = load_pdmx_scores(
                 pdmx_clean_dir,
@@ -3820,25 +4653,32 @@ def train_beat_metre(
     if real_grid_work_buckets:
         w_pdmx = float(max(0.0, min(0.90, pdmx_mix))) if pdmx_scores else 0.0
         rem = max(0.0, 1.0 - w_pdmx)
-        w_real = rem * (0.35 / 0.65)
-        w_ora = rem * (0.30 / 0.65)
+        if real_grid_mix is not None:
+            w_real = min(rem, max(0.0, float(real_grid_mix)))
+            w_ora = max(0.0, rem - w_real)
+        elif is_v7_stage:
+            w_real = rem * (0.40 / 0.70)
+            w_ora = rem * (0.30 / 0.70)
+        else:
+            w_real = rem * (0.35 / 0.65)
+            w_ora = rem * (0.30 / 0.65)
         mix_weights = (w_real, w_ora, w_pdmx)
     else:
         w_pdmx = float(max(0.0, min(0.95, pdmx_mix))) if pdmx_scores else 0.0
         mix_weights = (0.0, 1.0 - w_pdmx, w_pdmx)
 
     print(
-        f"BeatMetre train pool: {len(oracle_work_buckets)} ASAP works ({len(train_items)} views), "
-        f"{len(real_grid_work_buckets)} real-M1-grid works, {len(dev_primary_items)} dev pieces "
-        f"({dev_primary_tag}), {len(pdmx_scores)} PDMX scores ({len(pdmx_rare_indices)} rare) | "
-        f"feature_dim={int(feature_dim)} | "
-        f"mix(real/ora/pdmx)=({mix_weights[0]:.2f}/{mix_weights[1]:.2f}/{mix_weights[2]:.2f})",
+        f"BeatMetre train pool: {len(oracle_work_buckets)} ASAP works ({len(oracle_multi_ts_buckets)} multi-TS, {len(train_items)} views), "
+        f"{len(real_grid_work_buckets)} real-M1 works ({len(real_grid_multi_ts_buckets)} multi-TS), "
+        f"dev(audio={len(dev_audio_items)}, clean={len(dev_clean_items)}, primary={dev_primary_tag}), "
+        f"{len(pdmx_scores)} PDMX scores ({len(pdmx_rare_indices)} rare) | "
+        f"stage={stage} feature_dim={int(feature_dim)} global_dim={eff_global_dim} local_res={eff_local_res_dim} "
+        f"| mix(real/ora/pdmx)=({mix_weights[0]:.2f}/{mix_weights[1]:.2f}/{mix_weights[2]:.2f})",
         flush=True,
     )
 
-    # 3. Precompute static dev feature caches on CPU (so every dev eval runs in <1 s!)
+    # 3. Precompute static dev feature caches on CPU (Audio + Clean cohorts + precomputed local_onset_stats!)
     dev_ora_cache: List[dict] = []
-    dev_e2e_cache: List[dict] = []
     rust_base_db: Dict[str, List[float]] = {}
     rust_base_grp: Dict[str, List[float]] = {}
     rust_base_wts: Dict[str, List[float]] = {}
@@ -3881,8 +4721,13 @@ def train_beat_metre(
             }
         )
 
-        pg: Optional[BeatGridV2] = it.get("pred_grid")
-        if pg is not None and len(pg.beats_sec) >= 4:
+    def _build_e2e_cache_list(src_items: Sequence[dict], record_rust_base: bool) -> List[dict]:
+        out_cache: List[dict] = []
+        for it in src_items:
+            pg: Optional[BeatGridV2] = it.get("pred_grid")
+            if pg is None or len(pg.beats_sec) < 4:
+                continue
+            m1_p = it.get("m1_preds")
             est_b = np.asarray(pg.beats_sec, dtype=np.float64)
             f_pg = extract_beat_sync_features(
                 it["notes"], it["pedals"], est_b, m1_preds=m1_p, feature_dim=int(feature_dim)
@@ -3927,7 +4772,7 @@ def train_beat_metre(
                 pg_half_oct_t = None
                 pg_half_oct_m = None
 
-            _, _, _, _, pg_oct_t, pg_oct_m = _align_predicted_grid_targets(
+            pg_db_t, pg_grp_t, pg_wts_t, pg_m_mask, pg_oct_t, pg_oct_m = _align_predicted_grid_targets(
                 est_b,
                 it["beats_sec"],
                 it["downbeats_sec"],
@@ -3935,31 +4780,44 @@ def train_beat_metre(
                 ref_beat_types=it.get("beat_types"),
                 tol_sec=0.070,
             )
+            loc_stats = _extract_local_beat_onset_stats(est_b, it["notes"])
+            ref_trs = extract_campaign_ref_transitions(it["time_signatures"], it["beats_sec"])
             ref_db_arr = np.asarray(it["downbeats_sec"], dtype=np.float64)
-            est_db_arr = np.asarray(pg.downbeats_sec, dtype=np.float64)
-            r_dbf1 = (
-                float(mir_eval.beat.f_measure(ref_db_arr, est_db_arr))
-                if (len(est_db_arr) >= 1 and len(ref_db_arr) >= 1)
-                else 0.0
-            )
-            r_md = compute_metre_diagnostics(it["beats_sec"], it["time_signatures"], pg)
             wid = it["work_id"]
-            rust_base_db.setdefault(wid, []).append(r_dbf1)
-            rust_base_grp.setdefault(wid, []).append(r_md.pulse_grouping_acc)
-            rust_base_wts.setdefault(wid, []).append(r_md.written_ts_acc)
-            rust_base_segs.append(len(pg.metre_segments))
+            if record_rust_base:
+                est_db_arr = np.asarray(pg.downbeats_sec, dtype=np.float64)
+                r_dbf1 = (
+                    float(mir_eval.beat.f_measure(ref_db_arr, est_db_arr))
+                    if (len(est_db_arr) >= 1 and len(ref_db_arr) >= 1)
+                    else 0.0
+                )
+                r_md = compute_metre_diagnostics(it["beats_sec"], it["time_signatures"], pg)
+                rust_base_db.setdefault(wid, []).append(r_dbf1)
+                rust_base_grp.setdefault(wid, []).append(r_md.pulse_grouping_acc)
+                rust_base_wts.setdefault(wid, []).append(r_md.written_ts_acc)
+                rust_base_segs.append(len(pg.metre_segments))
 
-            dev_e2e_cache.append(
+            out_cache.append(
                 {
+                    "piece_id": it["piece_id"],
                     "work_id": wid,
+                    "source_kind": it["source_kind"],
                     "beats_sec": it["beats_sec"],
                     "downbeats_sec": ref_db_arr,
                     "time_signatures": it["time_signatures"],
                     "m1_preds": m1_p,
                     "pred_grid": pg,
+                    "local_onset_stats": loc_stats,
+                    "ref_trs": ref_trs,
+                    "is_multi_ts": bool(len(ref_trs) > 0),
+                    "is_scriabin": bool("scriabin" in str(wid).lower()),
                     "feats_pg": f_pg,
                     "feats_pg_half": f_pg_half,
                     "feats_pg_dbl": f_pg_dbl,
+                    "pg_db_t": pg_db_t,
+                    "pg_grp_t": pg_grp_t,
+                    "pg_wts_t": pg_wts_t,
+                    "pg_m_mask": pg_m_mask,
                     "pg_oct_t": pg_oct_t,
                     "pg_oct_m": pg_oct_m,
                     "pg_half_oct_t": pg_half_oct_t,
@@ -3968,10 +4826,15 @@ def train_beat_metre(
                     "pg_dbl_oct_m": pg_dbl_oct_m,
                 }
             )
+        return out_cache
+
+    dev_e2e_audio_cache = _build_e2e_cache_list(dev_audio_items, record_rust_base=True)
+    dev_e2e_clean_cache = _build_e2e_cache_list(dev_clean_items, record_rust_base=(not dev_audio_items))
+    dev_e2e_cache = dev_e2e_audio_cache if dev_e2e_audio_cache else dev_e2e_clean_cache
 
     if dev_e2e_cache:
         print(
-            f"Raw Model 1 + Rust baseline on dev ({len(dev_e2e_cache)} pieces): "
+            f"Raw Model 1 + Rust baseline on dev (audio={len(dev_e2e_audio_cache)}, clean={len(dev_e2e_clean_cache)}): "
             f"wDBF1={_work_macro_mean(rust_base_db):.3f} wGrp={_work_macro_mean(rust_base_grp):.3f} "
             f"wWts={_work_macro_mean(rust_base_wts):.3f} avgSegs={float(np.mean(rust_base_segs)):.2f}",
             flush=True,
@@ -3980,33 +4843,44 @@ def train_beat_metre(
     # 4. Fork CPU prefetch worker pool BEFORE JAX touches GPU!
     _BM_FORK_CTX["oracle_work_buckets"] = oracle_work_buckets
     _BM_FORK_CTX["real_grid_work_buckets"] = real_grid_work_buckets
+    _BM_FORK_CTX["oracle_multi_ts_buckets"] = oracle_multi_ts_buckets
+    _BM_FORK_CTX["real_grid_multi_ts_buckets"] = real_grid_multi_ts_buckets
     _BM_FORK_CTX["pdmx_scores"] = pdmx_scores
     _BM_FORK_CTX["pdmx_rare_indices"] = pdmx_rare_indices
     _BM_FORK_CTX["pdmx_common_indices"] = pdmx_common_indices
     _BM_FORK_CTX["rubato_bank"] = rubato_bank
-    _BM_FORK_CTX["boundary_crop_prob"] = float(boundary_crop_prob)
+    _BM_FORK_CTX["boundary_crop_prob"] = float(eff_boundary_crop_prob)
     _BM_FORK_CTX["rubato_aug_prob"] = float(rubato_aug_prob)
-    _BM_FORK_CTX["jitter_consistency_weight"] = float(jitter_consistency_weight)
+    _BM_FORK_CTX["jitter_consistency_weight"] = float(eff_jitter_weight)
     _BM_FORK_CTX["jitter_onset_ms"] = float(jitter_onset_ms)
+    _BM_FORK_CTX["multi_ts_sample_prob"] = float(eff_multi_ts_prob)
+    _BM_FORK_CTX["regularize_m1"] = bool(eff_reg_m1)
 
     num_workers = max(0, int(num_workers))
     proc_pool = mp.get_context("fork").Pool(processes=num_workers) if num_workers > 0 else None
 
     # 5. Initialize JAX GPU model, optimizer, EMA & optional gradient accumulation
-    if use_bf16:
+    if eff_use_bf16:
         jax.config.update("jax_default_matmul_precision", "bfloat16")
+    else:
+        jax.config.update("jax_default_matmul_precision", "highest")
     train_cfg = BeatMetreConfig(
         feature_dim=int(feature_dim),
-        compute_dtype="bfloat16" if use_bf16 else "float32",
+        compute_dtype="bfloat16" if eff_use_bf16 else "float32",
+        global_feature_dim=int(eff_global_dim),
+        local_residual_dim=int(eff_local_res_dim),
     )
     eval_cfg = BeatMetreConfig(
         feature_dim=int(feature_dim),
         compute_dtype="float32",
+        global_feature_dim=int(eff_global_dim),
+        local_residual_dim=int(eff_local_res_dim),
     )
-    model = BeatMetreTransformerNNX(train_cfg, rngs=nnx.Rngs(seed))
+    model, init_extra = load_or_init_beat_metre_v7(init_from_ckpt, train_cfg, rngs=nnx.Rngs(seed))
     print(
-        f"Initialized BeatMetreTransformerNNX ({'BF16' if use_bf16 else 'FP32'}+Muon, "
-        f"bs={batch_size}, grad_accum={grad_accum}, workers={num_workers}): {count_parameters(model):,} params",
+        f"Initialized BeatMetreTransformerNNX (stage={stage}, {'BF16' if eff_use_bf16 else 'FP32'}, "
+        f"bs={batch_size}, grad_accum={grad_accum}, workers={num_workers}, init={init_from_ckpt}): "
+        f"{count_parameters(model):,} params",
         flush=True,
     )
 
@@ -4019,21 +4893,48 @@ def train_beat_metre(
     micro_bs = batch_size // grad_accum
 
     schedule = optax.warmup_cosine_decay_schedule(
-        init_value=1e-5,
+        init_value=max(1e-6, lr * 0.05),
         peak_value=lr,
         warmup_steps=min(250, max(20, num_steps // 10)),
         decay_steps=max(100, num_steps),
         end_value=lr * 0.03,
     )
-    tx = build_muon_optimizer(schedule, weight_decay=2e-2, grad_clip_norm=1.0)
     graphdef, params_state, rest_state = nnx.split(model, nnx.Param, ...)
+    tx, param_labels = build_beat_metre_stage_optimizer(
+        params_state,
+        train_stage=stage,
+        schedule=schedule,
+        num_layers=train_cfg.num_layers,
+        trunk_ft_scale=0.30,
+        weight_decay=1e-2,
+        grad_clip_norm=1.0,
+    )
     opt_state = tx.init(params_state)
     ema_state = jax.tree.map(lambda x: x.copy(), params_state)
     ema_decay = jnp.asarray(0.995, dtype=jnp.float32)
 
+    ref_params_state = jax.tree.map(lambda x: x.astype(jnp.float32).copy(), params_state) if (stage == "v7b" and eff_w_kl_anchor > 0.0) else None
+    ref_tmpl = BeatMetreTransformerNNX(eval_cfg, rngs=nnx.Rngs(0)) if ref_params_state is not None else None
+    ref_gd, _, ref_rest = nnx.split(ref_tmpl, nnx.Param, ...) if ref_tmpl is not None else (None, None, None)
+
+    frozen_global = stage == "v7a"
+    want_v7_losses = bool(is_v7_stage or eff_w_seg > 0.0 or eff_w_bnd > 0.0 or eff_w_neg_bnd > 0.0)
+
     @jax.jit(donate_argnums=(0, 1, 2))
     def train_step(p_state, o_state, e_state, batch, step_key):
-        def _micro_grad(ps, mb, mkey):
+        ref_out = None
+        if ref_params_state is not None and ref_gd is not None and ref_rest is not None:
+            ref_m = nnx.merge(ref_gd, ref_params_state, ref_rest)
+            ref_out = jax.lax.stop_gradient(
+                ref_m(
+                    batch["x_beats"].astype(jnp.float32),
+                    batch["valid_mask"].astype(jnp.float32),
+                    deterministic=True,
+                    global_deterministic=True,
+                )
+            )
+
+        def _micro_grad(ps, mb, mkey, mb_ref):
             def loss_fn(p):
                 m = nnx.merge(graphdef, p, rest_state)
                 return compute_beat_metre_loss(
@@ -4041,146 +4942,244 @@ def train_beat_metre(
                     mb,
                     deterministic=False,
                     rngs=nnx.Rngs(mkey),
-                    jitter_consistency_weight=float(jitter_consistency_weight),
-                    w_downbeat=w_downbeat,
-                    w_grouping=w_grouping,
-                    w_written_ts=w_written_ts,
-                    w_octave=w_octave,
+                    jitter_consistency_weight=float(eff_jitter_weight),
+                    w_downbeat=eff_w_db,
+                    w_grouping=eff_w_grp,
+                    w_written_ts=eff_w_wts,
+                    w_octave=eff_w_oct,
+                    w_seg=float(eff_w_seg),
+                    w_bnd=float(eff_w_bnd),
+                    w_neg_bnd=float(eff_w_neg_bnd),
+                    bnd_margin=float(bnd_margin),
+                    w_kl_anchor=float(eff_w_kl_anchor),
+                    ref_out=mb_ref,
+                    global_deterministic=True if frozen_global else None,
+                    stop_global_grad=frozen_global,
+                    return_v7_metrics=want_v7_losses,
                 )
 
             (_loss, met), g = jax.value_and_grad(loss_fn, has_aux=True)(ps)
             return g, met
 
         if grad_accum == 1:
-            grads, met = _micro_grad(p_state, batch, step_key)
+            grads, met = _micro_grad(p_state, batch, step_key, ref_out)
         else:
             mb_seq = jax.tree.map(lambda a: a.reshape((grad_accum, micro_bs) + a.shape[1:]), batch)
+            ref_seq = (
+                jax.tree.map(lambda a: a.reshape((grad_accum, micro_bs) + a.shape[1:]), ref_out)
+                if ref_out is not None
+                else None
+            )
             mkeys = jax.random.split(step_key, grad_accum)
             g_zero = jax.tree.map(jnp.zeros_like, p_state)
 
             def _accum_body(g_acc, xs):
-                mb, mk = xs
-                g, m_aux = _micro_grad(p_state, mb, mk)
+                mb, mk, mref = xs
+                g, m_aux = _micro_grad(p_state, mb, mk, mref)
                 return jax.tree.map(lambda a, b: a + b, g_acc, g), m_aux
 
-            g_sum, met_seq = jax.lax.scan(_accum_body, g_zero, (mb_seq, mkeys))
+            g_sum, met_seq = jax.lax.scan(_accum_body, g_zero, (mb_seq, mkeys, ref_seq))
             grads = jax.tree.map(lambda g: g / float(grad_accum), g_sum)
             met = jax.tree.map(lambda v: jnp.mean(v, axis=0), met_seq)
 
         updates, new_o = tx.update(grads, o_state, p_state)
-        new_p = optax.apply_updates(p_state, updates)
-        new_e = jax.tree.map(lambda e, p: ema_decay * e + (1.0 - ema_decay) * p, e_state, new_p)
+        applied_p = optax.apply_updates(p_state, updates)
+        if stage == "scratch":
+            new_p = applied_p
+            new_e = jax.tree.map(lambda e, p: ema_decay * e + (1.0 - ema_decay) * p, e_state, new_p)
+        else:
+            new_p = jax.tree.map(
+                lambda old, nxt, lbl: old if lbl == "frozen" else nxt,
+                p_state,
+                applied_p,
+                param_labels,
+            )
+            new_e = jax.tree.map(
+                lambda e, p, lbl: e if lbl == "frozen" else (ema_decay * e + (1.0 - ema_decay) * p),
+                e_state,
+                new_p,
+                param_labels,
+            )
         return new_p, new_o, new_e, met
 
     eval_tmpl = BeatMetreTransformerNNX(eval_cfg, rngs=nnx.Rngs(0))
     eval_gd, _, eval_rest = nnx.split(eval_tmpl, nnx.Param, ...)
 
-    def _eval_dev(ema_m: BeatMetreTransformerNNX) -> Dict[str, float]:
-        ora_db_w: Dict[str, List[float]] = {}
-        ora_grp_w: Dict[str, List[float]] = {}
-        ora_wts_w: Dict[str, List[float]] = {}
-        ora_oct_w: Dict[str, List[float]] = {}
+    def _eval_e2e_cohort(ema_m: BeatMetreTransformerNNX, cache_list: Sequence[dict], prefix: str) -> Dict[str, Any]:
+        if not cache_list:
+            return {}
+        camp_rows: List[Dict[str, Any]] = []
+        raw_db_vals: List[float] = []
+        raw_oct_vals: List[float] = []
+        raw_wts_acc_vals: List[float] = []
+        raw_wts_nll_vals: List[float] = []
+        raw_incompat_vals: List[float] = []
+        ns_top1_hits = 0
+        ns_top3_hits = 0
+        ns_beats_tot = 0
+        e2e_segs: List[int] = []
+        wts_to_hits = 0
+        wts_to_ref = 0
+        wts_to_pred = 0
+        e2e_db_w: Dict[str, List[float]] = {}
+        e2e_grp_w: Dict[str, List[float]] = {}
+        e2e_wts_w: Dict[str, List[float]] = {}
+        e2e_oct_w: Dict[str, List[float]] = {}
 
-        for it in dev_ora_cache:
+        for it in cache_list:
             wid = it["work_id"]
-            pred = _predict_beat_metre_from_feats(ema_m, it["feats_1x"], batch_size=4)
-            db_t = it["db_t"]
-            db_p = (pred["downbeat_probs"] >= 0.5).astype(np.float32)
-            tp = float(np.sum((db_p > 0.5) & (db_t > 0.5)))
-            fp = float(np.sum((db_p > 0.5) & (db_t < 0.5)))
-            fn = float(np.sum((db_p < 0.5) & (db_t > 0.5)))
-            ora_db_w.setdefault(wid, []).append((2.0 * tp) / max(1.0, 2.0 * tp + fp + fn))
-            ora_grp_w.setdefault(wid, []).append(float(np.mean(np.argmax(pred["grouping_logits"], axis=-1) == it["grp_t"])))
-            ora_wts_w.setdefault(wid, []).append(float(np.mean(np.argmax(pred["written_ts_logits"], axis=-1) == it["wts_t"])))
+            bm_p = _predict_beat_metre_from_feats(ema_m, it["feats_pg"], batch_size=4)
+            ref_grid = refine_grid_with_beat_metre(
+                it["pred_grid"],
+                bm_p,
+                m1_preds=it["m1_preds"],
+                local_onset_stats=it["local_onset_stats"],
+            )
+            c_row = evaluate_campaign_grid_item(
+                piece_id=it["piece_id"],
+                work_id=wid,
+                beats_sec=it["beats_sec"],
+                downbeats_sec=it["downbeats_sec"],
+                time_signatures=it["time_signatures"],
+                est_grid_perf=ref_grid,
+                input_source=it["source_kind"],
+            )
+            camp_rows.append(c_row)
+            e2e_segs.append(len(ref_grid.metre_segments))
+            e2e_db_w.setdefault(wid, []).append(float(c_row["db_f1"]))
+            e2e_grp_w.setdefault(wid, []).append(float(c_row["grp_acc"]))
+            e2e_wts_w.setdefault(wid, []).append(float(c_row["wts_acc"]))
+            wts_to_hits += int(c_row["off_wt_hits"])
+            wts_to_ref += int(c_row["off_wt_ref"])
+            wts_to_pred += int(c_row["off_wt_pred"])
 
-            oct_parts = [float(np.mean(np.argmax(pred["octave_logits"], axis=-1) == OCTAVE_ONE))]
-            if it["feats_half"] is not None:
-                p_h = _predict_beat_metre_from_feats(ema_m, it["feats_half"], batch_size=4)
-                oct_parts.append(float(np.mean(np.argmax(p_h["octave_logits"], axis=-1) == OCTAVE_HALF)))
-            if it["feats_dbl"] is not None:
-                p_d = _predict_beat_metre_from_feats(ema_m, it["feats_dbl"], batch_size=4)
-                oct_parts.append(float(np.mean(np.argmax(p_d["octave_logits"], axis=-1) == OCTAVE_DOUBLE)))
-            ora_oct_w.setdefault(wid, []).append(float(np.mean(oct_parts)))
+            raw_m = _compat_top1_top3_and_nll(
+                bm_p,
+                it["pg_db_t"],
+                it["pg_wts_t"],
+                it["pg_m_mask"],
+                it["pg_oct_t"],
+                it["pg_oct_m"],
+            )
+            if raw_m["n_aligned"] > 0:
+                raw_db_vals.append(raw_m["raw_db_f1"])
+                raw_wts_acc_vals.append(raw_m["raw_wts_acc"])
+                raw_wts_nll_vals.append(raw_m["raw_wts_nll"])
+                raw_incompat_vals.append(raw_m["incompat_mass"])
+                if it["is_multi_ts"] and not it["is_scriabin"]:
+                    n_al = int(raw_m["n_aligned"])
+                    ns_beats_tot += n_al
+                    ns_top1_hits += int(round(raw_m["raw_wts_acc"] * n_al))
+                    ns_top3_hits += int(round(raw_m["raw_wts_top3"] * n_al))
 
-        out_m: Dict[str, float] = {
-            "dev_db_f1": _work_macro_mean(ora_db_w),
-            "dev_grp_acc": _work_macro_mean(ora_grp_w),
-            "dev_wts_acc": _work_macro_mean(ora_wts_w),
-            "dev_oct_acc": _work_macro_mean(ora_oct_w),
+            oct_parts: List[float] = []
+            o_mask = it["pg_oct_m"] > 0.5
+            if np.any(o_mask):
+                oct_parts.append(
+                    float(np.mean(np.argmax(bm_p["octave_logits"], axis=-1)[o_mask] == it["pg_oct_t"][o_mask]))
+                )
+            if it["feats_pg_half"] is not None and it["pg_half_oct_m"] is not None:
+                h_mask = it["pg_half_oct_m"] > 0.5
+                if np.any(h_mask):
+                    p_h = _predict_beat_metre_from_feats(ema_m, it["feats_pg_half"], batch_size=4)
+                    oct_parts.append(
+                        float(np.mean(np.argmax(p_h["octave_logits"], axis=-1)[h_mask] == it["pg_half_oct_t"][h_mask]))
+                    )
+            if it["feats_pg_dbl"] is not None and it["pg_dbl_oct_m"] is not None:
+                d_mask = it["pg_dbl_oct_m"] > 0.5
+                if np.any(d_mask):
+                    p_d = _predict_beat_metre_from_feats(ema_m, it["feats_pg_dbl"], batch_size=4)
+                    oct_parts.append(
+                        float(np.mean(np.argmax(p_d["octave_logits"], axis=-1)[d_mask] == it["pg_dbl_oct_t"][d_mask]))
+                    )
+            if oct_parts:
+                ov = float(np.mean(oct_parts))
+                raw_oct_vals.append(ov)
+                e2e_oct_w.setdefault(wid, []).append(ov)
+
+        csum = summarize_campaign_rows(camp_rows)
+        ns_sub = csum.get("multi_non_scriabin", {}) or {}
+        off_f1 = (
+            1.0
+            if (wts_to_ref == 0 and wts_to_pred == 0)
+            else (2.0 * wts_to_hits / max(1, wts_to_ref + wts_to_pred))
+        )
+        return {
+            f"{prefix}_n": int(csum.get("n", 0)),
+            f"{prefix}_wm_ts_ex": float(csum.get("wm_ts_ex", 0.0)),
+            f"{prefix}_wm_db_f1": float(csum.get("wm_db_f1", 0.0)),
+            f"{prefix}_wm_grp": float(csum.get("wm_grp", 0.0)),
+            f"{prefix}_wm_wts": float(csum.get("wm_wts", 0.0)),
+            f"{prefix}_wm_oct": _work_macro_mean(e2e_oct_w) if e2e_oct_w else 0.0,
+            f"{prefix}_all_wt_f1": float(csum.get("all_wt_f1", 0.0)),
+            f"{prefix}_bo_f1": float(csum.get("bo_f1", 0.0)),
+            f"{prefix}_const_false": int(csum.get("const_false_trans", 0)),
+            f"{prefix}_const_false_per_100b": float(csum.get("const_false_per_100b", 0.0)),
+            f"{prefix}_non_scr_wt_f1": float(ns_sub.get("wt_f1", 0.0)),
+            f"{prefix}_non_scr_bo_f1": float(ns_sub.get("bo_f1", 0.0)),
+            f"{prefix}_non_scr_pre_wts_acc": float(ns_sub.get("pre_wts_acc", 0.0)),
+            f"{prefix}_non_scr_post_wts_acc": float(ns_sub.get("post_wts_acc", 0.0)),
+            f"{prefix}_raw_db_f1": float(np.mean(raw_db_vals)) if raw_db_vals else 0.0,
+            f"{prefix}_raw_oct_acc": float(np.mean(raw_oct_vals)) if raw_oct_vals else 0.0,
+            f"{prefix}_raw_wts_acc": float(np.mean(raw_wts_acc_vals)) if raw_wts_acc_vals else 0.0,
+            f"{prefix}_raw_wts_nll": float(np.mean(raw_wts_nll_vals)) if raw_wts_nll_vals else 0.0,
+            f"{prefix}_incompat_mass": float(np.mean(raw_incompat_vals)) if raw_incompat_vals else 0.0,
+            f"{prefix}_raw_ns_top1": (ns_top1_hits / ns_beats_tot) if ns_beats_tot > 0 else 0.0,
+            f"{prefix}_raw_ns_top3": (ns_top3_hits / ns_beats_tot) if ns_beats_tot > 0 else 0.0,
+            f"{prefix}_avg_segs": float(np.mean(e2e_segs)) if e2e_segs else 0.0,
+            f"{prefix}_written_to_f1": float(off_f1),
         }
 
-        if dev_e2e_cache:
-            e2e_db_w: Dict[str, List[float]] = {}
-            e2e_grp_w: Dict[str, List[float]] = {}
-            e2e_wts_w: Dict[str, List[float]] = {}
-            e2e_oct_w: Dict[str, List[float]] = {}
-            e2e_segs: List[int] = []
-            wts_to_hits = 0
-            wts_to_ref = 0
-            wts_to_pred = 0
+    def _eval_dev(ema_m: BeatMetreTransformerNNX) -> Dict[str, float]:
+        with jax.default_matmul_precision("highest"):
+            ora_db_w: Dict[str, List[float]] = {}
+            ora_grp_w: Dict[str, List[float]] = {}
+            ora_wts_w: Dict[str, List[float]] = {}
+            ora_oct_w: Dict[str, List[float]] = {}
 
-            for it in dev_e2e_cache:
+            for it in dev_ora_cache:
                 wid = it["work_id"]
-                bm_p = _predict_beat_metre_from_feats(ema_m, it["feats_pg"], batch_size=4)
-                ref_grid = refine_grid_with_beat_metre(
-                    it["pred_grid"],
-                    bm_p,
-                    m1_preds=it["m1_preds"],
-                )
-                est_db = np.asarray(ref_grid.downbeats_sec, dtype=np.float64)
-                ref_db = it["downbeats_sec"]
-                dbf1 = (
-                    float(mir_eval.beat.f_measure(ref_db, est_db))
-                    if (len(est_db) >= 1 and len(ref_db) >= 1)
-                    else 0.0
-                )
-                md = compute_metre_diagnostics(it["beats_sec"], it["time_signatures"], ref_grid)
-                e2e_db_w.setdefault(wid, []).append(dbf1)
-                e2e_grp_w.setdefault(wid, []).append(md.pulse_grouping_acc)
-                e2e_wts_w.setdefault(wid, []).append(md.written_ts_acc)
-                e2e_segs.append(len(ref_grid.metre_segments))
+                pred = _predict_beat_metre_from_feats(ema_m, it["feats_1x"], batch_size=4)
+                db_t = it["db_t"]
+                db_p = (pred["downbeat_probs"] >= 0.5).astype(np.float32)
+                tp = float(np.sum((db_p > 0.5) & (db_t > 0.5)))
+                fp = float(np.sum((db_p > 0.5) & (db_t < 0.5)))
+                fn = float(np.sum((db_p < 0.5) & (db_t > 0.5)))
+                ora_db_w.setdefault(wid, []).append((2.0 * tp) / max(1.0, 2.0 * tp + fp + fn))
+                ora_grp_w.setdefault(wid, []).append(float(np.mean(np.argmax(pred["grouping_logits"], axis=-1) == it["grp_t"])))
+                ora_wts_w.setdefault(wid, []).append(float(np.mean(np.argmax(pred["written_ts_logits"], axis=-1) == it["wts_t"])))
 
-                med_ibi_ref = float(np.median(np.diff(it["beats_sec"]))) if len(it["beats_sec"]) > 1 else 0.5
-                h_w, r_w, p_w = _compute_written_to_counts(it["time_signatures"], ref_grid, est_db, med_ibi_ref)
-                wts_to_hits += h_w
-                wts_to_ref += r_w
-                wts_to_pred += p_w
+                oct_parts = [float(np.mean(np.argmax(pred["octave_logits"], axis=-1) == OCTAVE_ONE))]
+                if it["feats_half"] is not None:
+                    p_h = _predict_beat_metre_from_feats(ema_m, it["feats_half"], batch_size=4)
+                    oct_parts.append(float(np.mean(np.argmax(p_h["octave_logits"], axis=-1) == OCTAVE_HALF)))
+                if it["feats_dbl"] is not None:
+                    p_d = _predict_beat_metre_from_feats(ema_m, it["feats_dbl"], batch_size=4)
+                    oct_parts.append(float(np.mean(np.argmax(p_d["octave_logits"], axis=-1) == OCTAVE_DOUBLE)))
+                ora_oct_w.setdefault(wid, []).append(float(np.mean(oct_parts)))
 
-                oct_parts: List[float] = []
-                o_mask = it["pg_oct_m"] > 0.5
-                if np.any(o_mask):
-                    oct_parts.append(
-                        float(np.mean(np.argmax(bm_p["octave_logits"], axis=-1)[o_mask] == it["pg_oct_t"][o_mask]))
-                    )
-                if it["feats_pg_half"] is not None and it["pg_half_oct_m"] is not None:
-                    h_mask = it["pg_half_oct_m"] > 0.5
-                    if np.any(h_mask):
-                        p_h = _predict_beat_metre_from_feats(ema_m, it["feats_pg_half"], batch_size=4)
-                        oct_parts.append(
-                            float(np.mean(np.argmax(p_h["octave_logits"], axis=-1)[h_mask] == it["pg_half_oct_t"][h_mask]))
-                        )
-                if it["feats_pg_dbl"] is not None and it["pg_dbl_oct_m"] is not None:
-                    d_mask = it["pg_dbl_oct_m"] > 0.5
-                    if np.any(d_mask):
-                        p_d = _predict_beat_metre_from_feats(ema_m, it["feats_pg_dbl"], batch_size=4)
-                        oct_parts.append(
-                            float(np.mean(np.argmax(p_d["octave_logits"], axis=-1)[d_mask] == it["pg_dbl_oct_t"][d_mask]))
-                        )
-                if oct_parts:
-                    e2e_oct_w.setdefault(wid, []).append(float(np.mean(oct_parts)))
+            out_m: Dict[str, Any] = {
+                "dev_db_f1": _work_macro_mean(ora_db_w),
+                "dev_grp_acc": _work_macro_mean(ora_grp_w),
+                "dev_wts_acc": _work_macro_mean(ora_wts_w),
+                "dev_oct_acc": _work_macro_mean(ora_oct_w),
+            }
 
-            out_m["dev_e2e_work_db_f1"] = _work_macro_mean(e2e_db_w)
-            out_m["dev_e2e_work_grp"] = _work_macro_mean(e2e_grp_w)
-            out_m["dev_e2e_work_wts"] = _work_macro_mean(e2e_wts_w)
-            out_m["dev_e2e_work_oct"] = _work_macro_mean(e2e_oct_w)
-            out_m["dev_e2e_avg_segs"] = float(np.mean(e2e_segs)) if e2e_segs else 0.0
-            out_m["dev_e2e_written_to_f1"] = (
-                1.0
-                if (wts_to_ref == 0 and wts_to_pred == 0)
-                else (2.0 * wts_to_hits / max(1, wts_to_ref + wts_to_pred))
-            )
+            aud_m = _eval_e2e_cohort(ema_m, dev_e2e_audio_cache, "audio")
+            cln_m = _eval_e2e_cohort(ema_m, dev_e2e_clean_cache, "clean")
+            out_m.update(aud_m)
+            out_m.update(cln_m)
 
-        return out_m
+            primary_prefix = "audio" if aud_m else ("clean" if cln_m else "")
+            if primary_prefix:
+                out_m["dev_e2e_work_db_f1"] = float(out_m[f"{primary_prefix}_wm_db_f1"])
+                out_m["dev_e2e_work_grp"] = float(out_m[f"{primary_prefix}_wm_grp"])
+                out_m["dev_e2e_work_wts"] = float(out_m[f"{primary_prefix}_wm_wts"])
+                out_m["dev_e2e_work_oct"] = float(out_m[f"{primary_prefix}_wm_oct"])
+                out_m["dev_e2e_avg_segs"] = float(out_m[f"{primary_prefix}_avg_segs"])
+                out_m["dev_e2e_written_to_f1"] = float(out_m[f"{primary_prefix}_written_to_f1"])
+
+            return out_m
 
     # 6. Bounded asynchronous batch prefetch stream
     cpu_q: Optional["queue.Queue[Tuple[Optional[Dict[str, np.ndarray]], Optional[BaseException]]]"] = None
@@ -4217,10 +5216,109 @@ def train_beat_metre(
 
     sync_rng = np.random.default_rng(seed)
     base_key = jax.random.PRNGKey(seed)
-    best_score = -1.0
     best_path = output_dir / "beat_metre_best.pkl"
+    last_path = output_dir / "beat_metre_last.pkl"
     history = []
     t0 = time.perf_counter()
+
+    def _score_eval(dm: Mapping[str, Any]) -> float:
+        ora_sc = (
+            0.35 * float(dm["dev_db_f1"])
+            + 0.30 * float(dm["dev_grp_acc"])
+            + 0.20 * float(dm["dev_wts_acc"])
+            + 0.15 * float(dm["dev_oct_acc"])
+        )
+        if is_v7_stage:
+            has_aud = "audio_n" in dm
+            has_cln = "clean_n" in dm
+            if has_aud and has_cln:
+                ns_wtf1 = 0.5 * (float(dm["audio_non_scr_wt_f1"]) + float(dm["clean_non_scr_wt_f1"]))
+                all_wtf1 = 0.5 * (float(dm["audio_all_wt_f1"]) + float(dm["clean_all_wt_f1"]))
+                tie_m = 0.25 * (
+                    float(dm["audio_wm_wts"]) + float(dm["clean_wm_wts"])
+                    + float(dm["audio_wm_ts_ex"]) + float(dm["clean_wm_ts_ex"])
+                )
+                return ns_wtf1 + 0.25 * all_wtf1 + 0.05 * tie_m
+            if has_aud or has_cln:
+                pref = "audio" if has_aud else "clean"
+                return (
+                    float(dm[f"{pref}_non_scr_wt_f1"])
+                    + 0.25 * float(dm[f"{pref}_all_wt_f1"])
+                    + 0.05 * 0.5 * (float(dm[f"{pref}_wm_wts"]) + float(dm[f"{pref}_wm_ts_ex"]))
+                )
+            return ora_sc
+        if "dev_e2e_work_db_f1" in dm:
+            e2e_sc = (
+                0.35 * float(dm["dev_e2e_work_db_f1"])
+                + 0.30 * float(dm["dev_e2e_work_grp"])
+                + 0.20 * float(dm["dev_e2e_work_wts"])
+                + 0.15 * float(dm["dev_e2e_work_oct"])
+            )
+            return 0.75 * e2e_sc + 0.25 * ora_sc
+        return ora_sc
+
+    def _passes_guardrails(dm: Mapping[str, Any], s0: Mapping[str, Any]) -> Tuple[bool, List[str]]:
+        if not is_v7_stage:
+            return True, []
+        fails: List[str] = []
+        if "audio_n" in s0:
+            if float(dm["audio_wm_db_f1"]) < float(s0["audio_wm_db_f1"]) - 0.0020:
+                fails.append("aud_db")
+            if float(dm["audio_wm_ts_ex"]) < float(s0["audio_wm_ts_ex"]) - 0.0050:
+                fails.append("aud_ts_ex")
+            if int(dm["audio_const_false"]) > int(s0["audio_const_false"]) + 5:
+                fails.append("aud_cf")
+        if "clean_n" in s0:
+            if float(dm["clean_wm_db_f1"]) < float(s0["clean_wm_db_f1"]) - 0.0020:
+                fails.append("cln_db")
+            if float(dm["clean_wm_ts_ex"]) < float(s0["clean_wm_ts_ex"]) - 0.0050:
+                fails.append("cln_ts_ex")
+            if int(dm["clean_const_false"]) > int(s0["clean_const_false"]) + 8:
+                fails.append("cln_cf")
+        raw_db_k = "audio_raw_db_f1" if "audio_raw_db_f1" in s0 else ("clean_raw_db_f1" if "clean_raw_db_f1" in s0 else "dev_db_f1")
+        raw_oct_k = "audio_raw_oct_acc" if "audio_raw_oct_acc" in s0 else ("clean_raw_oct_acc" if "clean_raw_oct_acc" in s0 else "dev_oct_acc")
+        if float(dm[raw_db_k]) < float(s0[raw_db_k]) - 0.0050:
+            fails.append("raw_db")
+        if float(dm[raw_oct_k]) < float(s0[raw_oct_k]) - 0.0050:
+            fails.append("raw_oct")
+        return len(fails) == 0, fails
+
+    def _log_dev_summary(step_i: int, dm: Mapping[str, Any], sc: float, eligible: bool, fails: Sequence[str]) -> None:
+        parts: List[str] = []
+        if "audio_n" in dm:
+            parts.append(
+                f"AUD TS_Ex={100.0 * dm['audio_wm_ts_ex']:.3f}% DB={100.0 * dm['audio_wm_db_f1']:.3f}% "
+                f"Grp={100.0 * dm['audio_wm_grp']:.3f}% WTS={100.0 * dm['audio_wm_wts']:.3f}% "
+                f"wtF1={dm['audio_all_wt_f1']:.4f} NS_wtF1={dm['audio_non_scr_wt_f1']:.4f} "
+                f"boF1={dm['audio_bo_f1']:.4f} cf={dm['audio_const_false']} "
+                f"pre/post={100.0 * dm['audio_non_scr_pre_wts_acc']:.1f}/{100.0 * dm['audio_non_scr_post_wts_acc']:.1f}% "
+                f"top1/3={100.0 * dm['audio_raw_ns_top1']:.1f}/{100.0 * dm['audio_raw_ns_top3']:.1f}% "
+                f"nll={dm['audio_raw_wts_nll']:.3f} inc={100.0 * dm['audio_incompat_mass']:.2f}%"
+            )
+        if "clean_n" in dm:
+            parts.append(
+                f"CLN TS_Ex={100.0 * dm['clean_wm_ts_ex']:.3f}% DB={100.0 * dm['clean_wm_db_f1']:.3f}% "
+                f"wtF1={dm['clean_all_wt_f1']:.4f} NS_wtF1={dm['clean_non_scr_wt_f1']:.4f} "
+                f"cf={dm['clean_const_false']} pre/post={100.0 * dm['clean_non_scr_pre_wts_acc']:.1f}/{100.0 * dm['clean_non_scr_post_wts_acc']:.1f}%"
+            )
+        parts.append(
+            f"ORA wDBF1={dm['dev_db_f1']:.3f} wGrp={dm['dev_grp_acc']:.3f} wWts={dm['dev_wts_acc']:.3f} wOct={dm['dev_oct_acc']:.3f}"
+        )
+        g_tag = "OK" if eligible else f"FAIL({','.join(fails)})"
+        print(f"  [DEV step {step_i}] score={sc:.5f} [{g_tag}] | " + " | ".join(parts), flush=True)
+
+    # Evaluate Step 0 BEFORE Step 1 so Step 0 is baseline & always eligible in guarded selection
+    ema_m0 = nnx.merge(eval_gd, ema_state, eval_rest)
+    step0_m = _eval_dev(ema_m0)
+    step0_sc = _score_eval(step0_m)
+    _log_dev_summary(0, step0_m, step0_sc, True, ())
+    step0_rec = {"step": 0, **step0_m, "score": step0_sc, "eligible": True, "guardrail_fails": []}
+    history.append(step0_rec)
+    best_score = step0_sc if is_v7_stage else -1.0
+    best_rec: Optional[Dict[str, Any]] = step0_rec if is_v7_stage else None
+    if is_v7_stage:
+        save_beat_metre_checkpoint(best_path, ema_m0, eval_cfg, {**init_extra, "step": 0, "dev": step0_m, "score": step0_sc})
+    (output_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
     try:
         for step in range(1, num_steps + 1):
@@ -4243,10 +5341,35 @@ def train_beat_metre(
                     feature_dim=int(feature_dim),
                     pdmx_rare_indices=pdmx_rare_indices,
                     pdmx_common_indices=pdmx_common_indices,
-                    boundary_crop_prob=float(boundary_crop_prob),
+                    boundary_crop_prob=float(eff_boundary_crop_prob),
                     rubato_aug_prob=float(rubato_aug_prob),
-                    jitter_consistency_weight=float(jitter_consistency_weight),
+                    jitter_consistency_weight=float(eff_jitter_weight),
                     jitter_onset_ms=float(jitter_onset_ms),
+                    oracle_multi_ts_buckets=oracle_multi_ts_buckets,
+                    real_grid_multi_ts_buckets=real_grid_multi_ts_buckets,
+                    multi_ts_sample_prob=float(eff_multi_ts_prob),
+                    regularize_m1=eff_reg_m1,
+                )
+
+            src_arr = batch_np.pop("source_id", None)
+            want_log = (step == 1 or step % 100 == 0)
+            batch_tel = ""
+            if want_log:
+                bs_cur = max(1, int(batch_np["x_beats"].shape[0]))
+                if src_arr is not None:
+                    f_real = float(np.mean(src_arr == 0))
+                    f_ora = float(np.mean(src_arr == 1))
+                    f_pdmx = float(np.mean(src_arr == 2))
+                else:
+                    f_real, f_ora, f_pdmx = 0.0, 0.0, 0.0
+                n_1x = int(np.sum(batch_np["metre_mask"] > 0.5))
+                n_m1_cov = int(np.sum((batch_np["metre_mask"] > 0.5) & (batch_np["x_beats"][:, :, 32] > 0.5)))
+                n_pos = int(np.sum(batch_np["pos_bnds"][..., 8] > 0)) if "pos_bnds" in batch_np else 0
+                n_neg = int(np.sum(batch_np["neg_bnds"][..., 4] > 0)) if "neg_bnds" in batch_np else 0
+                n_open = int(np.sum(batch_np["seg_weights"][:, 0] > 1.25)) if "seg_weights" in batch_np else 0
+                batch_tel = (
+                    f" | src=({f_real:.2f}/{f_ora:.2f}/{f_pdmx:.2f}) "
+                    f"1x={n_1x} m1={n_m1_cov} +bnd={n_pos} -bnd={n_neg} open={n_open}/{bs_cur}"
                 )
 
             step_key = jax.random.fold_in(base_key, step)
@@ -4254,63 +5377,59 @@ def train_beat_metre(
                 params_state, opt_state, ema_state, jax.device_put(batch_np), step_key
             )
 
-            if step == 1 or step % 100 == 0:
+            if want_log:
                 mp_m = {k: float(v) for k, v in metrics.items()}
                 dt = time.perf_counter() - t0
                 ms_step = (dt / step) * 1000.0
+                v7_msg = ""
+                if "seg_ce" in mp_m:
+                    v7_msg = (
+                        f" seg={mp_m['seg_ce']:.4f} bnd={mp_m['bnd_hinge']:.4f} "
+                        f"nbnd={mp_m['neg_bnd_js']:.4f} jit={mp_m['jitter_consistency']:.4f} "
+                        f"nll={mp_m['wts_raw_nll']:.4f} inc={100.0 * mp_m['incompat_mass']:.2f}%"
+                    )
+                    if mp_m.get("kl_anchor", 0.0) > 0.0:
+                        v7_msg += f" kl={mp_m['kl_anchor']:.4f}"
                 print(
                     f"step {step:4d}/{num_steps} ({dt:5.1f}s, {ms_step:5.1f}ms/st) | tot={mp_m['total']:.4f} "
                     f"db={mp_m['downbeat']:.4f} grp={mp_m['grouping']:.4f} wts={mp_m['written_ts']:.4f} "
-                    f"oct={mp_m['octave']:.4f}",
+                    f"oct={mp_m['octave']:.4f}{v7_msg}{batch_tel}",
                     flush=True,
                 )
 
             if step % eval_every == 0 or step == num_steps:
                 ema_m = nnx.merge(eval_gd, ema_state, eval_rest)
                 dm = _eval_dev(ema_m)
-                ora_sc = (
-                    0.35 * dm["dev_db_f1"]
-                    + 0.30 * dm["dev_grp_acc"]
-                    + 0.20 * dm["dev_wts_acc"]
-                    + 0.15 * dm["dev_oct_acc"]
-                )
-                if "dev_e2e_work_db_f1" in dm:
-                    e2e_sc = (
-                        0.35 * dm["dev_e2e_work_db_f1"]
-                        + 0.30 * dm["dev_e2e_work_grp"]
-                        + 0.20 * dm["dev_e2e_work_wts"]
-                        + 0.15 * dm["dev_e2e_work_oct"]
-                    )
-                    sc = 0.75 * e2e_sc + 0.25 * ora_sc
-                    print(
-                        f"  [DEV step {step}] E2E wDBF1={dm['dev_e2e_work_db_f1']:.3f} "
-                        f"wGrp={dm['dev_e2e_work_grp']:.3f} wWts={dm['dev_e2e_work_wts']:.3f} "
-                        f"wOct={dm['dev_e2e_work_oct']:.3f} wToF1={dm['dev_e2e_written_to_f1']:.3f} "
-                        f"segs={dm['dev_e2e_avg_segs']:.2f} | "
-                        f"ORA wDBF1={dm['dev_db_f1']:.3f} wGrp={dm['dev_grp_acc']:.3f} "
-                        f"wWts={dm['dev_wts_acc']:.3f} wOct={dm['dev_oct_acc']:.3f} | score={sc:.3f}",
-                        flush=True,
-                    )
-                else:
-                    sc = ora_sc
-                    print(
-                        f"  [DEV step {step}] ORA wDBF1={dm['dev_db_f1']:.3f} wGrp={dm['dev_grp_acc']:.3f} "
-                        f"wWts={dm['dev_wts_acc']:.3f} wOct={dm['dev_oct_acc']:.3f} score={sc:.3f}",
-                        flush=True,
-                    )
-                history.append({"step": step, **dm, "score": sc})
-                if sc > best_score:
+                sc = _score_eval(dm)
+                eligible, fails = _passes_guardrails(dm, step0_m)
+                _log_dev_summary(step, dm, sc, eligible, fails)
+                cur_rec = {
+                    "step": step,
+                    **dm,
+                    "score": sc,
+                    "eligible": bool(eligible),
+                    "guardrail_fails": list(fails),
+                }
+                history.append(cur_rec)
+                if (eligible and sc > best_score) or (not best_path.exists()):
                     best_score = sc
-                    save_beat_metre_checkpoint(best_path, ema_m, eval_cfg, {"step": step, "dev": dm, "score": sc})
+                    best_rec = cur_rec
+                    save_beat_metre_checkpoint(best_path, ema_m, eval_cfg, {**init_extra, "step": step, "dev": dm, "score": sc})
                 (output_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     finally:
         if proc_pool is not None:
             proc_pool.terminate()
             proc_pool.join()
 
-    if history:
-        best_rec = max(history, key=lambda r: float(r.get("score", -1.0)))
+    final_ema = nnx.merge(eval_gd, ema_state, eval_rest)
+    save_beat_metre_checkpoint(last_path, final_ema, eval_cfg, {**init_extra, "step": num_steps})
+    if best_rec is not None:
         (output_dir / "val_metrics.json").write_text(json.dumps(best_rec, indent=2), encoding="utf-8")
+    elif history:
+        saved_hist = [r for r in history if is_v7_stage or int(r.get("step", 0)) > 0] or history
+        elig_hist = [r for r in saved_hist if r.get("eligible", True)] or saved_hist
+        fallback_rec = max(elig_hist, key=lambda r: float(r.get("score", -1.0)))
+        (output_dir / "val_metrics.json").write_text(json.dumps(fallback_rec, indent=2), encoding="utf-8")
 
     return best_path
 
@@ -4336,7 +5455,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--num-workers", type=int, default=8)
-    p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--lr", type=float, default=1.5e-3)
     p.add_argument("--eval-every", type=int, default=300)
     p.add_argument("--pdmx-mix", type=float, default=0.35)
@@ -4345,13 +5464,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument(
         "--feature-dim",
         type=int,
-        default=BM_FEATURE_DIM,
-        choices=(BM_FEATURE_DIM, BM_FEATURE_DIM_V4),
-        help="Beat-synchronous feature dimension (48=v3 legacy, 96=v4 with lag contour/rhythm/V->I/entropy).",
+        default=None,
+        choices=(BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7),
+        help="Beat-synchronous feature dimension (48=v3, 96=v4, 128=v7 transition-aware; auto-selects 128 for v7a/v7b).",
     )
-    p.add_argument("--boundary-crop-prob", type=float, default=0.0, help="Probability of centering crops around TS transitions.")
+    p.add_argument("--global-feature-dim", type=int, default=None, help="Override global trunk feature dim (default auto: 96 for v7).")
+    p.add_argument("--local-residual-dim", type=int, default=None, help="Override local directional residual branch dim (default auto: 64 for v7).")
+    p.add_argument("--train-stage", type=str, default="scratch", choices=("scratch", "v7a", "v7b"), help="Training stage (scratch | v7a frozen-trunk | v7b unfreeze last block+heads).")
+    p.add_argument("--init-from-ckpt", type=Path, default=None, help="Optional BeatMetre checkpoint to warm-start from (e.g. BM v5 -> v7a, or v7a -> v7b).")
+    p.add_argument("--real-grid-mix", type=float, default=None, help="Optional explicit fraction of batch from real M1 grids.")
+    p.add_argument("--multi-ts-sample-prob", type=float, default=None, help="Stratified probability of sampling from multi-TS work pools within real/oracle.")
+    p.add_argument("--boundary-crop-prob", type=float, default=None, help="Probability of centering crops around TS transitions.")
     p.add_argument("--rubato-aug-prob", type=float, default=0.0, help="Probability of applying 1C expressive tempo-curve warping.")
-    p.add_argument("--jitter-consistency-weight", type=float, default=0.0, help="Weight on paired audio-jitter symmetric JS consistency loss.")
+    p.add_argument("--jitter-consistency-weight", type=float, default=None, help="Weight on paired audio-jitter symmetric JS consistency loss.")
     p.add_argument("--jitter-onset-ms", type=float, default=11.0, help="Gaussian onset jitter sigma in ms for paired consistency loss.")
     p.add_argument("--filter-pdmx-multi-ts", action="store_true", help="Filter PDMX multi-TS scores to >=min-segment-bars contiguous segments and deduplicate.")
     p.add_argument("--min-segment-bars", type=int, default=2, help="Minimum contiguous bars per TS segment for multi-TS eligibility.")
@@ -4388,6 +5513,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--w-grouping", type=float, default=None)
     p.add_argument("--w-written-ts", type=float, default=None)
     p.add_argument("--w-octave", type=float, default=None)
+    p.add_argument("--w-seg", type=float, default=None)
+    p.add_argument("--w-bnd", type=float, default=None)
+    p.add_argument("--w-neg-bnd", type=float, default=None)
+    p.add_argument("--bnd-margin", type=float, default=0.5)
+    p.add_argument("--w-kl-anchor", type=float, default=None)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -4416,6 +5546,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
         print(f"Built and validated OOF production grid cache at {cache_path}", flush=True)
     elif args.train:
+        eff_cli_feature_dim = (
+            int(args.feature_dim)
+            if args.feature_dim is not None
+            else (BM_FEATURE_DIM_V7 if str(args.train_stage).strip().lower() in ("v7a", "v7b") else BM_FEATURE_DIM)
+        )
         ckpt = train_beat_metre(
             manifest_path=args.manifest,
             asap_dir=args.asap_dir,
@@ -4435,16 +5570,22 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             batch_size=args.batch_size,
             grad_accum=args.grad_accum,
             num_workers=args.num_workers,
-            use_bf16=bool(args.bf16),
+            use_bf16=args.bf16,
             lr=args.lr,
             eval_every=args.eval_every,
             pdmx_mix=args.pdmx_mix,
             max_pdmx_scores=args.max_pdmx_scores,
             pdmx_window_sec=args.pdmx_window_sec,
-            feature_dim=int(args.feature_dim),
-            boundary_crop_prob=float(args.boundary_crop_prob),
+            feature_dim=eff_cli_feature_dim,
+            global_feature_dim=args.global_feature_dim,
+            local_residual_dim=args.local_residual_dim,
+            train_stage=str(args.train_stage),
+            init_from_ckpt=args.init_from_ckpt,
+            real_grid_mix=args.real_grid_mix,
+            multi_ts_sample_prob=args.multi_ts_sample_prob,
+            boundary_crop_prob=args.boundary_crop_prob,
             rubato_aug_prob=float(args.rubato_aug_prob),
-            jitter_consistency_weight=float(args.jitter_consistency_weight),
+            jitter_consistency_weight=args.jitter_consistency_weight,
             jitter_onset_ms=float(args.jitter_onset_ms),
             filter_pdmx_multi_ts=bool(args.filter_pdmx_multi_ts),
             min_segment_bars=int(args.min_segment_bars),
@@ -4456,6 +5597,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             w_grouping=args.w_grouping,
             w_written_ts=args.w_written_ts,
             w_octave=args.w_octave,
+            w_seg=args.w_seg,
+            w_bnd=args.w_bnd,
+            w_neg_bnd=args.w_neg_bnd,
+            bnd_margin=float(args.bnd_margin),
+            w_kl_anchor=args.w_kl_anchor,
             seed=args.seed,
         )
         print(f"Saved best BeatMetreTransformerNNX checkpoint to {ckpt}", flush=True)

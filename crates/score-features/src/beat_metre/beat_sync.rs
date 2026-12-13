@@ -3,13 +3,15 @@
 use score_domain::numeric::{
     argsort_stable_f64, cmp_f64_numpy, median_f64, percentile_linear_f64, searchsorted_left,
 };
-use score_domain::vocabulary::{BM_FEATURE_DIM, BM_FEATURE_DIM_V4};
+use score_domain::vocabulary::{BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7};
 use score_domain::{NoteEvent, PedalInterval, ScoreResult};
 
 use crate::MatrixF32;
 
 use super::lag_similarity::bidirectional_lag_cosine;
-use super::m1_summary::{fill_m1_summary_features, M1SummaryInput};
+use super::m1_summary::{
+    compute_lr_scalar_contrast, fill_m1_summary_features, half_open_lr_bounds, M1SummaryInput,
+};
 
 #[inline]
 fn neighbor_contrast(arr: &[f32], stride: usize, col: usize) -> Vec<f32> {
@@ -65,6 +67,7 @@ pub fn extract_beat_sync_features(
         return Ok(feats);
     }
     let want_v4 = dim >= BM_FEATURE_DIM_V4;
+    let want_v7 = dim >= BM_FEATURE_DIM_V7;
 
     let mut ibis = Vec::with_capacity(n_b);
     let mut prev_ibis = Vec::with_capacity(n_b);
@@ -732,6 +735,56 @@ pub fn extract_beat_sync_features(
                 }
                 last_tp = tp;
             }
+        }
+    }
+
+    if want_v7 {
+        let sub4 = compute_lr_scalar_contrast(&feats, 21, 4, -2.0, 2.0);
+        let sub8 = compute_lr_scalar_contrast(&feats, 21, 8, -2.0, 2.0);
+        let ons4 = compute_lr_scalar_contrast(&feats, 4, 4, -2.0, 2.0);
+        let ons8 = compute_lr_scalar_contrast(&feats, 4, 8, -2.0, 2.0);
+        let ibi4 = compute_lr_scalar_contrast(&feats, 0, 4, -1.5, 1.5);
+
+        let mut cs_ch = vec![0.0_f64; (n_b + 1) * 12];
+        for i in 0..n_b {
+            let src = &chroma[i * 12..(i + 1) * 12];
+            let prev = i * 12;
+            let cur = (i + 1) * 12;
+            for c in 0..12 {
+                cs_ch[cur + c] = cs_ch[prev + c] + src[c];
+            }
+        }
+
+        for i in 0..n_b {
+            let row = feats.row_mut(i);
+            row[121] = sub4[i];
+            row[122] = sub8[i];
+            row[123] = ons4[i];
+            row[124] = ons8[i];
+            if let Some((l_lo, l_hi, r_lo, r_hi, support)) = half_open_lr_bounds(i, 8, n_b) {
+                let mut norm_l_sq = 0.0_f64;
+                let mut norm_r_sq = 0.0_f64;
+                let mut dot = 0.0_f64;
+                let l_lo_base = l_lo * 12;
+                let l_hi_base = l_hi * 12;
+                let r_lo_base = r_lo * 12;
+                let r_hi_base = r_hi * 12;
+                for c in 0..12 {
+                    let lv = cs_ch[l_hi_base + c] - cs_ch[l_lo_base + c];
+                    let rv = cs_ch[r_hi_base + c] - cs_ch[r_lo_base + c];
+                    norm_l_sq += lv * lv;
+                    norm_r_sq += rv * rv;
+                    dot += lv * rv;
+                }
+                let norm_l = norm_l_sq.sqrt();
+                let norm_r = norm_r_sq.sqrt();
+                if norm_l > 1e-4 && norm_r > 1e-4 {
+                    let cos_v = (dot / (norm_l * norm_r)).clamp(-1.0, 1.0);
+                    row[125] = ((1.0 - cos_v) * support).clamp(0.0, 2.0) as f32;
+                }
+            }
+            row[126] = ibi4[i];
+            row[127] = (((i + start_beat_index) as f64) / 32.0).min(1.0) as f32;
         }
     }
 

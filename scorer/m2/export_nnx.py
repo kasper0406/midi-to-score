@@ -37,6 +37,7 @@ from .model2_nnx import (
 from .vocab import (
     BM_FEATURE_DIM,
     BM_FEATURE_DIM_V4,
+    BM_FEATURE_DIM_V7,
     BM_MAX_BEATS,
     FRAME_HOP_SEC,
     FRAME_RATE_HZ,
@@ -109,7 +110,7 @@ MODEL_IO_CONTRACTS: Dict[str, Dict[str, Any]] = {
         "coreml_package": "MidiToScore_BeatMetre.mlpackage",
         "compute_precision": "fp32",
         "required": False,
-        "supported_feature_dims": (BM_FEATURE_DIM, BM_FEATURE_DIM_V4),
+        "supported_feature_dims": (BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7),
         "input_names": ("x_beats", "valid_mask"),
         "output_names": (
             "downbeat_logits",

@@ -1623,6 +1623,7 @@ impl Session {
             )),
             subbeat_probs: Some(&e.subbeat_probs),
             ibi_probs: Some((&e.ibi_probs, e.total_frames, NUM_IBI_BINS)),
+            ts_change_probs: Some(&e.ts_change_probs),
             timeline_origin_sec: e.timeline_origin_sec,
         });
         let feat_dim = self.runtime_config.feature_schema.beat_metre_feature_dim;

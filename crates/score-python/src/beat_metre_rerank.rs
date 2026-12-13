@@ -205,6 +205,7 @@ struct OwnedM1SummaryBuffers {
     written_ts_logits: Option<(Vec<f32>, usize, usize)>,
     subbeat_probs: Option<Vec<f32>>,
     ibi_probs: Option<(Vec<f32>, usize, usize)>,
+    ts_change_probs: Option<Vec<f32>>,
     timeline_origin_sec: f64,
 }
 
@@ -236,6 +237,10 @@ impl OwnedM1SummaryBuffers {
             Some(v) => Some(extract_f32_2d_any(py, &v, "ibi_probs")?),
             None => None,
         };
+        let ts_change_probs = match mapping_get(obj, "ts_change_probs")? {
+            Some(v) => Some(extract_f32_1d_any(py, &v, "ts_change_probs")?),
+            None => None,
+        };
         let timeline_origin_sec = extract_m1_origin(py, obj);
         Ok(Some(Self {
             event_probs,
@@ -243,6 +248,7 @@ impl OwnedM1SummaryBuffers {
             written_ts_logits,
             subbeat_probs,
             ibi_probs,
+            ts_change_probs,
             timeline_origin_sec,
         }))
     }
@@ -260,6 +266,7 @@ impl OwnedM1SummaryBuffers {
                 .map(|(v, r, c)| (v.as_slice(), *r, *c)),
             subbeat_probs: self.subbeat_probs.as_deref(),
             ibi_probs: self.ibi_probs.as_ref().map(|(v, r, c)| (v.as_slice(), *r, *c)),
+            ts_change_probs: self.ts_change_probs.as_deref(),
             timeline_origin_sec: self.timeline_origin_sec,
         }
     }

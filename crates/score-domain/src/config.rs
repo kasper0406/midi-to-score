@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ScoreError, ScoreResult};
 use crate::vocabulary::{
-    BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_MAX_BEATS, M1_GLOBAL_DIM, M1_GLOBAL_TOKENS, M1_INPUT_DIM,
+    BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7, BM_MAX_BEATS, M1_GLOBAL_DIM,
+    M1_GLOBAL_TOKENS, M1_INPUT_DIM,
     M1_INPUT_DIM_V7, M1_TOKENS, M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_PASS2_DIM, M2_PASS2_DIM_V3,
     M2_PASS2_DIM_V4, M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4,
     M2_WINDOW_NOTES, NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES,
@@ -547,7 +548,7 @@ impl RuntimeConfig {
         }
         if !matches!(
             self.feature_schema.beat_metre_feature_dim,
-            BM_FEATURE_DIM | BM_FEATURE_DIM_V4
+            BM_FEATURE_DIM | BM_FEATURE_DIM_V4 | BM_FEATURE_DIM_V7
         ) {
             return Err(ScoreError::ConfigError(format!(
                 "unsupported feature_schema.beat_metre_feature_dim {}",
