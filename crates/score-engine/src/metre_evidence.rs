@@ -125,11 +125,17 @@ fn rank(probs: &[f64], names: &[&str]) -> Vec<MetreClassProbability> {
     out
 }
 
-/// Indices `i` with `start <= times[i] < end`.
+/// Sample times and range bounds closer than this are treated as equal (1 µs; samples are at
+/// least 40 ms apart). Absorbs the float noise of `origin + i * hop` on long recordings, where
+/// 12-decimal rounding cannot (e.g. 4096.589999999999 for 4096.59).
+const BOUND_TOLERANCE_SEC: f64 = 1e-6;
+
+/// Indices `i` with `start <= times[i] < end`, bounds compared with [`BOUND_TOLERANCE_SEC`].
 fn select_in_range(times: impl Iterator<Item = f64>, start: f64, end: f64) -> Vec<usize> {
+    let (lo, hi) = (start - BOUND_TOLERANCE_SEC, end - BOUND_TOLERANCE_SEC);
     times
         .enumerate()
-        .filter(|&(_, t)| t >= start && t < end)
+        .filter(|&(_, t)| t >= lo && t < hi)
         .map(|(i, _)| i)
         .collect()
 }
@@ -154,9 +160,9 @@ pub fn metre_evidence(
         )));
     }
 
-    // Sample times are rounded to 12 decimals; round the bounds the same way so that a bound
-    // taken from a sample time (e.g. a `grid_v2.beats_sec` entry) selects that very sample.
-    let (lo, hi) = (round_decimal_12(start_sec), round_decimal_12(end_sec));
+    // A bound within BOUND_TOLERANCE_SEC of a sample time (e.g. a `grid_v2.beats_sec` entry, or
+    // the decimal it prints as) counts as that sample's time.
+    let (lo, hi) = (start_sec, end_sec);
 
     let mut ev = MetreEvidence {
         schema_version: METRE_EVIDENCE_SCHEMA_VERSION,
@@ -490,14 +496,14 @@ mod tests {
     #[test]
     fn falls_back_to_model1_when_final_bm_has_no_beats_and_none_without_data() {
         let empty_bm = bm(&[], &[]);
-        let r = base_result(Vec::new(), 0.0, Some(empty_bm), None);
+        let r = base_result(Vec::new(), 0.0, Some(empty_bm.clone()), None);
         assert!(metre_evidence(&r, 0.0, 1.0).unwrap().is_none());
 
         let tokens = 4;
         let r = base_result(
             Vec::new(),
             0.0,
-            None,
+            Some(empty_bm),
             Some(m1(
                 vec![0.0; tokens * NUM_WRITTEN_TS],
                 vec![0.0; tokens * NUM_PULSE_GROUPINGS],
@@ -642,6 +648,33 @@ mod tests {
             let ev = metre_evidence(&r, lo, hi).unwrap().unwrap();
             assert_eq!(ev.sample_count, 1, "token {t}");
             assert_eq!(ev.written_ts[0].id, t, "token {t}");
+        }
+    }
+
+    #[test]
+    fn model1_adjacent_ranges_on_a_long_recording_split_tokens_exactly() {
+        // trim 0.11: token 102412 lies at 4096.59 but computes as 4096.589999999999.
+        let tokens = 102_414;
+        let target = 102_412;
+        let t_of = |i: usize| 0.11 + (i * 2) as f64 / 50.0;
+        assert_ne!(super::round_decimal_12(t_of(target)), 4096.59);
+        let mut wts = vec![0.0_f32; tokens * NUM_WRITTEN_TS];
+        for t in [target - 1, target, target + 1] {
+            wts[t * NUM_WRITTEN_TS + (t - target + 1)] = 20.0;
+        }
+        let r = base_result(
+            Vec::new(),
+            0.11,
+            None,
+            Some(m1(wts, vec![0.0; tokens * NUM_PULSE_GROUPINGS], tokens)),
+        );
+        for (k, (lo, hi)) in [(4096.55, 4096.59), (4096.59, 4096.63), (4096.63, 4096.67)]
+            .into_iter()
+            .enumerate()
+        {
+            let ev = metre_evidence(&r, lo, hi).unwrap().unwrap();
+            assert_eq!(ev.sample_count, 1, "range {k}");
+            assert_eq!(ev.written_ts[0].id, k, "range {k}");
         }
     }
 

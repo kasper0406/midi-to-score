@@ -232,7 +232,8 @@ int32_t mts_result_re_engrave_musicxml(
                      "probability":0.22},...],
       "pulse_grouping":[{"id":1,"label":"3-sim","probability":0.69},...]}
    source "beat_metre": per-beat posteriors of the final BeatMetre run, averaged over the beats
-   whose time lies in the range (sample_unit "beat"). If the result has no BeatMetre outputs, falls
+   whose time lies in the range (sample_unit "beat"); a bound within 1 microsecond of a sample's
+   time counts as that time, so bounds taken from grid beat times select exactly those beats. If the result has no BeatMetre outputs, falls
    back to source "model1": Model 1's 25 Hz written-TS / grouping logits, softmaxed per token and
    averaged over the tokens in the range (sample_unit "token_25hz"). A range without samples
    yields sample_count 0 and empty lists (MTS_STATUS_OK). Non-finite start/end or end <= start

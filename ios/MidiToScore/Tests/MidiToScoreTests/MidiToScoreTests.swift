@@ -23,6 +23,45 @@ final class MidiToScoreTests: XCTestCase {
         XCTAssertTrue(json.contains("\"composer\":\"Chopin\""))
     }
 
+    /// A real result from the C engine without any model: an empty piece finishes without
+    /// inference, so it holds no metre outputs.
+    private func emptyPieceResult() throws -> ScoreResult {
+        var engine: OpaquePointer?
+        XCTAssertEqual(mts_engine_create(nil, &engine), MTS_STATUS_OK.rawValue)
+        let eng = try XCTUnwrap(engine)
+        defer { mts_engine_destroy(eng) }
+        var session: OpaquePointer?
+        XCTAssertEqual(
+            mts_session_from_events(eng, nil, 0, nil, 0, nil, 0, nil, &session),
+            MTS_STATUS_OK.rawValue
+        )
+        let sess = try XCTUnwrap(session)
+        defer { mts_session_destroy(sess) }
+        var action = MTS_NextAction()
+        XCTAssertEqual(mts_session_next(sess, &action), MTS_STATUS_OK.rawValue)
+        XCTAssertEqual(action.kind, MTS_ACTION_DONE.rawValue)
+        mts_next_action_release(&action)
+        var result: OpaquePointer?
+        XCTAssertEqual(mts_session_take_result(sess, &result), MTS_STATUS_OK.rawValue)
+        return try ScoreResult(handle: try XCTUnwrap(result))
+    }
+
+    func testMetreEvidenceThroughTheCEngine() throws {
+        let result = try emptyPieceResult()
+        XCTAssertThrowsError(try result.metreEvidence(startSec: 2.0, endSec: 1.0)) { error in
+            guard case MidiToScoreError.invalidArgument(let msg) = error else {
+                return XCTFail("expected invalidArgument, got \(error)")
+            }
+            XCTAssertTrue(msg.contains("end > start"), msg)
+        }
+        XCTAssertThrowsError(try result.metreEvidence(startSec: 0.0, endSec: 1.0)) { error in
+            guard case MidiToScoreError.invalidState(let msg) = error else {
+                return XCTFail("expected invalidState, got \(error)")
+            }
+            XCTAssertFalse(msg.isEmpty)
+        }
+    }
+
     func testMetreEvidenceDecodesSnakeCaseJSON() throws {
         let json = """
         {"schema_version":1,"source":"beat_metre","start_sec":12.0,"end_sec":40.5,
