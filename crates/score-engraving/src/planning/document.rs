@@ -138,6 +138,8 @@ pub struct EngravingInput<'a> {
     /// User clef pins per staff in 0-based *unfolded* bars; applied after clef estimation, so only
     /// pinned bars change (and they win over `explicit_clef_segments`).
     pub clef_locks: Option<&'a BTreeMap<i32, Vec<ClefSegment>>>,
+    /// Print a new `<key>` when only the mode changes (set when user key locks are present).
+    pub mode_aware_key_changes: bool,
     pub note_ottava_probs: Option<&'a HashMap<String, [f64; 3]>>,
     pub ottava_config: Option<&'a OttavaConfig>,
     pub repeat_map: Option<&'a RepeatMapSpec>,
@@ -935,6 +937,7 @@ where
     let mut measures = Vec::with_capacity((last_m - first_m + 1).max(0) as usize);
     let mut prev_ts: Option<TimeSignature> = None;
     let mut prev_kf: Option<i32> = None;
+    let mut prev_km: Option<String> = None;
     let mut prev_tempo_sig: Option<(String, bool, i32, String)> = None;
     let mut prev_clefs: Option<(String, String)> = None;
 
@@ -972,7 +975,12 @@ where
                     }),
                 )
             } else {
-                let key_changed = prev_kf.is_some_and(|pk| *kf_m != pk);
+                // Historically only `fifths` triggered a new <key>. With user key locks present a
+                // mode-only change (e.g. -2 major -> -2 minor) must print one too; the mode-aware
+                // comparison is gated so default output stays byte-identical.
+                let key_changed = prev_kf.is_some_and(|pk| *kf_m != pk)
+                    || (input.mode_aware_key_changes
+                        && prev_km.as_deref().is_some_and(|pm| pm != km_m.as_str()));
                 let ts_changed = prev_ts.is_some_and(|pts| {
                     (ts_m.numerator, ts_m.denominator) != (pts.numerator, pts.denominator)
                 });
@@ -1018,6 +1026,7 @@ where
 
         prev_ts = Some(ts_m);
         prev_kf = Some(*kf_m);
+        prev_km = Some(km_m.clone());
         prev_tempo_sig = Some(tempo_sig);
         prev_clefs = Some((c1_m.clone(), c2_m.clone()));
 

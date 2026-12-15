@@ -221,6 +221,10 @@ impl ScoreMetadata {
                 Some(self.measure_map.clone())
             },
             clef_locks: self.clef_locks.clone(),
+            mode_aware_key_changes: self.notation_locks.iter().any(|r| {
+                r.bars.is_some()
+                    && matches!(r.lock.kind, score_domain::locks::NotationLockKind::Key { .. })
+            }),
         }
     }
 }

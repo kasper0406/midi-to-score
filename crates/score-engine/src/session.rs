@@ -35,6 +35,7 @@ use crate::notation_locks::{
     clef_lock_ranges, overlay_key_locks, resolve_notation_locks, validate_notation_locks,
     ResolvedNotationLock,
 };
+use score_decode::pitch::KeySegment;
 use score_domain::locks::NotationLockKind;
 use score_engraving::{
     build_measure_map, engrave_score_to_musicxml_bytes, estimate_tempo_segments,
@@ -1444,7 +1445,33 @@ impl Session {
             .map(|s| (s.start_bar, s.end_bar, s.quarters_per_beat))
             .collect();
         let resolved_locks = self.resolve_session_notation_locks(&work_grid, 0);
+        // No notes to estimate from: the estimate is C major, key locks overlay it.
+        let mut key_segments: Vec<(i32, i32, i32, String)> = Vec::new();
+        let (mut open_kf, mut open_km) = (0i32, "major".to_string());
+        if resolved_locks
+            .iter()
+            .any(|r| r.bars.is_some() && matches!(r.lock.kind, NotationLockKind::Key { .. }))
+        {
+            let segs = overlay_key_locks(
+                vec![KeySegment {
+                    start_bar: 0,
+                    end_bar: 1,
+                    fifths: 0,
+                    mode: "major".to_string(),
+                }],
+                &resolved_locks,
+            );
+            if let Some(first) = segs.first() {
+                open_kf = first.fifths;
+                open_km = first.mode.clone();
+            }
+            key_segments = segs
+                .into_iter()
+                .map(|s| (s.start_bar as i32, s.end_bar as i32, s.fifths, s.mode))
+                .collect();
+        }
         let meta = ScoreMetadata {
+            key_segments,
             model2_decoded: true,
             model2_two_pass: true,
             scale_probs: Some([0.0, 1.0, 0.0]),
@@ -1459,8 +1486,8 @@ impl Session {
         };
         let score = Score {
             beat_grid: grid_v2.clone(),
-            key_fifths: 0,
-            key_mode: "major".to_string(),
+            key_fifths: open_kf,
+            key_mode: open_km,
             notes: Vec::new(),
             pedal_lines: Vec::new(),
             title: self.session_config.title.clone(),

@@ -50,6 +50,9 @@ pub struct EngravingPipelineMetadata {
     /// User clef pins per staff (0-based half-open bars, bar 0 = measure 1 of the *unfolded* piece);
     /// overlaid on the estimated/explicit clefs and honoured by repeat folding.
     pub clef_locks: Option<BTreeMap<i32, Vec<ClefSegment>>>,
+    /// Set when user key locks apply: a mode-only key change (same fifths) prints a new `<key>`.
+    /// Off by default so output without locks is unchanged.
+    pub mode_aware_key_changes: bool,
 }
 
 /// Optional engraving modes and detector overrides for MusicXML rendering.
@@ -752,6 +755,7 @@ pub fn engrave_score_to_musicxml_bytes_with(
             tempo_segments: meta.tempo_segments.as_deref(),
             explicit_clef_segments: meta.explicit_clef_segments.clone(),
             clef_locks: meta.clef_locks.as_ref(),
+            mode_aware_key_changes: meta.mode_aware_key_changes,
             note_ottava_probs: meta.note_ottava_probs.as_ref(),
             ottava_config: resolved_ottava_cfg,
             repeat_map: active_repeat_spec.as_ref(),
@@ -1056,12 +1060,18 @@ mod tests {
 
     /// Eight 4/4 bars (0.5 s per quarter): bars 1-4 and 5-8 carry the same two-hand motif.
     fn repeated_piece() -> (BeatGridV2, Vec<QuantizedNote>) {
+        repeated_piece_with_tail(0)
+    }
+
+    /// [`repeated_piece`] followed by `tail_bars` (0 or 1) distinct bars after the repeat.
+    fn repeated_piece_with_tail(tail_bars: usize) -> (BeatGridV2, Vec<QuantizedNote>) {
+        let n_bars = 8 + tail_bars;
         let grid = BeatGridV2::new(
-            (0..32).map(|i| i as f64 * 0.5).collect(),
-            vec![0, 4, 8, 12, 16, 20, 24, 28],
+            (0..4 * n_bars).map(|i| i as f64 * 0.5).collect(),
+            (0..n_bars).map(|b| 4 * b).collect(),
             vec![MetreSegment {
                 start_bar: 0,
-                end_bar: 8,
+                end_bar: n_bars as i32,
                 pulse_grouping_id: 2,
                 written_ts_id: ts_to_written_id(4, 4),
                 quarters_per_beat: 1.0,
@@ -1070,12 +1080,14 @@ mod tests {
             }],
             0,
             120.0,
-            vec![0.9; 32],
+            vec![0.9; 4 * n_bars],
             Vec::new(),
             BTreeMap::new(),
         );
         let rh = [[72, 74, 76, 79], [77, 76, 74, 72], [74, 76, 77, 81], [79, 77, 76, 74]];
         let lh = [[48, 55, 52, 55], [53, 57, 55, 57], [50, 57, 53, 57], [43, 50, 47, 50]];
+        let tail_rh = [81, 79, 77, 76];
+        let tail_lh = [38, 40, 41, 43];
         let natural = |p: i32| -> (&'static str, i32) {
             let pc = p.rem_euclid(12);
             let step = match pc {
@@ -1091,9 +1103,14 @@ mod tests {
             (step, p / 12 - 1)
         };
         let mut notes = Vec::new();
-        for bar in 0..8usize {
+        for bar in 0..n_bars {
             for k in 0..4usize {
-                for (staff, pitch) in [(1, rh[bar % 4][k]), (2, lh[bar % 4][k])] {
+                let pair = if bar >= 8 {
+                    [(1, tail_rh[k]), (2, tail_lh[k])]
+                } else {
+                    [(1, rh[bar % 4][k]), (2, lh[bar % 4][k])]
+                };
+                for (staff, pitch) in pair {
                     let q = (bar * 4 + k) as f64;
                     let (step, octave) = natural(pitch);
                     notes.push(QuantizedNote {
@@ -1306,5 +1323,129 @@ mod tests {
         assert!(staff1_sign(measure_xml(&xml, 2)).is_none());
         assert_eq!(staff1_sign(measure_xml(&xml, 3)).as_deref(), Some("F"));
         assert!(staff1_sign(measure_xml(&xml, 4)).is_none());
+    }
+
+    fn staff_clef_sign(m: &str, staff: i32) -> Option<&str> {
+        let at = m.find(&format!("<clef number=\"{staff}\">"))?;
+        let rest = &m[at..];
+        let sg = rest.find("<sign>")? + "<sign>".len();
+        Some(&rest[sg..sg + 1])
+    }
+
+    #[test]
+    fn folded_clef_lock_after_the_repeat_is_mapped_to_the_renumbered_measure() {
+        // 9 unfolded bars: repeat of bars 1-4 / 5-8 folds to printed 1-4, bar 9 prints as measure 5.
+        let (grid, notes) = repeated_piece_with_tail(1);
+        let opts = EngravingOptions::default();
+        let base = EngravingPipelineMetadata::default();
+        let plain = engrave_piece(&grid, &notes, &base, &opts);
+        let plain_map = plain.updated_repeat_map.clone().unwrap();
+        assert!(plain_map.folded);
+        let plain_xml = String::from_utf8(plain.xml_bytes.clone()).unwrap();
+        assert_eq!(plain_xml.matches("<measure number=").count(), 5);
+        assert_eq!(staff_clef_sign(measure_xml(&plain_xml, 1), 2), Some("F"));
+        assert!(staff_clef_sign(measure_xml(&plain_xml, 5), 2).is_none());
+
+        // pin staff 2 to treble on unfolded bar 9 only (0-based bar 8)
+        let lock = Some(clef_lock(2, "treble", 8, 9));
+        let check = |xml: &str| {
+            assert_eq!(xml.matches("<measure number=").count(), 5);
+            for m in 1..=4 {
+                assert!(
+                    m == 1 || staff_clef_sign(measure_xml(xml, m), 2).is_none(),
+                    "m{m}"
+                );
+            }
+            assert_eq!(staff_clef_sign(measure_xml(xml, 1), 2), Some("F"));
+            assert_eq!(staff_clef_sign(measure_xml(xml, 5), 2), Some("G"));
+        };
+        // freshly detected repeat
+        let fresh = engrave_piece(
+            &grid,
+            &notes,
+            &EngravingPipelineMetadata { clef_locks: lock.clone(), ..base.clone() },
+            &opts,
+        );
+        assert!(fresh.updated_repeat_map.unwrap().folded);
+        check(&String::from_utf8(fresh.xml_bytes).unwrap());
+        // cached repeat map is reused (lock is identical across both passes: none) and mapped the same
+        let cached = engrave_piece(
+            &grid,
+            &notes,
+            &EngravingPipelineMetadata {
+                clef_locks: lock,
+                repeat_map: Some(plain_map),
+                ..base
+            },
+            &opts,
+        );
+        assert!(cached.updated_repeat_map.is_none());
+        check(&String::from_utf8(cached.xml_bytes).unwrap());
+    }
+
+    #[test]
+    fn unbounded_clef_lock_covers_measures_that_exist_only_through_tied_notes() {
+        // a final note tied across bars 8-10 (31 + 9 quarters) adds printed measures 9 and 10
+        let (grid, mut notes) = repeated_piece();
+        let mut tied = notes.last().unwrap().clone();
+        tied.note_id = "long".to_string();
+        tied.staff = 1;
+        tied.onset_quarter = 31.0;
+        tied.onset_beat = 31.0;
+        tied.onset_sec = 15.5;
+        tied.offset_sec = 20.0;
+        tied.duration_quarter = 9.0;
+        tied.duration_beat = 9.0;
+        tied.measure = 8;
+        tied.beat_in_measure = 3.0;
+        notes.push(tied);
+        let opts = EngravingOptions { custom_repeat_config: Some(RepeatConfig { min_bars: 100, ..RepeatConfig::default() }), ..EngravingOptions::default() };
+        let meta = EngravingPipelineMetadata {
+            clef_locks: Some(clef_lock(2, "treble", 0, i32::MAX)),
+            ..EngravingPipelineMetadata::default()
+        };
+        let out = engrave_piece(&grid, &notes, &meta, &opts);
+        let xml = String::from_utf8(out.xml_bytes).unwrap();
+        let n = xml.matches("<measure number=").count() as i32;
+        assert!(n >= 10, "expected tied note to add measures, got {n}");
+        assert_eq!(staff_clef_sign(measure_xml(&xml, 1), 2), Some("G"));
+        for m in 2..=n {
+            assert!(staff_clef_sign(measure_xml(&xml, m), 2).is_none(), "m{m} re-printed a clef");
+        }
+    }
+
+    #[test]
+    fn bounded_key_segment_end_hands_back_to_the_estimate_after_the_last_bar() {
+        let (grid, notes) = repeated_piece();
+        let opts = EngravingOptions { custom_repeat_config: Some(RepeatConfig { min_bars: 100, ..RepeatConfig::default() }), ..EngravingOptions::default() };
+        let meta = EngravingPipelineMetadata {
+            key_segments: Some(vec![
+                (0, 6, 0, "major".to_string()),
+                (6, 7, -5, "major".to_string()),
+                (7, i32::MAX, 0, "major".to_string()),
+            ]),
+            ..EngravingPipelineMetadata::default()
+        };
+        let xml = String::from_utf8(engrave_piece(&grid, &notes, &meta, &opts).xml_bytes).unwrap();
+        assert!(measure_xml(&xml, 7).contains("<fifths>-5</fifths>"));
+        assert!(measure_xml(&xml, 8).contains("<fifths>0</fifths>"));
+    }
+
+    #[test]
+    fn mode_only_key_change_prints_only_when_mode_aware() {
+        let (grid, notes) = repeated_piece();
+        let opts = EngravingOptions { custom_repeat_config: Some(RepeatConfig { min_bars: 100, ..RepeatConfig::default() }), ..EngravingOptions::default() };
+        let segs = Some(vec![
+            (0, 3, -2, "major".to_string()),
+            (3, i32::MAX, -2, "minor".to_string()),
+        ]);
+        let off = EngravingPipelineMetadata { key_segments: segs.clone(), ..EngravingPipelineMetadata::default() };
+        let on = EngravingPipelineMetadata { mode_aware_key_changes: true, ..off.clone() };
+        let xml_off = String::from_utf8(engrave_piece(&grid, &notes, &off, &opts).xml_bytes).unwrap();
+        let xml_on = String::from_utf8(engrave_piece(&grid, &notes, &on, &opts).xml_bytes).unwrap();
+        // default behaviour (no key locks) is unchanged: only fifths changes print a key
+        assert!(!measure_xml(&xml_off, 4).contains("<key>"));
+        assert!(measure_xml(&xml_on, 4).contains("<mode>minor</mode>"));
+        assert!(!measure_xml(&xml_on, 5).contains("<key>"));
     }
 }

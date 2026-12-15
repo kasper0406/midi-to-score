@@ -94,7 +94,20 @@ pub fn validate_notation_locks(locks: &[NotationLock]) -> ScoreResult<()> {
 pub struct ResolvedNotationLock {
     pub lock: NotationLock,
     /// 0-based half-open `[start_bar, end_bar)` (bar 0 = measure 1); `None` when the lock covers no bar.
+    /// For an open-ended lock `end_bar` is the extent known at resolution time (reporting only).
     pub bars: Option<(i32, i32)>,
+    /// The lock has no end time: when *applied* it is unbounded (`end_bar = i32::MAX`, clipped by
+    /// the consumer), so it covers every printed measure, including bars that only exist because
+    /// of notes sustained past the last onset.
+    pub open_ended: bool,
+}
+
+impl ResolvedNotationLock {
+    /// Bar range as applied to key segments / clef overlays (open end = unbounded).
+    pub fn applied_bars(&self) -> Option<(i32, i32)> {
+        self.bars
+            .map(|(s, e)| (s, if self.open_ended { i32::MAX } else { e }))
+    }
 }
 
 impl Serialize for ResolvedNotationLock {
@@ -178,7 +191,11 @@ pub fn resolve_notation_locks(
                 };
                 (f as i32, end_bar)
             });
-            ResolvedNotationLock { lock: *lk, bars }
+            ResolvedNotationLock {
+                lock: *lk,
+                bars,
+                open_ended: lk.end_time_sec.is_none(),
+            }
         })
         .collect()
 }
@@ -190,7 +207,9 @@ pub fn clef_lock_ranges(
 ) -> Option<BTreeMap<i32, Vec<ClefSegment>>> {
     let mut by_staff: BTreeMap<i32, Vec<(i32, i32, &'static str)>> = BTreeMap::new();
     for r in resolved {
-        if let (NotationLockKind::Clef { staff, clef }, Some((s, e))) = (r.lock.kind, r.bars) {
+        if let (NotationLockKind::Clef { staff, clef }, Some((s, e))) =
+            (r.lock.kind, r.applied_bars())
+        {
             by_staff.entry(staff as i32).or_default().push((s, e, clef.as_str()));
         }
     }
@@ -229,7 +248,7 @@ pub fn overlay_key_locks(
 ) -> Vec<KeySegment> {
     let locks: Vec<(i32, i32, i32, &'static str)> = resolved
         .iter()
-        .filter_map(|r| match (r.lock.kind, r.bars) {
+        .filter_map(|r| match (r.lock.kind, r.applied_bars()) {
             (NotationLockKind::Key { fifths, mode }, Some((s, e))) => {
                 Some((s, e, fifths, mode.as_str()))
             }
@@ -238,6 +257,13 @@ pub fn overlay_key_locks(
         .collect();
     if locks.is_empty() || segs.is_empty() {
         return segs;
+    }
+    // The estimate only spans the bars that have note onsets, but the score can print more bars
+    // (sustained/tied notes). Let its last segment reach every printed bar so a bounded lock does
+    // not leave itself as the "last segment" fallback after its end.
+    let mut segs = segs;
+    if let Some(last) = segs.last_mut() {
+        last.end_bar = i32::MAX as usize;
     }
     let mut cuts: Vec<i32> = Vec::new();
     for s in &segs {
@@ -472,26 +498,47 @@ mod tests {
         let seg = |s, e, f, m: &str| KeySegment { start_bar: s, end_bar: e, fifths: f, mode: m.to_string() };
         let est = vec![seg(0, 4, 0, "major"), seg(4, 8, 2, "major")];
         let lock = |s, e, f, m| ResolvedNotationLock {
-            lock: key(f, m, 0.0, None),
+            lock: key(f, m, 0.0, Some(1.0)),
             bars: Some((s, e)),
+            open_ended: false,
         };
-        // replace the middle, keep both sides
+        let max = i32::MAX as usize;
+        // replace the middle, keep both sides (the estimate's last segment reaches every printed bar)
         let out = overlay_key_locks(est.clone(), &[lock(2, 6, -2, KeyMode::Major)]);
         assert_eq!(
             out,
-            vec![seg(0, 2, 0, "major"), seg(2, 6, -2, "major"), seg(6, 8, 2, "major")]
+            vec![seg(0, 2, 0, "major"), seg(2, 6, -2, "major"), seg(6, max, 2, "major")]
         );
         // a lock equal to its neighbour merges into it
         let out = overlay_key_locks(est.clone(), &[lock(2, 4, 2, KeyMode::Major)]);
-        assert_eq!(out, vec![seg(0, 2, 0, "major"), seg(2, 8, 2, "major")]);
+        assert_eq!(out, vec![seg(0, 2, 0, "major"), seg(2, max, 2, "major")]);
+        // a bounded lock reaching the last estimated bar must not persist past its end
+        let out = overlay_key_locks(est.clone(), &[lock(4, 8, -5, KeyMode::Major)]);
+        assert_eq!(
+            out,
+            vec![seg(0, 4, 0, "major"), seg(4, 8, -5, "major"), seg(8, max, 2, "major")]
+        );
         // a lock reaching past the estimate; gap bars take the last estimated key
         let out = overlay_key_locks(est.clone(), &[lock(10, 12, 5, KeyMode::Minor)]);
         assert_eq!(
             out,
-            vec![seg(0, 4, 0, "major"), seg(4, 10, 2, "major"), seg(10, 12, 5, "minor")]
+            vec![
+                seg(0, 4, 0, "major"),
+                seg(4, 10, 2, "major"),
+                seg(10, 12, 5, "minor"),
+                seg(12, max, 2, "major")
+            ]
         );
+        // an open-ended lock is unbounded
+        let open = ResolvedNotationLock {
+            lock: key(-1, KeyMode::Minor, 0.0, None),
+            bars: Some((6, 8)),
+            open_ended: true,
+        };
+        let out = overlay_key_locks(est.clone(), &[open]);
+        assert_eq!(out, vec![seg(0, 4, 0, "major"), seg(4, 6, 2, "major"), seg(6, max, -1, "minor")]);
         // no resolved key lock: unchanged
-        let none = ResolvedNotationLock { lock: key(1, KeyMode::Major, 0.0, None), bars: None };
+        let none = ResolvedNotationLock { lock: key(1, KeyMode::Major, 0.0, None), bars: None, open_ended: true };
         assert_eq!(overlay_key_locks(est.clone(), &[none]), est);
     }
 }

@@ -678,7 +678,7 @@ mod tests {
             vec![
                 (0, 2, 6, "major".to_string()),
                 (2, 4, -5, "major".to_string()),
-                (4, 7, 6, "major".to_string()),
+                (4, i32::MAX, 6, "major".to_string()),
             ]
         );
         // notation only: rhythm, grid, notes (pitch, onset) are exactly those of the unlocked run
@@ -750,7 +750,11 @@ mod tests {
         let (_, res) = run_session_with(notes, pedals, vec![key_lock(2, KeyMode::Major, 8.0, None)])
             .unwrap();
         assert_eq!(res.metadata.notation_locks[0].bars, Some((4, 7)));
-        assert_eq!(res.metadata.key_segments.last().unwrap(), &(4, 7, 2, "major".to_string()));
+        // an open end is unbounded when applied (it must cover bars that only exist via sustained notes)
+        assert_eq!(
+            res.metadata.key_segments.last().unwrap(),
+            &(4, i32::MAX, 2, "major".to_string())
+        );
     }
 
     #[test]
@@ -871,5 +875,120 @@ mod tests {
         scfg.notation_locks = vec![key_lock(9, KeyMode::Major, 0.0, None)];
         let (notes, pedals) = make_synthetic_notes();
         assert!(engine.session_infer_grid(scfg, notes, pedals, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn key_locks_mode_only_changes_and_bounded_end_at_the_last_bar() {
+        let (notes, pedals) = black_key_notes();
+        // -2 major (m1-2), -2 minor (m3-4), -2 major (m5), then the estimate (F# major)
+        let locks = vec![
+            key_lock(-2, KeyMode::Major, 0.0, Some(4.0)),
+            key_lock(-2, KeyMode::Minor, 4.0, Some(8.0)),
+            key_lock(-2, KeyMode::Major, 8.0, Some(10.0)),
+        ];
+        let (engine, res) = run_session_with(notes.clone(), pedals.clone(), locks).unwrap();
+        let xml = String::from_utf8(res.musicxml_bytes.clone().unwrap()).unwrap();
+        assert!(measure_xml(&xml, 1).contains("<fifths>-2</fifths>"));
+        assert!(measure_xml(&xml, 1).contains("<mode>major</mode>"));
+        assert!(!measure_xml(&xml, 2).contains("<key>"));
+        // entering a mode-only lock prints the key again ...
+        assert!(measure_xml(&xml, 3).contains("<fifths>-2</fifths>"));
+        assert!(measure_xml(&xml, 3).contains("<mode>minor</mode>"));
+        assert!(!measure_xml(&xml, 4).contains("<key>"));
+        // ... and so does leaving it
+        assert!(measure_xml(&xml, 5).contains("<fifths>-2</fifths>"));
+        assert!(measure_xml(&xml, 5).contains("<mode>major</mode>"));
+        assert!(measure_xml(&xml, 6).contains("<fifths>6</fifths>"));
+        // re-engraving (metadata carries the mode-aware flag) agrees
+        let out = engine
+            .engrave_musicxml(
+                res.score.as_ref().unwrap(),
+                &res.metadata.to_engraving_metadata(),
+                &EngravingOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(out.xml_bytes, res.musicxml_bytes.clone().unwrap());
+
+        // a bounded lock on the last bar that has onsets (m7: downbeat 12.65) ends there
+        let (_, res) = run_session_with(
+            notes,
+            pedals,
+            vec![key_lock(-5, KeyMode::Major, 12.0, Some(13.5))],
+        )
+        .unwrap();
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((6, 7)));
+        assert_eq!(
+            res.metadata.key_segments,
+            vec![
+                (0, 6, 6, "major".to_string()),
+                (6, 7, -5, "major".to_string()),
+                (7, i32::MAX, 6, "major".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn open_ended_clef_lock_is_unbounded() {
+        let (notes, pedals) = make_synthetic_notes();
+        let (_, res) =
+            run_session_with(notes, pedals, vec![clef_lock(2, ClefKind::Treble, 0.0, None)]).unwrap();
+        let ranges = res.metadata.clef_locks.as_ref().unwrap();
+        assert_eq!(
+            ranges[&2],
+            vec![ClefSegment { start_bar: 0, end_bar: i32::MAX, clef: "treble".to_string() }]
+        );
+        let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
+        assert_eq!(clef_sign(measure_xml(&xml, 1), 2), Some("G"));
+        assert!((2..=7).all(|m| clef_sign(measure_xml(&xml, m), 2).is_none()));
+    }
+
+    #[test]
+    fn decode_with_grid_without_notes_applies_key_locks() {
+        use score_domain::grid::BeatGridV2;
+        use score_domain::metre::MetreSegment;
+        let cfg = RuntimeConfig::default();
+        let engine = Engine::try_new(cfg.clone()).unwrap();
+        let grid = BeatGridV2::new(
+            (0..16).map(|i| i as f64 * 0.5).collect(),
+            vec![0, 4, 8, 12],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 4,
+                pulse_grouping_id: 2,
+                written_ts_id: score_domain::vocabulary::ts_to_written_id(4, 4),
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 10.0,
+            }],
+            0,
+            120.0,
+            vec![0.9; 16],
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+        );
+        let run = |locks: Vec<NotationLock>| {
+            let mut scfg = SessionConfig::from_runtime_config(&cfg);
+            scfg.engrave_musicxml = true;
+            scfg.notation_locks = locks;
+            let mut sess = engine
+                .session_decode_with_grid(scfg, Vec::new(), Vec::new(), grid.clone(), None, 0.0)
+                .unwrap();
+            assert_eq!(sess.next().unwrap(), NextAction::Done);
+            sess.take_result().unwrap()
+        };
+        let plain = run(Vec::new());
+        assert_eq!(plain.score.as_ref().unwrap().key_fifths, 0);
+        assert!(plain.metadata.key_segments.is_empty());
+
+        // [0, 3.5) covers the downbeats of bars 1-2 (0.0, 2.0)
+        let res = run(vec![key_lock(-3, KeyMode::Minor, 0.0, Some(3.5))]);
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((0, 2)));
+        let sc = res.score.as_ref().unwrap();
+        assert_eq!((sc.key_fifths, sc.key_mode.as_str()), (-3, "minor"));
+        assert_eq!(res.metadata.key_segments[0], (0, 2, -3, "minor".to_string()));
+        assert_eq!(res.metadata.key_segments[1], (2, i32::MAX, 0, "major".to_string()));
+        let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
+        assert!(xml.contains("<fifths>-3</fifths>"));
+        assert!(xml.contains("<mode>minor</mode>"));
     }
 }
