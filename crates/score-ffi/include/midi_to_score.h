@@ -67,12 +67,35 @@ typedef enum MTS_NextActionKind {
     MTS_ACTION_CANCELLED = 3
 } MTS_NextActionKind;
 
+/*
+ * Lock kinds 1-5 steer beat tracking, metre and rhythm (they change what the engine hears and
+ * how bars are laid out). Kinds 6-9 are "notation locks": they only pin how a section is
+ * written and never influence rhythm, grid or model inputs. They are honoured by the session's
+ * own MusicXML and by every later re-engraving (mts_result_re_engrave_musicxml, folded or not,
+ * simplified or not).
+ *
+ * Notation locks require has_int_value = 1 and has_float_value = 0. time_sec / end_time_sec are
+ * recording seconds (not shifted by silence trimming); no end (has_end_time = 0) means "to the end
+ * of the piece". A bar is pinned when its first beat (downbeat) lies in [time_sec, end_time_sec);
+ * a lock that covers no bar has no effect (it is reported with "no_bars" in the score JSON
+ * metadata.notation_locks). Two locks of the same category (key; clef of the same staff) that
+ * overlap in time with different values are rejected (MTS_STATUS_INVALID_ARGUMENT); identical
+ * overlapping locks are fine. The ABI version is unchanged (additive).
+ *
+ *   MTS_LOCK_KEY_MAJOR / MTS_LOCK_KEY_MINOR: int_value = key-signature fifths, -7..=7
+ *       (negative = flats). The mode (major/minor) is part of the lock.
+ *   MTS_LOCK_CLEF_TREBLE / MTS_LOCK_CLEF_BASS: int_value = staff, 1 (upper) or 2 (lower).
+ */
 typedef enum MTS_LockKind {
     MTS_LOCK_DOWNBEAT = 1,
     MTS_LOCK_BEAT = 2,
     MTS_LOCK_GROUPING = 3,
     MTS_LOCK_TEMPO_SCALE = 4,
-    MTS_LOCK_WRITTEN_TS = 5
+    MTS_LOCK_WRITTEN_TS = 5,
+    MTS_LOCK_KEY_MAJOR = 6,
+    MTS_LOCK_KEY_MINOR = 7,
+    MTS_LOCK_CLEF_TREBLE = 8,
+    MTS_LOCK_CLEF_BASS = 9
 } MTS_LockKind;
 
 #define MTS_SESSION_MODE_FULL_SCORE 0u

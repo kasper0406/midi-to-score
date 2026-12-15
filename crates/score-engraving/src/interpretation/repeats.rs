@@ -801,6 +801,81 @@ pub fn detect_repeat_sections(
     arpeggiate_by_index: Option<&HashMap<usize, ArpeggiateDirection>>,
     max_bar_vel_diff: Option<f64>,
 ) -> RepeatMapPayload {
+    detect_repeat_sections_with_clef_locks(
+        notes,
+        layout,
+        bars,
+        config,
+        arpeggiate_by_index,
+        max_bar_vel_diff,
+        None,
+    )
+}
+
+/// Per-measure (1-based) clef-lock signature `[staff 1, staff 2]` (`0` unlocked, `1` treble, `2` bass),
+/// see [`crate::interpretation::clefs::clef_lock_signature`]. Measures absent from the map are unlocked.
+pub type ClefLockSigs = BTreeMap<i32, [u8; 2]>;
+
+/// `true` when two ranges of measures that fold into one print carry different clef-lock signatures.
+fn clef_lock_ranges_differ(
+    sig: &dyn Fn(i32) -> [u8; 2],
+    a_start: i32,
+    b_start: i32,
+    len: i32,
+) -> bool {
+    (0..len).any(|k| sig(a_start + k) != sig(b_start + k))
+}
+
+/// `true` when folding a repeat would merge bars whose clef locks differ: pass 1 vs pass 2, or the
+/// first vs the second ending (volta) when the section has endings. `sig` maps a 1-based unfolded
+/// measure to its clef-lock signature.
+pub fn repeat_violates_clef_locks(
+    sig: &dyn Fn(i32) -> [u8; 2],
+    pass1: (i32, i32),
+    pass2: (i32, i32),
+    volta1: Option<(i32, i32)>,
+    volta2: Option<(i32, i32)>,
+) -> bool {
+    if clef_lock_ranges_differ(sig, pass1.0, pass2.0, pass1.1 - pass1.0 + 1) {
+        return true;
+    }
+    if let (Some(v1), Some(v2)) = (volta1, volta2) {
+        if clef_lock_ranges_differ(sig, v1.0, v2.0, v1.1 - v1.0 + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `true` when a (folded) repeat map pairs up bars whose clef locks differ, so it must not be reused.
+pub fn repeat_map_violates_clef_locks(
+    rm: &RepeatMapPayload,
+    sig: &dyn Fn(i32) -> [u8; 2],
+) -> bool {
+    rm.folded
+        && rm.repeats.iter().any(|r| {
+            repeat_violates_clef_locks(
+                sig,
+                (r.unfolded_pass1[0], r.unfolded_pass1[1]),
+                (r.unfolded_pass2[0], r.unfolded_pass2[1]),
+                r.volta1_unfolded.map(|v| (v[0], v[1])),
+                r.volta2_unfolded.map(|v| (v[0], v[1])),
+            )
+        })
+}
+
+/// [`detect_repeat_sections`] that additionally refuses candidates whose two passes (or endings)
+/// differ in clef-lock assignment (`clef_lock_sigs`, `None` = no clef locks).
+#[allow(clippy::too_many_arguments)]
+pub fn detect_repeat_sections_with_clef_locks(
+    notes: &[QuantizedNote],
+    layout: &MeasureLayout,
+    bars: &[RepeatBarInput],
+    config: &RepeatConfig,
+    arpeggiate_by_index: Option<&HashMap<usize, ArpeggiateDirection>>,
+    max_bar_vel_diff: Option<f64>,
+    clef_lock_sigs: Option<&ClefLockSigs>,
+) -> RepeatMapPayload {
     let first_m = layout.first_measure;
     let last_m = layout.last_measure;
 
@@ -1180,6 +1255,19 @@ pub fn detect_repeat_sections(
                 let b_p1_end = s + l_len;
                 let b_p2_start = s + d;
                 let b_p2_end = s + d + l_len;
+                if let Some(sigs) = clef_lock_sigs {
+                    let volta = |a: usize| (v > 0).then(|| (a as i32, (a + v - 1) as i32));
+                    let sig = |m: i32| sigs.get(&m).copied().unwrap_or([0, 0]);
+                    if repeat_violates_clef_locks(
+                        &sig,
+                        (s as i32, (b_p1_end - 1) as i32),
+                        (b_p2_start as i32, (b_p2_end - 1) as i32),
+                        volta(b_p1_end),
+                        volta(b_p2_end),
+                    ) {
+                        continue;
+                    }
+                }
                 if tie_crosses_before[s]
                     || tie_crosses_before[b_p1_end]
                     || tie_crosses_before[b_p2_start]
@@ -1721,5 +1809,50 @@ mod tests {
         assert_eq!(payload.repeats.len(), 1);
         assert_eq!(payload.repeats[0].unfolded_pass1, [1, 49]);
         assert_eq!(payload.repeats[0].unfolded_pass2, [50, 98]);
+    }
+
+    #[test]
+    fn clef_lock_signatures_block_repeats_whose_passes_differ() {
+        let (layout, bars) = mk_layout_and_bars(8, true, |_| 120.0);
+        let mut notes = vec![mk_qn("pu", 67, 0.0, 1.0, 80, 0, 1)];
+        notes.extend(motif_notes(1, 1.0, 75, 70));
+        notes.extend(motif_notes(5, 17.0, 75, 70));
+        let detect = |sigs: Option<&ClefLockSigs>| {
+            detect_repeat_sections_with_clef_locks(
+                &notes,
+                &layout,
+                &bars,
+                &RepeatConfig::default(),
+                None,
+                Some(28.0),
+                sigs,
+            )
+        };
+        assert!(detect(None).folded);
+        // no locks at all, or an all-unlocked map: unchanged
+        assert!(detect(Some(&ClefLockSigs::new())).folded);
+        // second pass locked on staff 2 only: passes differ
+        let second_only: ClefLockSigs = (5..=8).map(|m| (m, [0, 1])).collect();
+        assert!(!detect(Some(&second_only)).folded);
+        // one bar of pass 1 locked: differs
+        let one_bar: ClefLockSigs = [(2, [2, 0])].into_iter().collect();
+        assert!(!detect(Some(&one_bar)).folded);
+        // same lock on matching bars of both passes: still folds
+        let matching: ClefLockSigs = (1..=8).map(|m| (m, [0, 1])).collect();
+        assert!(detect(Some(&matching)).folded);
+        // different clef on matching bars differs
+        let mut mixed = matching.clone();
+        mixed.insert(7, [0, 2]);
+        assert!(!detect(Some(&mixed)).folded);
+        // a cached folded map is rejected by the same rule
+        let folded = detect(None);
+        let sig_second = |m: i32| second_only.get(&m).copied().unwrap_or([0, 0]);
+        let sig_match = |m: i32| matching.get(&m).copied().unwrap_or([0, 0]);
+        assert!(repeat_map_violates_clef_locks(&folded, &sig_second));
+        assert!(!repeat_map_violates_clef_locks(&folded, &sig_match));
+        // endings are compared as well
+        let volta_sig = |m: i32| if m == 9 { [1, 0] } else { [0, 0] };
+        assert!(repeat_violates_clef_locks(&volta_sig, (1, 4), (5, 8), Some((9, 9)), Some((10, 10))));
+        assert!(!repeat_violates_clef_locks(&volta_sig, (1, 4), (5, 8), Some((10, 10)), Some((11, 11))));
     }
 }

@@ -115,6 +115,14 @@ static void free_owned_tensors(OwnedTensor *items, size_t count) {
     }
 }
 
+/* Lock kinds are ABI: rhythm locks 1-5, notation locks (key / clef) 6-9. */
+_Static_assert(MTS_LOCK_DOWNBEAT == 1, "MTS_LOCK_DOWNBEAT");
+_Static_assert(MTS_LOCK_WRITTEN_TS == 5, "MTS_LOCK_WRITTEN_TS");
+_Static_assert(MTS_LOCK_KEY_MAJOR == 6, "MTS_LOCK_KEY_MAJOR");
+_Static_assert(MTS_LOCK_KEY_MINOR == 7, "MTS_LOCK_KEY_MINOR");
+_Static_assert(MTS_LOCK_CLEF_TREBLE == 8, "MTS_LOCK_CLEF_TREBLE");
+_Static_assert(MTS_LOCK_CLEF_BASS == 9, "MTS_LOCK_CLEF_BASS");
+
 int main(void) {
     ASSERT_EQ_U32(mts_abi_version(), MTS_ABI_VERSION);
 
@@ -176,11 +184,49 @@ int main(void) {
     tempo_lock.has_float_value = 1;
     tempo_lock.float_value = 1.0;
 
+    /* Notation lock: key signature of 2 flats (B-flat major), whole piece (no end time). */
+    MTS_UserLock key_lock;
+    memset(&key_lock, 0, sizeof(key_lock));
+    key_lock.kind = MTS_LOCK_KEY_MAJOR;
+    key_lock.time_sec = 0.0;
+    key_lock.has_int_value = 1;
+    key_lock.int_value = -2;
+    MTS_UserLock locks[2];
+    locks[0] = tempo_lock;
+    locks[1] = key_lock;
+
     MTS_SessionOptions opts;
     ASSERT_EQ_I32(mts_session_options_default(&opts), MTS_STATUS_OK);
     opts.topk_rerank = 2u;
     opts.title = "C ABI Smoke";
     opts.composer = "Test Composer";
+
+    /* Invalid notation locks are rejected with INVALID_ARGUMENT and no session. */
+    {
+        MTS_UserLock bad = key_lock;
+        MTS_Session *bad_sess = NULL;
+        bad.int_value = 8; /* fifths out of -7..=7 */
+        ASSERT_EQ_I32(
+            mts_session_from_events(engine, notes, 16u, &pedal, 1u, &bad, 1u, &opts, &bad_sess),
+            MTS_STATUS_INVALID_ARGUMENT
+        );
+        ASSERT_TRUE(bad_sess == NULL);
+        bad = key_lock;
+        bad.kind = MTS_LOCK_CLEF_BASS;
+        bad.int_value = 3; /* staff must be 1 or 2 */
+        ASSERT_EQ_I32(
+            mts_session_from_events(engine, notes, 16u, &pedal, 1u, &bad, 1u, &opts, &bad_sess),
+            MTS_STATUS_INVALID_ARGUMENT
+        );
+        ASSERT_TRUE(bad_sess == NULL);
+        bad = key_lock;
+        bad.has_int_value = 0; /* notation locks need an int value */
+        ASSERT_EQ_I32(
+            mts_session_from_events(engine, notes, 16u, &pedal, 1u, &bad, 1u, &opts, &bad_sess),
+            MTS_STATUS_INVALID_ARGUMENT
+        );
+        ASSERT_TRUE(bad_sess == NULL);
+    }
 
     MTS_Session *session = NULL;
     ASSERT_EQ_I32(
@@ -188,7 +234,7 @@ int main(void) {
             engine,
             notes, 16u,
             &pedal, 1u,
-            &tempo_lock, 1u,
+            locks, 2u,
             &opts,
             &session
         ),
@@ -407,6 +453,9 @@ int main(void) {
     ASSERT_EQ_I32(mts_result_score_json(result, &score_json, &score_len), MTS_STATUS_OK);
     ASSERT_TRUE(score_json != NULL && score_len > 0);
     ASSERT_TRUE(strstr(score_json, "\"has_score\":true") != NULL);
+    /* The key lock is honoured by the session's MusicXML and reported in the score JSON. */
+    ASSERT_TRUE(strstr(xml_ptr, "<fifths>-2</fifths>") != NULL);
+    ASSERT_TRUE(strstr(score_json, "\"notation_locks\":[{\"kind\":\"key_major\",\"fifths\":-2") != NULL);
 
     const char *diag_json = NULL;
     uint64_t diag_len = 0;
@@ -428,6 +477,7 @@ int main(void) {
     ASSERT_TRUE(re_xml != NULL && re_len > 0);
     ASSERT_EQ_U32((uint32_t)strlen(re_xml), (uint32_t)re_len);
     ASSERT_TRUE(strstr(re_xml, "<work-title>Easy C Smoke</work-title>") != NULL);
+    ASSERT_TRUE(strstr(re_xml, "<fifths>-2</fifths>") != NULL); /* ...and by re-engravings */
     mts_string_free(re_xml);
 
     char *bad_re_xml = NULL;

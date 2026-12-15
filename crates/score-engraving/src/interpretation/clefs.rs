@@ -130,6 +130,65 @@ pub fn clef_for_bar(
         .unwrap_or_else(|| default_clef.to_string())
 }
 
+/// Locked clef label for 0-based `bar_0based`, if a lock range covers it.
+pub fn lock_clef_for_bar(lock_segs: Option<&[ClefSegment]>, bar_0based: i32) -> Option<&str> {
+    lock_segs?
+        .iter()
+        .find(|s| s.start_bar <= bar_0based && bar_0based < s.end_bar)
+        .map(|s| s.clef.as_str())
+}
+
+/// Overlay user clef-lock ranges onto resolved per-staff clef segments: locked bars take the lock's
+/// clef, every other bar keeps `base`. The result covers `[0, base end)` (lock ranges are clipped
+/// to the bars `base` spans) and adjacent equal clefs are merged.
+pub fn overlay_clef_locks(base: &[ClefSegment], lock_segs: &[ClefSegment]) -> Vec<ClefSegment> {
+    let Some(base_end) = base.iter().map(|s| s.end_bar).max() else {
+        return base.to_vec();
+    };
+    let mut cuts: Vec<i32> = vec![0, base_end];
+    for s in base.iter().chain(lock_segs.iter()) {
+        cuts.push(s.start_bar.clamp(0, base_end));
+        cuts.push(s.end_bar.clamp(0, base_end));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<ClefSegment> = Vec::new();
+    for w in cuts.windows(2) {
+        let (lo, hi) = (w[0], w[1]);
+        let clef = lock_clef_for_bar(Some(lock_segs), lo)
+            .map(str::to_string)
+            .unwrap_or_else(|| clef_for_bar(lo, "treble", Some(base)));
+        if let Some(last) = out.last_mut() {
+            if last.clef == clef {
+                last.end_bar = hi;
+                continue;
+            }
+        }
+        out.push(ClefSegment {
+            start_bar: lo,
+            end_bar: hi,
+            clef,
+        });
+    }
+    out
+}
+
+/// Per-staff clef-lock signature of 1-based `measure`: `[staff 1, staff 2]` with `0` = not locked,
+/// `1` = treble, `2` = bass. Used to keep repeat folding from merging passes that print differently.
+pub fn clef_lock_signature(locks: &BTreeMap<i32, Vec<ClefSegment>>, measure: i32) -> [u8; 2] {
+    let bar = (measure - 1).max(0);
+    let mut sig = [0u8; 2];
+    for staff in [1i32, 2i32] {
+        sig[(staff - 1) as usize] =
+            match lock_clef_for_bar(locks.get(&staff).map(|v| v.as_slice()), bar) {
+                Some("treble") => 1,
+                Some(_) => 2,
+                None => 0,
+            };
+    }
+    sig
+}
+
 /// Validate normalized explicit `clef_segments` overrides against `[0, num_bars)`.
 pub fn validate_clef_segments(
     raw_by_staff: BTreeMap<i32, Vec<ClefSegment>>,
@@ -614,4 +673,44 @@ pub fn estimate_clef_segments(
     }
 
     solve_clef_viterbi(&emissions, n_bars, sw, init_pen, term_pen)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    fn seg(s: i32, e: i32, c: &str) -> ClefSegment {
+        ClefSegment { start_bar: s, end_bar: e, clef: c.to_string() }
+    }
+
+    #[test]
+    fn overlay_replaces_only_locked_bars_and_merges() {
+        let base = vec![seg(0, 3, "treble"), seg(3, 8, "bass")];
+        // lock spans the base boundary
+        assert_eq!(
+            overlay_clef_locks(&base, &[seg(2, 5, "treble")]),
+            vec![seg(0, 5, "treble"), seg(5, 8, "bass")]
+        );
+        // lock equal to its surroundings changes nothing
+        assert_eq!(overlay_clef_locks(&base, &[seg(4, 6, "bass")]), base);
+        // lock in the middle of a segment splits it; lock past the end is clipped
+        assert_eq!(
+            overlay_clef_locks(&base, &[seg(5, 6, "treble"), seg(7, 20, "treble")]),
+            vec![seg(0, 3, "treble"), seg(3, 5, "bass"), seg(5, 6, "treble"), seg(6, 7, "bass"), seg(7, 8, "treble")]
+        );
+        assert_eq!(overlay_clef_locks(&base, &[]), base);
+    }
+
+    #[test]
+    fn lock_lookup_and_signature() {
+        let locks = BTreeMap::from([(1, vec![seg(1, 2, "bass")]), (2, vec![seg(0, 3, "treble")])]);
+        assert_eq!(lock_clef_for_bar(locks.get(&1).map(|v| v.as_slice()), 1), Some("bass"));
+        assert_eq!(lock_clef_for_bar(locks.get(&1).map(|v| v.as_slice()), 2), None);
+        assert_eq!(lock_clef_for_bar(None, 0), None);
+        // measure 0 (pickup) and measure 1 both map to bar 0
+        assert_eq!(clef_lock_signature(&locks, 0), [0, 1]);
+        assert_eq!(clef_lock_signature(&locks, 1), [0, 1]);
+        assert_eq!(clef_lock_signature(&locks, 2), [2, 1]);
+        assert_eq!(clef_lock_signature(&locks, 4), [0, 0]);
+    }
 }

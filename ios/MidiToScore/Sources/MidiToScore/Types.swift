@@ -41,6 +41,23 @@ public enum LockKind: UInt32, Sendable, Hashable, Codable {
     case grouping = 3
     case tempoScale = 4
     case writtenTS = 5
+    /// Notation lock: key signature, `.int(fifths)` in -7...7 (negative = flats), major.
+    case keyMajor = 6
+    /// Notation lock: key signature, `.int(fifths)` in -7...7 (negative = flats), minor.
+    case keyMinor = 7
+    /// Notation lock: pin a staff to the treble clef, `.int(staff)` 1 (upper) or 2 (lower).
+    case clefTreble = 8
+    /// Notation lock: pin a staff to the bass clef, `.int(staff)` 1 (upper) or 2 (lower).
+    case clefBass = 9
+
+    /// Notation locks only pin how a section is written (key signature, clefs); they never
+    /// change beat tracking, metre or rhythm, and every engraving of the result honours them.
+    public var isNotation: Bool {
+        switch self {
+        case .keyMajor, .keyMinor, .clefTreble, .clefBass: return true
+        case .downbeat, .beat, .grouping, .tempoScale, .writtenTS: return false
+        }
+    }
 }
 
 public enum LockValue: Sendable, Hashable, Codable {
@@ -65,6 +82,39 @@ public struct UserOverrideLock: Sendable, Hashable, Codable {
         self.timeSec = timeSec
         self.endTimeSec = endTimeSec
         self.value = value
+    }
+
+    /// Pin the key signature of the section `[start, end)` (recording seconds; `end == nil` = to the
+    /// end of the piece). `fifths` is -7...7 (negative = flats); `minor` selects the mode.
+    /// A bar is pinned when its first beat lies in the section.
+    public static func key(
+        fifths: Int,
+        minor: Bool = false,
+        start: Double,
+        end: Double? = nil
+    ) -> UserOverrideLock {
+        UserOverrideLock(
+            kind: minor ? .keyMinor : .keyMajor,
+            timeSec: start,
+            endTimeSec: end,
+            value: .int(Int32(clamping: fifths))
+        )
+    }
+
+    /// Pin the clef of `staff` (1 = upper, 2 = lower) over the section `[start, end)` (recording
+    /// seconds; `end == nil` = to the end of the piece) to treble or bass.
+    public static func clef(
+        staff: Int,
+        treble: Bool,
+        start: Double,
+        end: Double? = nil
+    ) -> UserOverrideLock {
+        UserOverrideLock(
+            kind: treble ? .clefTreble : .clefBass,
+            timeSec: start,
+            endTimeSec: end,
+            value: .int(Int32(clamping: staff))
+        )
     }
 }
 

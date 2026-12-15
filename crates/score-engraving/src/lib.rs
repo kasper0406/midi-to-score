@@ -18,7 +18,8 @@ pub use interpretation::ottava::{
 };
 pub use interpretation::{EngravingError, MeasureLayout, DIVISIONS_PER_QUARTER};
 pub use interpretation::repeats::{
-    build_repeat_map_payload, detect_repeat_sections, repeat_map_violates_velocity_contrast,
+    build_repeat_map_payload, detect_repeat_sections, detect_repeat_sections_with_clef_locks,
+    repeat_map_violates_clef_locks, repeat_map_violates_velocity_contrast, ClefLockSigs,
     ArpeggiateDirection, PlaythroughSegment, RepeatBarInput, RepeatConfig, RepeatMapPayload,
     RepeatPassTime, RepeatSection, RepeatSectionPayload, RepeatSimilarity, RepeatSpan,
     VisualMeasureTime, REPEAT_MAP_SCHEMA_VERSION,
@@ -35,7 +36,8 @@ pub mod pipeline;
 pub mod planning;
 
 pub use interpretation::clefs::{
-    clef_segments_from_by_measure, clef_xml_spec, default_staff_clef, estimate_clef_segments,
+    clef_lock_signature, clef_segments_from_by_measure, clef_xml_spec, default_staff_clef,
+    estimate_clef_segments, lock_clef_for_bar, overlay_clef_locks,
     estimate_clef_segments_from_records, ledger_lines, sweepline_interval_costs,
     validate_clef_segments, ClefEstimationConfig,
 };

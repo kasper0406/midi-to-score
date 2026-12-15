@@ -1,6 +1,7 @@
 //! Native production scoring engine, resumable session orchestration, timeline helpers,
 //! and zero-model re-engraving entrypoints.
 
+pub mod notation_locks;
 pub mod session;
 pub mod timeline;
 pub mod types;
@@ -18,6 +19,10 @@ pub use score_engraving::{
 };
 pub use score_rhythm::{BeatLevelConfidence, CandidateRerankDiagnostic};
 
+pub use notation_locks::{
+    clef_lock_ranges, overlay_key_locks, resolve_notation_locks, validate_notation_locks,
+    ResolvedNotationLock,
+};
 pub use session::{parsimony_window_count, Session};
 pub use timeline::{
     restore_score_timestamps_native, shift_events_by_origin, shift_repeat_map_timestamps,
@@ -569,5 +574,302 @@ mod tests {
         assert!(saw_bm_128);
         let res = sess.take_result().unwrap();
         assert!(!res.grid_v2.beats_sec.is_empty());
+    }
+
+    // ---- notation locks (key signature / per-staff clef) ----------------------------------
+    //
+    // The synthetic piece trims 0.65 s, so on the recording clock measure k (1-based) starts at
+    // 0.65 + 2 (k - 1) s: downbeats at 0.65, 2.65, 4.65, 6.65, 8.65, 10.65, 12.65 (7 bars).
+
+    use score_domain::locks::{ClefKind, KeyMode, NotationLock, NotationLockKind};
+
+    fn key_lock(fifths: i32, mode: KeyMode, start: f64, end: Option<f64>) -> NotationLock {
+        NotationLock {
+            kind: NotationLockKind::Key { fifths, mode },
+            time_sec: start,
+            end_time_sec: end,
+        }
+    }
+
+    fn clef_lock(staff: u8, clef: ClefKind, start: f64, end: Option<f64>) -> NotationLock {
+        NotationLock {
+            kind: NotationLockKind::Clef { staff, clef },
+            time_sec: start,
+            end_time_sec: end,
+        }
+    }
+
+    /// Black-key-only notes so that the key decides the spelling (estimate: F# major).
+    fn black_key_notes() -> (Vec<NoteEvent>, Vec<PedalInterval>) {
+        let (mut notes, pedals) = make_synthetic_notes();
+        for (i, n) in notes.iter_mut().enumerate() {
+            n.pitch = [61, 66, 70][i % 3] + if i % 2 == 0 { 12 } else { 0 };
+        }
+        (notes, pedals)
+    }
+
+    fn run_session_with(
+        notes: Vec<NoteEvent>,
+        pedals: Vec<PedalInterval>,
+        locks: Vec<NotationLock>,
+    ) -> ScoreResult<(Engine, PipelineResult)> {
+        let cfg = RuntimeConfig::default();
+        let engine = Engine::try_new(cfg.clone()).unwrap();
+        let mut scfg = SessionConfig::from_runtime_config(&cfg);
+        scfg.engrave_musicxml = true;
+        scfg.notation_locks = locks;
+        let mut sess = engine.session_from_events(scfg, notes, pedals, Vec::new())?;
+        drive_dummy_models(&mut sess)?;
+        let res = sess.take_result()?;
+        Ok((engine, res))
+    }
+
+    /// Text of `<measure number="n">` up to the next measure.
+    fn measure_xml(xml: &str, n: i32) -> &str {
+        let tag = format!("<measure number=\"{n}\">");
+        let start = xml.find(&tag).unwrap_or_else(|| panic!("no measure {n}"));
+        let rest = &xml[start + tag.len()..];
+        &rest[..rest.find("<measure number=").unwrap_or(rest.len())]
+    }
+
+    /// Clef `<sign>` printed for `staff` in a measure, if any.
+    fn clef_sign(m: &str, staff: i32) -> Option<&str> {
+        let at = m.find(&format!("<clef number=\"{staff}\">"))?;
+        let rest = &m[at..];
+        let s = rest.find("<sign>")? + "<sign>".len();
+        Some(&rest[s..s + 1])
+    }
+
+    #[test]
+    fn empty_notation_lock_list_changes_nothing() {
+        let (notes, pedals) = black_key_notes();
+        let (_, plain) = run_session_with(notes.clone(), pedals.clone(), Vec::new()).unwrap();
+        assert!(plain.metadata.notation_locks.is_empty());
+        assert!(plain.metadata.clef_locks.is_none());
+        // a lock that covers no bar (starts after the last downbeat) leaves every output alone
+        let far = vec![
+            key_lock(-5, KeyMode::Major, 50.0, None),
+            clef_lock(2, ClefKind::Treble, 50.0, Some(60.0)),
+        ];
+        let (_, locked) = run_session_with(notes, pedals, far).unwrap();
+        assert_eq!(locked.musicxml_bytes, plain.musicxml_bytes);
+        assert_eq!(locked.score, plain.score);
+        assert_eq!(locked.grid_v2, plain.grid_v2);
+        assert_eq!(locked.metadata.key_segments, plain.metadata.key_segments);
+        assert_eq!(locked.metadata.repeat_map, plain.metadata.repeat_map);
+        assert_eq!(locked.metadata.notation_locks.len(), 2);
+        assert!(locked.metadata.notation_locks.iter().all(|r| r.bars.is_none()));
+        assert!(locked.metadata.clef_locks.is_none());
+    }
+
+    #[test]
+    fn key_lock_pins_key_and_spelling_for_the_locked_section_only() {
+        let (notes, pedals) = black_key_notes();
+        let (engine, plain) = run_session_with(notes.clone(), pedals.clone(), Vec::new()).unwrap();
+        assert_eq!(plain.metadata.key_segments, vec![(0, 7, 6, "major".to_string())]);
+
+        // [4.0, 8.0) holds the downbeats of measures 3 and 4 (4.65, 6.65) -> bars [2, 4)
+        let lock = key_lock(-5, KeyMode::Major, 4.0, Some(8.0));
+        let (_, res) = run_session_with(notes, pedals, vec![lock]).unwrap();
+        assert_eq!(res.metadata.notation_locks.len(), 1);
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((2, 4)));
+        assert_eq!(
+            res.metadata.key_segments,
+            vec![
+                (0, 2, 6, "major".to_string()),
+                (2, 4, -5, "major".to_string()),
+                (4, 7, 6, "major".to_string()),
+            ]
+        );
+        // notation only: rhythm, grid, notes (pitch, onset) are exactly those of the unlocked run
+        assert_eq!(res.grid_v2, plain.grid_v2);
+        assert!(res.work_locks.is_empty());
+        let pt = |r: &PipelineResult| -> Vec<(i32, i32, i32)> {
+            r.score
+                .as_ref()
+                .unwrap()
+                .notes
+                .iter()
+                .map(|n| (n.pitch, n.measure, n.staff))
+                .collect()
+        };
+        assert_eq!(pt(&res), pt(&plain));
+        assert_eq!(res.score.as_ref().unwrap().key_fifths, 6);
+
+        let check_xml = |xml: &str| {
+            assert!(measure_xml(xml, 1).contains("<fifths>6</fifths>"));
+            assert!(!measure_xml(xml, 2).contains("<fifths>"));
+            assert!(measure_xml(xml, 3).contains("<fifths>-5</fifths>"));
+            assert!(!measure_xml(xml, 4).contains("<fifths>"));
+            assert!(measure_xml(xml, 5).contains("<fifths>6</fifths>"));
+            // sharp spelling outside the section, flat spelling inside it
+            for m in [1, 2, 5, 6] {
+                let mx = measure_xml(xml, m);
+                assert!(mx.contains("<alter>1</alter>") && !mx.contains("<alter>-1</alter>"), "m{m}");
+            }
+            for m in [3, 4] {
+                let mx = measure_xml(xml, m);
+                assert!(mx.contains("<alter>-1</alter>") && !mx.contains("<alter>1</alter>"), "m{m}");
+            }
+        };
+        let xml = String::from_utf8(res.musicxml_bytes.clone().unwrap()).unwrap();
+        check_xml(&xml);
+
+        // re-engraving (plain and simplified) keeps the pins
+        let score = res.score.as_ref().unwrap();
+        let meta = res.metadata.to_engraving_metadata();
+        for simplify in [None, Some("easy".to_string()), Some("clean".to_string())] {
+            let out = engine
+                .engrave_musicxml(
+                    score,
+                    &meta,
+                    &EngravingOptions { simplify, ..EngravingOptions::default() },
+                )
+                .unwrap();
+            let xml = String::from_utf8(out.xml_bytes).unwrap();
+            assert!(measure_xml(&xml, 3).contains("<fifths>-5</fifths>"));
+            assert!(measure_xml(&xml, 5).contains("<fifths>6</fifths>"));
+        }
+
+        // a lock from the very start (minor) sets the opening key of the score
+        let (notes, pedals) = black_key_notes();
+        let (_, res) =
+            run_session_with(notes, pedals, vec![key_lock(-3, KeyMode::Minor, 0.0, Some(4.0))])
+                .unwrap();
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((0, 2)));
+        let sc = res.score.as_ref().unwrap();
+        assert_eq!((sc.key_fifths, sc.key_mode.as_str()), (-3, "minor"));
+        assert_eq!(res.metadata.key_segments[0], (0, 2, -3, "minor".to_string()));
+        let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
+        assert!(measure_xml(&xml, 1).contains("<fifths>-3</fifths>"));
+        assert!(measure_xml(&xml, 1).contains("<mode>minor</mode>"));
+        assert!(measure_xml(&xml, 3).contains("<fifths>6</fifths>"));
+
+        // an open-ended lock runs to the last bar
+        let (notes, pedals) = black_key_notes();
+        let (_, res) = run_session_with(notes, pedals, vec![key_lock(2, KeyMode::Major, 8.0, None)])
+            .unwrap();
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((4, 7)));
+        assert_eq!(res.metadata.key_segments.last().unwrap(), &(4, 7, 2, "major".to_string()));
+    }
+
+    #[test]
+    fn clef_lock_pins_a_staff_for_the_locked_bars_across_engravings() {
+        let (notes, pedals) = make_synthetic_notes();
+        let (engine, plain) = run_session_with(notes.clone(), pedals.clone(), Vec::new()).unwrap();
+        let plain_xml = String::from_utf8(plain.musicxml_bytes.clone().unwrap()).unwrap();
+        // estimate: bass on both staves, nothing re-printed later
+        assert_eq!(clef_sign(measure_xml(&plain_xml, 1), 2), Some("F"));
+        assert!((2..=7).all(|m| clef_sign(measure_xml(&plain_xml, m), 2).is_none()));
+
+        // measures 3 and 4 (downbeats 4.65 and 6.65): staff 2 -> treble
+        let lock = clef_lock(2, ClefKind::Treble, 4.0, Some(8.0));
+        let (_, res) = run_session_with(notes, pedals, vec![lock]).unwrap();
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((2, 4)));
+        let ranges = res.metadata.clef_locks.as_ref().unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(
+            ranges[&2],
+            vec![ClefSegment { start_bar: 2, end_bar: 4, clef: "treble".to_string() }]
+        );
+        assert_eq!(res.grid_v2, plain.grid_v2);
+        assert_eq!(res.score, plain.score);
+
+        let check = |xml: &str| {
+            assert_eq!(clef_sign(measure_xml(xml, 1), 2), Some("F"));
+            assert!(clef_sign(measure_xml(xml, 2), 2).is_none());
+            assert_eq!(clef_sign(measure_xml(xml, 3), 2), Some("G"));
+            assert!(clef_sign(measure_xml(xml, 4), 2).is_none());
+            assert_eq!(clef_sign(measure_xml(xml, 5), 2), Some("F"));
+            // staff 1 keeps its estimate everywhere
+            assert_eq!(clef_sign(measure_xml(xml, 1), 1), Some("F"));
+            assert!((2..=7).all(|m| clef_sign(measure_xml(xml, m), 1).is_none()));
+        };
+        check(&String::from_utf8(res.musicxml_bytes.clone().unwrap()).unwrap());
+
+        // re-engravings: plain, simplified, with an explicit repeat configuration
+        let mut checked = 0;
+        let score = res.score.as_ref().unwrap();
+        let meta = res.metadata.to_engraving_metadata();
+        for opts in [
+            EngravingOptions::default(),
+            EngravingOptions { simplify: Some("easy".to_string()), ..EngravingOptions::default() },
+            EngravingOptions { simplify: Some("clean".to_string()), ..EngravingOptions::default() },
+            EngravingOptions {
+                custom_repeat_config: Some(RepeatConfig::default()),
+                ..EngravingOptions::default()
+            },
+            EngravingOptions {
+                custom_repeat_config: Some(RepeatConfig { min_bars: 1, ..RepeatConfig::default() }),
+                ..EngravingOptions::default()
+            },
+        ] {
+            let out = engine.engrave_musicxml(score, &meta, &opts).unwrap();
+            let xml = String::from_utf8(out.xml_bytes).unwrap();
+            if xml.contains("<repeat direction=") {
+                // a fold is only legal when its passes carry the same pins
+                continue;
+            }
+            check(&xml);
+            checked += 1;
+        }
+        assert!(checked >= 4, "only {checked} re-engravings were unfolded");
+
+        // staff 1 and staff 2 are independent categories; both can be pinned at once
+        let (notes, pedals) = make_synthetic_notes();
+        let (_, both) = run_session_with(
+            notes,
+            pedals,
+            vec![
+                clef_lock(1, ClefKind::Treble, 0.0, Some(3.0)),
+                clef_lock(2, ClefKind::Treble, 4.0, Some(8.0)),
+            ],
+        )
+        .unwrap();
+        let xml = String::from_utf8(both.musicxml_bytes.unwrap()).unwrap();
+        assert_eq!(clef_sign(measure_xml(&xml, 1), 1), Some("G"));
+        assert_eq!(clef_sign(measure_xml(&xml, 3), 1), Some("F"));
+        assert_eq!(clef_sign(measure_xml(&xml, 3), 2), Some("G"));
+    }
+
+    #[test]
+    fn session_creation_rejects_invalid_notation_locks() {
+        let cfg = RuntimeConfig::default();
+        let engine = Engine::try_new(cfg.clone()).unwrap();
+        let try_locks = |locks: Vec<NotationLock>| {
+            let mut scfg = SessionConfig::from_runtime_config(&cfg);
+            scfg.notation_locks = locks;
+            let (notes, pedals) = make_synthetic_notes();
+            engine.session_from_events(scfg, notes, pedals, Vec::new()).map(|_| ())
+        };
+        let invalid = |r: ScoreResult<()>| matches!(r, Err(ScoreError::InvalidArgument(_)));
+        assert!(try_locks(vec![key_lock(2, KeyMode::Major, 0.0, Some(3.0))]).is_ok());
+        assert!(invalid(try_locks(vec![key_lock(2, KeyMode::Major, f64::NAN, None)])));
+        assert!(invalid(try_locks(vec![key_lock(2, KeyMode::Major, 0.0, Some(f64::INFINITY))])));
+        assert!(invalid(try_locks(vec![key_lock(2, KeyMode::Major, 3.0, Some(3.0))])));
+        assert!(invalid(try_locks(vec![key_lock(8, KeyMode::Major, 0.0, None)])));
+        assert!(invalid(try_locks(vec![key_lock(-8, KeyMode::Minor, 0.0, None)])));
+        assert!(invalid(try_locks(vec![clef_lock(0, ClefKind::Bass, 0.0, None)])));
+        assert!(invalid(try_locks(vec![clef_lock(3, ClefKind::Bass, 0.0, None)])));
+        assert!(invalid(try_locks(vec![
+            key_lock(1, KeyMode::Major, 0.0, Some(5.0)),
+            key_lock(2, KeyMode::Major, 4.0, None),
+        ])));
+        assert!(invalid(try_locks(vec![
+            clef_lock(2, ClefKind::Bass, 0.0, Some(5.0)),
+            clef_lock(2, ClefKind::Treble, 1.0, Some(2.0)),
+        ])));
+        // identical overlap and different staves are fine
+        assert!(try_locks(vec![
+            clef_lock(2, ClefKind::Bass, 0.0, Some(5.0)),
+            clef_lock(2, ClefKind::Bass, 1.0, Some(2.0)),
+            clef_lock(1, ClefKind::Treble, 1.0, Some(2.0)),
+        ])
+        .is_ok());
+        // the grid-only entry point validates too
+        let mut scfg = SessionConfig::from_runtime_config(&cfg);
+        scfg.notation_locks = vec![key_lock(9, KeyMode::Major, 0.0, None)];
+        let (notes, pedals) = make_synthetic_notes();
+        assert!(engine.session_infer_grid(scfg, notes, pedals, Vec::new()).is_err());
     }
 }

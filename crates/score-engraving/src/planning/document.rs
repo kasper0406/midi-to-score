@@ -8,7 +8,8 @@ use score_domain::numeric::round_ties_even;
 
 use crate::interpretation::clefs::{
     clef_for_bar, clef_segments_from_by_measure, default_staff_clef,
-    estimate_clef_segments_from_records, ClefEstimationConfig,
+    estimate_clef_segments_from_records, lock_clef_for_bar, overlay_clef_locks,
+    ClefEstimationConfig,
 };
 use crate::interpretation::dynamics::{
     estimate_dynamics_and_wedges, DynamicEvent, DynamicsConfig, WedgeEvent,
@@ -134,6 +135,9 @@ pub struct EngravingInput<'a> {
     pub key_segments: Option<&'a [(i32, i32, i32, String)]>,
     pub tempo_segments: Option<&'a [(i32, i32, f64)]>,
     pub explicit_clef_segments: Option<BTreeMap<i32, Vec<ClefSegment>>>,
+    /// User clef pins per staff in 0-based *unfolded* bars; applied after clef estimation, so only
+    /// pinned bars change (and they win over `explicit_clef_segments`).
+    pub clef_locks: Option<&'a BTreeMap<i32, Vec<ClefSegment>>>,
     pub note_ottava_probs: Option<&'a HashMap<String, [f64; 3]>>,
     pub ottava_config: Option<&'a OttavaConfig>,
     pub repeat_map: Option<&'a RepeatMapSpec>,
@@ -315,6 +319,14 @@ where
                         clef: default_staff_clef(staff).to_string(),
                     }],
                 );
+            }
+        }
+        if let Some(locks) = input.clef_locks {
+            for staff in [1i32, 2i32] {
+                if let Some(lock_segs) = locks.get(&staff).filter(|l| !l.is_empty()) {
+                    let base = resolved_clef_segs.get(&staff).cloned().unwrap_or_default();
+                    resolved_clef_segs.insert(staff, overlay_clef_locks(&base, lock_segs));
+                }
             }
         }
 
@@ -686,6 +698,16 @@ where
                         clef_for_bar(v_bar_0, default_staff_clef(staff), ac.get(&staff).map(|v| v.as_slice()));
                 } else {
                     c_pair[s_idx] = default_staff_clef(staff).to_string();
+                }
+                // User pins are keyed by the unfolded bar a printed measure came from.
+                if let Some(c) = lock_clef_for_bar(
+                    input
+                        .clef_locks
+                        .and_then(|l| l.get(&staff))
+                        .map(|v| v.as_slice()),
+                    u_bar_0,
+                ) {
+                    c_pair[s_idx] = c.to_string();
                 }
             }
             clef_by_measure.insert(v_m, (c_pair[0].clone(), c_pair[1].clone()));

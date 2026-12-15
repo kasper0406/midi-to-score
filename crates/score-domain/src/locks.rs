@@ -50,6 +50,64 @@ pub struct UserOverrideLock {
     pub value: LockValue,
 }
 
+/// Key-signature mode of a [`NotationLockKind::Key`] lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyMode {
+    Major,
+    Minor,
+}
+
+impl KeyMode {
+    /// MusicXML / `Score.key_mode` spelling (`"major"` | `"minor"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Major => "major",
+            Self::Minor => "minor",
+        }
+    }
+}
+
+/// Clef a [`NotationLockKind::Clef`] lock pins a staff to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClefKind {
+    Treble,
+    Bass,
+}
+
+impl ClefKind {
+    /// Clef label used by the engraver (`"treble"` | `"bass"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Treble => "treble",
+            Self::Bass => "bass",
+        }
+    }
+}
+
+/// What a [`NotationLock`] pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotationLockKind {
+    /// Key signature (`fifths` in `-7..=7`) and mode.
+    Key { fifths: i32, mode: KeyMode },
+    /// Clef of one staff (`1` upper, `2` lower).
+    Clef { staff: u8, clef: ClefKind },
+}
+
+/// User pin on how a time section is *written* (key signature, per-staff clef).
+///
+/// Unlike [`UserOverrideLock`], a notation lock never influences beat tracking, metre, rhythm
+/// reconciliation or any model input; it is applied after the grid is final. Times are recording
+/// seconds (they are not shifted by silence trimming). `end_time_sec == None` means "to the end".
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NotationLock {
+    pub kind: NotationLockKind,
+    pub time_sec: f64,
+    pub end_time_sec: Option<f64>,
+}
+
 /// Shift `UserOverrideLock` timestamps by `delta_sec`, optionally dropping out-of-span locks.
 pub fn shift_user_locks(
     locks: &[UserOverrideLock],
