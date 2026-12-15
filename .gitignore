@@ -31,3 +31,6 @@ scorer/results/
 datasets/
 piano-examples/
 .DS_Store
+
+# SwiftPM build output
+/ios/MidiToScore/.build/

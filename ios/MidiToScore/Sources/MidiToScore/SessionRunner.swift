@@ -9,7 +9,7 @@ private enum NextStepDecision {
 }
 
 internal actor SessionRunner {
-    private var session: OpaquePointer?
+    nonisolated(unsafe) private var session: OpaquePointer?
     private let runner: CoreMLRunner
 
     init(session: OpaquePointer, runner: CoreMLRunner) {
