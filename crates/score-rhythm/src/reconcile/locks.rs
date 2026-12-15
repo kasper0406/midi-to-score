@@ -18,6 +18,7 @@ pub struct ParsedUserLocks {
     pub locked_beat_frames: Vec<usize>,
     pub locked_beat_times: Vec<f64>,
     pub grouping_locks: Vec<(usize, usize, usize)>,
+    pub grouping_spans_sec: Vec<(f64, f64, usize)>,
     pub tempo_scale_locks: Vec<(usize, usize, f64)>,
 }
 
@@ -57,6 +58,160 @@ pub fn lock_value_as_float(val: LockValue) -> Option<f64> {
         LockValue::Int(i) => Some(i as f64),
         LockValue::None => None,
     }
+}
+
+/// Validate that no overlapping span locks conflict with each other or with grouping<->written_ts compatibility.
+pub fn check_conflicting_overlapping_span_locks(
+    grp_spans: &[(f64, f64, usize)],
+    wts_spans: &[(f64, f64, usize)],
+    tempo_spans: &[(f64, f64, f64)],
+) -> Result<(), ReconcilerError> {
+    for &(_, _, g_id) in grp_spans {
+        if g_id >= PULSE_GROUPING_NAMES.len() {
+            return Err(ReconcilerError::InvalidArgument(format!(
+                "Invalid grouping lock id {g_id} (expected < {}).",
+                PULSE_GROUPING_NAMES.len()
+            )));
+        }
+    }
+    for &(_, _, w_id) in wts_spans {
+        if w_id >= WRITTEN_TS_NAMES.len() {
+            return Err(ReconcilerError::InvalidArgument(format!(
+                "Invalid written_ts lock id {w_id} (expected < {}).",
+                WRITTEN_TS_NAMES.len()
+            )));
+        }
+    }
+    for i in 0..grp_spans.len() {
+        let (a0, a1, ga) = grp_spans[i];
+        for &(b0, b1, gb) in &grp_spans[(i + 1)..] {
+            if ga != gb && a0.max(b0) < a1.min(b1) - 1e-6 {
+                return Err(ReconcilerError::InvalidArgument(format!(
+                    "Conflicting overlapping grouping locks ({ga} vs {gb})."
+                )));
+            }
+        }
+    }
+    for i in 0..wts_spans.len() {
+        let (a0, a1, wa) = wts_spans[i];
+        for &(b0, b1, wb) in &wts_spans[(i + 1)..] {
+            if wa != wb && a0.max(b0) < a1.min(b1) - 1e-6 {
+                return Err(ReconcilerError::InvalidArgument(format!(
+                    "Conflicting overlapping written_ts locks ({} vs {}).",
+                    WRITTEN_TS_NAMES[wa], WRITTEN_TS_NAMES[wb]
+                )));
+            }
+        }
+    }
+    for i in 0..tempo_spans.len() {
+        let (a0, a1, sa) = tempo_spans[i];
+        for &(b0, b1, sb) in &tempo_spans[(i + 1)..] {
+            if (sa - sb).abs() > 1e-6 && a0.max(b0) < a1.min(b1) - 1e-6 {
+                return Err(ReconcilerError::InvalidArgument(format!(
+                    "Conflicting overlapping tempo_scale locks ({sa} vs {sb})."
+                )));
+            }
+        }
+    }
+    for &(g0, g1, g_id) in grp_spans {
+        let compat = compatible_written_ts_ids(g_id);
+        for &(w0, w1, w_id) in wts_spans {
+            if g0.max(w0) < g1.min(w1) - 1e-6 && !compat.contains(&w_id) {
+                return Err(ReconcilerError::InvalidArgument(format!(
+                    "Incompatible overlapping grouping={} and written_ts={} locks.",
+                    PULSE_GROUPING_NAMES[g_id], WRITTEN_TS_NAMES[w_id]
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Assign each beat index the set of active `written_ts` lock IDs.
+pub fn assign_beat_written_ts_locks(
+    beats_sec: &[f64],
+    wts_spans: &[(f64, f64, usize)],
+) -> Vec<BTreeSet<usize>> {
+    let n_b = beats_sec.len();
+    let mut beat_wts = vec![BTreeSet::new(); n_b];
+    if n_b == 0 || wts_spans.is_empty() {
+        return beat_wts;
+    }
+    let last_bt_plus = beats_sec[n_b - 1] + 0.5;
+    let span_matched_any: Vec<bool> = wts_spans
+        .iter()
+        .map(|&(t0, t1, _)| {
+            t1 > t0 + 1e-9
+                && beats_sec
+                    .iter()
+                    .any(|&bt| t0 - 0.03 <= bt && bt < t1 - 0.03)
+        })
+        .collect();
+    for bi in 0..n_b {
+        let b_lo = beats_sec[bi];
+        let b_hi = if bi + 1 < n_b {
+            beats_sec[bi + 1]
+        } else {
+            last_bt_plus
+        };
+        let mut overlapping: Vec<usize> = Vec::new();
+        let mut distinct_wids: Vec<usize> = Vec::new();
+        for (si, &(t0, t1, w_id)) in wts_spans.iter().enumerate() {
+            if t1 <= t0 + 1e-9 {
+                continue;
+            }
+            if t1 > b_lo + 1e-6 && t0 < b_hi - 1e-6 {
+                overlapping.push(si);
+                if !distinct_wids.contains(&w_id) {
+                    distinct_wids.push(w_id);
+                }
+            }
+        }
+        if distinct_wids.len() == 1 {
+            let w_id = distinct_wids[0];
+            let matches_start = overlapping.iter().any(|&si| {
+                let (s0, s1, _) = wts_spans[si];
+                s0 - 0.03 <= b_lo && b_lo < s1 - 0.03
+            });
+            let is_orphan = overlapping.iter().any(|&si| !span_matched_any[si]);
+            let is_opening_prepend = bi == 0
+                && overlapping.iter().any(|&si| {
+                    let (s0, s1, _) = wts_spans[si];
+                    b_lo < s0 - 0.03 && s0 < b_hi - 0.03 && s1 > b_lo + 1e-6
+                });
+            if matches_start || is_orphan || is_opening_prepend {
+                beat_wts[bi].insert(w_id);
+            }
+        } else if distinct_wids.len() > 1 {
+            let mut has_non_confined_anchor = false;
+            let mut confined_wids: Vec<usize> = Vec::new();
+            for &si in &overlapping {
+                let (t0, t1, w_id) = wts_spans[si];
+                let confined = t0 >= b_lo - 0.03 && t1 <= b_hi + 0.03;
+                if t0 - 0.03 <= b_lo && b_lo < t1 - 0.03 {
+                    beat_wts[bi].insert(w_id);
+                    if !confined {
+                        has_non_confined_anchor = true;
+                    }
+                }
+                if confined && !confined_wids.contains(&w_id) {
+                    confined_wids.push(w_id);
+                }
+            }
+            if !has_non_confined_anchor && confined_wids.len() >= 2 {
+                for w_id in confined_wids {
+                    beat_wts[bi].insert(w_id);
+                }
+            } else if beat_wts[bi].is_empty() {
+                for &si in &overlapping {
+                    if !span_matched_any[si] {
+                        beat_wts[bi].insert(wts_spans[si].2);
+                    }
+                }
+            }
+        }
+    }
+    beat_wts
 }
 
 /// Return disjoint sub-intervals of `[lo, hi)` outside every `[b0, b1)` in `blocked`.
@@ -103,7 +258,9 @@ pub fn parse_user_locks(
     let horizon_sec = (n_frames as f64) * FRAME_HOP_SEC;
 
     let mut grp_spans: Vec<(f64, f64, usize)> = Vec::new();
+    let mut grp_spans_sec: Vec<(f64, f64, usize)> = Vec::new();
     let mut wts_spans: Vec<(f64, f64, usize)> = Vec::new();
+    let mut wts_spans_sec: Vec<(f64, f64, usize)> = Vec::new();
     let mut tempo_spans: Vec<(f64, f64, f64)> = Vec::new();
 
     for lk in locks {
@@ -114,7 +271,7 @@ pub fn parse_user_locks(
                 lk.kind.as_str()
             )));
         }
-        let t1 = if let Some(t1_raw) = lk.end_time_sec {
+        let (t1, t1_sec) = if let Some(t1_raw) = lk.end_time_sec {
             if !t1_raw.is_finite() {
                 return Err(ReconcilerError::InvalidArgument(format!(
                     "Non-finite lock end_time_sec={t1_raw} for {}.",
@@ -124,9 +281,9 @@ pub fn parse_user_locks(
             if !matches!(lk.kind, LockKind::Downbeat | LockKind::Beat) && t1_raw <= t0 + 1e-9 {
                 continue;
             }
-            t1_raw
+            (t1_raw, t1_raw)
         } else {
-            horizon_sec.max(t0 + 1.0)
+            (horizon_sec.max(t0 + 1.0), 1e9)
         };
 
         let f_idx = (round_ties_even(t0 * FRAME_RATE_HZ) as isize)
@@ -154,6 +311,7 @@ pub fn parse_user_locks(
                     }
                     let g_id = g_raw as usize;
                     grp_spans.push((t0, t1, g_id));
+                    grp_spans_sec.push((t0, t1_sec, g_id));
                     grouping_locks.push((f_idx, f_end, g_id));
                 }
             }
@@ -165,6 +323,7 @@ pub fn parse_user_locks(
                         )));
                     }
                     wts_spans.push((t0, t1, w_raw as usize));
+                    wts_spans_sec.push((t0, t1_sec, w_raw as usize));
                 }
             }
             LockKind::TempoScale => {
@@ -182,48 +341,7 @@ pub fn parse_user_locks(
     }
 
     // Fail closed on conflicting overlapping span locks
-    for i in 0..grp_spans.len() {
-        let (a0, a1, ga) = grp_spans[i];
-        for &(b0, b1, gb) in &grp_spans[(i + 1)..] {
-            if ga != gb && a0.max(b0) < a1.min(b1) - 1e-6 {
-                return Err(ReconcilerError::InvalidArgument(format!(
-                    "Conflicting overlapping grouping locks ({ga} vs {gb})."
-                )));
-            }
-        }
-    }
-    for i in 0..wts_spans.len() {
-        let (a0, a1, wa) = wts_spans[i];
-        for &(b0, b1, wb) in &wts_spans[(i + 1)..] {
-            if wa != wb && a0.max(b0) < a1.min(b1) - 1e-6 {
-                return Err(ReconcilerError::InvalidArgument(format!(
-                    "Conflicting overlapping written_ts locks ({} vs {}).",
-                    WRITTEN_TS_NAMES[wa], WRITTEN_TS_NAMES[wb]
-                )));
-            }
-        }
-    }
-    for i in 0..tempo_spans.len() {
-        let (a0, a1, sa) = tempo_spans[i];
-        for &(b0, b1, sb) in &tempo_spans[(i + 1)..] {
-            if (sa - sb).abs() > 1e-6 && a0.max(b0) < a1.min(b1) - 1e-6 {
-                return Err(ReconcilerError::InvalidArgument(format!(
-                    "Conflicting overlapping tempo_scale locks ({sa} vs {sb})."
-                )));
-            }
-        }
-    }
-    for &(g0, g1, g_id) in &grp_spans {
-        let compat = compatible_written_ts_ids(g_id);
-        for &(w0, w1, w_id) in &wts_spans {
-            if g0.max(w0) < g1.min(w1) - 1e-6 && !compat.contains(&w_id) {
-                return Err(ReconcilerError::InvalidArgument(format!(
-                    "Incompatible overlapping grouping={} and written_ts={} locks.",
-                    PULSE_GROUPING_NAMES[g_id], WRITTEN_TS_NAMES[w_id]
-                )));
-            }
-        }
-    }
+    check_conflicting_overlapping_span_locks(&grp_spans, &wts_spans, &tempo_spans)?;
 
     // Inject implied default grouping ONLY on sub-intervals not covered by explicit compatible grouping locks
     let explicit_blocked: Vec<(f64, f64)> = grp_spans.iter().map(|&(g0, g1, _)| (g0, g1)).collect();
@@ -249,12 +367,31 @@ pub fn parse_user_locks(
     }
     grouping_locks.extend(implied_grouping_locks);
 
+    let mut grouping_spans_sec = grp_spans_sec.clone();
+    let explicit_blocked_sec: Vec<(f64, f64)> =
+        grp_spans_sec.iter().map(|&(g0, g1, _)| (g0, g1)).collect();
+    for &(w0, w1_sec, w_id) in &wts_spans_sec {
+        if w_id >= wts_vocab_limit {
+            continue;
+        }
+        let target_g = WRITTEN_TS_DEFAULT_GROUPING_ID[w_id];
+        if w_id == 17 || target_g == 9 {
+            continue;
+        }
+        for (u0, u1) in subtract_intervals(w0, w1_sec, &explicit_blocked_sec) {
+            if u1 > u0 + 1e-6 {
+                grouping_spans_sec.push((u0, u1, target_g));
+            }
+        }
+    }
+
     Ok(ParsedUserLocks {
         locked_db_frames: locked_db.keys().copied().collect(),
         locked_db_times: locked_db.values().copied().collect(),
         locked_beat_frames: locked_beat.keys().copied().collect(),
         locked_beat_times: locked_beat.values().copied().collect(),
         grouping_locks,
+        grouping_spans_sec,
         tempo_scale_locks,
     })
 }
@@ -274,25 +411,77 @@ pub fn respects_user_locks(
     let beats = &grid.beats_sec;
     let dbs = grid.downbeats_sec();
 
+    let mut grp_spans: Vec<(f64, f64, usize)> = Vec::new();
+    let mut wts_spans: Vec<(f64, f64, usize)> = Vec::new();
     let mut tempo_intervals: Vec<(f64, f64, f64)> = Vec::new();
     for lk in locks {
-        if lk.kind == LockKind::TempoScale {
-            if let Some(sc) = lock_value_as_float(lk.value) {
-                let t0 = lk.time_sec;
-                let t1 = lk.end_time_sec.unwrap_or(1e9);
-                if !(t0.is_finite() && t1.is_finite() && sc.is_finite() && sc > 0.0) {
+        let t0 = lk.time_sec;
+        if !t0.is_finite() {
+            return false;
+        }
+        let t1 = match lk.end_time_sec {
+            Some(te) => {
+                if !te.is_finite() {
                     return false;
                 }
-                tempo_intervals.push((t0, t1, sc));
+                if !matches!(lk.kind, LockKind::Downbeat | LockKind::Beat) && te <= t0 + 1e-9 {
+                    continue;
+                }
+                te
             }
+            None => 1e9,
+        };
+        match lk.kind {
+            LockKind::Grouping => {
+                let parsed = match parse_lock_int(lk.value) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                };
+                if let Some(g_raw) = parsed {
+                    if g_raw < 0 || (g_raw as usize) >= NUM_PULSE_GROUPINGS {
+                        return false;
+                    }
+                    grp_spans.push((t0, t1, g_raw as usize));
+                }
+            }
+            LockKind::WrittenTs => {
+                let parsed = match parse_lock_int(lk.value) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                };
+                if let Some(w_raw) = parsed {
+                    if w_raw < 0 || (w_raw as usize) >= NUM_WRITTEN_TS {
+                        return false;
+                    }
+                    wts_spans.push((t0, t1, w_raw as usize));
+                }
+            }
+            LockKind::TempoScale => {
+                if let Some(sc) = lock_value_as_float(lk.value) {
+                    if !(sc.is_finite() && sc > 0.0) {
+                        return false;
+                    }
+                    tempo_intervals.push((t0, t1, sc));
+                }
+            }
+            LockKind::Downbeat | LockKind::Beat => {}
         }
     }
 
-    for i in 0..tempo_intervals.len() {
-        let (a0, a1, sa) = tempo_intervals[i];
-        for &(b0, b1, sb) in &tempo_intervals[(i + 1)..] {
-            if (sa - sb).abs() > 1e-6 && a0.max(b0) < a1.min(b1) - 1e-6 {
+    if check_conflicting_overlapping_span_locks(&grp_spans, &wts_spans, &tempo_intervals).is_err() {
+        return false;
+    }
+
+    if !beats.is_empty() && !wts_spans.is_empty() {
+        let beat_wts = assign_beat_written_ts_locks(beats, &wts_spans);
+        for (bi, wset) in beat_wts.iter().enumerate() {
+            if wset.len() > 1 {
                 return false;
+            }
+            if let Some(&req_w) = wset.iter().next() {
+                if grid.segment_at_beat(bi as isize).written_ts_id != req_w {
+                    return false;
+                }
             }
         }
     }
@@ -350,64 +539,20 @@ pub fn respects_user_locks(
                     }
                 }
             }
-            LockKind::WrittenTs => {
-                let parsed = match parse_lock_int(lk.value) {
-                    Ok(v) => v,
-                    Err(_) => return false,
-                };
-                if let Some(w_val) = parsed {
-                    if !beats.is_empty() {
-                        let t_end = lk.end_time_sec.unwrap_or(1e9);
-                        let num_bars = grid.downbeat_indices.len();
-                        if num_bars > 0 {
-                            for b_idx in 0..num_bars {
-                                let tb_s = if b_idx == 0 {
-                                    beats[0]
-                                } else {
-                                    beats[grid.downbeat_indices[b_idx]]
-                                };
-                                let tb_e = if b_idx + 1 < num_bars {
-                                    beats[grid.downbeat_indices[b_idx + 1]]
-                                } else {
-                                    beats[beats.len() - 1] + 0.5
-                                };
-                                if tb_e > t + 1e-6 && tb_s < t_end - 1e-6 {
-                                    let bar_beat = if b_idx == 0 {
-                                        0
-                                    } else {
-                                        grid.downbeat_indices[b_idx] as isize
-                                    };
-                                    if grid.segment_at_beat(bar_beat).written_ts_id as i32 != w_val {
-                                        return false;
-                                    }
-                                }
-                            }
-                        } else {
-                            let t_beat_end =
-                                lk.end_time_sec.unwrap_or_else(|| beats[beats.len() - 1] + 1.0);
-                            for (bi, &bt) in beats.iter().enumerate() {
-                                if t - 0.03 <= bt && bt < t_beat_end - 0.03 {
-                                    if grid.segment_at_beat(bi as isize).written_ts_id as i32
-                                        != w_val
-                                    {
-                                        return false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            LockKind::WrittenTs => {}
             LockKind::TempoScale => {
                 if let Some(sc) = lock_value_as_float(lk.value) {
+                    if lk.end_time_sec.is_none() && beats.len() < 2 {
+                        return false;
+                    }
                     let t_end = match lk.end_time_sec {
                         Some(te) => te,
                         None => {
-                            if !beats.is_empty() {
-                                beats[beats.len() - 1] + 1.0
-                            } else {
-                                1e9
-                            }
+                            let beats_last = beats.last().copied().unwrap_or(0.0);
+                            let ref_last = ref_beats
+                                .and_then(|rb| rb.last().copied())
+                                .unwrap_or(0.0);
+                            beats_last.max(ref_last) + 1.0
                         }
                     };
                     if t_end <= t + 1e-9 {
@@ -451,11 +596,19 @@ pub fn respects_user_locks(
                         continue;
                     }
                     let med_in = median_f64(&in_ibis).unwrap_or(0.5);
-                    if ref_beats.is_some() && !ref_in.is_empty() {
+                    let has_shared_ref_overlap = !ref_in.is_empty()
+                        && ref_beats.is_some_and(|rb| {
+                            let sh_lo = t.max(rb[0]).max(beats[0]);
+                            let sh_hi = t_end.min(rb[rb.len() - 1]).min(beats[beats.len() - 1]);
+                            sh_hi > sh_lo + 1e-6
+                        });
+                    if has_shared_ref_overlap {
+                        let rb = ref_beats.unwrap();
                         let covered_sec: f64 = in_ibis.iter().sum();
                         let ref_covered: f64 = ref_in.iter().sum();
-                        let overlap_span =
-                            (t_end.min(beats[beats.len() - 1]) - t.max(beats[0])).max(0.0);
+                        let span_lo = t.max(rb[0].min(beats[0]));
+                        let span_hi = t_end.min(rb[rb.len() - 1].max(beats[beats.len() - 1]));
+                        let overlap_span = (span_hi - span_lo).max(0.0);
                         if ref_in.len() >= 2 && overlap_span >= 1.0 {
                             if covered_sec < 0.25_f64.max(0.35 * overlap_span.min(ref_covered)) {
                                 return false;
@@ -469,6 +622,31 @@ pub fn respects_user_locks(
                         let med_ref = median_f64(&ref_in).unwrap_or(0.5).max(1e-4);
                         if ((med_in / med_ref) * sc).log2().abs() > 0.60 {
                             return false;
+                        }
+                        if require_tempo_evidence && has_ibi_em && (sc - 1.0).abs() > 1e-6 {
+                            let ibi_em = ibi_probs_flat.unwrap();
+                            let thresh = 2.5 / (NUM_IBI_BINS as f64);
+                            let f_lo = (round_ties_even(t * FRAME_RATE_HZ) as isize)
+                                .clamp(0, (n_ibi_frames - 1) as isize)
+                                as usize;
+                            let f_hi = (round_ties_even(
+                                t_end.min(n_ibi_frames as f64 * FRAME_HOP_SEC) * FRAME_RATE_HZ,
+                            ) as isize)
+                                .clamp((f_lo + 1) as isize, n_ibi_frames as isize)
+                                as usize;
+                            let mut any_peaked = false;
+                            'peaked_chk: for f in f_lo..f_hi {
+                                let base = f * NUM_IBI_BINS;
+                                for b in 0..NUM_IBI_BINS {
+                                    if ibi_em[base + b] >= thresh {
+                                        any_peaked = true;
+                                        break 'peaked_chk;
+                                    }
+                                }
+                            }
+                            if !any_peaked {
+                                return false;
+                            }
                         }
                     } else if has_ibi_em {
                         let ibi_em = ibi_probs_flat.unwrap();

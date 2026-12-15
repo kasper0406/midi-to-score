@@ -7,8 +7,8 @@ use std::cmp::Ordering;
 
 use score_domain::numeric::round_ties_even;
 use score_domain::vocabulary::{
-    ibi_bin_centers_f32, FRAME_HOP_SEC, FRAME_RATE_HZ, IBI_BINS_PER_OCTAVE, NUM_IBI_BINS,
-    NUM_PULSE_GROUPINGS, PULSE_GROUPING_BEATS_PER_BAR, PULSE_GROUPING_IS_COMPOUND,
+    ibi_bin_centers_f32, FRAME_HOP_SEC, FRAME_RATE_HZ, IBI_BASE_SEC, IBI_BINS_PER_OCTAVE,
+    NUM_IBI_BINS, NUM_PULSE_GROUPINGS, PULSE_GROUPING_BEATS_PER_BAR, PULSE_GROUPING_IS_COMPOUND,
 };
 
 use super::config::{
@@ -193,6 +193,29 @@ pub fn align_global_bar_phase(
     cand_is_locked_db: &[bool],
     phase_resync_cost: f64,
 ) -> Option<(Vec<usize>, f64)> {
+    align_global_bar_phase_inner(
+        path_ci,
+        path_m,
+        orig_phi,
+        lo_beat,
+        lo_db,
+        cand_is_locked_db,
+        None,
+        phase_resync_cost,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_global_bar_phase_inner(
+    path_ci: &[usize],
+    path_m: &[usize],
+    orig_phi: &[usize],
+    lo_beat: &[f64],
+    lo_db: &[f64],
+    cand_is_locked_db: &[bool],
+    cand_locked_grp: Option<&[Option<usize>]>,
+    phase_resync_cost: f64,
+) -> Option<(Vec<usize>, f64)> {
     let n_beats = path_ci.len();
     if n_beats < 2 {
         return None;
@@ -207,7 +230,8 @@ pub fn align_global_bar_phase(
                      m_cur: usize,
                      prev_phi: usize,
                      phi: usize,
-                     cur_locked_db: bool|
+                     cur_locked_db: bool,
+                     cur_locked_grp: Option<usize>|
      -> Option<f64> {
         let bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[m_prev] as usize;
         let expected_phi = (prev_phi + 1) % bpb_prev;
@@ -228,7 +252,7 @@ pub fn align_global_bar_phase(
         } else if phi == 0 {
             if prev_phi + 1 == bpb_prev {
                 Some(0.0)
-            } else if prev_phi >= 1 || cur_locked_db {
+            } else if prev_phi >= 1 || cur_locked_db || cur_locked_grp.is_some() {
                 Some(phase_resync_cost.min(9.0))
             } else {
                 None
@@ -263,6 +287,7 @@ pub fn align_global_bar_phase(
                 orig_phi[b - 1],
                 p_cur,
                 cand_is_locked_db[ci],
+                cand_locked_grp.and_then(|g| g[ci]),
             ) {
                 let ev_sc = if p_cur == 0 { lo_db[ci] } else { lo_beat[ci] };
                 orig_sc += ev_sc - pen;
@@ -290,6 +315,7 @@ pub fn align_global_bar_phase(
         let bpb_prev = PULSE_GROUPING_BEATS_PER_BAR[m_prev] as usize;
         let bpb_cur = PULSE_GROUPING_BEATS_PER_BAR[m_cur] as usize;
         let locked = cand_is_locked_db[ci];
+        let cur_lg = cand_locked_grp.and_then(|g| g[ci]);
 
         for phi in 0..bpb_cur {
             if locked && phi != 0 {
@@ -306,7 +332,7 @@ pub fn align_global_bar_phase(
                 if ps <= NEG_INF * 0.5 {
                     continue;
                 }
-                if let Some(pen) = trans_pen(m_prev, m_cur, prev_phi, phi, locked) {
+                if let Some(pen) = trans_pen(m_prev, m_cur, prev_phi, phi, locked, cur_lg) {
                     let cand = ps + ev_sc - pen;
                     if cand > best_sc {
                         best_sc = cand;
@@ -378,13 +404,19 @@ fn push_fermata_dest(
     } else {
         item.k
     };
-    let (m_next_f, ev_term) = if item.next_phi == 0 {
-        (cand_locked_grp[cj_idx].unwrap_or(item.m), lo_db[cj_idx])
+    let (phi_next_f, m_next_f, ev_term) = if item.next_phi == 0 {
+        (0usize, cand_locked_grp[cj_idx].unwrap_or(item.m), lo_db[cj_idx])
+    } else if let Some(lg) = cand_locked_grp[cj_idx] {
+        if lg != item.m {
+            (0usize, lg, lo_db[cj_idx])
+        } else {
+            (item.next_phi, item.m, lo_beat[cj_idx])
+        }
     } else {
-        (item.m, lo_beat[cj_idx])
+        (item.next_phi, item.m, lo_beat[cj_idx])
     };
     ring[cj_idx & RING_MASK].push(TempEntry {
-        state: encode_state(k_f_st, m_next_f, item.next_phi, 1),
+        state: encode_state(k_f_st, m_next_f, phi_next_f, 1),
         score: (item.score + ev_term) - fermata_cost - dest.miss_pen,
         prev_node_idx: item.prev_idx,
     });
@@ -410,6 +442,54 @@ pub fn reconcile_dp_core<T: FloatElem>(
     tempo_scale_locks: &[(usize, usize, f64)],
     ibi_prior: Option<&[T]>,
     cfg: &ReconcilerConfig,
+) -> Result<ReconcileDpOutput, ReconcilerError> {
+    reconcile_dp_core_with_ref(
+        event_probs,
+        ibi_probs,
+        subframe,
+        grp_logits,
+        chg_probs,
+        phase_sc,
+        subbeat_probs,
+        n_frames,
+        n_tok,
+        locked_db_frames,
+        locked_db_times,
+        locked_beat_frames,
+        locked_beat_times,
+        grouping_locks,
+        tempo_scale_locks,
+        ibi_prior,
+        cfg,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Core semi-Markov Viterbi DP reconciler with optional peaked-IBI local reference tempo guidance.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_dp_core_with_ref<T: FloatElem>(
+    event_probs: &[T],
+    ibi_probs: &[T],
+    subframe: &[T],
+    grp_logits: &[T],
+    chg_probs: &[T],
+    phase_sc: Option<&[T]>,
+    subbeat_probs: Option<&[T]>,
+    n_frames: usize,
+    n_tok: usize,
+    locked_db_frames: &[usize],
+    locked_db_times: &[f64],
+    locked_beat_frames: &[usize],
+    locked_beat_times: &[f64],
+    grouping_locks: &[(usize, usize, usize)],
+    tempo_scale_locks: &[(usize, usize, f64)],
+    ibi_prior: Option<&[T]>,
+    cfg: &ReconcilerConfig,
+    ref_ibi_bin_per_frame: Option<&[f32]>,
+    ref_start_frame: Option<usize>,
+    grouping_spans_sec: Option<&[(f64, f64, usize)]>,
 ) -> Result<ReconcileDpOutput, ReconcilerError> {
     if event_probs.len() != n_frames * 3 {
         return Err(ReconcilerError::InvalidShape("event_probs shape mismatch".into()));
@@ -447,6 +527,13 @@ pub fn reconcile_dp_core<T: FloatElem>(
             return Err(ReconcilerError::InvalidShape("ibi_prior length mismatch".into()));
         }
     }
+    if let Some(rk) = ref_ibi_bin_per_frame {
+        if rk.len() != n_frames {
+            return Err(ReconcilerError::InvalidShape(
+                "ref_ibi_bin_per_frame shape mismatch".into(),
+            ));
+        }
+    }
 
     if n_frames < 20 || n_tok == 0 {
         return Ok(ReconcileDpOutput {
@@ -472,9 +559,12 @@ pub fn reconcile_dp_core<T: FloatElem>(
     }
     let has_tempo_band = tb_min > 0 || tb_max < NUM_IBI_BINS - 1;
 
+    let has_grp_locks =
+        !grouping_locks.is_empty() || grouping_spans_sec.is_some_and(|s| !s.is_empty());
+
     // 1. Normalized grouping log-probs at dynamic token rate + soft piece prior when unlocked
     let (mut grp_lp, mean_grp) = log_softmax_rows(grp_logits, n_tok, NUM_PULSE_GROUPINGS);
-    if grouping_locks.is_empty() {
+    if !has_grp_locks {
         for tok in 0..n_tok {
             let base = tok * NUM_PULSE_GROUPINGS;
             let mut max_v = f64::NEG_INFINITY;
@@ -500,6 +590,13 @@ pub fn reconcile_dp_core<T: FloatElem>(
     for &(_, _, lg) in grouping_locks {
         if lg < NUM_PULSE_GROUPINGS && !active_groupings.contains(&lg) {
             active_groupings.push(lg);
+        }
+    }
+    if let Some(g_spans) = grouping_spans_sec {
+        for &(_, _, lg) in g_spans {
+            if lg < NUM_PULSE_GROUPINGS && !active_groupings.contains(&lg) {
+                active_groupings.push(lg);
+            }
         }
     }
 
@@ -557,13 +654,28 @@ pub fn reconcile_dp_core<T: FloatElem>(
         p_ev[f] = p1 + p2;
     }
 
+    let has_ref_guidance = ref_ibi_bin_per_frame.is_some();
+    let max_tscale = tempo_scale_locks
+        .iter()
+        .map(|&(_, _, sc)| if sc.is_finite() && sc > 0.0 { sc } else { 1.0 })
+        .fold(1.0_f64, f64::max);
+    let cand_scale = if has_ref_guidance && max_tscale > 1.25 {
+        (2.0 * max_tscale).min(6.0)
+    } else {
+        1.0
+    };
+    let eff_block_size = if has_ref_guidance && max_tscale > 1.25 {
+        (block_size / 2).max(1)
+    } else {
+        block_size
+    };
     let dur_min = ((n_frames as f64 * FRAME_HOP_SEC) / 60.0).max(0.5);
-    let max_cands = round_ties_even((cfg.max_candidates_per_5min as f64) * (dur_min / 5.0))
+    let max_cands = round_ties_even((cfg.max_candidates_per_5min as f64) * cand_scale * (dur_min / 5.0))
         .max(300.0) as usize;
 
-    // 3a. Top event frame in every `block_size` block
-    for start in (0..n_frames).step_by(block_size) {
-        let end = (start + block_size).min(n_frames);
+    // 3a. Top event frame in every `eff_block_size` block
+    for start in (0..n_frames).step_by(eff_block_size) {
+        let end = (start + eff_block_size).min(n_frames);
         let mut best_f = start;
         let mut best_v = p_ev[start];
         for f in (start + 1)..end {
@@ -610,10 +722,17 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 num_protected += 1;
             }
         }
-        let num_coarse_blocks = (n_frames + COARSE_BRIDGE_BLOCK - 1) / COARSE_BRIDGE_BLOCK;
+        let eff_bridge_block = if has_ref_guidance && max_tscale > 1.25 {
+            ((COARSE_BRIDGE_BLOCK as f64) / max_tscale.min(3.5))
+                .round()
+                .clamp(4.0, COARSE_BRIDGE_BLOCK as f64) as usize
+        } else {
+            COARSE_BRIDGE_BLOCK
+        };
+        let num_coarse_blocks = (n_frames + eff_bridge_block - 1) / eff_bridge_block;
         if num_protected + num_coarse_blocks <= max_cands {
-            for start in (0..n_frames).step_by(COARSE_BRIDGE_BLOCK) {
-                let end = (start + COARSE_BRIDGE_BLOCK).min(n_frames);
+            for start in (0..n_frames).step_by(eff_bridge_block) {
+                let end = (start + eff_bridge_block).min(n_frames);
                 let mut best_f = start;
                 let mut best_v = -1.0_f64;
                 for f in start..end {
@@ -716,10 +835,20 @@ pub fn reconcile_dp_core<T: FloatElem>(
         }
 
         let mut g_override = None;
-        for &(lo_f, hi_f, g_id) in grouping_locks {
-            if lo_f <= f && f < hi_f {
-                g_override = Some(g_id);
-                break;
+        if let Some(g_spans) = grouping_spans_sec {
+            let bt = cand_times[ci];
+            for &(t0, t1, g_id) in g_spans {
+                if t0 - 0.03 <= bt && bt < t1 - 0.03 {
+                    g_override = Some(g_id);
+                    break;
+                }
+            }
+        } else {
+            for &(lo_f, hi_f, g_id) in grouping_locks {
+                if lo_f <= f && f < hi_f {
+                    g_override = Some(g_id);
+                    break;
+                }
             }
         }
         cand_locked_grp.push(g_override);
@@ -732,6 +861,19 @@ pub fn reconcile_dp_core<T: FloatElem>(
             }
         }
         cand_tempo_scale.push(t_sc);
+    }
+
+    let mut frame_tempo_scale = vec![1.0_f64; n_frames];
+    let mut frame_tempo_set = vec![false; n_frames];
+    for &(lo_f, hi_f, sc) in tempo_scale_locks {
+        let lo = lo_f.min(n_frames);
+        let hi = hi_f.min(n_frames);
+        for f in lo..hi {
+            if !frame_tempo_set[f] {
+                frame_tempo_scale[f] = sc;
+                frame_tempo_set[f] = true;
+            }
+        }
     }
 
     let max_delta = cfg.max_ibi_delta_bins.clamp(1, NUM_IBI_BINS - 1);
@@ -805,11 +947,23 @@ pub fn reconcile_dp_core<T: FloatElem>(
         0
     };
     let init_ibi_phys = |b: usize| -> f64 {
-        let k_ibi = (b as isize + seed_ibi_shift).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize;
-        init_ibi[k_ibi]
+        let k_ibi = b as isize + seed_ibi_shift;
+        if k_ibi < 0 || k_ibi >= NUM_IBI_BINS as isize {
+            0.0
+        } else {
+            init_ibi[k_ibi as usize]
+        }
     };
 
-    let mut bin_order: Vec<usize> = (seed_k_lo..=seed_k_hi).collect();
+    let mut bin_order: Vec<usize> = (seed_k_lo..=seed_k_hi)
+        .filter(|&b| {
+            let k_ibi = b as isize + seed_ibi_shift;
+            k_ibi >= 0 && k_ibi < NUM_IBI_BINS as isize
+        })
+        .collect();
+    if bin_order.is_empty() {
+        bin_order = (seed_k_lo..=seed_k_hi).collect();
+    }
     bin_order.sort_by(|&a, &b| init_ibi_phys(a).total_cmp(&init_ibi_phys(b)).then_with(|| a.cmp(&b)));
     let take_start = bin_order.len().saturating_sub(8);
     let bin_centers_sec = ibi_bin_centers_f32();
@@ -833,6 +987,84 @@ pub fn reconcile_dp_core<T: FloatElem>(
             seed_bins = vec![18, 24, 30];
         }
     }
+    if let Some(ref_k_arr) = ref_ibi_bin_per_frame {
+        let probe_f = ref_start_frame.unwrap_or(cand_frames[0]).min(n_frames - 1);
+        let k_tgt0 = ref_k_arr[probe_f] as f64;
+        if k_tgt0.is_finite() {
+            let base_k = round_ties_even(k_tgt0) as isize;
+            for delta in [-2isize, -1, 0, 1, 2] {
+                let k_cand = base_k + delta;
+                if k_cand >= (seed_k_lo as isize) && k_cand <= (seed_k_hi as isize) {
+                    let ku = k_cand as usize;
+                    let frames = round_ties_even((bin_centers_sec[ku] as f64) * FRAME_RATE_HZ) as i32;
+                    if (MIN_IBI_FRAMES..=MAX_IBI_FRAMES).contains(&frames) {
+                        seed_bins.push(ku);
+                    }
+                }
+            }
+            seed_bins.sort_unstable();
+            seed_bins.dedup();
+        }
+    }
+
+    let mut tap_seed_bins_at_first_lock: Vec<usize> = Vec::new();
+    if locked_cand_positions.len() >= 2 {
+        let p0 = locked_cand_positions[0];
+        let p1 = locked_cand_positions[1];
+        if cand_frames[p0] <= (30.0 * FRAME_RATE_HZ) as usize {
+            let d_01 = (cand_frames[p1] - cand_frames[p0]) as i32;
+            let t_sc_p0 = cand_tempo_scale[p0];
+            let seed_rebase_p0: isize =
+                if (t_sc_p0 - t_sc0).abs() > 1e-6 && t_sc0 > 0.0 && t_sc_p0 > 0.0 {
+                    round_ties_even(IBI_BINS_PER_OCTAVE * (t_sc0 / t_sc_p0).log2()) as isize
+                } else {
+                    0
+                };
+            let unrebase = -seed_rebase_p0;
+            let already_reachable = if (MIN_IBI_FRAMES..=MAX_IBI_FRAMES).contains(&d_01) {
+                let k_01 = frames_to_coarse_bin(d_01);
+                seed_bins.iter().any(|&sb| {
+                    let sb_p0 =
+                        (sb as isize + seed_rebase_p0).clamp(0, (NUM_IBI_BINS - 1) as isize) as usize;
+                    sb_p0.abs_diff(k_01) <= max_delta
+                })
+            } else if d_01 > MAX_IBI_FRAMES {
+                [2i32, 3, 4].iter().any(|&div| {
+                    let d_step = round_ties_even((d_01 as f64) / (div as f64)) as i32;
+                    (MIN_IBI_FRAMES..=MAX_IBI_FRAMES).contains(&d_step) && {
+                        let k_step = frames_to_coarse_bin(d_step);
+                        seed_bins.iter().any(|&sb| {
+                            let sb_p0 = (sb as isize + seed_rebase_p0)
+                                .clamp(0, (NUM_IBI_BINS - 1) as isize)
+                                as usize;
+                            sb_p0.abs_diff(k_step) <= max_delta
+                        })
+                    }
+                })
+            } else {
+                true
+            };
+            if !already_reachable {
+                for div in [1i32, 2, 3, 4] {
+                    let d_step = round_ties_even((d_01 as f64) / (div as f64)) as i32;
+                    if (MIN_IBI_FRAMES..=MAX_IBI_FRAMES).contains(&d_step) {
+                        let k_at_p0 = frames_to_coarse_bin(d_step);
+                        if (seed_k_lo..=seed_k_hi).contains(&k_at_p0) {
+                            tap_seed_bins_at_first_lock.push(k_at_p0);
+                            let k_raw = (k_at_p0 as isize + unrebase)
+                                .clamp(seed_k_lo as isize, seed_k_hi as isize)
+                                as usize;
+                            seed_bins.push(k_raw);
+                        }
+                    }
+                }
+                seed_bins.sort_unstable();
+                seed_bins.dedup();
+                tap_seed_bins_at_first_lock.sort_unstable();
+                tap_seed_bins_at_first_lock.dedup();
+            }
+        }
+    }
 
     let mut coarse_bin_lut = [0usize; (MAX_IBI_FRAMES as usize) + 1];
     for d in 0..=(MAX_IBI_FRAMES as usize) {
@@ -851,7 +1083,14 @@ pub fn reconcile_dp_core<T: FloatElem>(
     let mut cand_node_ranges: Vec<(usize, usize)> = vec![(0, 0); num_c];
 
     let first_lock_ci = locked_cand_positions.first().copied().unwrap_or(num_c);
-    let seed_end_frame = (5.0 * FRAME_RATE_HZ) as usize;
+    let mut seed_end_frame = (5.0 * FRAME_RATE_HZ) as usize;
+    if let (Some(rsf), Some(ref_k_arr)) = (ref_start_frame, ref_ibi_bin_per_frame) {
+        let probe = rsf.min(n_frames - 1);
+        if ref_k_arr[probe].is_finite() {
+            let ref_window_end = rsf.saturating_add((1.0 * FRAME_RATE_HZ) as usize);
+            seed_end_frame = seed_end_frame.min(ref_window_end);
+        }
+    }
 
     let seed_candidate = |ci: usize, slot: &mut Vec<TempEntry>| {
         let f = cand_frames[ci];
@@ -928,7 +1167,6 @@ pub fn reconcile_dp_core<T: FloatElem>(
         }
     }
 
-    let has_grp_locks = !grouping_locks.is_empty();
     let use_phase = phase_sc.is_some() && cfg.phase_weight > 0.0;
     let resync_enabled = cfg.phase_resync_cost < 1e8;
 
@@ -952,7 +1190,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
             num_c
         };
 
-        if ci == first_lock_ci && cand_frames[ci] > seed_end_frame {
+        if ci == first_lock_ci && cand_frames[ci] > seed_end_frame && ring[ci & RING_MASK].is_empty() {
             seed_candidate(ci, &mut ring[ci & RING_MASK]);
         }
 
@@ -1044,6 +1282,34 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 kept_flags.resize(entries.len(), false);
                 kept_list.clear();
                 let mut kept_cnt = 0usize;
+
+                if ci == first_lock_ci && !tap_seed_bins_at_first_lock.is_empty() {
+                    for &k_tap in &tap_seed_bins_at_first_lock {
+                        if kept_cnt >= beam_width {
+                            break;
+                        }
+                        let mut best_sc = f64::NEG_INFINITY;
+                        let mut best_st = u16::MAX;
+                        let mut best_idx = usize::MAX;
+                        for (idx, e) in entries.iter().enumerate() {
+                            let (k, _, _, _) = decode_state(e.state);
+                            if k == k_tap
+                                && (best_idx == usize::MAX
+                                    || e.score > best_sc
+                                    || (e.score == best_sc && e.state < best_st))
+                            {
+                                best_sc = e.score;
+                                best_st = e.state;
+                                best_idx = idx;
+                            }
+                        }
+                        if best_idx != usize::MAX && !kept_flags[best_idx] {
+                            kept_flags[best_idx] = true;
+                            kept_list.push((best_st, best_idx));
+                            kept_cnt += 1;
+                        }
+                    }
+                }
 
                 band_order.clear();
                 for b in 0..NUM_TEMPO_BANDS {
@@ -1173,7 +1439,6 @@ pub fn reconcile_dp_core<T: FloatElem>(
 
         let f_s = cand_frames[ci];
         let t_scale = cand_tempo_scale[ci];
-        let is_unit_scale = (t_scale - 1.0).abs() < 1e-12;
 
         let max_cj = (num_c - 1).min(next_mandatory_ci);
         let mandatory_in_range = if next_mandatory_ci <= max_cj {
@@ -1199,7 +1464,10 @@ pub fn reconcile_dp_core<T: FloatElem>(
                 break;
             }
             if d >= MIN_IBI_FRAMES {
-                let suppress_miss = !is_unit_scale && t_scale < 0.75;
+                let f_mid = (f_s + f_t) / 2;
+                let edge_scale = frame_tempo_scale[f_mid];
+                let edge_is_unit_scale = (edge_scale - 1.0).abs() < 1e-12;
+                let suppress_miss = !edge_is_unit_scale && edge_scale < 0.75;
                 let miss_pen = if use_missed_beat && !suppress_miss {
                     let margin = 3usize.min((d as usize) / 3);
                     let lo = f_s + margin;
@@ -1219,20 +1487,58 @@ pub fn reconcile_dp_core<T: FloatElem>(
                         continue;
                     }
                     let kp = raw_bin;
-                    let kp_ibi = if is_unit_scale {
-                        raw_bin
-                    } else {
-                        let d_scaled = round_ties_even(d as f64 * t_scale) as i32;
-                        frames_to_coarse_bin(d_scaled)
-                    };
                     if ((gather_kp_mask >> kp) & 1) != 0 {
                         let dur_scale = if cfg.duration_normalize {
                             (d as f64) * FRAME_HOP_SEC
                         } else {
                             1.0
                         };
-                        let ibi_sc = weighted_ibi[cj * NUM_IBI_BINS + kp_ibi] * dur_scale;
-                        let ph_term = if use_phase && is_unit_scale {
+                        let mut ibi_sc = if edge_is_unit_scale {
+                            weighted_ibi[cj * NUM_IBI_BINS + raw_bin] * dur_scale
+                        } else if has_ref_guidance {
+                            let d_scaled_sec = (d as f64) * FRAME_HOP_SEC * edge_scale;
+                            let k_scaled_f = 24.0
+                                + IBI_BINS_PER_OCTAVE * (d_scaled_sec.max(1e-4) / IBI_BASE_SEC).log2();
+                            if k_scaled_f < -0.5 || k_scaled_f > ((NUM_IBI_BINS - 1) as f64) + 0.5 {
+                                let oor = if k_scaled_f < -0.5 {
+                                    -0.5 - k_scaled_f
+                                } else {
+                                    k_scaled_f - (((NUM_IBI_BINS - 1) as f64) + 0.5)
+                                };
+                                let clamped_b = if k_scaled_f < 0.0 {
+                                    0
+                                } else {
+                                    NUM_IBI_BINS - 1
+                                };
+                                let floor_ibi =
+                                    cfg.ibi_weight * (1e-6_f64.ln() - prior_log[clamped_b]);
+                                (floor_ibi - 0.5 * oor) * dur_scale
+                            } else {
+                                let kp_ibi = round_ties_even(k_scaled_f)
+                                    .clamp(0.0, (NUM_IBI_BINS - 1) as f64)
+                                    as usize;
+                                weighted_ibi[cj * NUM_IBI_BINS + kp_ibi] * dur_scale
+                            }
+                        } else {
+                            let d_scaled = round_ties_even(d as f64 * edge_scale) as i32;
+                            let kp_ibi = frames_to_coarse_bin(d_scaled);
+                            weighted_ibi[cj * NUM_IBI_BINS + kp_ibi] * dur_scale
+                        };
+                        if let Some(ref_k_arr) = ref_ibi_bin_per_frame {
+                            let k_tgt = ref_k_arr[f_mid] as f64;
+                            if k_tgt.is_finite() {
+                                let raw_k_f = 24.0
+                                    + IBI_BINS_PER_OCTAVE
+                                        * (((d as f64) * FRAME_HOP_SEC).max(1e-4) / IBI_BASE_SEC)
+                                            .log2();
+                                let excess = ((raw_k_f - k_tgt).abs() - 1.5).max(0.0);
+                                if excess > 0.0 {
+                                    let d_sec = (d as f64) * FRAME_HOP_SEC;
+                                    ibi_sc -= 4.0 * d_sec * excess;
+                                }
+                            }
+                        }
+                        let ph_term = if use_phase && edge_is_unit_scale {
                             let ph = phase_sc.unwrap();
                             let du = d as usize;
                             let f14 = f_s + du / 4;
@@ -1250,7 +1556,7 @@ pub fn reconcile_dp_core<T: FloatElem>(
                         } else {
                             0.0
                         };
-                        let (sb_sim_term, sb_cmp_term) = if use_subbeat && is_unit_scale {
+                        let (sb_sim_term, sb_cmp_term) = if use_subbeat && edge_is_unit_scale {
                             let sb = subbeat_probs.unwrap();
                             let du = d as usize;
                             let sb_mid_sim = sb[f_s + du / 2].to_f64().clamp(0.0, 1.0);
@@ -1381,9 +1687,18 @@ pub fn reconcile_dp_core<T: FloatElem>(
 
                 let mut zero_chg_mask = [false; NUM_PULSE_GROUPINGS];
                 if has_grp_locks {
-                    for &(lo_f, hi_f, lg) in grouping_locks {
-                        if lo_f <= f_t && f_t < hi_f && lg < NUM_PULSE_GROUPINGS {
-                            zero_chg_mask[lg] = true;
+                    if let Some(g_spans) = grouping_spans_sec {
+                        let bt = cand_times[cj_idx];
+                        for &(t0, t1, lg) in g_spans {
+                            if lg < NUM_PULSE_GROUPINGS && t0 - 0.03 <= bt && bt < t1 - 0.03 {
+                                zero_chg_mask[lg] = true;
+                            }
+                        }
+                    } else {
+                        for &(lo_f, hi_f, lg) in grouping_locks {
+                            if lo_f <= f_t && f_t < hi_f && lg < NUM_PULSE_GROUPINGS {
+                                zero_chg_mask[lg] = true;
+                            }
                         }
                     }
                 }
@@ -1420,7 +1735,8 @@ pub fn reconcile_dp_core<T: FloatElem>(
                                 }
                             }
                         } else {
-                            if !locked_db_t {
+                            let grp_conflict = locked_grp_t.is_some_and(|g| g != item.m);
+                            if !locked_db_t && !grp_conflict {
                                 let new_sc = base_sc + ev_bt + grp_terms[item.m];
                                 dst_slot.push(TempEntry {
                                     state: encode_state(kp_stored, item.m, item.next_phi, 0),
@@ -1428,10 +1744,17 @@ pub fn reconcile_dp_core<T: FloatElem>(
                                     prev_node_idx: item.prev_idx,
                                 });
                             }
-                            if item.phi >= 1 && resync_enabled {
+                            if (item.phi >= 1 && resync_enabled) || grp_conflict || locked_db_t {
                                 let m_resync = locked_grp_t.unwrap_or(item.m);
+                                let resync_pen = if grp_conflict {
+                                    0.0
+                                } else if locked_db_t && (item.phi == 0 || !resync_enabled) {
+                                    cfg.phase_resync_cost.min(12.0)
+                                } else {
+                                    cfg.phase_resync_cost
+                                };
                                 let new_sc =
-                                    base_sc + ev_db + grp_terms[m_resync] - cfg.phase_resync_cost;
+                                    base_sc + ev_db + grp_terms[m_resync] - resync_pen;
                                 if new_sc > best_db_sc[m_resync] {
                                     best_db_sc[m_resync] = new_sc;
                                     best_db_prev[m_resync] = item.prev_idx;
@@ -1477,7 +1800,8 @@ pub fn reconcile_dp_core<T: FloatElem>(
                                 }
                             }
                         } else {
-                            if !locked_db_t {
+                            let grp_conflict = locked_grp_t.is_some_and(|g| g != item.m);
+                            if !locked_db_t && !grp_conflict {
                                 let is_cadence_non_db = item.ff != 0
                                     || chg_p_t >= 0.20
                                     || (dest.d as f64) >= 1.25 * bin_centers_frames[item.k];
@@ -1495,10 +1819,17 @@ pub fn reconcile_dp_core<T: FloatElem>(
                                     });
                                 }
                             }
-                            if item.phi >= 1 && resync_enabled {
+                            if (item.phi >= 1 && resync_enabled) || grp_conflict || locked_db_t {
                                 let m_resync = locked_grp_t.unwrap_or(item.m);
+                                let resync_pen = if grp_conflict {
+                                    0.0
+                                } else if locked_db_t && (item.phi == 0 || !resync_enabled) {
+                                    cfg.phase_resync_cost.min(12.0)
+                                } else {
+                                    cfg.phase_resync_cost
+                                };
                                 let new_sc =
-                                    base_sc + ev_db + grp_terms[m_resync] - cfg.phase_resync_cost;
+                                    base_sc + ev_db + grp_terms[m_resync] - resync_pen;
                                 for &k_next in &kt_db[..n_kt_db] {
                                     dst_slot.push(TempEntry {
                                         state: encode_state(k_next, m_resync, 0, 0),
@@ -1685,13 +2016,14 @@ pub fn reconcile_dp_core<T: FloatElem>(
 
     // 10. Post-DP exact `bpb`-state global bar-phase alignment pass
     if cfg.global_phase_align && n_beats >= 2 {
-        if let Some((aligned_phi, delta_sc)) = align_global_bar_phase(
+        if let Some((aligned_phi, delta_sc)) = align_global_bar_phase_inner(
             &path_ci,
             &path_m,
             &path_phi,
             &lo_beat,
             &lo_db,
             &cand_is_locked_db,
+            Some(&cand_locked_grp),
             cfg.phase_resync_cost,
         ) {
             path_phi = aligned_phi;
@@ -1712,6 +2044,14 @@ pub fn reconcile_dp_core<T: FloatElem>(
             downbeat_indices.push(b_idx);
             bar_groupings.push(path_m[b_idx]);
         }
+    }
+
+    if !downbeat_indices.is_empty()
+        && downbeat_indices[0] > 0
+        && path_m[0] != path_m[downbeat_indices[0]]
+    {
+        downbeat_indices.insert(0, 0);
+        bar_groupings.insert(0, path_m[0]);
     }
 
     if downbeat_indices.is_empty() && !beats_sec.is_empty() {

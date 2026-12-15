@@ -27,15 +27,17 @@ pub use opening::{
     generate_opening_phase_anchor_sequences, prepend_opening_beats_for_notes, OpeningPhaseContext,
 };
 pub use reconcile::{
-    align_global_bar_phase, build_beat_grid_v2, build_missed_beat_prefix, compute_tok_stride,
+    align_global_bar_phase, assign_beat_written_ts_locks, build_beat_grid_v2,
+    build_missed_beat_prefix, check_conflicting_overlapping_span_locks, compute_tok_stride,
     dominant_segment, downbeat_overlap_ratio, frames_to_coarse_bin, huber, is_distinct_grid,
-    parse_user_locks, point_recall, reconcile_beats_semi_markov, reconcile_beats_topk,
-    reconcile_beats_topk_with_stats, reconcile_beats_with_opening_parity, reconcile_dp_core,
-    resolve_written_ts_per_segment, respects_user_locks, score_beatgrid_under_emissions,
-    subtract_intervals, BeatGridHypothesis, DpInvocationStats, EmissionsView, FloatElem,
-    ParsedUserLocks, ReconcileDpOutput, ReconcilerConfig, ReconcilerError, COARSE_BRIDGE_BLOCK,
-    DP_GROUPINGS, MAX_FERMATA_FRAMES, MAX_IBI_FRAMES, MIN_IBI_FRAMES,
-    WRITTEN_TS_DEFAULT_GROUPING_ID,
+    parse_user_locks, point_recall, reconcile_beats_semi_markov,
+    reconcile_beats_semi_markov_with_ref, reconcile_beats_topk, reconcile_beats_topk_with_stats,
+    reconcile_beats_topk_with_stats_with_ref, reconcile_beats_with_opening_parity,
+    reconcile_dp_core, resolve_written_ts_per_segment, respects_user_locks,
+    score_beatgrid_under_emissions, subtract_intervals, BeatGridHypothesis, DpInvocationStats,
+    EmissionsView, FloatElem, ParsedUserLocks, ReconcileDpOutput, ReconcilerConfig,
+    ReconcilerError, COARSE_BRIDGE_BLOCK, DP_GROUPINGS, MAX_FERMATA_FRAMES, MAX_IBI_FRAMES,
+    MIN_IBI_FRAMES, WRITTEN_TS_DEFAULT_GROUPING_ID,
 };
 pub use topk::{
     aggregate_candidate_window_metrics, beat_sequence_key, blake2b_128,
@@ -640,5 +642,884 @@ mod tests {
         )
         .unwrap();
         assert!(sel_nan.decision.is_none());
+    }
+
+    #[test]
+    fn test_contiguous_written_ts_tempo_scale_and_tap_lock_fixes() {
+        // 1. Contiguous WrittenTs spans (2/4 -> 2/2 and 3/4 -> 4/4) whose boundary T lands inside a beat/bar
+        //    must succeed in both reconcile_beats_semi_markov and refine_grid_with_beat_metre, while
+        //    sub-beat conflicts on the same beat continue to fail closed.
+        let (n_f, n_tok, ev, ibi, sub, mut grp, mut wts, chg) =
+            synthetic_4_4_emissions(24, 0.50, 2, 2);
+        // Set first 11 beats (~0.5..6.0s) to 2-sim (0) and remaining to 2-sim (0), boundary T=4.35s
+        // falls strictly inside beat [4.0, 4.5)!
+        for tok in 0..n_tok {
+            for g in 0..NUM_PULSE_GROUPINGS {
+                grp[tok * NUM_PULSE_GROUPINGS + g] = -3.0;
+            }
+            grp[tok * NUM_PULSE_GROUPINGS] = 3.5; // 2-sim
+            for w in 0..NUM_WRITTEN_TS {
+                wts[tok * NUM_WRITTEN_TS + w] = -4.0;
+            }
+            wts[tok * NUM_WRITTEN_TS + 2] = 2.0; // 2/4
+        }
+        let view = EmissionsView {
+            event_probs: &ev,
+            ibi_probs: &ibi,
+            subframe: &sub,
+            grouping_logits: &grp,
+            written_ts_logits: &wts,
+            ts_change_probs: &chg,
+            phase_sc: None,
+            subbeat_probs: None,
+            n_frames: n_f,
+            n_tok,
+            n_wts_tok: n_tok,
+            n_wts_classes: NUM_WRITTEN_TS,
+        };
+        let cfg = ReconcilerConfig::default();
+
+        let contig_same_grp = [
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 0.0,
+                end_time_sec: Some(4.35),
+                value: LockValue::Int(2), // 2/4
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 4.35,
+                end_time_sec: None,
+                value: LockValue::Int(4), // 2/2
+            },
+        ];
+        let g_same = reconcile_beats_semi_markov(&view, &contig_same_grp, &cfg, None).unwrap();
+        assert!(respects_user_locks(&g_same, &contig_same_grp, None, 0, None, false));
+
+        // Contiguous cross-grouping transition (3/4 -> 4/4 at T=4.35s) through DP + BeatMetre
+        let contig_cross_grp = [
+            UserOverrideLock {
+                kind: LockKind::Grouping,
+                time_sec: 0.0,
+                end_time_sec: Some(4.35),
+                value: LockValue::Int(1), // 3-sim
+            },
+            UserOverrideLock {
+                kind: LockKind::Grouping,
+                time_sec: 4.35,
+                end_time_sec: None,
+                value: LockValue::Int(2), // 4-sim
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 0.0,
+                end_time_sec: Some(4.35),
+                value: LockValue::Int(1), // 3/4
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 4.35,
+                end_time_sec: None,
+                value: LockValue::Int(0), // 4/4
+            },
+        ];
+        let g_cross = reconcile_beats_semi_markov(&view, &contig_cross_grp, &cfg, None).unwrap();
+        assert!(respects_user_locks(
+            &g_cross,
+            &contig_cross_grp,
+            None,
+            0,
+            None,
+            false
+        ));
+        let n_bc = g_cross.beats_sec.len();
+        let db_p = vec![0.5_f64; n_bc];
+        let db_lg = vec![0.0_f64; n_bc];
+        let bm_grp = vec![0.0_f64; n_bc * NUM_PULSE_GROUPINGS];
+        let bm_wts = vec![0.0_f64; n_bc * NUM_WRITTEN_TS];
+        let mut oct_p = Vec::with_capacity(n_bc * 3);
+        let mut oct_lg = Vec::with_capacity(n_bc * 3);
+        for _ in 0..n_bc {
+            oct_p.extend_from_slice(&[0.05, 0.90, 0.05]);
+            oct_lg.extend_from_slice(&[-3.0, 3.0, -3.0]);
+        }
+        let bm_preds = BeatMetrePredsView {
+            n_beats: n_bc,
+            downbeat_logits: Some(&db_lg),
+            downbeat_probs: Some(&db_p),
+            grouping_logits: Some((&bm_grp, NUM_PULSE_GROUPINGS)),
+            grouping_probs: None,
+            written_ts_logits: Some((&bm_wts, NUM_WRITTEN_TS)),
+            written_ts_probs: None,
+            octave_logits: Some((&oct_lg, 3)),
+            octave_probs: Some((&oct_p, 3)),
+        };
+        let ts_chg_f = vec![0.02_f64; n_tok];
+        let m1_in = M1RefinerInputs {
+            ts_change_probs: Some(&ts_chg_f),
+            n_event_frames: Some(n_f),
+            written_ts_logits: None,
+            timeline_origin_sec: 0.0,
+        };
+        let bm_ref = refine_grid_with_beat_metre(
+            &g_cross,
+            &bm_preds,
+            &m1_in,
+            &contig_cross_grp,
+            &BeatMetreRefinerConfig::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(respects_user_locks(
+            &bm_ref,
+            &contig_cross_grp,
+            None,
+            0,
+            None,
+            false
+        ));
+
+        // Sub-beat conflict strictly inside an actual beat [6.00, 6.50) must still fail closed
+        // in both reconcile_beats_semi_markov and refine_grid_with_beat_metre.
+        let subbeat_conflict = [
+            UserOverrideLock {
+                kind: LockKind::Beat,
+                time_sec: 6.00,
+                end_time_sec: None,
+                value: LockValue::None,
+            },
+            UserOverrideLock {
+                kind: LockKind::Beat,
+                time_sec: 6.50,
+                end_time_sec: None,
+                value: LockValue::None,
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 6.00,
+                end_time_sec: Some(6.20),
+                value: LockValue::Int(1),
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 6.22,
+                end_time_sec: Some(6.45),
+                value: LockValue::Int(0),
+            },
+        ];
+        assert!(reconcile_beats_semi_markov(&view, &subbeat_conflict, &cfg, None).is_err());
+        assert!(refine_grid_with_beat_metre(
+            &g_cross,
+            &bm_preds,
+            &m1_in,
+            &subbeat_conflict,
+            &BeatMetreRefinerConfig::default(),
+            None,
+            None,
+        )
+        .is_err());
+
+        // Overlapping incompatible WrittenTs must return false from respects_user_locks
+        assert!(!respects_user_locks(
+            &g_cross,
+            &subbeat_conflict,
+            None,
+            0,
+            None,
+            false
+        ));
+
+        // 2. Truncated open-ended TempoScale grid must fail respects_user_locks against full reference_grid
+        let full_ref = BeatGridV2::new(
+            (0..60).map(|i| 0.5 * (i as f64)).collect(),
+            (0..60).step_by(4).collect(),
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 15,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            120.0,
+            vec![0.9; 60],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let trunc_grid = BeatGridV2::new(
+            (0..8).map(|i| 0.25 * (i as f64)).collect(),
+            (0..8).step_by(4).collect(),
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 2,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            240.0,
+            vec![0.9; 8],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let ts_open = [UserOverrideLock {
+            kind: LockKind::TempoScale,
+            time_sec: 0.0,
+            end_time_sec: None,
+            value: LockValue::Float(2.0),
+        }];
+        assert!(!respects_user_locks(
+            &trunc_grid,
+            &ts_open,
+            None,
+            0,
+            Some(&full_ref),
+            false
+        ));
+
+        // 3. Bar-1 fast tap (Downbeat + Beat2 > max_delta bins faster than opening IBI) must succeed
+        // Put Beat1 at 0.50s and Beat2 at 0.72s (0.22s = 11 frames, bin 10 vs 0.65s bin 25 -> dist 15 > 5)
+        let mut ev_tap = vec![0.0_f32; n_f * 3];
+        for f in 0..n_f {
+            ev_tap[f * 3] = 0.90;
+            ev_tap[f * 3 + 1] = 0.08;
+            ev_tap[f * 3 + 2] = 0.02;
+        }
+        let ibi_slow_center = 24.0 + 12.0 * (0.65_f64 / 0.625).log2();
+        let mut soft_slow = [0.0_f32; NUM_IBI_BINS];
+        let mut s_sum = 0.0_f64;
+        for (k, sl) in soft_slow.iter_mut().enumerate() {
+            let d = (k as f64 - ibi_slow_center) / 0.7;
+            let v = (-0.5 * d * d).exp();
+            *sl = v as f32;
+            s_sum += v;
+        }
+        for sl in &mut soft_slow {
+            *sl /= s_sum as f32;
+        }
+        let mut ibi_tap = vec![0.0_f32; n_f * NUM_IBI_BINS];
+        for f in 0..n_f {
+            ibi_tap[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft_slow);
+        }
+        for k in 0..45 {
+            let f = ((0.5 + k as f64 * 0.22) * FRAME_RATE_HZ).round() as usize;
+            if f < n_f {
+                ev_tap[f * 3] = 0.15;
+                ev_tap[f * 3 + 1] = 0.70;
+                ev_tap[f * 3 + 2] = 0.15;
+            }
+        }
+        let tap_view = EmissionsView {
+            event_probs: &ev_tap,
+            ibi_probs: &ibi_tap,
+            subframe: &sub,
+            grouping_logits: &grp,
+            written_ts_logits: &wts,
+            ts_change_probs: &chg,
+            phase_sc: None,
+            subbeat_probs: None,
+            n_frames: n_f,
+            n_tok,
+            n_wts_tok: n_tok,
+            n_wts_classes: NUM_WRITTEN_TS,
+        };
+        let tap_locks = [
+            UserOverrideLock {
+                kind: LockKind::Downbeat,
+                time_sec: 0.50,
+                end_time_sec: None,
+                value: LockValue::None,
+            },
+            UserOverrideLock {
+                kind: LockKind::Beat,
+                time_sec: 0.72,
+                end_time_sec: None,
+                value: LockValue::None,
+            },
+        ];
+        let g_tap = reconcile_beats_semi_markov(&tap_view, &tap_locks, &cfg, None).unwrap();
+        assert!(respects_user_locks(&g_tap, &tap_locks, None, 0, None, false));
+
+        // 4. Boundary-tolerance continuous grouping/WTS match (beat 10ms before boundary T=4.01s),
+        //    mid-piece Downbeat lock (>5s) preserving opening beats, and skipped sub-beat WTS span.
+        let (n_f4, n_tok4, ev4, ibi4, sub4, grp4, wts4, chg4) =
+            synthetic_4_4_emissions(24, 0.50, 2, 0); // beats at 0.5, 1.0, ..., 4.0, 4.5, ...
+        let view4 = EmissionsView {
+            event_probs: &ev4,
+            ibi_probs: &ibi4,
+            subframe: &sub4,
+            grouping_logits: &grp4,
+            written_ts_logits: &wts4,
+            ts_change_probs: &chg4,
+            phase_sc: None,
+            subbeat_probs: None,
+            n_frames: n_f4,
+            n_tok: n_tok4,
+            n_wts_tok: n_tok4,
+            n_wts_classes: NUM_WRITTEN_TS,
+        };
+        let boundary_locks = [
+            UserOverrideLock {
+                kind: LockKind::Grouping,
+                time_sec: 0.0,
+                end_time_sec: Some(4.01),
+                value: LockValue::Int(1), // 3-sim
+            },
+            UserOverrideLock {
+                kind: LockKind::Grouping,
+                time_sec: 4.01,
+                end_time_sec: None,
+                value: LockValue::Int(2), // 4-sim
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 0.0,
+                end_time_sec: Some(4.01),
+                value: LockValue::Int(1), // 3/4
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 4.01,
+                end_time_sec: None,
+                value: LockValue::Int(0), // 4/4
+            },
+        ];
+        let g_bnd = reconcile_beats_semi_markov(&view4, &boundary_locks, &cfg, None).unwrap();
+        assert!(respects_user_locks(&g_bnd, &boundary_locks, None, 0, None, false));
+
+        let mid_db_lock = [UserOverrideLock {
+            kind: LockKind::Downbeat,
+            time_sec: 7.50,
+            end_time_sec: None,
+            value: LockValue::None,
+        }];
+        let g_mid_db = reconcile_beats_semi_markov(&view4, &mid_db_lock, &cfg, None).unwrap();
+        assert!(respects_user_locks(&g_mid_db, &mid_db_lock, None, 0, None, false));
+        assert!(
+            g_mid_db.beats_sec[0] < 1.5,
+            "mid-piece downbeat lock dropped opening beats: b[0]={}",
+            g_mid_db.beats_sec[0]
+        );
+
+        let beats_half: Vec<f64> = (1..=20).map(|i| 0.5 * (i as f64)).collect();
+        let subbeat_spans = [(0.0, 4.05, 2), (4.05, 4.20, 6), (4.20, 12.0, 0)];
+        let bw = assign_beat_written_ts_locks(&beats_half, &subbeat_spans);
+        assert!(bw.iter().all(|s| s.len() <= 1));
+        assert_eq!(bw[7], std::collections::BTreeSet::from([2])); // beat at 4.0s stays 2 without conflicting with skipped [4.05, 4.20)
+        let subbeat_locks = [
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 0.0,
+                end_time_sec: Some(4.05),
+                value: LockValue::Int(2),
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 4.05,
+                end_time_sec: Some(4.20),
+                value: LockValue::Int(6),
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 4.20,
+                end_time_sec: None,
+                value: LockValue::Int(0),
+            },
+        ];
+        let g_sub = reconcile_beats_semi_markov(&view4, &subbeat_locks, &cfg, None).unwrap();
+        assert!(respects_user_locks(&g_sub, &subbeat_locks, None, 0, None, false));
+
+        // 5. Mid-piece tail overlap into a matched WTS span without covering b_lo must NOT pull b_lo
+        //    into the later WTS (e.g. Scriabin 1-sim -> 6/8 gap), while an outer-anchored beat spanning
+        //    two interior short bars cleanly keeps the outer WTS without a false conflict.
+        let tail_beats = [1.0, 2.0, 3.0];
+        let bw_tail = assign_beat_written_ts_locks(&tail_beats, &[(1.99, 5.0, 3)]);
+        assert!(bw_tail[0].is_empty()); // beat at 1.0..2.0 has only 10ms tail overlap with matched [1.99, 5.0)
+        assert_eq!(bw_tail[1], std::collections::BTreeSet::from([3]));
+
+        let outer_beats = [2.0, 5.0, 6.0];
+        let outer_spans = [(0.5, 2.4, 3), (2.4, 3.2, 12), (3.2, 4.0, 3), (4.0, 7.0, 12)];
+        let bw_outer = assign_beat_written_ts_locks(&outer_beats, &outer_spans);
+        assert!(bw_outer.iter().all(|s| s.len() <= 1));
+        assert_eq!(bw_outer[0], std::collections::BTreeSet::from([3]));
+    }
+
+    #[test]
+    fn test_codex_review_lock_regressions() {
+        let cfg = ReconcilerConfig::default();
+
+        // 1. P1#1: [0, 1.5) 4/4, [1.5, 2.0) 4/8, [2.0, end) 4/4 with Downbeat(0.0) converges via retry,
+        //    and unresolvable WTS conflicts fail closed instead of returning Ok(noncompliant grid).
+        let (n_f, n_tok, ev, ibi, sub, grp, mut wts, chg) =
+            synthetic_4_4_emissions(16, 0.50, 2, 0);
+        // Zero-based 0.5s beats: shift ev by -1 beat? No, synthetic_4_4_emissions places beats at 0.5, 1.0, ...,
+        // so shift lock boundaries to beat-grid coordinates [0, 2.0), [2.0, 2.5), [2.5, None) after DB(0.5):
+        let view = EmissionsView {
+            event_probs: &ev,
+            ibi_probs: &ibi,
+            subframe: &sub,
+            grouping_logits: &grp,
+            written_ts_logits: &wts,
+            ts_change_probs: &chg,
+            phase_sc: None,
+            subbeat_probs: None,
+            n_frames: n_f,
+            n_tok,
+            n_wts_tok: n_tok,
+            n_wts_classes: NUM_WRITTEN_TS,
+        };
+        let p1_locks = [
+            UserOverrideLock {
+                kind: LockKind::Downbeat,
+                time_sec: 0.5,
+                end_time_sec: None,
+                value: LockValue::None,
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 0.0,
+                end_time_sec: Some(2.0),
+                value: LockValue::Int(0), // 4/4 (beats 0.5, 1.0, 1.5)
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 2.0,
+                end_time_sec: Some(2.5),
+                value: LockValue::Int(14), // 4/8 (single beat 2.0)
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 2.5,
+                end_time_sec: None,
+                value: LockValue::Int(0), // 4/4 (beats 2.5..)
+            },
+        ];
+        let g_p1 = reconcile_beats_semi_markov(&view, &p1_locks, &cfg, None).unwrap();
+        assert!(respects_user_locks(&g_p1, &p1_locks, None, 0, None, false));
+        assert_eq!(g_p1.segment_at_beat(3).written_ts_id, 14);
+        assert_eq!(g_p1.segment_at_beat(4).written_ts_id, 0);
+
+        // Even with huge phase_resync_cost, retry Downbeat locks must converge & pass respects_user_locks;
+        // genuine sub-beat WTS conflicts must fail closed instead of returning Ok(noncompliant).
+        let mut strict_cfg = cfg;
+        strict_cfg.phase_resync_cost = 1e9;
+        let g_p1_strict = reconcile_beats_semi_markov(&view, &p1_locks, &strict_cfg, None).unwrap();
+        assert!(respects_user_locks(&g_p1_strict, &p1_locks, None, 0, None, false));
+        let infeasible_wts = [
+            UserOverrideLock {
+                kind: LockKind::Beat,
+                time_sec: 1.0,
+                end_time_sec: None,
+                value: LockValue::None,
+            },
+            UserOverrideLock {
+                kind: LockKind::Beat,
+                time_sec: 1.5,
+                end_time_sec: None,
+                value: LockValue::None,
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 1.0,
+                end_time_sec: Some(1.2),
+                value: LockValue::Int(14),
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 1.2,
+                end_time_sec: Some(1.4),
+                value: LockValue::Int(0),
+            },
+        ];
+        assert!(reconcile_beats_semi_markov(&view, &infeasible_wts, &cfg, None).is_err());
+
+        // 2. P1#2: Candidate [0..2s] vs ref [2.0..6.0s] with require_tempo_evidence=true and no emissions -> false
+        let cand_short = BeatGridV2::new(
+            vec![0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 1.75],
+            vec![0, 4],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 2,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            240.0,
+            vec![0.9; 7],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let ref_late = BeatGridV2::new(
+            vec![2.0, 2.75, 3.5, 4.25, 5.0],
+            vec![0, 4],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 2,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            80.0,
+            vec![0.9; 5],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let t_out = [UserOverrideLock {
+            kind: LockKind::TempoScale,
+            time_sec: 0.0,
+            end_time_sec: Some(1.75),
+            value: LockValue::Float(3.0),
+        }];
+        assert!(!respects_user_locks(
+            &cand_short,
+            &t_out,
+            None,
+            0,
+            Some(&ref_late),
+            true
+        ));
+
+        // 3. P2#1: Short 4s 0.5x lock over 0.4s reference surrounded by 1.0s reference stays near 0.8s (not 2.0s)
+        let mut ref_beats = Vec::new();
+        let mut cur_t = 0.5_f64;
+        for _ in 0..10 {
+            ref_beats.push(cur_t);
+            cur_t += 1.0;
+        }
+        // Fast section 10.5..14.5 with 0.4s beats
+        let mut f_t = cur_t;
+        while f_t < 14.5 {
+            ref_beats.push(f_t);
+            f_t += 0.4;
+        }
+        let mut s_t = f_t;
+        for _ in 0..10 {
+            ref_beats.push(s_t);
+            s_t += 1.0;
+        }
+        let n_p2 = ((s_t + 1.0) * FRAME_RATE_HZ) as usize;
+        let ibi_p2: Vec<f32> = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_p2 * NUM_IBI_BINS];
+        // Make fast span peaked at 0.4s IBI (bin ~ 16)
+        let mut ibi_p2 = ibi_p2;
+        let k_04 = (24.0 + 12.0 * (0.4_f64 / 0.625).log2()).round() as usize;
+        for f in (10 * 50)..=(15 * 50).min(n_p2 - 1) {
+            for b in 0..NUM_IBI_BINS {
+                ibi_p2[f * NUM_IBI_BINS + b] = if b == k_04 { 0.85 } else { 0.15 / 48.0 };
+            }
+        }
+        let ref_short_grid = BeatGridV2::new(
+            ref_beats.clone(),
+            vec![0],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 1,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            60.0,
+            vec![0.9; ref_beats.len()],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let ref_bins = crate::reconcile::api::build_ref_ibi_bin_per_frame(
+            &ibi_p2,
+            n_p2,
+            &[(10 * 50, 15 * 50, 0.5)],
+            &ref_short_grid,
+        )
+        .unwrap()
+        .0;
+        // Center of 0.4s / 0.5 = 0.8s -> bin ~ 24 + 12*log2(0.8/0.625) ≈ 28.3 (NOT 2.0s bin ~ 44!)
+        let mid_k = ref_bins[12 * 50];
+        assert!(mid_k.is_finite() && (mid_k - 28.3).abs() < 1.5, "got {mid_k}");
+
+        // 4. P2#2: WrittenTs(0, 2.0, 4/4) + isolated orphan WrittenTs(2.1, 2.3, 3/4) cleanly succeeds
+        let p2_orphan_locks = [
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 0.0,
+                end_time_sec: Some(2.0),
+                value: LockValue::Int(0), // 4/4
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 2.1,
+                end_time_sec: Some(2.3),
+                value: LockValue::Int(1), // 3/4 (beats at 2.0..2.5)
+            },
+        ];
+        let g_p2_orf = reconcile_beats_semi_markov(&view, &p2_orphan_locks, &cfg, None).unwrap();
+        assert!(respects_user_locks(&g_p2_orf, &p2_orphan_locks, None, 0, None, false));
+
+        // 5. P2#3: Standalone resolve_written_ts_per_segment rejects conflicting WTS within a fixed bar
+        wts.fill(-4.0);
+        for tok in 0..n_tok {
+            wts[tok * NUM_WRITTEN_TS] = 2.0;
+        }
+        let standalone_conflict = [
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 0.0,
+                end_time_sec: Some(1.0),
+                value: LockValue::Int(14), // beats 0.5 (and 1.0?) -> make exact beats 0.5, 1.0 vs 1.5, 2.0
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 1.5,
+                end_time_sec: Some(2.5),
+                value: LockValue::Int(0),
+            },
+        ];
+        assert!(resolve_written_ts_per_segment(
+            &[0.5, 1.0, 1.5, 2.0],
+            &[0],
+            &[2],
+            &wts,
+            n_tok,
+            NUM_WRITTEN_TS,
+            &standalone_conflict,
+            &cfg,
+            Some(n_f),
+        )
+        .is_err());
+
+        // 6. P3: k=1 with peaked 2.0x lock attributes owned_ref call to tempo_ref_dp_calls
+        let (n_f3, n_t3, mut ev3, mut ibi3, sub3, grp3, wts3, chg3) =
+            synthetic_4_4_emissions(20, 0.25, 2, 0);
+        for f in 0..n_f3 {
+            ev3[f * 3] = 0.15;
+            ev3[f * 3 + 1] = 0.70;
+            ev3[f * 3 + 2] = 0.15;
+        }
+        let k_05 = (24.0 + 12.0 * (0.5_f64 / 0.625).log2()).round() as usize;
+        for f in 0..n_f3 {
+            for b in 0..NUM_IBI_BINS {
+                ibi3[f * NUM_IBI_BINS + b] = if b == k_05 { 0.85 } else { 0.15 / 48.0 };
+            }
+        }
+        let view3 = EmissionsView {
+            event_probs: &ev3,
+            ibi_probs: &ibi3,
+            subframe: &sub3,
+            grouping_logits: &grp3,
+            written_ts_logits: &wts3,
+            ts_change_probs: &chg3,
+            phase_sc: None,
+            subbeat_probs: None,
+            n_frames: n_f3,
+            n_tok: n_t3,
+            n_wts_tok: n_t3,
+            n_wts_classes: NUM_WRITTEN_TS,
+        };
+        let ts_2x = [UserOverrideLock {
+            kind: LockKind::TempoScale,
+            time_sec: 0.0,
+            end_time_sec: None,
+            value: LockValue::Float(2.0),
+        }];
+        let (_hyps_k1, stats_k1) =
+            reconcile_beats_topk_with_stats(&view3, None, 1, &ts_2x, &cfg, None, true).unwrap();
+        assert_eq!(stats_k1.primary_dp_calls, 1);
+        assert_eq!(stats_k1.tempo_ref_dp_calls, 1);
+
+        // 7. Follow-up Codex P3: out-of-range grouping/written_ts IDs return Err cleanly.
+        assert!(crate::reconcile::locks::check_conflicting_overlapping_span_locks(
+            &[(0.0, 2.0, NUM_PULSE_GROUPINGS)],
+            &[],
+            &[],
+        )
+        .is_err());
+        assert!(crate::reconcile::locks::check_conflicting_overlapping_span_locks(
+            &[],
+            &[(0.0, 2.0, NUM_WRITTEN_TS)],
+            &[],
+        )
+        .is_err());
+
+        // 8. Follow-up Codex P1#1: unmatched confined orphan + non-confined sibling preserves orphan.
+        let bw_p1_orphan = assign_beat_written_ts_locks(
+            &[1.0, 2.0, 3.0],
+            &[(2.1, 2.3, 1), (2.4, 1e9, 0)],
+        );
+        assert_eq!(bw_p1_orphan[1], std::collections::BTreeSet::from([1]));
+        assert_eq!(bw_p1_orphan[2], std::collections::BTreeSet::from([0]));
+        let bw_p1_both_unmatched = assign_beat_written_ts_locks(
+            &[1.0, 2.0, 3.0],
+            &[(2.1, 2.3, 1), (2.4, 2.6, 0)],
+        );
+        assert_eq!(
+            bw_p1_both_unmatched[1],
+            std::collections::BTreeSet::from([0, 1])
+        );
+
+        // 9. Follow-up Codex P1#2: opening WTS split [0, 1.5) 4/8 + [1.5, None) 4/4 without Downbeat(0.5)
+        let (n_f_o, n_tok_o, ev_o, ibi_o, sub_o, grp_o, wts_o, chg_o) =
+            synthetic_4_4_emissions(16, 0.50, 2, 0);
+        let view_open = EmissionsView {
+            event_probs: &ev_o,
+            ibi_probs: &ibi_o,
+            subframe: &sub_o,
+            grouping_logits: &grp_o,
+            written_ts_logits: &wts_o,
+            ts_change_probs: &chg_o,
+            phase_sc: None,
+            subbeat_probs: None,
+            n_frames: n_f_o,
+            n_tok: n_tok_o,
+            n_wts_tok: n_tok_o,
+            n_wts_classes: NUM_WRITTEN_TS,
+        };
+        let open_split_locks = [
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 0.0,
+                end_time_sec: Some(1.5),
+                value: LockValue::Int(14),
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 1.5,
+                end_time_sec: None,
+                value: LockValue::Int(0),
+            },
+        ];
+        let g_open_split =
+            reconcile_beats_semi_markov(&view_open, &open_split_locks, &cfg, None).unwrap();
+        assert!(respects_user_locks(
+            &g_open_split,
+            &open_split_locks,
+            None,
+            0,
+            None,
+            false
+        ));
+        assert_eq!(g_open_split.segment_at_beat(0).written_ts_id, 14);
+        assert_eq!(g_open_split.segment_at_beat(2).written_ts_id, 0);
+
+        // 10. Follow-up Codex P2#1: standalone resolve_written_ts_per_segment rejects overlapping
+        //     conflicting spans even when their beat assignments don't share a single beat index.
+        let standalone_span_overlap = [
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 1.1,
+                end_time_sec: Some(1.8),
+                value: LockValue::Int(14),
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: 1.2,
+                end_time_sec: Some(2.5),
+                value: LockValue::Int(0),
+            },
+        ];
+        assert!(resolve_written_ts_per_segment(
+            &[0.5, 1.0, 2.0, 3.0],
+            &[0],
+            &[0],
+            &wts,
+            n_tok,
+            NUM_WRITTEN_TS,
+            &standalone_span_overlap,
+            &cfg,
+            Some(n_f),
+        )
+        .is_err());
+
+        // 11. Follow-up Codex P2#2: open-ended TempoScale on 1-beat degenerate grid returns false.
+        let one_beat_grid = BeatGridV2::new(
+            vec![0.5],
+            vec![0],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 1,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            120.0,
+            vec![0.9],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        assert!(!respects_user_locks(
+            &one_beat_grid,
+            &ts_2x,
+            None,
+            0,
+            None,
+            false
+        ));
+
+        // 12. Follow-up Codex P1#3: disjoint ref_grid inside broad TempoScale span does not count as
+        //     shared reference overlap; falls back to base emissions (0.5s / 0.25s = 2.0 -> true).
+        let cand_fast_early = BeatGridV2::new(
+            vec![0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 1.75],
+            vec![0, 4],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 2,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            240.0,
+            vec![0.9; 7],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let ref_fast_disjoint = BeatGridV2::new(
+            vec![4.0, 4.25, 4.50, 4.75, 5.0],
+            vec![0, 4],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 2,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            240.0,
+            vec![0.9; 5],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let ts_2x_broad = [UserOverrideLock {
+            kind: LockKind::TempoScale,
+            time_sec: 0.0,
+            end_time_sec: Some(6.0),
+            value: LockValue::Float(2.0),
+        }];
+        let ibi3_f64: Vec<f64> = ibi3.iter().map(|&x| x as f64).collect();
+        assert!(respects_user_locks(
+            &cand_fast_early,
+            &ts_2x_broad,
+            Some(&ibi3_f64),
+            n_f3,
+            Some(&ref_fast_disjoint),
+            false
+        ));
     }
 }

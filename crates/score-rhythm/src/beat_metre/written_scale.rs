@@ -10,6 +10,7 @@ use score_domain::vocabulary::{
 use score_features::{normalize_timeline_origin_sec, round_decimal_9};
 
 use crate::reconcile::config::ReconcilerError;
+use crate::reconcile::locks::assign_beat_written_ts_locks;
 
 use super::boundaries::contiguous_bar_runs;
 use super::grouping::LockSpanInt;
@@ -93,7 +94,11 @@ pub(crate) fn solve_written_ts_for_bars(
 
     let mut segs_out: Vec<MetreSegment> = Vec::new();
     let mut wts_beat_sc_tot = 0.0_f64;
-    let last_bt_plus = if n_b > 0 { beats_sec[n_b - 1] + 0.5 } else { 0.5 };
+    let wts_raw: Vec<(f64, f64, usize)> = wts_spans
+        .iter()
+        .map(|sp| (sp.t0, sp.t1, sp.val))
+        .collect();
+    let beat_wts = assign_beat_written_ts_locks(beats_sec, &wts_raw);
 
     for (s_bar, e_bar, g_id) in runs_c {
         let compat = compatible_written_ts_ids(g_id);
@@ -142,21 +147,9 @@ pub(crate) fn solve_written_ts_for_bars(
             bar_w_pen[bi] = eff_w_cost_vec[i_lo];
             bar_strong_w[bi] = strong_w_peak_vec[i_lo];
 
-            let bar_t_s = if b_abs == 0 {
-                beats_sec[0]
-            } else {
-                beats_sec[i_lo]
-            };
-            let bar_t_e = if i_hi < n_b {
-                beats_sec[i_hi]
-            } else {
-                last_bt_plus
-            };
             let mut bar_w_locks: BTreeSet<usize> = BTreeSet::new();
-            for &sp in wts_spans {
-                if bar_t_e > sp.t0 + 1e-6 && bar_t_s < sp.t1 - 1e-6 {
-                    bar_w_locks.insert(sp.val);
-                }
+            for bk in i_lo_wts..i_hi_wts.min(n_b) {
+                bar_w_locks.extend(beat_wts[bk].iter().copied());
             }
             if bar_w_locks.len() > 1 {
                 let sorted: Vec<usize> = bar_w_locks.into_iter().collect();

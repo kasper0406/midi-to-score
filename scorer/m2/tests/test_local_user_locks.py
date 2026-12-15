@@ -905,3 +905,74 @@ def test_11_tempo_scale_fail_closed_and_bm_jitter_channels(monkeypatch):
         real_ex["x_beats"][:n_r, 90:96],
         atol=1e-6,
     )
+
+
+def test_12_contiguous_written_ts_tempo_scale_and_bar1_tap():
+    """Verify contiguous WrittenTs spans, extreme TempoScale (3.0x/0.333x), and fast bar-1 tap."""
+    g_2sim = PULSE_GROUPING_TO_ID["2-sim"]
+    g_3sim = PULSE_GROUPING_TO_ID["3-sim"]
+    g_4sim = PULSE_GROUPING_TO_ID["4-sim"]
+    w_2_4 = WRITTEN_TS_TO_ID["2/4"]
+    w_2_2 = WRITTEN_TS_TO_ID["2/2"]
+    w_3_4 = WRITTEN_TS_TO_ID["3/4"]
+    w_4_4 = WRITTEN_TS_TO_ID["4/4"]
+
+    beats = [0.5 * i for i in range(20)]
+    em = _make_emissions(beats, {0, 2, 4, 6, 8, 10, 12, 14, 16, 18}, grouping_id=g_2sim, written_ts_id=w_2_4)
+
+    # 1. Contiguous WrittenTs boundary T=3.85s inside a bar (same grouping 2/4 -> 2/2)
+    same_grp_locks = [
+        UserOverrideLock(kind="written_ts", time_sec=0.0, end_time_sec=3.85, value=w_2_4),
+        UserOverrideLock(kind="written_ts", time_sec=3.85, end_time_sec=None, value=w_2_2),
+    ]
+    g_same = reconcile_beats_semi_markov(em, locks=same_grp_locks)
+    assert _respects_user_locks(g_same, same_grp_locks, emissions=em) is True
+
+    # 2. Contiguous cross-grouping transition (3/4 -> 4/4 at T=3.85s) through BeatMetre
+    cross_locks = [
+        UserOverrideLock(kind="grouping", time_sec=0.0, end_time_sec=3.85, value=g_3sim),
+        UserOverrideLock(kind="grouping", time_sec=3.85, end_time_sec=None, value=g_4sim),
+        UserOverrideLock(kind="written_ts", time_sec=0.0, end_time_sec=3.85, value=w_3_4),
+        UserOverrideLock(kind="written_ts", time_sec=3.85, end_time_sec=None, value=w_4_4),
+    ]
+    g_cross = reconcile_beats_semi_markov(em, locks=cross_locks)
+    bm = _make_bm_preds(len(g_cross.beats_sec), grouping_id=g_4sim, written_ts_id=w_4_4)
+    bm_cross = beat_metre_nnx.refine_grid_with_beat_metre(g_cross, bm, m1_preds=em, locks=cross_locks)
+    assert _respects_user_locks(bm_cross, cross_locks) is True
+
+    # 3. Extreme TempoScale 3.0x and 0.333x on synthetic peaked IBI emissions
+    beats_fast = [0.2 * i for i in range(45)]
+    em_3x = _make_emissions(beats_fast, {0}, grouping_id=g_3sim, written_ts_id=w_3_4)
+    # Place 0.6s IBI peak across frames (e.g. dotted half vs quarter beats), with beat candidates every 0.2s
+    soft_06 = ibi_sec_to_soft_target(0.6, sigma_bins=0.8)
+    for f in range(len(em_3x["ibi_probs"])):
+        em_3x["ibi_probs"][f] = soft_06
+    ref_3x = reconcile_beats_semi_markov(em_3x, locks=[])
+    lks_3x = [UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=None, value=3.0)]
+    g_3x = reconcile_beats_semi_markov(em_3x, locks=lks_3x)
+    assert _respects_user_locks(g_3x, lks_3x, emissions=em_3x, reference_grid=ref_3x, require_tempo_evidence=True) is True
+
+    # 3b. Extreme TempoScale 0.333x on fast 0.2s beats against 0.2s IBI peak
+    em_02 = _make_emissions(beats_fast, {0, 4, 8, 12}, grouping_id=g_4sim, written_ts_id=w_4_4)
+    soft_02 = ibi_sec_to_soft_target(0.2, sigma_bins=0.8)
+    for f in range(len(em_02["ibi_probs"])):
+        em_02["ibi_probs"][f] = soft_02
+    ref_02 = reconcile_beats_semi_markov(em_02, locks=[])
+    lks_033 = [UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=None, value=1.0 / 3.0)]
+    g_033 = reconcile_beats_semi_markov(em_02, locks=lks_033)
+    assert _respects_user_locks(g_033, lks_033, emissions=em_02, reference_grid=ref_02, require_tempo_evidence=True) is True
+
+    # 4. Bar-1 tap (Downbeat(0.5) + Beat(0.72) -> 15 bins faster than 0.65s IBI peak)
+    n_f = len(em_3x["event_probs"])
+    em_tap = {k: np.array(v, copy=True) for k, v in em_3x.items()}
+    em_tap["event_probs"][:, :] = [0.90, 0.08, 0.02]
+    for k in range(35):
+        f = int(round((0.5 + k * 0.22) * FRAME_RATE_HZ))
+        if 0 <= f < n_f:
+            em_tap["event_probs"][f] = [0.15, 0.70, 0.15]
+    tap_locks = [
+        UserOverrideLock(kind="downbeat", time_sec=0.50, end_time_sec=None, value=None),
+        UserOverrideLock(kind="beat", time_sec=0.72, end_time_sec=None, value=None),
+    ]
+    g_tap = reconcile_beats_semi_markov(em_tap, locks=tap_locks)
+    assert _respects_user_locks(g_tap, tap_locks, emissions=em_tap) is True

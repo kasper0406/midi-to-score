@@ -46,7 +46,8 @@ use score_features::{
 use score_rhythm::{
     aggregate_candidate_window_metrics, beat_sequence_key, build_beat_level_confidence,
     build_short_piece_fallback_grid, compute_model2_grid_metrics_from_logits,
-    prepend_opening_beats_for_notes, reconcile_beats_semi_markov, reconcile_beats_topk_with_stats,
+    prepend_opening_beats_for_notes, reconcile_beats_semi_markov,
+    reconcile_beats_semi_markov_with_ref, reconcile_beats_topk_with_stats_with_ref,
     refine_grid_with_beat_metre, rerank_beatgrids_with_model2, respects_user_locks,
     score_beatgrid_under_emissions, score_candidate_grid_with_beat_metre,
     select_disputed_note_windows, select_representative_note_windows, BeatMetrePredsView,
@@ -1557,7 +1558,7 @@ impl Session {
         let use_topk = self.session_config.topk_rerank > 1
             && (self.session_config.has_model2 || self.session_config.has_beat_metre);
         let (raw_grids, raw_kinds): (Vec<BeatGridV2>, Vec<String>) = if use_topk {
-            let (hyps, _stats) = reconcile_beats_topk_with_stats(
+            let (hyps, _stats) = reconcile_beats_topk_with_stats_with_ref(
                 &view,
                 if self.work_notes.is_empty() {
                     None
@@ -1569,12 +1570,19 @@ impl Session {
                 &reconciler_cfg,
                 None,
                 true,
+                self.tempo_ref_grid.as_ref(),
             )
             .map_err(map_rhythm_err)?;
             hyps.into_iter().map(|h| (h.grid, h.kind)).unzip()
         } else {
-            let g = reconcile_beats_semi_markov(&view, &self.work_locks, &reconciler_cfg, None)
-                .map_err(map_rhythm_err)?;
+            let g = reconcile_beats_semi_markov_with_ref(
+                &view,
+                &self.work_locks,
+                &reconciler_cfg,
+                None,
+                self.tempo_ref_grid.as_ref(),
+            )
+            .map_err(map_rhythm_err)?;
             (vec![g], vec!["primary".to_string()])
         };
 

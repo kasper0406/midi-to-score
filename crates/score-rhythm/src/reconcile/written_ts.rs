@@ -9,9 +9,13 @@ use score_domain::vocabulary::{
 };
 
 use super::config::{compute_tok_stride, log_softmax_rows, FloatElem, ReconcilerConfig, ReconcilerError};
-use super::locks::{argmax_first, parse_lock_int, sort_runner_up_desc};
+use super::locks::{
+    argmax_first, assign_beat_written_ts_locks, check_conflicting_overlapping_span_locks,
+    parse_lock_int, sort_runner_up_desc,
+};
+use score_domain::vocabulary::NUM_WRITTEN_TS;
 
-/// Resolve exact written time signature per bar run via exact bar-level Viterbi.
+/// Resolve exact written time signature per bar run via exact bar-level Viterbi (strict bar conflict checking).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_written_ts_per_segment<T: FloatElem>(
     beats_sec: &[f64],
@@ -23,6 +27,33 @@ pub fn resolve_written_ts_per_segment<T: FloatElem>(
     locks: &[UserOverrideLock],
     cfg: &ReconcilerConfig,
     n_frames: Option<usize>,
+) -> Result<Vec<MetreSegment>, ReconcilerError> {
+    resolve_written_ts_per_segment_inner(
+        beats_sec,
+        downbeat_indices,
+        bar_groupings,
+        wts_logits,
+        n_wts_tok,
+        n_wts_classes,
+        locks,
+        cfg,
+        n_frames,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_written_ts_per_segment_inner<T: FloatElem>(
+    beats_sec: &[f64],
+    downbeat_indices: &[usize],
+    bar_groupings: &[usize],
+    wts_logits: &[T],
+    n_wts_tok: usize,
+    n_wts_classes: usize,
+    locks: &[UserOverrideLock],
+    cfg: &ReconcilerConfig,
+    n_frames: Option<usize>,
+    allow_mixed_bar_majority: bool,
 ) -> Result<Vec<MetreSegment>, ReconcilerError> {
     let num_bars = downbeat_indices.len();
     if num_bars == 0 {
@@ -62,6 +93,56 @@ pub fn resolve_written_ts_per_segment<T: FloatElem>(
         None => M1_STRIDE,
     };
 
+    let mut wts_raw: Vec<(f64, f64, usize)> = Vec::new();
+    for lk in locks {
+        if lk.kind == LockKind::WrittenTs {
+            let t0 = lk.time_sec;
+            if !t0.is_finite() {
+                return Err(ReconcilerError::InvalidArgument(format!(
+                    "Non-finite written_ts lock time_sec={t0}."
+                )));
+            }
+            let t1 = match lk.end_time_sec {
+                Some(te) => {
+                    if !te.is_finite() {
+                        return Err(ReconcilerError::InvalidArgument(format!(
+                            "Non-finite written_ts lock end_time_sec={te}."
+                        )));
+                    }
+                    if te <= t0 + 1e-9 {
+                        continue;
+                    }
+                    te
+                }
+                None => 1e9,
+            };
+            if let Some(w_raw) = parse_lock_int(lk.value)? {
+                if w_raw >= 0 {
+                    wts_raw.push((t0, t1, w_raw as usize));
+                }
+            }
+        }
+    }
+    if !allow_mixed_bar_majority {
+        let max_wid = NUM_WRITTEN_TS.min(n_wts_classes);
+        let wts_valid: Vec<(f64, f64, usize)> = wts_raw
+            .iter()
+            .copied()
+            .filter(|&(_, _, w_id)| w_id < max_wid)
+            .collect();
+        check_conflicting_overlapping_span_locks(&[], &wts_valid, &[])?;
+    }
+    let beat_wts = assign_beat_written_ts_locks(beats_sec, &wts_raw);
+    for (bi, wset) in beat_wts.iter().enumerate() {
+        if wset.len() > 1 {
+            let sorted_ids: Vec<usize> = wset.iter().copied().collect();
+            return Err(ReconcilerError::InvalidArgument(format!(
+                "Conflicting written_ts locks {:?} intersect beat {bi}.",
+                sorted_ids
+            )));
+        }
+    }
+
     let mut segments = Vec::with_capacity(raw_runs.len());
     for (s_bar, e_bar, g_id) in raw_runs {
         let compat_all = compatible_written_ts_ids(g_id);
@@ -72,6 +153,34 @@ pub fn resolve_written_ts_per_segment<T: FloatElem>(
             .collect();
         if compat.is_empty() {
             compat.push(0);
+        }
+        if !allow_mixed_bar_majority {
+            for b_abs in s_bar..e_bar {
+                let i_lo_bar = if b_abs == 0 {
+                    0
+                } else {
+                    downbeat_indices[b_abs]
+                };
+                let i_hi_bar = if b_abs + 1 < num_bars {
+                    downbeat_indices[b_abs + 1]
+                } else {
+                    beats_sec.len()
+                };
+                let mut distinct_bar_wids: BTreeSet<usize> = BTreeSet::new();
+                for bk in i_lo_bar..i_hi_bar.min(beat_wts.len()) {
+                    for &w_id in &beat_wts[bk] {
+                        if w_id < n_wts_classes {
+                            distinct_bar_wids.insert(w_id);
+                        }
+                    }
+                }
+                if distinct_bar_wids.len() > 1 {
+                    let sorted_wids: Vec<usize> = distinct_bar_wids.into_iter().collect();
+                    return Err(ReconcilerError::InvalidArgument(format!(
+                        "Conflicting written_ts locks {sorted_wids:?} intersect bar {b_abs}."
+                    )));
+                }
+            }
         }
         if compat.len() == 1 {
             let w_id = compat[0];
@@ -113,33 +222,34 @@ pub fn resolve_written_ts_per_segment<T: FloatElem>(
                 bar_lp[bi * n_c + ci_w] = acc / span_len;
             }
 
-            let lock_tb_s = if b_abs == 0 { beats_sec[0] } else { tb_s };
-            let mut matched_compat = BTreeSet::new();
-            for lk in locks {
-                if lk.kind == LockKind::WrittenTs {
-                    if let Some(w_raw) = parse_lock_int(lk.value)? {
-                        if w_raw >= 0 {
-                            let w_id = w_raw as usize;
-                            let lk_end = lk.end_time_sec.unwrap_or(1e9);
-                            if tb_e > lk.time_sec + 1e-6
-                                && lock_tb_s < lk_end - 1e-6
-                                && compat.contains(&w_id)
-                            {
-                                matched_compat.insert(w_id);
-                            }
-                        }
+            let i_lo_bar = if b_abs == 0 {
+                0
+            } else {
+                downbeat_indices[b_abs]
+            };
+            let i_hi_bar = if b_abs + 1 < num_bars {
+                downbeat_indices[b_abs + 1]
+            } else {
+                beats_sec.len()
+            };
+            // Count per-beat written_ts locks inside the bar (provisional majority vote pre-BM;
+            // api.rs retry / BeatMetre force_db_boundary splits any straddling bar afterwards).
+            let mut compat_counts: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            for bk in i_lo_bar..i_hi_bar.min(beat_wts.len()) {
+                for &w_id in &beat_wts[bk] {
+                    if let Some(ci_pos) = compat.iter().position(|&c| c == w_id) {
+                        let entry = compat_counts.entry(ci_pos).or_insert((0, bk));
+                        entry.0 += 1;
                     }
                 }
             }
-            if matched_compat.len() > 1 {
-                let sorted_ids: Vec<usize> = matched_compat.into_iter().collect();
-                return Err(ReconcilerError::InvalidArgument(format!(
-                    "Conflicting written_ts locks {:?} intersect bar {b_abs}.",
-                    sorted_ids
-                )));
-            }
-            if let Some(&w_id) = matched_compat.iter().next() {
-                bar_locked[bi] = compat.iter().position(|&c| c == w_id);
+            if let Some((&best_ci, _)) = compat_counts.iter().max_by(|(ci_a, &(cnt_a, first_a)), (ci_b, &(cnt_b, first_b))| {
+                cnt_a
+                    .cmp(&cnt_b)
+                    .then_with(|| first_b.cmp(&first_a))
+                    .then_with(|| ci_b.cmp(ci_a))
+            }) {
+                bar_locked[bi] = Some(best_ci);
             }
         }
 
@@ -244,7 +354,73 @@ pub fn build_beat_grid_v2<T: FloatElem>(
     num_c: usize,
     n_frames: Option<usize>,
 ) -> Result<BeatGridV2, ReconcilerError> {
-    let segments = resolve_written_ts_per_segment(
+    build_beat_grid_v2_inner(
+        beats_sec,
+        downbeat_indices,
+        bar_groupings,
+        beat_confs,
+        wts_logits,
+        n_wts_tok,
+        n_wts_classes,
+        locks,
+        config,
+        best_end_sc,
+        num_c,
+        n_frames,
+        false,
+    )
+}
+
+/// Internal reconciler helper allowing provisional majority voting inside a bar before boundary-split retries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_beat_grid_v2_provisional<T: FloatElem>(
+    beats_sec: Vec<f64>,
+    downbeat_indices: Vec<usize>,
+    bar_groupings: &[usize],
+    beat_confs: Vec<f64>,
+    wts_logits: &[T],
+    n_wts_tok: usize,
+    n_wts_classes: usize,
+    locks: &[UserOverrideLock],
+    config: &ReconcilerConfig,
+    best_end_sc: f64,
+    num_c: usize,
+    n_frames: Option<usize>,
+) -> Result<BeatGridV2, ReconcilerError> {
+    build_beat_grid_v2_inner(
+        beats_sec,
+        downbeat_indices,
+        bar_groupings,
+        beat_confs,
+        wts_logits,
+        n_wts_tok,
+        n_wts_classes,
+        locks,
+        config,
+        best_end_sc,
+        num_c,
+        n_frames,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_beat_grid_v2_inner<T: FloatElem>(
+    beats_sec: Vec<f64>,
+    downbeat_indices: Vec<usize>,
+    bar_groupings: &[usize],
+    beat_confs: Vec<f64>,
+    wts_logits: &[T],
+    n_wts_tok: usize,
+    n_wts_classes: usize,
+    locks: &[UserOverrideLock],
+    config: &ReconcilerConfig,
+    best_end_sc: f64,
+    num_c: usize,
+    n_frames: Option<usize>,
+    allow_mixed_bar_majority: bool,
+) -> Result<BeatGridV2, ReconcilerError> {
+    let segments = resolve_written_ts_per_segment_inner(
         &beats_sec,
         &downbeat_indices,
         bar_groupings,
@@ -254,6 +430,7 @@ pub fn build_beat_grid_v2<T: FloatElem>(
         locks,
         config,
         n_frames,
+        allow_mixed_bar_majority,
     )?;
 
     let med_ibi = if beats_sec.len() > 1 {

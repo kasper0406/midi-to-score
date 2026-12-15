@@ -9,7 +9,9 @@ use score_domain::vocabulary::{
 };
 
 use crate::reconcile::config::ReconcilerError;
-use crate::reconcile::locks::{lock_value_as_float, lock_value_as_int};
+use crate::reconcile::locks::{
+    assign_beat_written_ts_locks, lock_value_as_float, lock_value_as_int,
+};
 
 use super::predictions::BM_DP_GROUPINGS;
 
@@ -240,14 +242,18 @@ pub(crate) fn build_beat_constraint_table(
     }
 
     let mut beat_locked_g: Vec<Option<usize>> = vec![None; n_b];
-    let mut beat_locked_wts: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_b];
+    let wts_raw: Vec<(f64, f64, usize)> = parsed
+        .wts_spans
+        .iter()
+        .map(|sp| (sp.t0, sp.t1, sp.val))
+        .collect();
+    let beat_locked_wts: Vec<BTreeSet<usize>> = assign_beat_written_ts_locks(beats_sec, &wts_raw);
     let mut beat_allowed_g: Vec<BTreeSet<usize>> = Vec::with_capacity(n_b);
     let mut force_db_boundary: Vec<bool> = vec![false; n_b];
     let mut constraint_changed: Vec<bool> = vec![false; n_b];
 
     for i in 0..n_b {
         let bt = beats_sec[i];
-        let next_bt = if i + 1 < n_b { beats_sec[i + 1] } else { bt + 0.5 };
 
         let mut g_req: Option<usize> = None;
         for &sp in &parsed.grp_spans {
@@ -257,12 +263,7 @@ pub(crate) fn build_beat_constraint_table(
             }
         }
 
-        let mut w_reqs: BTreeSet<usize> = BTreeSet::new();
-        for &sp in &parsed.wts_spans {
-            if next_bt > sp.t0 + 1e-6 && bt < sp.t1 - 1e-6 {
-                w_reqs.insert(sp.val);
-            }
-        }
+        let w_reqs = &beat_locked_wts[i];
         if w_reqs.len() > 1 {
             return Err(ReconcilerError::InfeasibleLocks(format!(
                 "Multiple conflicting written_ts locks intersect beat {i} ({bt:.3}s)."
@@ -291,7 +292,6 @@ pub(crate) fn build_beat_constraint_table(
         }
 
         beat_locked_g[i] = g_req;
-        beat_locked_wts[i] = w_reqs;
         beat_allowed_g.push(allowed);
 
         if i > 0 {

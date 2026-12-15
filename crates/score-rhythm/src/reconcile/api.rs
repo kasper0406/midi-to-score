@@ -6,8 +6,9 @@ use score_domain::locks::{LockKind, LockValue, UserOverrideLock};
 use score_domain::metre::MetreSegment;
 use score_domain::numeric::{cmp_f64_numpy, median_f64};
 use score_domain::vocabulary::{
-    compatible_written_ts_ids, ibi_sec_to_bin, FRAME_HOP_SEC, NUM_IBI_BINS, NUM_PULSE_GROUPINGS,
-    NUM_WRITTEN_TS, PULSE_GROUPING_NAMES, WRITTEN_TS_NAMES,
+    compatible_written_ts_ids, ibi_bin_centers_f32, ibi_sec_to_bin, FRAME_HOP_SEC, FRAME_RATE_HZ,
+    IBI_BASE_SEC, IBI_BINS_PER_OCTAVE, NUM_IBI_BINS, NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS,
+    PULSE_GROUPING_NAMES, WRITTEN_TS_NAMES,
 };
 
 use crate::opening::{
@@ -19,10 +20,13 @@ use super::config::{
     grouping_siblings, log_softmax_rows, EmissionsView, FloatElem, ReconcilerConfig,
     ReconcilerError, DP_GROUPINGS, WRITTEN_TS_DEFAULT_GROUPING_ID,
 };
-use super::dp::reconcile_dp_core;
-use super::locks::{lock_value_as_int, parse_user_locks, respects_user_locks};
+use super::dp::reconcile_dp_core_with_ref;
+use super::locks::{
+    assign_beat_written_ts_locks, lock_value_as_float, lock_value_as_int, parse_user_locks,
+    respects_user_locks, subtract_intervals,
+};
 use super::rescore::{dominant_segment, is_distinct_grid, score_beatgrid_under_emissions};
-use super::written_ts::build_beat_grid_v2;
+use super::written_ts::build_beat_grid_v2_provisional;
 
 /// A candidate `BeatGridV2` paired with its generation family label (`hypothesis_kind`).
 #[derive(Clone, Debug)]
@@ -65,11 +69,170 @@ fn empty_grid(locks: &[UserOverrideLock]) -> BeatGridV2 {
     )
 }
 
+fn has_peaked_non_unit_tempo_span<T: FloatElem>(
+    ibi_probs: &[T],
+    n_frames: usize,
+    tempo_scale_locks: &[(usize, usize, f64)],
+) -> bool {
+    if n_frames == 0 || ibi_probs.len() != n_frames * NUM_IBI_BINS || tempo_scale_locks.is_empty()
+    {
+        return false;
+    }
+    let thresh = 2.5 / (NUM_IBI_BINS as f64);
+    for &(lo_f, hi_f, sc) in tempo_scale_locks {
+        if (sc - 1.0).abs() <= 1e-6 || !sc.is_finite() || sc <= 0.0 {
+            continue;
+        }
+        let lo = lo_f.min(n_frames);
+        let hi = hi_f.min(n_frames);
+        if hi <= lo {
+            continue;
+        }
+        let mut peaked_cnt = 0usize;
+        for f in lo..hi {
+            let base = f * NUM_IBI_BINS;
+            let mut row_max = 0.0_f64;
+            for b in 0..NUM_IBI_BINS {
+                let v = ibi_probs[base + b].to_f64();
+                if v > row_max {
+                    row_max = v;
+                }
+            }
+            if row_max >= thresh {
+                peaked_cnt += 1;
+            }
+        }
+        if (peaked_cnt as f64) / ((hi - lo) as f64) >= 0.10 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn build_ref_ibi_bin_per_frame<T: FloatElem>(
+    ibi_probs: &[T],
+    n_frames: usize,
+    tempo_scale_locks: &[(usize, usize, f64)],
+    ref_grid: &BeatGridV2,
+) -> Option<(Vec<f32>, usize)> {
+    if n_frames == 0
+        || ibi_probs.len() != n_frames * NUM_IBI_BINS
+        || ref_grid.beats_sec.len() < 2
+        || !tempo_scale_locks
+            .iter()
+            .any(|&(_, _, sc)| (sc - 1.0).abs() > 1e-6 && sc.is_finite() && sc > 0.0)
+    {
+        return None;
+    }
+    let mut ref_intervals: Vec<(f64, f64)> = Vec::with_capacity(ref_grid.beats_sec.len() - 1);
+    let mut all_dts: Vec<f64> = Vec::with_capacity(ref_grid.beats_sec.len() - 1);
+    for w in ref_grid.beats_sec.windows(2) {
+        let dt = w[1] - w[0];
+        if dt.is_finite() && dt > 1e-4 {
+            ref_intervals.push((0.5 * (w[0] + w[1]), dt));
+            all_dts.push(dt);
+        }
+    }
+    if all_dts.is_empty() {
+        return None;
+    }
+    let global_ref_ibi = median_f64(&all_dts).unwrap_or(0.5);
+    let bin_centers = ibi_bin_centers_f32();
+    let min_center_sec = bin_centers[0] as f64;
+    let max_center_sec = bin_centers[NUM_IBI_BINS - 1] as f64;
+    let thresh = 2.5 / (NUM_IBI_BINS as f64);
+
+    let mut out = vec![f32::NAN; n_frames];
+    let mut any_filled = false;
+    let mut local_dts: Vec<f64> = Vec::with_capacity(64);
+    let mut span_dts: Vec<f64> = Vec::with_capacity(256);
+
+    for &(lo_f, hi_f, sc) in tempo_scale_locks {
+        if (sc - 1.0).abs() <= 1e-6 || !sc.is_finite() || sc <= 0.0 {
+            continue;
+        }
+        let lo = lo_f.min(n_frames);
+        let hi = hi_f.min(n_frames);
+        if hi <= lo {
+            continue;
+        }
+        let mut peaked_cnt = 0usize;
+        for f in lo..hi {
+            let base = f * NUM_IBI_BINS;
+            let mut row_max = 0.0_f64;
+            for b in 0..NUM_IBI_BINS {
+                let v = ibi_probs[base + b].to_f64();
+                if v > row_max {
+                    row_max = v;
+                }
+            }
+            if row_max >= thresh {
+                peaked_cnt += 1;
+            }
+        }
+        if (peaked_cnt as f64) / ((hi - lo) as f64) < 0.10 {
+            continue;
+        }
+
+        let t_lo = (lo as f64) * FRAME_HOP_SEC;
+        let t_hi = (hi as f64) * FRAME_HOP_SEC;
+        let sp_start = ref_intervals.partition_point(|&(mid, _)| mid < t_lo);
+        let sp_end = ref_intervals.partition_point(|&(mid, _)| mid < t_hi);
+        span_dts.clear();
+        for &(_, dt) in &ref_intervals[sp_start..sp_end] {
+            span_dts.push(dt);
+        }
+        let span_ref_ibi = if !span_dts.is_empty() {
+            median_f64(&span_dts).unwrap_or(global_ref_ibi)
+        } else {
+            global_ref_ibi
+        };
+
+        let mut chunk_s = lo;
+        while chunk_s < hi {
+            let chunk_e = (chunk_s + 25).min(hi);
+            let t_c = 0.5 * ((chunk_s + chunk_e) as f64) * FRAME_HOP_SEC;
+            let w_lo = (t_c - 10.0).max(t_lo);
+            let w_hi = (t_c + 10.0).min(t_hi);
+            let w_start = ref_intervals.partition_point(|&(mid, _)| mid < w_lo);
+            let w_end = ref_intervals.partition_point(|&(mid, _)| mid < w_hi);
+            local_dts.clear();
+            for &(_, dt) in &ref_intervals[w_start..w_end] {
+                local_dts.push(dt);
+            }
+            let loc_ibi = if local_dts.len() >= 2 {
+                median_f64(&local_dts).unwrap_or(span_ref_ibi)
+            } else {
+                span_ref_ibi
+            };
+            let tgt_sec = (loc_ibi / sc).clamp(min_center_sec, max_center_sec);
+            let k_tgt_f = (24.0 + IBI_BINS_PER_OCTAVE * (tgt_sec / IBI_BASE_SEC).log2())
+                .clamp(0.0, (NUM_IBI_BINS - 1) as f64) as f32;
+            for slot in &mut out[chunk_s..chunk_e] {
+                if slot.is_nan() {
+                    *slot = k_tgt_f;
+                }
+            }
+            any_filled = true;
+            chunk_s = chunk_e;
+        }
+    }
+
+    if !any_filled {
+        return None;
+    }
+    let ref_start_frame =
+        (score_domain::numeric::round_ties_even(ref_grid.beats_sec[0] * FRAME_RATE_HZ) as isize)
+            .clamp(0, (n_frames - 1) as isize) as usize;
+    Some((out, ref_start_frame))
+}
+
 fn reconcile_beats_semi_markov_core<T: FloatElem>(
     emissions: &EmissionsView<'_, T>,
     locks: &[UserOverrideLock],
     config: &ReconcilerConfig,
     ibi_prior: Option<&[T]>,
+    tempo_ref_grid: Option<&BeatGridV2>,
     dp_counter: &mut usize,
 ) -> Result<BeatGridV2, ReconcilerError> {
     if emissions.n_frames < 20 || emissions.n_tok == 0 {
@@ -104,8 +267,17 @@ fn reconcile_beats_semi_markov_core<T: FloatElem>(
     cfg_dp.tempo_band_max_bin = tb_max;
     cfg_dp.max_ibi_delta_bins = config.max_ibi_delta_bins.clamp(1, NUM_IBI_BINS - 1);
 
+    let ref_info = tempo_ref_grid.and_then(|rg| {
+        build_ref_ibi_bin_per_frame(
+            emissions.ibi_probs,
+            emissions.n_frames,
+            &parsed.tempo_scale_locks,
+            rg,
+        )
+    });
+
     *dp_counter += 1;
-    let out = reconcile_dp_core(
+    let out = reconcile_dp_core_with_ref(
         emissions.event_probs,
         emissions.ibi_probs,
         emissions.subframe,
@@ -123,13 +295,16 @@ fn reconcile_beats_semi_markov_core<T: FloatElem>(
         &parsed.tempo_scale_locks,
         ibi_prior,
         &cfg_dp,
+        ref_info.as_ref().map(|(v, _)| v.as_slice()),
+        ref_info.as_ref().map(|&(_, rsf)| rsf),
+        Some(&parsed.grouping_spans_sec),
     )?;
 
     if out.num_candidates < 2 {
         return Ok(empty_grid(&[]));
     }
 
-    build_beat_grid_v2(
+    build_beat_grid_v2_provisional(
         out.beats_sec,
         out.downbeat_indices,
         &out.bar_groupings,
@@ -145,14 +320,64 @@ fn reconcile_beats_semi_markov_core<T: FloatElem>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile_beats_semi_markov_with_calls<T: FloatElem>(
     emissions: &EmissionsView<'_, T>,
     locks: &[UserOverrideLock],
     config: &ReconcilerConfig,
     ibi_prior: Option<&[T]>,
+    tempo_ref_grid: Option<&BeatGridV2>,
+    auto_tempo_ref: bool,
     dp_calls: &mut usize,
+    tempo_ref_dp_calls: Option<&mut usize>,
 ) -> Result<BeatGridV2, ReconcilerError> {
-    let grid = reconcile_beats_semi_markov_core(emissions, locks, config, ibi_prior, dp_calls)?;
+    let mut owned_ref: Option<BeatGridV2> = None;
+    if auto_tempo_ref
+        && tempo_ref_grid.is_none()
+        && emissions.n_frames >= 20
+        && emissions.n_tok > 0
+        && locks.iter().any(|lk| {
+            lk.kind == LockKind::TempoScale
+                && lock_value_as_float(lk.value)
+                    .is_some_and(|sc| sc.is_finite() && sc > 0.0 && (sc - 1.0).abs() > 1e-6)
+        })
+    {
+        emissions.validate()?;
+        let n_wts_opt = if emissions.n_wts_classes > 0 {
+            Some(emissions.n_wts_classes)
+        } else {
+            None
+        };
+        let parsed = parse_user_locks(locks, emissions.n_frames, n_wts_opt)?;
+        if has_peaked_non_unit_tempo_span(
+            emissions.ibi_probs,
+            emissions.n_frames,
+            &parsed.tempo_scale_locks,
+        ) {
+            let ref_counter: &mut usize = match tempo_ref_dp_calls {
+                Some(rc) => rc,
+                None => dp_calls,
+            };
+            owned_ref = Some(reconcile_beats_semi_markov_core(
+                emissions,
+                &[],
+                config,
+                ibi_prior,
+                None,
+                ref_counter,
+            )?);
+        }
+    }
+    let eff_ref_grid = tempo_ref_grid.or(owned_ref.as_ref());
+
+    let mut grid = reconcile_beats_semi_markov_core(
+        emissions,
+        locks,
+        config,
+        ibi_prior,
+        eff_ref_grid,
+        dp_calls,
+    )?;
     if locks.is_empty() || grid.beats_sec.len() < 2 || grid.downbeat_indices.is_empty() {
         return Ok(grid);
     }
@@ -163,128 +388,259 @@ fn reconcile_beats_semi_markov_with_calls<T: FloatElem>(
         NUM_WRITTEN_TS
     };
     let wts_vocab_limit = NUM_WRITTEN_TS.min(n_wts_classes);
-    let wts_locks: Vec<&UserOverrideLock> = locks
-        .iter()
-        .filter(|lk| {
-            lk.kind == LockKind::WrittenTs
-                && lock_value_as_int(lk.value)
-                    .is_some_and(|v| v >= 0 && (v as usize) < wts_vocab_limit)
-        })
-        .collect();
-    if wts_locks.is_empty() {
+    let mut wts_raw: Vec<(f64, f64, usize)> = Vec::new();
+    for lk in locks {
+        if lk.kind == LockKind::WrittenTs {
+            if let Some(v) = lock_value_as_int(lk.value) {
+                if v >= 0 && (v as usize) < wts_vocab_limit {
+                    let t0 = lk.time_sec;
+                    let t1 = lk.end_time_sec.unwrap_or(1e9);
+                    if t0.is_finite() && t1.is_finite() && t1 > t0 + 1e-9 {
+                        wts_raw.push((t0, t1, v as usize));
+                    }
+                }
+            }
+        }
+    }
+    if wts_raw.is_empty() {
         return Ok(grid);
     }
 
-    let explicit_grp_ranges: Vec<(f64, f64)> = locks
+    let mut explicit_grp_ranges: Vec<(f64, f64)> = locks
         .iter()
         .filter(|lk| lk.kind == LockKind::Grouping && !matches!(lk.value, LockValue::None))
         .map(|lk| (lk.time_sec, lk.end_time_sec.unwrap_or(1e9)))
         .collect();
-
-    let mut offending_runs: Vec<(usize, f64, f64)> = Vec::new();
-    let num_bars = grid.downbeat_indices.len();
-    let beats = &grid.beats_sec;
-    for b_idx in 0..num_bars {
-        let tb_s = if b_idx == 0 {
-            beats[0]
-        } else {
-            beats[grid.downbeat_indices[b_idx]]
-        };
-        let tb_e = if b_idx + 1 < num_bars {
-            beats[grid.downbeat_indices[b_idx + 1]]
-        } else {
-            beats[beats.len() - 1] + 0.5
-        };
-        let mut matched_g: Option<usize> = None;
-        for lk in &wts_locks {
-            let t_s = lk.time_sec;
-            let t_e = lk.end_time_sec.unwrap_or(1e9);
-            if !(tb_e > t_s + 1e-6 && tb_s < t_e - 1e-6) {
-                continue;
-            }
-            let w_id = lock_value_as_int(lk.value).unwrap_or(-1) as usize;
-            if grid
-                .segment_at_beat(grid.downbeat_indices[b_idx] as isize)
-                .written_ts_id
-                == w_id
-            {
-                continue;
-            }
-            if explicit_grp_ranges
-                .iter()
-                .any(|&(lo, hi)| tb_e > lo + 1e-6 && tb_s < hi - 1e-6)
-            {
-                continue;
-            }
-            if w_id >= WRITTEN_TS_NAMES.len() {
-                continue;
-            }
-            let target_g = WRITTEN_TS_DEFAULT_GROUPING_ID[w_id];
-            if target_g >= NUM_PULSE_GROUPINGS {
-                continue;
-            }
-            matched_g = Some(target_g);
-            break;
-        }
-        if let Some(mg) = matched_g {
-            if let Some(last) = offending_runs.last_mut() {
-                if last.0 == mg && (last.2 - tb_s).abs() <= 0.05 {
-                    last.2 = tb_e;
-                    continue;
-                }
-            }
-            offending_runs.push((mg, tb_s, tb_e));
-        }
-    }
-
-    let existing_db_times: Vec<f64> = locks
+    let user_db_times: Vec<f64> = locks
         .iter()
         .filter(|lk| lk.kind == LockKind::Downbeat)
         .map(|lk| lk.time_sec)
         .collect();
-    let mut seen_ranges: BTreeSet<(i64, i64, usize)> = BTreeSet::new();
-    let mut extra_bar_locks = Vec::new();
-    for (g_id, run_tb_s, run_tb_e) in offending_runs {
-        let lo_b = (run_tb_s - 0.03).max(0.0);
-        let hi_b = (run_tb_e - 0.03).max(lo_b + 0.05);
-        let key = (round4(lo_b), round4(hi_b), g_id);
-        if seen_ranges.insert(key) {
-            if !existing_db_times
-                .iter()
-                .any(|&t_db| (t_db - run_tb_s).abs() <= 0.04)
-            {
-                extra_bar_locks.push(UserOverrideLock {
-                    kind: LockKind::Downbeat,
-                    time_sec: run_tb_s,
-                    end_time_sec: None,
-                    value: LockValue::None,
-                });
+    let mut extra_db_times: Vec<f64> = Vec::new();
+    let mut seen_grp_ranges: BTreeSet<(i64, i64, usize)> = BTreeSet::new();
+    let mut extra_grp_locks: Vec<UserOverrideLock> = Vec::new();
+
+    for _retry_pass in 0..3 {
+        if grid.beats_sec.len() < 2 || grid.downbeat_indices.is_empty() {
+            break;
+        }
+        let beats = &grid.beats_sec;
+        let n_b = beats.len();
+        let num_bars = grid.downbeat_indices.len();
+        let beat_wts = assign_beat_written_ts_locks(beats, &wts_raw);
+
+        let mut beat_bar_range = vec![(0usize, n_b); n_b];
+        for b_idx in 0..num_bars {
+            let i_lo = if b_idx == 0 {
+                0
+            } else {
+                grid.downbeat_indices[b_idx]
+            };
+            let i_hi = if b_idx + 1 < num_bars {
+                grid.downbeat_indices[b_idx + 1]
+            } else {
+                n_b
+            };
+            for k in i_lo..i_hi.min(n_b) {
+                beat_bar_range[k] = (i_lo, i_hi);
             }
-            extra_bar_locks.push(UserOverrideLock {
-                kind: LockKind::Grouping,
-                time_sec: lo_b,
-                end_time_sec: Some(hi_b),
-                value: LockValue::Int(g_id as i32),
+        }
+
+        let mut violated_runs: Vec<(usize, usize, usize, bool)> = Vec::new();
+        for bi in 0..n_b {
+            if beat_wts[bi].len() != 1 {
+                continue;
+            }
+            let req_w = *beat_wts[bi].iter().next().unwrap();
+            let seg = grid.segment_at_beat(bi as isize);
+            if seg.written_ts_id == req_w {
+                continue;
+            }
+            let needs_grp = !compatible_written_ts_ids(seg.pulse_grouping_id).contains(&req_w);
+            if let Some(last) = violated_runs.last_mut() {
+                if last.0 == req_w && last.2 == bi {
+                    last.2 = bi + 1;
+                    last.3 = last.3 || needs_grp;
+                    continue;
+                }
+            }
+            violated_runs.push((req_w, bi, bi + 1, needs_grp));
+        }
+
+        if violated_runs.is_empty() {
+            break;
+        }
+
+        let mut changed = false;
+        let has_wts_boundary_between = |t_a: f64, t_b: f64| -> bool {
+            wts_raw.iter().any(|&(w0, w1, _)| {
+                (w0 > t_a + 0.03 && w0 <= t_b + 0.03)
+                    || (w1 < 1e8 && w1 > t_a + 0.03 && w1 <= t_b + 0.03)
+            })
+        };
+        for (w_id, bi_s, bi_e, needs_grp) in violated_runs {
+            let (bar_lo, bar_hi) = beat_bar_range[bi_s];
+            let mut split_times: Vec<f64> = vec![beats[bi_s]];
+            if bar_lo == 0
+                && bi_s > 0
+                && (0..bi_s).any(|bk| !beat_wts[bk].is_empty() && !beat_wts[bk].contains(&w_id))
+            {
+                split_times.push(beats[0]);
+            }
+            for bk in bi_e..bar_hi.min(n_b) {
+                if !beat_wts[bk].is_empty() && !beat_wts[bk].contains(&w_id) {
+                    split_times.push(beats[bk]);
+                    break;
+                }
+            }
+            for t_db_new in split_times {
+                if user_db_times
+                    .iter()
+                    .any(|&t_db| (t_db - t_db_new).abs() <= 0.04)
+                {
+                    continue;
+                }
+                if extra_db_times
+                    .iter()
+                    .any(|&t_db| (t_db - t_db_new).abs() <= 0.04)
+                {
+                    continue;
+                }
+                extra_db_times.retain(|&td| {
+                    !(td > t_db_new + 0.04
+                        && td <= t_db_new + 1.5
+                        && !has_wts_boundary_between(t_db_new, td))
+                });
+                extra_db_times.push(t_db_new);
+                changed = true;
+            }
+
+            if needs_grp && w_id < WRITTEN_TS_DEFAULT_GROUPING_ID.len() {
+                let target_g = WRITTEN_TS_DEFAULT_GROUPING_ID[w_id];
+                if target_g < NUM_PULSE_GROUPINGS && target_g != 9 {
+                    let grp_end_bi = if bi_s == bar_lo && bi_e < bar_hi {
+                        let all_rest_ok = (bi_e..bar_hi.min(n_b)).all(|bk| {
+                            beat_wts[bk].is_empty()
+                                || (beat_wts[bk].len() == 1 && beat_wts[bk].contains(&w_id))
+                        });
+                        if all_rest_ok {
+                            bar_hi.min(n_b)
+                        } else {
+                            bi_e
+                        }
+                    } else {
+                        bi_e
+                    };
+                    let run_t_s = beats[bi_s];
+                    let run_t_e = if grp_end_bi < n_b {
+                        beats[grp_end_bi]
+                    } else {
+                        beats[n_b - 1] + 0.5
+                    };
+                    let lo_b = run_t_s.max(0.0);
+                    let hi_b = run_t_e.max(lo_b + 0.05);
+                    let compat_for_target = compatible_written_ts_ids(target_g);
+                    let mut blocked = explicit_grp_ranges.clone();
+                    for &(w0, w1, w_other) in &wts_raw {
+                        if !compat_for_target.contains(&w_other) {
+                            blocked.push((w0, w1));
+                        }
+                    }
+                    for (u0, u1) in subtract_intervals(lo_b, hi_b, &blocked) {
+                        if u1 <= u0 + 1e-4 {
+                            continue;
+                        }
+                        let key = (round4(u0), round4(u1), target_g);
+                        if seen_grp_ranges.insert(key) {
+                            explicit_grp_ranges.push((u0, u1));
+                            extra_grp_locks.push(UserOverrideLock {
+                                kind: LockKind::Grouping,
+                                time_sec: u0,
+                                end_time_sec: Some(u1),
+                                value: LockValue::Int(target_g as i32),
+                            });
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !changed {
+            break;
+        }
+
+        let mut retry_locks: Vec<UserOverrideLock> = locks
+            .iter()
+            .filter(|lk| lk.kind == LockKind::Grouping)
+            .cloned()
+            .collect();
+        retry_locks.extend(extra_grp_locks.iter().cloned());
+        for &t_db in &extra_db_times {
+            retry_locks.push(UserOverrideLock {
+                kind: LockKind::Downbeat,
+                time_sec: t_db,
+                end_time_sec: None,
+                value: LockValue::None,
             });
+        }
+        retry_locks.extend(locks.iter().filter(|lk| lk.kind != LockKind::Grouping).cloned());
+
+        grid = reconcile_beats_semi_markov_core(
+            emissions,
+            &retry_locks,
+            config,
+            ibi_prior,
+            eff_ref_grid,
+            dp_calls,
+        )?;
+        grid.locks = locks.to_vec();
+    }
+
+    if grid.beats_sec.len() >= 2 && !grid.downbeat_indices.is_empty() {
+        let final_beat_wts = assign_beat_written_ts_locks(&grid.beats_sec, &wts_raw);
+        for (bi, wset) in final_beat_wts.iter().enumerate() {
+            if wset.len() > 1 {
+                let sorted_ids: Vec<usize> = wset.iter().copied().collect();
+                return Err(ReconcilerError::InvalidArgument(format!(
+                    "Conflicting written_ts locks {:?} intersect beat {bi}.",
+                    sorted_ids
+                )));
+            }
+            if let Some(&req_w) = wset.iter().next() {
+                if grid.segment_at_beat(bi as isize).written_ts_id != req_w {
+                    return Err(ReconcilerError::InvalidArgument(format!(
+                        "Unable to satisfy written_ts lock at beat {bi} (t={:.3}s).",
+                        grid.beats_sec[bi]
+                    )));
+                }
+            }
         }
     }
 
-    if extra_bar_locks.is_empty() {
-        return Ok(grid);
-    }
+    Ok(grid)
+}
 
-    let mut retry_locks: Vec<UserOverrideLock> = locks
-        .iter()
-        .filter(|lk| lk.kind == LockKind::Grouping)
-        .cloned()
-        .collect();
-    retry_locks.extend(extra_bar_locks);
-    retry_locks.extend(locks.iter().filter(|lk| lk.kind != LockKind::Grouping).cloned());
-
-    let mut retried =
-        reconcile_beats_semi_markov_core(emissions, &retry_locks, config, ibi_prior, dp_calls)?;
-    retried.locks = locks.to_vec();
-    Ok(retried)
+/// Decode globally consistent beats, downbeats, and multi-metre segments from Model 1 emissions
+/// with an optional precomputed unlocked reference grid for local `TempoScale` guidance.
+pub fn reconcile_beats_semi_markov_with_ref<T: FloatElem>(
+    emissions: &EmissionsView<'_, T>,
+    locks: &[UserOverrideLock],
+    config: &ReconcilerConfig,
+    ibi_prior: Option<&[T]>,
+    tempo_ref_grid: Option<&BeatGridV2>,
+) -> Result<BeatGridV2, ReconcilerError> {
+    let mut dp_calls = 0usize;
+    reconcile_beats_semi_markov_with_calls(
+        emissions,
+        locks,
+        config,
+        ibi_prior,
+        tempo_ref_grid,
+        true,
+        &mut dp_calls,
+        None,
+    )
 }
 
 /// Decode globally consistent beats, downbeats, and multi-metre segments from Model 1 emissions.
@@ -295,7 +651,16 @@ pub fn reconcile_beats_semi_markov<T: FloatElem>(
     ibi_prior: Option<&[T]>,
 ) -> Result<BeatGridV2, ReconcilerError> {
     let mut dp_calls = 0usize;
-    reconcile_beats_semi_markov_with_calls(emissions, locks, config, ibi_prior, &mut dp_calls)
+    reconcile_beats_semi_markov_with_calls(
+        emissions,
+        locks,
+        config,
+        ibi_prior,
+        None,
+        true,
+        &mut dp_calls,
+        None,
+    )
 }
 
 fn attach_comparable_dp_score<T: FloatElem>(
@@ -322,6 +687,7 @@ fn run_reconcile_candidate<T: FloatElem>(
     score_config: &ReconcilerConfig,
     reference_grid: Option<&BeatGridV2>,
     require_tempo_evidence: bool,
+    auto_tempo_ref: bool,
     dp_counter: &mut usize,
 ) -> Option<BeatGridHypothesis> {
     let mut g = match reconcile_beats_semi_markov_with_calls(
@@ -329,7 +695,10 @@ fn run_reconcile_candidate<T: FloatElem>(
         cand_locks,
         cand_cfg,
         ibi_prior,
+        if auto_tempo_ref { reference_grid } else { None },
+        auto_tempo_ref,
         dp_counter,
+        None,
     ) {
         Ok(g) => g,
         Err(_) => return None,
@@ -380,7 +749,10 @@ pub fn reconcile_beats_with_opening_parity<T: FloatElem>(
         locks,
         config,
         ibi_prior,
+        None,
+        true,
         &mut dp_calls,
+        None,
     )?;
     attach_comparable_dp_score(&mut primary, emissions, config, ibi_prior)?;
     let prim_hyp = BeatGridHypothesis {
@@ -424,6 +796,7 @@ pub fn reconcile_beats_with_opening_parity<T: FloatElem>(
             config,
             None,
             false,
+            true,
             &mut dp_calls,
         ) {
             if accepts_opening_phase_half_shift(
@@ -442,8 +815,10 @@ pub fn reconcile_beats_with_opening_parity<T: FloatElem>(
     Ok(vec![prim_hyp])
 }
 
-/// Generate up to `k` genuinely distinct `BeatGridHypothesis` variants lazily while returning DP invocation counts.
-pub fn reconcile_beats_topk_with_stats<T: FloatElem>(
+/// Generate up to `k` genuinely distinct `BeatGridHypothesis` variants lazily while returning DP invocation counts,
+/// reusing `tempo_ref_grid` when already computed.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_beats_topk_with_stats_with_ref<T: FloatElem>(
     emissions: &EmissionsView<'_, T>,
     notes: Option<&[NoteEvent]>,
     k: usize,
@@ -451,15 +826,50 @@ pub fn reconcile_beats_topk_with_stats<T: FloatElem>(
     config: &ReconcilerConfig,
     ibi_prior: Option<&[T]>,
     gate_by_ambiguity: bool,
+    tempo_ref_grid: Option<&BeatGridV2>,
 ) -> Result<(Vec<BeatGridHypothesis>, DpInvocationStats), ReconcilerError> {
     let mut stats = DpInvocationStats::default();
+    let has_tempo_lock = locks
+        .iter()
+        .any(|lk| lk.kind == LockKind::TempoScale && !matches!(lk.value, LockValue::None));
+    let has_grouping_lock = locks.iter().any(|lk| lk.kind == LockKind::Grouping);
+    let has_written_ts_lock = locks.iter().any(|lk| lk.kind == LockKind::WrittenTs);
+
+    let owned_tempo_ref = if k > 1
+        && has_tempo_lock
+        && tempo_ref_grid.is_none()
+        && emissions.n_frames >= 20
+        && emissions.n_tok > 0
+    {
+        emissions.validate()?;
+        let n_wts_opt = if emissions.n_wts_classes > 0 {
+            Some(emissions.n_wts_classes)
+        } else {
+            None
+        };
+        let _ = parse_user_locks(locks, emissions.n_frames, n_wts_opt)?;
+        Some(reconcile_beats_semi_markov_core(
+            emissions,
+            &[],
+            config,
+            ibi_prior,
+            None,
+            &mut stats.tempo_ref_dp_calls,
+        )?)
+    } else {
+        None
+    };
+    let eff_tempo_ref = tempo_ref_grid.or(owned_tempo_ref.as_ref());
 
     let mut primary = reconcile_beats_semi_markov_with_calls(
         emissions,
         locks,
         config,
         ibi_prior,
+        eff_tempo_ref,
+        true,
         &mut stats.primary_dp_calls,
+        Some(&mut stats.tempo_ref_dp_calls),
     )?;
     attach_comparable_dp_score(&mut primary, emissions, config, ibi_prior)?;
     let prim_hyp = BeatGridHypothesis {
@@ -473,24 +883,7 @@ pub fn reconcile_beats_topk_with_stats<T: FloatElem>(
         return Ok((vec![prim_hyp], stats));
     }
 
-    let has_tempo_lock = locks
-        .iter()
-        .any(|lk| lk.kind == LockKind::TempoScale && !matches!(lk.value, LockValue::None));
-    let has_grouping_lock = locks.iter().any(|lk| lk.kind == LockKind::Grouping);
-    let has_written_ts_lock = locks.iter().any(|lk| lk.kind == LockKind::WrittenTs);
-
-    let tempo_ref_grid = if has_tempo_lock && emissions.n_frames >= 20 {
-        Some(reconcile_beats_semi_markov_with_calls(
-            emissions,
-            &[],
-            config,
-            ibi_prior,
-            &mut stats.tempo_ref_dp_calls,
-        )?)
-    } else {
-        None
-    };
-    let req_tempo_ev = has_tempo_lock && tempo_ref_grid.is_some();
+    let req_tempo_ev = has_tempo_lock && eff_tempo_ref.is_some();
 
     let dom_seg = dominant_segment(&primary);
     let primary_grp = dom_seg.pulse_grouping_id;
@@ -589,8 +982,9 @@ pub fn reconcile_beats_topk_with_stats<T: FloatElem>(
                 "opening_phase_half_shift",
                 ibi_prior,
                 config,
-                tempo_ref_grid.as_ref(),
+                eff_tempo_ref,
                 req_tempo_ev,
+                true,
                 &mut stats.candidate_dp_calls,
             ) {
                 if accepts_opening_phase_half_shift(
@@ -785,8 +1179,9 @@ pub fn reconcile_beats_topk_with_stats<T: FloatElem>(
                 kind,
                 ibi_prior,
                 config,
-                tempo_ref_grid.as_ref(),
+                eff_tempo_ref,
                 req_tempo_ev,
+                has_tempo_lock,
                 &mut stats.candidate_dp_calls,
             ) {
                 if is_distinct_grid(&hyp.grid, all_ex) {
@@ -818,8 +1213,9 @@ pub fn reconcile_beats_topk_with_stats<T: FloatElem>(
                 &kind,
                 ibi_prior,
                 config,
-                tempo_ref_grid.as_ref(),
+                eff_tempo_ref,
                 req_tempo_ev,
+                true,
                 &mut stats.candidate_dp_calls,
             ) {
                 if is_distinct_grid(&hyp.grid, all_ex) {
@@ -863,6 +1259,28 @@ pub fn reconcile_beats_topk_with_stats<T: FloatElem>(
     stats.total_dp_calls =
         stats.primary_dp_calls + stats.tempo_ref_dp_calls + stats.candidate_dp_calls;
     Ok((selected.into_iter().take(k).collect(), stats))
+}
+
+/// Generate up to `k` genuinely distinct `BeatGridHypothesis` variants lazily while returning DP invocation counts.
+pub fn reconcile_beats_topk_with_stats<T: FloatElem>(
+    emissions: &EmissionsView<'_, T>,
+    notes: Option<&[NoteEvent]>,
+    k: usize,
+    locks: &[UserOverrideLock],
+    config: &ReconcilerConfig,
+    ibi_prior: Option<&[T]>,
+    gate_by_ambiguity: bool,
+) -> Result<(Vec<BeatGridHypothesis>, DpInvocationStats), ReconcilerError> {
+    reconcile_beats_topk_with_stats_with_ref(
+        emissions,
+        notes,
+        k,
+        locks,
+        config,
+        ibi_prior,
+        gate_by_ambiguity,
+        None,
+    )
 }
 
 /// Generate up to `k` genuinely distinct `BeatGridHypothesis` variants lazily.
