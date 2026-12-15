@@ -54,6 +54,51 @@ final class MidiToScoreTests: XCTestCase {
         XCTAssertEqual(layout.notes?.first?.noteId, "n3")
     }
 
+    /// A real result from the C engine without any model: an empty piece finishes without
+    /// inference. Exercises `ScoreResult.engrave` end to end.
+    private func emptyPieceResult() throws -> ScoreResult {
+        var engine: OpaquePointer?
+        XCTAssertEqual(mts_engine_create(nil, &engine), MTS_STATUS_OK.rawValue)
+        let eng = try XCTUnwrap(engine)
+        defer { mts_engine_destroy(eng) }
+        var session: OpaquePointer?
+        XCTAssertEqual(
+            mts_session_from_events(eng, nil, 0, nil, 0, nil, 0, nil, &session),
+            MTS_STATUS_OK.rawValue
+        )
+        let sess = try XCTUnwrap(session)
+        defer { mts_session_destroy(sess) }
+        var action = MTS_NextAction()
+        XCTAssertEqual(mts_session_next(sess, &action), MTS_STATUS_OK.rawValue)
+        XCTAssertEqual(action.kind, MTS_ACTION_DONE.rawValue)
+        mts_next_action_release(&action)
+        var result: OpaquePointer?
+        XCTAssertEqual(mts_session_take_result(sess, &result), MTS_STATUS_OK.rawValue)
+        return try ScoreResult(handle: try XCTUnwrap(result))
+    }
+
+    func testEngraveMatchesReEngraveAndDescribesTheDocument() throws {
+        let result = try emptyPieceResult()
+        let plain = try result.reEngrave(options: .init(title: "Empty"))
+        let withNotes = try result.engrave(options: .init(title: "Empty"), includeNotes: true)
+        XCTAssertEqual(withNotes.musicXML, plain)
+        XCTAssertEqual(withNotes.layout.schemaVersion, 1)
+        XCTAssertEqual(withNotes.layout.divisions, 24)
+        XCTAssertEqual(
+            withNotes.layout.printedMeasures.count,
+            plain.components(separatedBy: "<measure ").count - 1
+        )
+        XCTAssertEqual(withNotes.layout.notes, [])
+        let withoutNotes = try result.engrave(options: .init(title: "Empty"))
+        XCTAssertNil(withoutNotes.layout.notes)
+        XCTAssertFalse(withoutNotes.layoutJSON.contains("\"notes\""))
+        let unfolded = try result.engrave(options: .init(detectRepeats: false))
+        XCTAssertFalse(unfolded.layout.folded)
+        XCTAssertThrowsError(
+            try result.engrave(options: .init(detectRepeats: false, repeatConfig: RepeatConfig(minBars: 8)))
+        )
+    }
+
     func testCBridgeBufferAllocViewAndRelease() throws {
         var buf: OpaquePointer?
         var shape: [UInt64] = [1, 4, 3]

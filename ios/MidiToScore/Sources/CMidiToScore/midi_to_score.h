@@ -222,8 +222,10 @@ int32_t mts_result_diagnostics_json(
  *
  *   "simplify":         "clean" | "easy" | "none"   reading-level simplification (default none)
  *   "max_bar_vel_diff": number >= 0                 a passage is not folded into a repeat if
- *                                                    a bar's velocity differs between the two
- *                                                    passes by more than this (default 28)
+ *                                                    a bar's velocity statistics differ between
+ *                                                    the two passes by this much or more
+ *                                                    (default 28; 0 prevents folding bars with
+ *                                                    notes)
  *   "title", "composer": string                     replace the score's title / composer
  *   "detect_repeats":   bool (default true)         false: no repeat folding at all; every bar
  *                                                    is printed as played (the same document a

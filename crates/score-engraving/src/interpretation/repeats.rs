@@ -830,7 +830,8 @@ pub fn detect_repeat_sections(
     let min_bars = config.min_bars.max(1);
     let max_volta = config.max_volta_bars;
 
-    if layout.is_empty() || last_m < (2 * min_bars) as i32 || notes.is_empty() {
+    // Compared in usize with saturation: thresholds come from caller-supplied options.
+    if layout.is_empty() || (last_m.max(0) as usize) < min_bars.saturating_mul(2) || notes.is_empty() {
         return build_repeat_map_payload(&[], first_m, last_m, &starts_sec, &ends_sec);
     }
 
@@ -1162,7 +1163,8 @@ pub fn detect_repeat_sections(
             diag_pref.push(acc);
         }
 
-        for v in 0..=max_volta {
+        // Endings longer than `d - min_bars` leave a body shorter than `min_bars`.
+        for v in 0..=max_volta.min(d - min_bars) {
             let l_len = d.saturating_sub(v);
             if l_len < min_bars {
                 continue;

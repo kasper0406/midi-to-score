@@ -2937,6 +2937,25 @@ mod tests {
             mts_string_free(a);
             mts_string_free(b);
 
+            // Extreme repeat thresholds are accepted and neither overflow nor stall detection.
+            for extreme in [
+                r#"{"repeat_config":{"min_bars":1073741824}}"#,
+                r#"{"repeat_config":{"min_bars":18446744073709551615}}"#,
+                r#"{"repeat_config":{"min_bars":1,"max_volta_bars":18446744073709551615}}"#,
+            ] {
+                let o = CString::new(extreme).unwrap();
+                let (mut lx, mut lj) = (ptr::null_mut::<c_char>(), ptr::null_mut::<c_char>());
+                let t0 = std::time::Instant::now();
+                assert_eq!(
+                    mts_result_engrave(res, o.as_ptr(), &mut lx, ptr::null_mut(), &mut lj, ptr::null_mut()),
+                    MTS_Status::Ok as i32,
+                    "{extreme}"
+                );
+                assert!(t0.elapsed().as_secs() < 10, "{extreme}");
+                mts_string_free(lx);
+                mts_string_free(lj);
+            }
+
             // Contradictory or misplaced options, and null outputs, fail with both outputs NULL.
             for bad in [
                 r#"{"detect_repeats":false,"repeat_config":{"min_bars":8}}"#,

@@ -179,8 +179,9 @@ where
             None
         };
 
-    let min_bars = config.min_bars.max(1) as i32;
-    let need_detect = detect && last_m >= 2 * min_bars && !notes.is_empty();
+    let min_bars = config.min_bars.max(1);
+    let need_detect =
+        detect && (last_m.max(0) as usize) >= min_bars.saturating_mul(2) && !notes.is_empty();
 
     let tempo_by_measure: BTreeMap<i32, f64> = if need_detect {
         let pairs: Vec<(i32, i32)> = (first_m..=last_m).map(|m| (m, m)).collect();
@@ -797,14 +798,9 @@ pub fn engrave_score_to_musicxml_bytes_with(
     let cb_mm = callbacks
         .as_deref_mut()
         .map(|c| move |bp: f64| c.beat_to_sec(bp));
-    let measure_map = build_measure_map_with(
-        &work_notes,
-        pedal_lines,
-        grid,
-        explicit_grid_v2,
-        layout_meta,
-        cb_mm,
-    );
+    // Same timing source as the repeat payload's passes (`grid`), so the layout's measure map
+    // and passes agree even if a caller passes an explicit grid with different times.
+    let measure_map = build_measure_map_with(&work_notes, pedal_lines, grid, None, layout_meta, cb_mm);
     let Some(repeat_map) = effective_repeat_map else {
         return Err(EngravingError::InvalidLayout(
             "internal: no repeat map recorded for the layout".to_string(),
@@ -1423,6 +1419,54 @@ mod tests {
                 let kept: std::collections::BTreeSet<usize> =
                     rows.iter().filter_map(|r| r.note_index).collect();
                 assert!(kept.len() < notes.len(), "easy drops notes");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_passes_and_measure_map_share_one_timing_grid() {
+        // An explicit grid whose times differ from the timing grid: the layout's passes and its
+        // measure map still report the same boundaries.
+        let (grid, notes) = notation_piece();
+        let mut shifted = grid.clone();
+        for b in shifted.beats_sec.iter_mut() {
+            *b += 10.0;
+        }
+        let grid_inp = GridInput::from_v2(&grid);
+        let lmeta = LayoutMetadata {
+            metre_segments: None,
+            metre_qpb_segments: None,
+            pickup_quarters: None,
+            bar_start_quarters: None,
+        };
+        for detect_repeats in [true, false] {
+            let out = engrave_score_to_musicxml_bytes(
+                &notes,
+                &[],
+                0,
+                "major",
+                None,
+                None,
+                &grid_inp,
+                &lmeta,
+                Some(&shifted),
+                &EngravingPipelineMetadata::default(),
+                &EngravingOptions {
+                    describe_layout: true,
+                    detect_repeats,
+                    ..EngravingOptions::default()
+                },
+            )
+            .unwrap();
+            let lay = out.layout.unwrap();
+            let mm: HashMap<i32, &MeasureMapEntry> =
+                lay.measure_map.iter().map(|e| (e.measure, e)).collect();
+            for m in &lay.printed_measures {
+                for p in &m.passes {
+                    let e = mm[&p.unfolded_measure];
+                    assert!((e.start_sec - p.start_sec).abs() < 1e-9, "measure {}", m.number);
+                    assert!((e.end_sec - p.end_sec).abs() < 1e-9, "measure {}", m.number);
+                }
             }
         }
     }
