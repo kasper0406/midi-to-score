@@ -2171,7 +2171,7 @@ pub unsafe extern "C" fn mts_result_re_engrave_musicxml(
 /// `result` and `out_json` must be valid non-null pointers; `out_len` may be NULL.
 #[no_mangle]
 pub unsafe extern "C" fn mts_result_metre_evidence_json(
-    result: *const MTS_Result,
+    result: *mut MTS_Result,
     start_sec: f64,
     end_sec: f64,
     out_json: *mut *mut c_char,
@@ -2192,8 +2192,7 @@ pub unsafe extern "C" fn mts_result_metre_evidence_json(
         if result.is_null() || out_json.is_null() {
             return fail_global(MTS_Status::NullPointer, "result or out_json pointer is null");
         }
-        // `last_error` is only reachable through a mutable handle; the result is otherwise read-only.
-        let r = unsafe { &mut *(result as *mut MTS_Result) };
+        let r = unsafe { &mut *result };
         r.last_error = None;
 
         let evidence = match score_engine::metre_evidence(&r.pipeline_result, start_sec, end_sec) {
@@ -2881,7 +2880,7 @@ mod tests {
             }
             ev_json = 0x1 as *mut c_char;
             assert_eq!(
-                mts_result_metre_evidence_json(ptr::null(), 0.0, 1.0, &mut ev_json, &mut ev_len),
+                mts_result_metre_evidence_json(ptr::null_mut(), 0.0, 1.0, &mut ev_json, &mut ev_len),
                 MTS_Status::NullPointer as i32
             );
             assert!(ev_json.is_null());
@@ -2894,6 +2893,21 @@ mod tests {
                 MTS_Status::Ok as i32
             );
             mts_string_free(ev_json);
+
+            // Non-finite model outputs in the selected samples are an error, never `null` JSON.
+            (*res).pipeline_result.final_bm.as_mut().unwrap().written_ts_probs[0] = f32::NAN;
+            ev_json = 0x1 as *mut c_char;
+            ev_len = 99;
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 0.0, 1000.0, &mut ev_json, &mut ev_len),
+                MTS_Status::InvalidArgument as i32
+            );
+            assert!(ev_json.is_null());
+            assert_eq!(ev_len, 0);
+            assert!(CStr::from_ptr(mts_result_last_error(res))
+                .to_str()
+                .unwrap()
+                .contains("non-finite"));
 
             mts_result_destroy(res);
             mts_session_destroy(sess);
@@ -3006,6 +3020,55 @@ mod tests {
                 .map(|c| c["probability"].as_f64().unwrap())
                 .sum();
             assert!((sum - 1.0).abs() < 1e-4);
+
+            mts_result_destroy(res);
+            mts_session_destroy(sess);
+            mts_engine_destroy(eng);
+        }
+    }
+
+    #[test]
+    fn metre_evidence_without_any_source_is_a_state_error() {
+        unsafe {
+            let mut eng: *mut MTS_Engine = ptr::null_mut();
+            assert_eq!(mts_engine_create(ptr::null(), &mut eng), MTS_Status::Ok as i32);
+            let mut opts = MTS_SessionOptions::default();
+            assert_eq!(mts_session_options_default(&mut opts), MTS_Status::Ok as i32);
+            opts.engrave_musicxml = 0;
+            let mut sess: *mut MTS_Session = ptr::null_mut();
+            assert_eq!(
+                mts_session_from_events(
+                    eng,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    &opts,
+                    &mut sess,
+                ),
+                MTS_Status::Ok as i32
+            );
+            let mut act = MTS_NextAction::default();
+            assert_eq!(mts_session_next(sess, &mut act), MTS_Status::Ok as i32);
+            assert_eq!(act.kind, MTS_NextActionKind::Done as u32);
+            mts_next_action_release(&mut act);
+            let mut res: *mut MTS_Result = ptr::null_mut();
+            assert_eq!(mts_session_take_result(sess, &mut res), MTS_Status::Ok as i32);
+
+            let mut json: *mut c_char = 0x1 as *mut c_char;
+            let mut len: u64 = 99;
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 0.0, 10.0, &mut json, &mut len),
+                MTS_Status::StateError as i32
+            );
+            assert!(json.is_null());
+            assert_eq!(len, 0);
+            assert!(CStr::from_ptr(mts_result_last_error(res))
+                .to_str()
+                .unwrap()
+                .contains("no metre outputs"));
 
             mts_result_destroy(res);
             mts_session_destroy(sess);

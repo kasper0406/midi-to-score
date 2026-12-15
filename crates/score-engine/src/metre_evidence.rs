@@ -5,10 +5,12 @@
 //! Model 1 emissions live in trimmed ("work") time, so they are shifted by
 //! [`PipelineResult::trim_offset_sec`] (`recording = work + trim_offset_sec`).
 
+use score_domain::numeric::round_decimal_12;
 use score_domain::vocabulary::{
     FRAME_RATE_HZ, NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS, PULSE_GROUPING_NAMES, WRITTEN_TS_NAMES,
 };
 use score_domain::{ScoreError, ScoreResult};
+use score_rhythm::compute_tok_stride;
 use serde::Serialize;
 
 use crate::types::PipelineResult;
@@ -57,18 +59,28 @@ fn softmax_row(row: &[f32], out: &mut [f64]) {
 
 /// Mean over `rows` of the per-row class distribution of a row-major `[n_rows, cols]` matrix.
 /// If `logits`, each row is softmaxed before averaging; otherwise rows are used as probabilities.
-/// Rows past the end of `data` are ignored. Returns `cols` zeros when no row is usable.
-fn mean_distribution(data: &[f32], cols: usize, rows: &[usize], logits: bool) -> Vec<f64> {
+/// `data` must hold every selected row, and every selected value must be finite.
+fn mean_distribution(
+    what: &str,
+    data: &[f32],
+    cols: usize,
+    rows: &[usize],
+    logits: bool,
+) -> ScoreResult<Vec<f64>> {
     let mut acc = vec![0.0_f64; cols];
-    if cols == 0 {
-        return acc;
-    }
     let mut tmp = vec![0.0_f64; cols];
-    let mut used = 0usize;
     for &r in rows {
-        let Some(row) = data.get(r * cols..(r + 1) * cols) else {
-            continue;
-        };
+        let row = data.get(r * cols..(r + 1) * cols).ok_or_else(|| {
+            ScoreError::InvalidArgument(format!(
+                "metre evidence: {what} has no row {r} ({} values, {cols} classes)",
+                data.len()
+            ))
+        })?;
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err(ScoreError::InvalidArgument(format!(
+                "metre evidence: {what} has a non-finite value in sample {r}"
+            )));
+        }
         if logits {
             softmax_row(row, &mut tmp);
         } else {
@@ -79,14 +91,18 @@ fn mean_distribution(data: &[f32], cols: usize, rows: &[usize], logits: bool) ->
         for (a, t) in acc.iter_mut().zip(&tmp) {
             *a += *t;
         }
-        used += 1;
     }
-    if used > 0 {
+    if !rows.is_empty() {
         for a in acc.iter_mut() {
-            *a /= used as f64;
+            *a /= rows.len() as f64;
         }
     }
-    acc
+    if acc.iter().any(|v| !v.is_finite()) {
+        return Err(ScoreError::InvalidArgument(format!(
+            "metre evidence: {what} produced a non-finite probability"
+        )));
+    }
+    Ok(acc)
 }
 
 /// Rank classes by probability descending, ties by id ascending.
@@ -152,16 +168,41 @@ pub fn metre_evidence(
     // BeatMetre outputs belong to `work_grid_v2` (same beats as `grid_v2`, shifted into recording
     // time); a final run with no beats carries no information.
     if let Some(bm) = result.final_bm.as_ref().filter(|bm| bm.n_beats > 0) {
-        let n = bm.n_beats.min(result.grid_v2.beats_sec.len());
+        let n = bm.n_beats;
+        let beats = &result.grid_v2.beats_sec;
+        if beats.len() != n
+            || bm.written_ts_probs.len() != n * NUM_WRITTEN_TS
+            || bm.grouping_probs.len() != n * NUM_PULSE_GROUPINGS
+        {
+            return Err(ScoreError::InvalidArgument(format!(
+                "metre evidence: BeatMetre outputs are malformed ({n} beats, grid has {}, \
+                 written_ts_probs {}, grouping_probs {})",
+                beats.len(),
+                bm.written_ts_probs.len(),
+                bm.grouping_probs.len()
+            )));
+        }
         let rows = select_in_range(
-            result.grid_v2.beats_sec[..n].iter().copied(),
+            beats.iter().map(|&t| round_decimal_12(t)),
             start_sec,
             end_sec,
         );
         if !rows.is_empty() {
             // Already softmaxed per beat by the BeatMetre stitcher: average, do not re-softmax.
-            let wts = mean_distribution(&bm.written_ts_probs, NUM_WRITTEN_TS, &rows, false);
-            let grp = mean_distribution(&bm.grouping_probs, NUM_PULSE_GROUPINGS, &rows, false);
+            let wts = mean_distribution(
+                "BeatMetre written_ts_probs",
+                &bm.written_ts_probs,
+                NUM_WRITTEN_TS,
+                &rows,
+                false,
+            )?;
+            let grp = mean_distribution(
+                "BeatMetre grouping_probs",
+                &bm.grouping_probs,
+                NUM_PULSE_GROUPINGS,
+                &rows,
+                false,
+            )?;
             ev.sample_count = rows.len();
             ev.written_ts = rank(&wts, &WRITTEN_TS_NAMES);
             ev.pulse_grouping = rank(&grp, &PULSE_GROUPING_NAMES);
@@ -177,20 +218,45 @@ pub fn metre_evidence(
     if em.total_tokens == 0 || em.total_frames == 0 {
         return Ok(Some(ev));
     }
-    // Token `i` starts at `origin + i * hop` seconds of recording time (origin = trim offset).
-    let stride = (((em.total_frames as f64) / (em.total_tokens as f64)).round() as usize).max(1);
-    let hop = (stride as f64) / FRAME_RATE_HZ;
+    let wts_cols = em.num_written_ts_classes;
+    let n_tok = em.total_tokens;
+    if wts_cols == 0
+        || em.written_ts_logits.len() != n_tok * wts_cols
+        || em.grouping_logits.is_empty()
+        || em.grouping_logits.len() % n_tok != 0
+    {
+        return Err(ScoreError::InvalidArgument(format!(
+            "metre evidence: Model 1 outputs are malformed ({n_tok} tokens, written_ts_logits {} \
+             with {wts_cols} classes, grouping_logits {})",
+            em.written_ts_logits.len(),
+            em.grouping_logits.len()
+        )));
+    }
+    let grp_cols = em.grouping_logits.len() / n_tok;
+    // Token `i` starts at `origin + i * stride / 50` seconds of recording time (origin = trim
+    // offset), computed like the rest of the crate (`compute_tok_stride`, 12-decimal rounding).
+    let stride = compute_tok_stride(em.total_frames, n_tok);
     let origin = result.trim_offset_sec;
     let rows = select_in_range(
-        (0..em.total_tokens).map(|i| origin + (i as f64) * hop),
+        (0..n_tok).map(|i| round_decimal_12(origin + ((i * stride) as f64) / FRAME_RATE_HZ)),
         start_sec,
         end_sec,
     );
     if !rows.is_empty() {
-        let grp_cols = em.grouping_logits.len() / em.total_tokens;
-        let wts_cols = em.num_written_ts_classes;
-        let wts = mean_distribution(&em.written_ts_logits, wts_cols, &rows, true);
-        let grp = mean_distribution(&em.grouping_logits, grp_cols, &rows, true);
+        let wts = mean_distribution(
+            "Model 1 written_ts_logits",
+            &em.written_ts_logits,
+            wts_cols,
+            &rows,
+            true,
+        )?;
+        let grp = mean_distribution(
+            "Model 1 grouping_logits",
+            &em.grouping_logits,
+            grp_cols,
+            &rows,
+            true,
+        )?;
         ev.sample_count = rows.len();
         ev.written_ts = rank(&wts, &WRITTEN_TS_NAMES);
         ev.pulse_grouping = rank(&grp, &PULSE_GROUPING_NAMES);
@@ -438,6 +504,104 @@ mod tests {
         let ev = metre_evidence(&r, 0.0, 1.0).unwrap().unwrap();
         assert_eq!(ev.source, "model1");
         assert_eq!(ev.sample_count, 4);
+    }
+
+    #[test]
+    fn model1_fractional_boundaries_assign_each_token_exactly_once() {
+        // trim 0.30, hop 0.04: token i at 0.30 + 0.04 i (token 1 is 0.33999999999999997 in f64).
+        let tokens = 6;
+        let mut wts = vec![-10.0_f32; tokens * NUM_WRITTEN_TS];
+        for t in 0..tokens {
+            wts[t * NUM_WRITTEN_TS + t] = 10.0; // token t -> class t
+        }
+        let grp = vec![0.0_f32; tokens * NUM_PULSE_GROUPINGS];
+        let r = base_result(Vec::new(), 0.30, None, Some(m1(wts, grp, tokens)));
+        for t in 0..tokens {
+            let lo = (30 + 4 * t) as f64 / 100.0;
+            let hi = (30 + 4 * (t + 1)) as f64 / 100.0;
+            let ev = metre_evidence(&r, lo, hi).unwrap().unwrap();
+            assert_eq!(ev.sample_count, 1, "range [{lo}, {hi})");
+            assert_eq!(ev.written_ts[0].id, t, "range [{lo}, {hi})");
+        }
+    }
+
+    #[test]
+    fn non_finite_values_are_rejected() {
+        let mut b = bm(&[1, 1], &[1, 1]);
+        b.written_ts_probs[NUM_WRITTEN_TS] = f32::NAN;
+        let r = base_result(vec![0.0, 1.0], 0.0, Some(b), None);
+        // NaN only in beat 1: a range covering beat 0 only is fine, beat 1 is an error.
+        assert!(metre_evidence(&r, 0.0, 0.5).unwrap().is_some());
+        assert!(matches!(
+            metre_evidence(&r, 0.0, 2.0),
+            Err(ScoreError::InvalidArgument(_))
+        ));
+
+        let tokens = 2;
+        let mut wts = vec![0.0_f32; tokens * NUM_WRITTEN_TS];
+        wts[3] = f32::INFINITY;
+        let r = base_result(
+            Vec::new(),
+            0.0,
+            None,
+            Some(m1(wts, vec![0.0; tokens * NUM_PULSE_GROUPINGS], tokens)),
+        );
+        assert!(matches!(
+            metre_evidence(&r, 0.0, 1.0),
+            Err(ScoreError::InvalidArgument(_))
+        ));
+        let mut grp = vec![0.0_f32; tokens * NUM_PULSE_GROUPINGS];
+        grp[0] = f32::NAN;
+        let r = base_result(
+            Vec::new(),
+            0.0,
+            None,
+            Some(m1(vec![0.0; tokens * NUM_WRITTEN_TS], grp, tokens)),
+        );
+        assert!(matches!(
+            metre_evidence(&r, 0.0, 1.0),
+            Err(ScoreError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_matrices_are_errors_not_zero_distributions() {
+        // BeatMetre: truncated grouping head.
+        let mut b = bm(&[1, 1], &[1, 1]);
+        b.grouping_probs.truncate(NUM_PULSE_GROUPINGS);
+        let r = base_result(vec![0.0, 1.0], 0.0, Some(b), None);
+        assert!(matches!(
+            metre_evidence(&r, 0.0, 2.0),
+            Err(ScoreError::InvalidArgument(_))
+        ));
+        // BeatMetre: absent written-TS head.
+        let mut b = bm(&[1, 1], &[1, 1]);
+        b.written_ts_probs.clear();
+        let r = base_result(vec![0.0, 1.0], 0.0, Some(b), None);
+        assert!(metre_evidence(&r, 0.0, 2.0).is_err());
+        // BeatMetre: grid and outputs disagree on the number of beats.
+        let r = base_result(vec![0.0], 0.0, Some(bm(&[1, 1], &[1, 1])), None);
+        assert!(metre_evidence(&r, 0.0, 2.0).is_err());
+        // Model 1: truncated and empty heads.
+        let tokens = 3;
+        let r = base_result(
+            Vec::new(),
+            0.0,
+            None,
+            Some(m1(
+                vec![0.0; (tokens - 1) * NUM_WRITTEN_TS],
+                vec![0.0; tokens * NUM_PULSE_GROUPINGS],
+                tokens,
+            )),
+        );
+        assert!(metre_evidence(&r, 0.0, 1.0).is_err());
+        let r = base_result(
+            Vec::new(),
+            0.0,
+            None,
+            Some(m1(vec![0.0; tokens * NUM_WRITTEN_TS], Vec::new(), tokens)),
+        );
+        assert!(metre_evidence(&r, 0.0, 1.0).is_err());
     }
 
     #[test]
