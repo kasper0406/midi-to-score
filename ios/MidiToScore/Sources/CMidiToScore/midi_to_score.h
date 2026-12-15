@@ -248,7 +248,7 @@ int32_t mts_result_diagnostics_json(
  *   "simplify_config":  object, any subset of the simplification settings of its "mode"
  *        (or of "simplify", default "clean"): drop_ghost_notes, cap_chords,
  *        max_rh_chord_notes, max_lh_chord_notes, max_hand_span_semitones,
- *        max_voices_per_staff, ...
+ *        max_voices_per_staff (at most 64), ...
  *   "include_notes":    bool (default false)        `mts_result_engrave` only: add the
  *                                                    per-note rows to the layout JSON
  *

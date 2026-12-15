@@ -101,8 +101,9 @@ pub fn build_engraving_layout(
     measure_map: Vec<MeasureMapEntry>,
 ) -> EngravingLayout {
     let folded = repeat_map.folded && !repeat_map.repeats.is_empty();
-    // The repeat payload is the authority for passes (folded or not); the measure map only fills
-    // in measures it does not list.
+    // The repeat payload says which unfolded measures each printed measure plays (folded or
+    // not); their times come from the measure map, so passes and measure map always agree (the
+    // payload's own times are used only for measures the measure map does not list).
     let visual_passes: HashMap<i32, &[MeasurePass]> = repeat_map
         .visual_measure_times
         .iter()
@@ -115,7 +116,17 @@ pub fn build_engraving_layout(
         .iter()
         .map(|m| {
             let passes = match visual_passes.get(&m.measure_num) {
-                Some(p) => p.to_vec(),
+                Some(p) => p
+                    .iter()
+                    .map(|pass| match mm_by_measure.get(&pass.unfolded_measure) {
+                        Some(e) => MeasurePass {
+                            start_sec: e.start_sec,
+                            end_sec: e.end_sec,
+                            ..pass.clone()
+                        },
+                        None => pass.clone(),
+                    })
+                    .collect(),
                 None => mm_by_measure
                     .get(&m.source_measure)
                     .map(|e| {

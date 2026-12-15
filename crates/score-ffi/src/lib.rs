@@ -1192,6 +1192,9 @@ fn overlay_json_struct<T: Serialize + for<'de> Deserialize<'de>>(
 
 /// Parse the shared engrave options. `with_layout` is true for `mts_result_engrave`, which also
 /// accepts `include_notes` and always describes the layout.
+/// Upper bound accepted for `simplify_config.max_voices_per_staff`.
+const MAX_VOICES_PER_STAFF: usize = 64;
+
 fn parse_re_engrave_options(
     result: &MTS_Result,
     options_json: *const c_char,
@@ -1216,7 +1219,26 @@ fn parse_re_engrave_options(
         return Ok((opts, None, None));
     }
 
-    let parsed: ReEngraveOptionsJson = serde_json::from_str(&raw).map_err(|e| {
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        (
+            MTS_Status::InvalidArgument,
+            format!("invalid re-engrave options JSON: {e}"),
+        )
+    })?;
+    // Only a JSON object (serde would also map a positional array onto the struct's fields).
+    let Some(obj) = value.as_object() else {
+        return Err((
+            MTS_Status::InvalidArgument,
+            "invalid re-engrave options JSON: expected an object".to_string(),
+        ));
+    };
+    if !with_layout && obj.contains_key("include_notes") {
+        return Err((
+            MTS_Status::InvalidArgument,
+            "include_notes is only accepted by mts_result_engrave".to_string(),
+        ));
+    }
+    let parsed: ReEngraveOptionsJson = serde_json::from_value(value).map_err(|e| {
         (
             MTS_Status::InvalidArgument,
             format!("invalid re-engrave options JSON: {e}"),
@@ -1266,7 +1288,18 @@ fn parse_re_engrave_options(
         let base_simp = get_simplify_config(mode_str).map_err(|e| {
             (MTS_Status::InvalidArgument, e.to_string())
         })?;
-        opts.simplify_config = Some(overlay_json_struct(&base_simp, patch, "simplify_config")?);
+        let simp = overlay_json_struct(&base_simp, patch, "simplify_config")?;
+        // The simplifier keeps one lane per allowed voice; far beyond any real voice count.
+        if simp.max_voices_per_staff > MAX_VOICES_PER_STAFF {
+            return Err((
+                MTS_Status::InvalidArgument,
+                format!(
+                    "simplify_config.max_voices_per_staff must be at most {MAX_VOICES_PER_STAFF}, got {}",
+                    simp.max_voices_per_staff
+                ),
+            ));
+        }
+        opts.simplify_config = Some(simp);
     }
     if let Some(detect) = parsed.detect_repeats {
         if !detect && opts.custom_repeat_config.is_some() {
@@ -2481,10 +2514,11 @@ pub unsafe extern "C" fn mts_buffer_release(buf: *mut MTS_Buffer) {
     });
 }
 
-/// Free an owned UTF-8 string returned by `mts_result_re_engrave_musicxml`.
+/// Free an owned UTF-8 string returned by `mts_result_re_engrave_musicxml` or `mts_result_engrave`
+/// (either of its strings).
 ///
 /// # Safety
-/// `utf8_str` must be NULL or a pointer returned by `mts_result_re_engrave_musicxml`.
+/// `utf8_str` must be NULL or an owned string returned by one of those functions, not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn mts_string_free(utf8_str: *mut c_char) {
     guard_ffi_void(|| {
@@ -2960,6 +2994,10 @@ mod tests {
             for bad in [
                 r#"{"detect_repeats":false,"repeat_config":{"min_bars":8}}"#,
                 r#"{"detect_repeats":"no"}"#,
+                r#"[null,null,null,null,null,null,null,null,false,true]"#,
+                r#""easy""#,
+                r#"{"simplify_config":{"max_voices_per_staff":65}}"#,
+                r#"{"simplify_config":{"max_voices_per_staff":18446744073709551615}}"#,
             ] {
                 let o = CString::new(bad).unwrap();
                 let (mut lx, mut lj) = (1usize as *mut c_char, 1usize as *mut c_char);
@@ -2971,13 +3009,23 @@ mod tests {
                 assert!(lx.is_null() && lj.is_null());
                 assert!(!mts_result_last_error(res).is_null());
             }
-            let notes_on_plain = CString::new(r#"{"include_notes":true}"#).unwrap();
+            for notes_on_plain in [r#"{"include_notes":true}"#, r#"{"include_notes":null}"#, "[]"] {
+                let notes_on_plain = CString::new(notes_on_plain).unwrap();
+                let mut px = ptr::null_mut::<c_char>();
+                assert_eq!(
+                    mts_result_re_engrave_musicxml(res, notes_on_plain.as_ptr(), &mut px, ptr::null_mut()),
+                    MTS_Status::InvalidArgument as i32
+                );
+                assert!(px.is_null());
+            }
+            // The largest accepted voice count still engraves.
+            let many_voices = CString::new(r#"{"simplify_config":{"max_voices_per_staff":64}}"#).unwrap();
             let mut px = ptr::null_mut::<c_char>();
             assert_eq!(
-                mts_result_re_engrave_musicxml(res, notes_on_plain.as_ptr(), &mut px, ptr::null_mut()),
-                MTS_Status::InvalidArgument as i32
+                mts_result_re_engrave_musicxml(res, many_voices.as_ptr(), &mut px, ptr::null_mut()),
+                MTS_Status::Ok as i32
             );
-            assert!(px.is_null());
+            mts_string_free(px);
             let mut lx = 1usize as *mut c_char;
             assert_eq!(
                 mts_result_engrave(res, ptr::null(), &mut lx, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),

@@ -798,9 +798,14 @@ pub fn engrave_score_to_musicxml_bytes_with(
     let cb_mm = callbacks
         .as_deref_mut()
         .map(|c| move |bp: f64| c.beat_to_sec(bp));
-    // Same timing source as the repeat payload's passes (`grid`), so the layout's measure map
-    // and passes agree even if a caller passes an explicit grid with different times.
-    let measure_map = build_measure_map_with(&work_notes, pedal_lines, grid, None, layout_meta, cb_mm);
+    let measure_map = build_measure_map_with(
+        &work_notes,
+        pedal_lines,
+        grid,
+        explicit_grid_v2,
+        layout_meta,
+        cb_mm,
+    );
     let Some(repeat_map) = effective_repeat_map else {
         return Err(EngravingError::InvalidLayout(
             "internal: no repeat map recorded for the layout".to_string(),
@@ -1011,13 +1016,27 @@ mod tests {
 
     /// Eight 4/4 bars played twice: a melody (staff 1) over a bass dyad (staff 2) on every beat.
     fn repeated_piece() -> (BeatGridV2, Vec<QuantizedNote>) {
-        let n_beats = 64;
+        let melody = [60, 62, 64, 65, 67, 69, 71, 72];
+        piece_of_bars(16, |bar, beat| {
+            let bar_in_pass = (bar - 1) % 8;
+            (melody[(bar_in_pass + beat) % 8] + 12, 36 + bar_in_pass as i32)
+        })
+    }
+
+    /// `bars` 4/4 bars at 120 bpm, one melody note (staff 1) and one bass note (staff 2) per beat;
+    /// `pitches(bar, beat_in_bar)` gives (melody, bass) and the bass gets a fifth above it; bars
+    /// counted from 1.
+    fn piece_of_bars(
+        bars: usize,
+        pitches: impl Fn(usize, usize) -> (i32, i32),
+    ) -> (BeatGridV2, Vec<QuantizedNote>) {
+        let n_beats = bars * 4;
         let grid = BeatGridV2::new(
             (0..n_beats).map(|i| i as f64 * 0.5).collect(),
-            (0..16).map(|b| b * 4).collect(),
+            (0..bars).map(|b| b * 4).collect(),
             vec![MetreSegment {
                 start_bar: 0,
-                end_bar: 16,
+                end_bar: bars as _,
                 pulse_grouping_id: 2,
                 written_ts_id: ts_to_written_id(4, 4),
                 quarters_per_beat: 1.0,
@@ -1030,7 +1049,6 @@ mod tests {
             Vec::new(),
             BTreeMap::new(),
         );
-        let melody = [60, 62, 64, 65, 67, 69, 71, 72];
         let spell = |p: i32| -> (&'static str, i32) {
             let names = ["C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B"];
             let alters = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0];
@@ -1039,7 +1057,6 @@ mod tests {
         };
         let mut notes = Vec::new();
         for beat in 0..n_beats {
-            let bar_in_pass = (beat / 4) % 8;
             let b = beat as f64;
             let mut push = |pitch: i32, staff: i32| {
                 let (step, alter) = spell(pitch);
@@ -1066,9 +1083,10 @@ mod tests {
                     octave: pitch / 12 - 1,
                 });
             };
-            push(melody[(bar_in_pass + beat % 4) % 8] + 12, 1);
-            push(36 + bar_in_pass as i32, 2);
-            push(43 + bar_in_pass as i32, 2);
+            let (mel, bass) = pitches(beat / 4 + 1, beat % 4);
+            push(mel, 1);
+            push(bass, 2);
+            push(bass + 7, 2);
         }
         (grid, notes)
     }
@@ -1427,10 +1445,15 @@ mod tests {
     fn layout_passes_and_measure_map_share_one_timing_grid() {
         // An explicit grid whose times differ from the timing grid: the layout's passes and its
         // measure map still report the same boundaries.
+        // Two explicit grids: one with shifted times, one with two quarters per beat.
         let (grid, notes) = notation_piece();
         let mut shifted = grid.clone();
         for b in shifted.beats_sec.iter_mut() {
             *b += 10.0;
+        }
+        let mut half_note_beats = grid.clone();
+        for s in half_note_beats.metre_segments.iter_mut() {
+            s.quarters_per_beat = 2.0;
         }
         let grid_inp = GridInput::from_v2(&grid);
         let lmeta = LayoutMetadata {
@@ -1439,7 +1462,12 @@ mod tests {
             pickup_quarters: None,
             bar_start_quarters: None,
         };
-        for detect_repeats in [true, false] {
+        for (explicit, detect_repeats) in [
+            (&shifted, true),
+            (&shifted, false),
+            (&half_note_beats, true),
+            (&half_note_beats, false),
+        ] {
             let out = engrave_score_to_musicxml_bytes(
                 &notes,
                 &[],
@@ -1449,7 +1477,7 @@ mod tests {
                 None,
                 &grid_inp,
                 &lmeta,
-                Some(&shifted),
+                Some(explicit),
                 &EngravingPipelineMetadata::default(),
                 &EngravingOptions {
                     describe_layout: true,
@@ -1575,6 +1603,85 @@ mod tests {
                 }
             }
             assert!(lay.notes.unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn folded_layout_with_endings_maps_printed_measures_to_their_sources() {
+        // Bars 1-8 played twice (9-16) with different last bars (8 vs 16), then two bars of coda:
+        // printed and unfolded measure numbers diverge after the repeat.
+        let melody = [60, 62, 64, 65, 67, 69, 71, 72];
+        let (grid, notes) = piece_of_bars(18, |bar, beat| match bar {
+            8 => (74 + beat as i32, 41),
+            16 => (79 - beat as i32, 31),
+            17 | 18 => (84 - 2 * beat as i32 - bar as i32, 50 + bar as i32),
+            _ => {
+                let p = (bar - 1) % 8;
+                (melody[(p + beat) % 8] + 12, 36 + p as i32)
+            }
+        });
+        let grid_inp = GridInput::from_v2(&grid);
+        let lmeta = LayoutMetadata {
+            metre_segments: None,
+            metre_qpb_segments: None,
+            pickup_quarters: None,
+            bar_start_quarters: None,
+        };
+        let out = engrave_score_to_musicxml_bytes(
+            &notes,
+            &[],
+            0,
+            "major",
+            None,
+            None,
+            &grid_inp,
+            &lmeta,
+            Some(&grid),
+            &EngravingPipelineMetadata::default(),
+            &EngravingOptions {
+                describe_layout: true,
+                layout_notes: true,
+                ..EngravingOptions::default()
+            },
+        )
+        .unwrap();
+        let lay = out.layout.unwrap();
+        assert_layout_matches_document(&lay, &out.xml_bytes);
+        assert!(lay.folded, "the passage folds");
+        let rep = &lay.repeat_map.repeats[0];
+        assert!(rep.volta1_unfolded.is_some(), "with endings: {rep:?}");
+        assert!(lay.printed_measures.len() < 18);
+
+        let unfolded_of = |pm: &crate::rendition::PrintedMeasure| -> Vec<(i32, i32)> {
+            pm.passes.iter().map(|p| (p.pass_index, p.unfolded_measure)).collect()
+        };
+        let mut seen = Vec::new();
+        for pm in &lay.printed_measures {
+            assert_eq!(pm.time_signature, "4/4", "measure {}", pm.number);
+            let passes = unfolded_of(pm);
+            assert!(!passes.is_empty(), "measure {}", pm.number);
+            // Passes in playing order (a second ending is played only in pass 2); the printed
+            // notes are those of the first unfolded measure it plays.
+            assert!(passes.windows(2).all(|w| w[0].0 < w[1].0), "measure {}", pm.number);
+            assert!(passes.iter().all(|p| p.0 == 1 || p.0 == 2), "measure {}", pm.number);
+            assert_eq!(pm.source_measure, passes[0].1, "measure {}", pm.number);
+            seen.extend(passes.iter().map(|p| p.1));
+        }
+        // Every unfolded measure is played exactly once across the printed measures.
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=18).collect::<Vec<i32>>());
+        // The coda's printed number is below its unfolded number, and it shows the coda's notes.
+        let coda = lay.printed_measures.last().unwrap();
+        assert_eq!(coda.source_measure, 18);
+        assert!(coda.number < 18);
+        let rows = lay.notes.as_ref().unwrap();
+        let by_index: Vec<&crate::rendition::PrintedMeasure> = lay.printed_measures.iter().collect();
+        for r in rows {
+            let pm = by_index[r.measure_index];
+            let src = &notes[r.note_index.expect("unique ids")];
+            assert_eq!(Some(&src.note_id), r.note_id.as_ref());
+            assert_eq!(src.measure, pm.source_measure, "note {:?} in printed {}", r.note_id, pm.number);
+            assert_eq!(src.pitch, r.pitch);
         }
     }
 
