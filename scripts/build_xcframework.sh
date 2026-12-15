@@ -48,7 +48,12 @@ fi
 SIM_ARCHS="${MTS_XCFW_SIM_ARCHS:-arm64 x86_64}"
 BUILD_MACOS="${MTS_XCFW_MACOS:-1}"
 SIM_TARGETS=()
+SEEN_ARCHS=" "
 for arch in ${SIM_ARCHS}; do
+    case "${SEEN_ARCHS}" in
+        *" ${arch} "*) continue ;; # listed twice
+    esac
+    SEEN_ARCHS+="${arch} "
     case "${arch}" in
         arm64) SIM_TARGETS+=("aarch64-apple-ios-sim") ;;
         x86_64) SIM_TARGETS+=("x86_64-apple-ios") ;;
