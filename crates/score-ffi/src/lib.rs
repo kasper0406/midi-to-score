@@ -2189,11 +2189,14 @@ pub unsafe extern "C" fn mts_result_metre_evidence_json(
                 *out_len = 0;
             }
         }
-        if result.is_null() || out_json.is_null() {
-            return fail_global(MTS_Status::NullPointer, "result or out_json pointer is null");
+        if result.is_null() {
+            return fail_global(MTS_Status::NullPointer, "result pointer is null");
         }
         let r = unsafe { &mut *result };
         r.last_error = None;
+        if out_json.is_null() {
+            return fail_with(&mut r.last_error, MTS_Status::NullPointer, "out_json pointer is null");
+        }
 
         let evidence = match score_engine::metre_evidence(&r.pipeline_result, start_sec, end_sec) {
             Ok(Some(ev)) => ev,
@@ -2884,10 +2887,20 @@ mod tests {
                 MTS_Status::NullPointer as i32
             );
             assert!(ev_json.is_null());
+            // A previous range error is replaced by the NULL-output error on the result.
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 2.0, 1.0, &mut ev_json, &mut ev_len),
+                MTS_Status::InvalidArgument as i32
+            );
+            assert!(CStr::from_ptr(mts_result_last_error(res)).to_str().unwrap().contains("range"));
             assert_eq!(
                 mts_result_metre_evidence_json(res, 0.0, 1.0, ptr::null_mut(), &mut ev_len),
                 MTS_Status::NullPointer as i32
             );
+            assert!(CStr::from_ptr(mts_result_last_error(res))
+                .to_str()
+                .unwrap()
+                .contains("out_json"));
             assert_eq!(
                 mts_result_metre_evidence_json(res, 0.0, 1.0, &mut ev_json, ptr::null_mut()),
                 MTS_Status::Ok as i32

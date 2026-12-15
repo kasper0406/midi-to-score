@@ -154,6 +154,10 @@ pub fn metre_evidence(
         )));
     }
 
+    // Sample times are rounded to 12 decimals; round the bounds the same way so that a bound
+    // taken from a sample time (e.g. a `grid_v2.beats_sec` entry) selects that very sample.
+    let (lo, hi) = (round_decimal_12(start_sec), round_decimal_12(end_sec));
+
     let mut ev = MetreEvidence {
         schema_version: METRE_EVIDENCE_SCHEMA_VERSION,
         source: "beat_metre",
@@ -184,8 +188,8 @@ pub fn metre_evidence(
         }
         let rows = select_in_range(
             beats.iter().map(|&t| round_decimal_12(t)),
-            start_sec,
-            end_sec,
+            lo,
+            hi,
         );
         if !rows.is_empty() {
             // Already softmaxed per beat by the BeatMetre stitcher: average, do not re-softmax.
@@ -222,8 +226,7 @@ pub fn metre_evidence(
     let n_tok = em.total_tokens;
     if wts_cols == 0
         || em.written_ts_logits.len() != n_tok * wts_cols
-        || em.grouping_logits.is_empty()
-        || em.grouping_logits.len() % n_tok != 0
+        || em.grouping_logits.len() != n_tok * NUM_PULSE_GROUPINGS
     {
         return Err(ScoreError::InvalidArgument(format!(
             "metre evidence: Model 1 outputs are malformed ({n_tok} tokens, written_ts_logits {} \
@@ -232,15 +235,15 @@ pub fn metre_evidence(
             em.grouping_logits.len()
         )));
     }
-    let grp_cols = em.grouping_logits.len() / n_tok;
+    let grp_cols = NUM_PULSE_GROUPINGS;
     // Token `i` starts at `origin + i * stride / 50` seconds of recording time (origin = trim
     // offset), computed like the rest of the crate (`compute_tok_stride`, 12-decimal rounding).
     let stride = compute_tok_stride(em.total_frames, n_tok);
     let origin = result.trim_offset_sec;
     let rows = select_in_range(
         (0..n_tok).map(|i| round_decimal_12(origin + ((i * stride) as f64) / FRAME_RATE_HZ)),
-        start_sec,
-        end_sec,
+        lo,
+        hi,
     );
     if !rows.is_empty() {
         let wts = mean_distribution(
@@ -602,6 +605,64 @@ mod tests {
             Some(m1(vec![0.0; tokens * NUM_WRITTEN_TS], Vec::new(), tokens)),
         );
         assert!(metre_evidence(&r, 0.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn range_bounds_taken_from_sample_times_select_that_sample() {
+        // Beat times with float noise: 0.1 + 0.2 = 0.30000000000000004.
+        let beats = vec![0.1, 0.1 + 0.2, 0.1 + 0.2 + 0.1];
+        assert_ne!(beats[1], 0.3);
+        let r = base_result(beats.clone(), 0.0, Some(bm(&[0, 1, 2], &[0, 1, 2])), None);
+        for i in 0..3 {
+            let hi = if i + 1 < 3 { beats[i + 1] } else { 10.0 };
+            let ev = metre_evidence(&r, beats[i], hi).unwrap().unwrap();
+            assert_eq!(ev.sample_count, 1, "beat {i}");
+            assert_eq!(ev.written_ts[0].id, i, "beat {i}");
+        }
+        // Same with the exact decimal as bound.
+        let ev = metre_evidence(&r, 0.3, 0.4).unwrap().unwrap();
+        assert_eq!(ev.written_ts[0].id, 1);
+
+        // Model 1: trim 0.1 + 0.2, tokens at origin + 0.04 i, bounds taken from the same sums.
+        let tokens = 4;
+        let mut wts = vec![-10.0_f32; tokens * NUM_WRITTEN_TS];
+        for t in 0..tokens {
+            wts[t * NUM_WRITTEN_TS + t] = 10.0;
+        }
+        let trim = 0.1 + 0.2;
+        let r = base_result(
+            Vec::new(),
+            trim,
+            None,
+            Some(m1(wts, vec![0.0; tokens * NUM_PULSE_GROUPINGS], tokens)),
+        );
+        for t in 0..tokens {
+            let lo = trim + (t as f64) * 0.04;
+            let hi = trim + ((t + 1) as f64) * 0.04;
+            let ev = metre_evidence(&r, lo, hi).unwrap().unwrap();
+            assert_eq!(ev.sample_count, 1, "token {t}");
+            assert_eq!(ev.written_ts[0].id, t, "token {t}");
+        }
+    }
+
+    #[test]
+    fn model1_truncated_matrix_divisible_by_token_count_is_rejected() {
+        let tokens = 4;
+        // 2 grouping columns per token instead of 10: len is divisible by tokens.
+        let r = base_result(
+            Vec::new(),
+            0.0,
+            None,
+            Some(m1(
+                vec![0.0; tokens * NUM_WRITTEN_TS],
+                vec![0.0; tokens * 2],
+                tokens,
+            )),
+        );
+        assert!(matches!(
+            metre_evidence(&r, 0.0, 1.0),
+            Err(ScoreError::InvalidArgument(_))
+        ));
     }
 
     #[test]
