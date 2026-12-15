@@ -141,25 +141,191 @@ public struct ReEngraveOptions: Sendable, Hashable, Encodable {
     public var maxBarVelDiff: Double?
     public var title: String?
     public var composer: String?
+    /// `false` prints every bar as played (no repeat signs). Cannot be combined with `repeatConfig`.
+    public var detectRepeats: Bool?
+    /// Repeat detection thresholds; only the fields set are sent (the rest keep their defaults).
+    public var repeatConfig: RepeatConfig?
 
     public enum CodingKeys: String, CodingKey {
         case simplify
         case maxBarVelDiff = "max_bar_vel_diff"
         case title
         case composer
+        case detectRepeats = "detect_repeats"
+        case repeatConfig = "repeat_config"
     }
 
     public init(
         simplify: SimplifyMode? = nil,
         maxBarVelDiff: Double? = nil,
         title: String? = nil,
-        composer: String? = nil
+        composer: String? = nil,
+        detectRepeats: Bool? = nil,
+        repeatConfig: RepeatConfig? = nil
     ) {
         self.simplify = simplify?.jsonString
         self.maxBarVelDiff = maxBarVelDiff
         self.title = title
         self.composer = composer
+        self.detectRepeats = detectRepeats
+        self.repeatConfig = repeatConfig
     }
+}
+
+/// Repeat detection thresholds for `ReEngraveOptions.repeatConfig` (see the C header for defaults).
+public struct RepeatConfig: Sendable, Hashable, Encodable {
+    public var minBars: Int?
+    public var maxVoltaBars: Int?
+    public var minMeanNotesPerBar: Double?
+    public var minTotalNotesPerPass: Int?
+    public var coarseCosineThresh: Double?
+    public var pitchOnsetF1Thresh: Double?
+    public var pitchF1Thresh: Double?
+    public var minBarPitchF1Thresh: Double?
+    public var perStaffF1Thresh: Double?
+    public var voltaDistinctF1Max: Double?
+
+    public enum CodingKeys: String, CodingKey {
+        case minBars = "min_bars"
+        case maxVoltaBars = "max_volta_bars"
+        case minMeanNotesPerBar = "min_mean_notes_per_bar"
+        case minTotalNotesPerPass = "min_total_notes_per_pass"
+        case coarseCosineThresh = "coarse_cosine_thresh"
+        case pitchOnsetF1Thresh = "pitch_onset_f1_thresh"
+        case pitchF1Thresh = "pitch_f1_thresh"
+        case minBarPitchF1Thresh = "min_bar_pitch_f1_thresh"
+        case perStaffF1Thresh = "per_staff_f1_thresh"
+        case voltaDistinctF1Max = "volta_distinct_f1_max"
+    }
+
+    public init(
+        minBars: Int? = nil,
+        maxVoltaBars: Int? = nil,
+        minMeanNotesPerBar: Double? = nil,
+        minTotalNotesPerPass: Int? = nil,
+        coarseCosineThresh: Double? = nil,
+        pitchOnsetF1Thresh: Double? = nil,
+        pitchF1Thresh: Double? = nil,
+        minBarPitchF1Thresh: Double? = nil,
+        perStaffF1Thresh: Double? = nil,
+        voltaDistinctF1Max: Double? = nil
+    ) {
+        self.minBars = minBars
+        self.maxVoltaBars = maxVoltaBars
+        self.minMeanNotesPerBar = minMeanNotesPerBar
+        self.minTotalNotesPerPass = minTotalNotesPerPass
+        self.coarseCosineThresh = coarseCosineThresh
+        self.pitchOnsetF1Thresh = pitchOnsetF1Thresh
+        self.pitchF1Thresh = pitchF1Thresh
+        self.minBarPitchF1Thresh = minBarPitchF1Thresh
+        self.perStaffF1Thresh = perStaffF1Thresh
+        self.voltaDistinctF1Max = voltaDistinctF1Max
+    }
+}
+
+/// One time a printed measure is played in the recording.
+public struct MeasurePass: Sendable, Hashable, Codable {
+    public let passIndex: Int32
+    public let unfoldedMeasure: Int32
+    public let startSec: Double
+    public let endSec: Double
+
+    public enum CodingKeys: String, CodingKey {
+        case passIndex = "pass_index"
+        case unfoldedMeasure = "unfolded_measure"
+        case startSec = "start_sec"
+        case endSec = "end_sec"
+    }
+}
+
+/// One `<measure>` of an engraved document, in document order.
+public struct PrintedMeasure: Sendable, Hashable, Codable {
+    /// The `number` attribute written (0 for a pickup).
+    public let number: Int32
+    public let implicit: Bool
+    public let timeSignature: String
+    /// Clef in force at the start of the measure on staff 1 and 2 ("treble" / "bass").
+    public let clefs: [String]
+    public let sourceMeasure: Int32
+    /// Every time the measure is played (two inside a folded repeat).
+    public let passes: [MeasurePass]
+
+    public enum CodingKeys: String, CodingKey {
+        case number
+        case implicit
+        case timeSignature = "time_signature"
+        case clefs
+        case sourceMeasure = "source_measure"
+        case passes
+    }
+}
+
+/// One pitched `<note>` of an engraved document and the score note it was written from.
+public struct LayoutNote: Sendable, Hashable, Codable {
+    public let index: Int
+    public let measureIndex: Int
+    public let measure: Int32
+    public let staff: Int32
+    public let voice: Int32
+    public let onsetDiv: Int32
+    public let durationDiv: Int32
+    public let pitch: Int32
+    public let step: String
+    public let alter: Int32
+    public let octave: Int32
+    public let grace: Bool
+    public let chord: Bool
+    public let tieStart: Bool
+    public let tieStop: Bool
+    public let noteIndex: Int?
+    public let noteId: String?
+
+    public enum CodingKeys: String, CodingKey {
+        case index
+        case measureIndex = "measure_index"
+        case measure
+        case staff
+        case voice
+        case onsetDiv = "onset_div"
+        case durationDiv = "duration_div"
+        case pitch
+        case step
+        case alter
+        case octave
+        case grace
+        case chord
+        case tieStart = "tie_start"
+        case tieStop = "tie_stop"
+        case noteIndex = "note_index"
+        case noteId = "note_id"
+    }
+}
+
+/// Layout of one engraving (`mts_result_engrave`). The repeat map is kept as JSON in
+/// `EngravedScore.layoutJSON`.
+public struct EngravingLayout: Sendable, Hashable, Decodable {
+    public let schemaVersion: UInt32
+    public let divisions: Int32
+    public let folded: Bool
+    public let printedMeasures: [PrintedMeasure]
+    public let measureMap: [MeasureMapEntry]
+    public let notes: [LayoutNote]?
+
+    public enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case divisions
+        case folded
+        case printedMeasures = "printed_measures"
+        case measureMap = "measure_map"
+        case notes
+    }
+}
+
+/// MusicXML of one engraving with its layout.
+public struct EngravedScore: Sendable, Hashable {
+    public let musicXML: String
+    public let layoutJSON: String
+    public let layout: EngravingLayout
 }
 
 public struct TimeSignature: Sendable, Hashable, Codable {

@@ -12,7 +12,7 @@ use crate::notation::tuplets::compute_tuplet_brackets;
 use crate::planning::{DirectionPayload, ScheduledDirection};
 
 use super::directions::emit_direction;
-use super::writer::XmlWriter;
+use super::writer::{WrittenNote, XmlWriter};
 
 #[allow(clippy::too_many_arguments)]
 fn append_grace_note_element(
@@ -25,6 +25,25 @@ fn append_grace_note_element(
     is_chord: bool,
     beam_state: Option<&str>,
 ) -> io::Result<()> {
+    if w.note_logging() {
+        w.note_log_push(WrittenNote {
+            measure_index: 0,
+            measure_number: 0,
+            staff,
+            voice: xml_voice,
+            onset_div: g.onset_div,
+            duration_div: 0,
+            pitch: g.pitch,
+            step: g.step.clone(),
+            alter: g.alter,
+            octave: g.octave,
+            grace: true,
+            chord: is_chord,
+            tie_start: false,
+            tie_stop: false,
+            source_index: Some(g.order_idx),
+        });
+    }
     let alt_s = g.alter.to_string();
     let oct_s = g.octave.to_string();
     let voice_s = xml_voice.to_string();
@@ -119,10 +138,35 @@ pub struct NoteElementArgs<'a> {
     pub arpeggiate_dir: Option<&'a str>,
     pub arpeggiate_number: Option<i32>,
     pub print_object: bool,
+    /// Onset within the measure (only used for the optional note log; not written).
+    pub onset_div: i32,
+    /// Sounding MIDI pitch (only used for the optional note log; not written).
+    pub pitch: i32,
+    /// Index of the source note in the engraved note slice (note log only; not written).
+    pub source_index: Option<usize>,
 }
 
 /// Emit a MusicXML 3.1 DTD-compliant `<note>` (pitched or `<rest />`).
 pub fn append_note_element(w: &mut XmlWriter, a: &NoteElementArgs<'_>) -> io::Result<()> {
+    if !a.is_rest && w.note_logging() {
+        w.note_log_push(WrittenNote {
+            measure_index: 0,
+            measure_number: 0,
+            staff: a.staff,
+            voice: a.xml_voice,
+            onset_div: a.onset_div,
+            duration_div: a.dur_div,
+            pitch: a.pitch,
+            step: a.step.to_string(),
+            alter: a.alter,
+            octave: a.octave,
+            grace: false,
+            chord: a.is_chord,
+            tie_start: a.tie_start,
+            tie_stop: a.tie_stop,
+            source_index: a.source_index,
+        });
+    }
     let dur_s = a.dur_div.to_string();
     let voice_s = a.xml_voice.to_string();
     let staff_s = a.staff.to_string();
@@ -422,6 +466,9 @@ pub fn emit_rests_with_directions(
                     arpeggiate_dir: None,
                     arpeggiate_number: None,
                     print_object: true,
+                    onset_div: r_start,
+                    pitch: 0,
+                    source_index: None,
                 },
             )?;
             r_flat_idx += 1;

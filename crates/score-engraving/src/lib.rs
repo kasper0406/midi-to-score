@@ -33,6 +33,7 @@ pub mod musicxml;
 pub mod notation;
 pub mod pipeline;
 pub mod planning;
+pub mod rendition;
 
 pub use interpretation::clefs::{
     clef_segments_from_by_measure, clef_xml_spec, default_staff_clef, estimate_clef_segments,
@@ -48,7 +49,9 @@ pub use layout::{
     build_measure_map_with, key_for_bar, sync_time_sig_for_measure_length, time_sig_for_bar,
     GridInput, LayoutMetadata, MeasureMapEntry, UnfoldedLayout,
 };
-pub use musicxml::{write_musicxml, write_musicxml_body, XmlWriter};
+pub use musicxml::{
+    write_musicxml, write_musicxml_body, write_musicxml_with_notes, WrittenNote, XmlWriter,
+};
 pub use notation::{
     assign_measure_accidentals, build_reconciled_chord_records, build_reconciled_qnotes_for_layout,
     compute_beam_levels, compute_tuplet_brackets, decompose_rest_span, decompose_span_for_metre,
@@ -69,4 +72,8 @@ pub use planning::{
     reconcile_arpeggios_for_osmd, schedule_measure_directions, EngravingDocument, EngravingInput,
     MeasureBarline, MeasureOutputPlan, RepeatMapSpec, RepeatSectionSpec, ScheduledDirection,
     TempoMarkingSpec, VoiceStreamPlan,
+};
+pub use rendition::{
+    build_engraving_layout, EngravingLayout, LayoutNote, MeasurePass, PrintedMeasure,
+    ENGRAVING_LAYOUT_SCHEMA_VERSION,
 };

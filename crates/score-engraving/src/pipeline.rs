@@ -22,10 +22,11 @@ use crate::interpretation::tempo::{
 };
 use crate::interpretation::{EngravingError, DIVISIONS_PER_QUARTER};
 use crate::layout::bar_positions::{beat_to_sec_with, GridInput};
-use crate::layout::measure_map::MeasureMapEntry;
+use crate::layout::measure_map::{build_measure_map_with, MeasureMapEntry};
 use crate::layout::measures::{build_measure_layout, LayoutMetadata, UnfoldedLayout};
 use crate::layout::metre::{key_for_bar, time_sig_for_bar};
-use crate::musicxml::write_musicxml;
+use crate::musicxml::{write_musicxml, write_musicxml_with_notes};
+use crate::rendition::{build_engraving_layout, EngravingLayout};
 use crate::planning::{
     apply_arpeggio_detection_with, build_engraving_document_with, EngravingInput, RepeatMapSpec,
     RepeatSectionSpec,
@@ -56,6 +57,13 @@ pub struct EngravingOptions {
     pub simplify_config: Option<SimplifyConfig>,
     pub ottava_config: Option<OttavaConfig>,
     pub max_bar_vel_diff: f64,
+    /// `false`: no repeat detection and no reuse of a cached repeat map; the document is the
+    /// unfolded engraving. Cannot be combined with `custom_repeat_config`.
+    pub detect_repeats: bool,
+    /// Also return an [`EngravingLayout`] describing this rendition.
+    pub describe_layout: bool,
+    /// With `describe_layout`: include one entry per written note in the layout.
+    pub layout_notes: bool,
 }
 
 impl Default for EngravingOptions {
@@ -67,17 +75,25 @@ impl Default for EngravingOptions {
             simplify_config: None,
             ottava_config: None,
             max_bar_vel_diff: 28.0,
+            detect_repeats: true,
+            describe_layout: false,
+            layout_notes: false,
         }
     }
 }
 
-/// Result of [`engrave_score_to_musicxml_bytes_with`]: UTF-8 MusicXML document bytes and an
-/// optional updated `repeat_map` payload when `repeat_config` was default and simplify was inactive.
+/// Result of [`engrave_score_to_musicxml_bytes_with`]: UTF-8 MusicXML document bytes, an
+/// optional updated `repeat_map` payload when `repeat_config` was default and simplify was
+/// inactive (for caching in score metadata), and the rendition's layout when requested.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngravedMusicXmlOutput {
     pub xml_bytes: Vec<u8>,
     pub updated_repeat_map: Option<RepeatMapPayload>,
+    pub layout: Option<EngravingLayout>,
 }
+
+/// `min_bars` large enough that repeat detection returns the unfolded payload straight away.
+const NO_REPEATS_MIN_BARS: usize = (i32::MAX / 4) as usize;
 
 /// Callback bridge for non-native beat grids passed from external callers (e.g. duck-typed Python grids).
 pub trait PipelineGridCallbacks: SimplifyGridCallbacks {
@@ -428,6 +444,11 @@ pub fn engrave_score_to_musicxml_bytes_with(
     options: &EngravingOptions,
     mut callbacks: Option<&mut dyn PipelineGridCallbacks>,
 ) -> Result<EngravedMusicXmlOutput, EngravingError> {
+    if !options.detect_repeats && options.custom_repeat_config.is_some() {
+        return Err(EngravingError::InvalidLayout(
+            "detect_repeats=false cannot be combined with a custom repeat config".to_string(),
+        ));
+    }
     let has_simplify = options.simplify.is_some() || options.simplify_config.is_some();
     let eff_simp_cfg = if has_simplify {
         if let Some(ref mode_override) = options.simplify {
@@ -614,13 +635,42 @@ pub fn engrave_score_to_musicxml_bytes_with(
 
     let active_repeat_spec: Option<RepeatMapSpec>;
     let mut updated_repeat_map: Option<RepeatMapPayload> = None;
+    // The repeat payload this document is planned with (only kept when a layout is requested).
+    let mut effective_repeat_map: Option<RepeatMapPayload> = None;
 
-    if options.custom_repeat_config.is_none()
+    if !options.detect_repeats {
+        let cb_rep = callbacks
+            .as_deref_mut()
+            .map(|c| move |bp: f64| c.beat_to_sec(bp));
+        let unfolded_rm = detect_repeat_sections_native_with(
+            &work_notes,
+            pedal_lines,
+            key_fifths,
+            key_mode,
+            grid,
+            layout_meta,
+            explicit_grid_v2,
+            meta.key_segments.as_deref(),
+            meta.tempo_segments.as_deref(),
+            &RepeatConfig {
+                min_bars: NO_REPEATS_MIN_BARS,
+                ..RepeatConfig::default()
+            },
+            arpeggiate_by_index.as_ref(),
+            Some(options.max_bar_vel_diff),
+            cb_rep,
+        );
+        active_repeat_spec = Some(repeat_payload_to_spec(&unfolded_rm));
+        effective_repeat_map = Some(unfolded_rm);
+    } else if options.custom_repeat_config.is_none()
         && arpeggiate_by_index.is_none()
         && cached_dyn_compatible
         && existing_rm.is_some_and(|r| r.folded)
     {
         active_repeat_spec = existing_rm.map(repeat_payload_to_spec);
+        if options.describe_layout {
+            effective_repeat_map = existing_rm.cloned();
+        }
     } else {
         let rep_cfg = options.custom_repeat_config.unwrap_or_default();
         let cb_rep = callbacks
@@ -642,6 +692,9 @@ pub fn engrave_score_to_musicxml_bytes_with(
             cb_rep,
         );
         active_repeat_spec = Some(repeat_payload_to_spec(&computed_rm));
+        if options.describe_layout {
+            effective_repeat_map = Some(computed_rm.clone());
+        }
         if !has_simplify && options.custom_repeat_config.is_none() {
             updated_repeat_map = Some(computed_rm);
         }
@@ -685,10 +738,51 @@ pub fn engrave_score_to_musicxml_bytes_with(
         cb_doc,
     );
 
-    let xml_bytes = write_musicxml(&doc).map_err(|e| EngravingError::InvalidLayout(e.to_string()))?;
+    if !options.describe_layout {
+        let xml_bytes =
+            write_musicxml(&doc).map_err(|e| EngravingError::InvalidLayout(e.to_string()))?;
+        return Ok(EngravedMusicXmlOutput {
+            xml_bytes,
+            updated_repeat_map,
+            layout: None,
+        });
+    }
+
+    let (xml_bytes, written) = if options.layout_notes {
+        let (xml, rows) = write_musicxml_with_notes(&doc)
+            .map_err(|e| EngravingError::InvalidLayout(e.to_string()))?;
+        (xml, Some(rows))
+    } else {
+        let xml = write_musicxml(&doc).map_err(|e| EngravingError::InvalidLayout(e.to_string()))?;
+        (xml, None)
+    };
+    let cb_mm = callbacks
+        .as_deref_mut()
+        .map(|c| move |bp: f64| c.beat_to_sec(bp));
+    let measure_map = build_measure_map_with(
+        &work_notes,
+        pedal_lines,
+        grid,
+        explicit_grid_v2,
+        layout_meta,
+        cb_mm,
+    );
+    let Some(repeat_map) = effective_repeat_map else {
+        return Err(EngravingError::InvalidLayout(
+            "internal: no repeat map recorded for the layout".to_string(),
+        ));
+    };
+    let layout = build_engraving_layout(
+        &doc,
+        written.as_deref(),
+        &work_notes,
+        repeat_map,
+        measure_map,
+    );
     Ok(EngravedMusicXmlOutput {
         xml_bytes,
         updated_repeat_map,
+        layout: Some(layout),
     })
 }
 
@@ -878,6 +972,284 @@ mod tests {
             &EngravingOptions::default(),
         )
         .is_err());
+    }
+
+    /// Eight 4/4 bars played twice: a melody (staff 1) over a bass dyad (staff 2) on every beat.
+    fn repeated_piece() -> (BeatGridV2, Vec<QuantizedNote>) {
+        let n_beats = 64;
+        let grid = BeatGridV2::new(
+            (0..n_beats).map(|i| i as f64 * 0.5).collect(),
+            (0..16).map(|b| b * 4).collect(),
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 16,
+                pulse_grouping_id: 2,
+                written_ts_id: ts_to_written_id(4, 4),
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 10.0,
+            }],
+            0,
+            120.0,
+            vec![0.9; n_beats],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let melody = [60, 62, 64, 65, 67, 69, 71, 72];
+        let spell = |p: i32| -> (&'static str, i32) {
+            let names = ["C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B"];
+            let alters = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0];
+            let pc = p.rem_euclid(12) as usize;
+            (names[pc], alters[pc])
+        };
+        let mut notes = Vec::new();
+        for beat in 0..n_beats {
+            let bar_in_pass = (beat / 4) % 8;
+            let b = beat as f64;
+            let mut push = |pitch: i32, staff: i32| {
+                let (step, alter) = spell(pitch);
+                notes.push(QuantizedNote {
+                    note_id: format!("n{}", notes.len()),
+                    pitch,
+                    onset_sec: b * 0.5,
+                    offset_sec: b * 0.5 + 0.45,
+                    velocity: 70,
+                    onset_beat: b,
+                    duration_beat: 1.0,
+                    onset_quarter: b,
+                    duration_quarter: 1.0,
+                    measure: (beat / 4 + 1) as i32,
+                    beat_in_measure: (beat % 4) as f64,
+                    subdivision: 4,
+                    staff,
+                    voice: if staff == 1 { 1 } else { 5 },
+                    under_pedal: false,
+                    is_grace: false,
+                    is_staccato: false,
+                    step: step.to_string(),
+                    alter,
+                    octave: pitch / 12 - 1,
+                });
+            };
+            push(melody[(bar_in_pass + beat % 4) % 8] + 12, 1);
+            push(36 + bar_in_pass as i32, 2);
+            push(43 + bar_in_pass as i32, 2);
+        }
+        (grid, notes)
+    }
+
+    /// Measure numbers and pitched notes `(measure, step, alter, octave, chord, staff)` of a document.
+    fn parse_written(xml: &[u8]) -> (Vec<i32>, Vec<(i32, String, i32, i32, bool, i32)>) {
+        use quick_xml::events::Event;
+        let mut rd = quick_xml::Reader::from_reader(xml);
+        let mut buf = Vec::new();
+        let (mut measures, mut notes) = (Vec::new(), Vec::new());
+        let mut path: Vec<String> = Vec::new();
+        let mut cur: Option<(i32, String, i32, i32, bool, i32)> = None;
+        let mut rest = false;
+        loop {
+            match rd.read_event_into(&mut buf).unwrap() {
+                Event::Eof => break,
+                Event::Start(e) => {
+                    let name = String::from_utf8(e.name().as_ref().to_vec()).unwrap();
+                    if name == "measure" {
+                        let num = e.try_get_attribute("number").unwrap().unwrap();
+                        measures.push(std::str::from_utf8(&num.value).unwrap().parse().unwrap());
+                    } else if name == "note" {
+                        cur = Some((*measures.last().unwrap(), String::new(), 0, 0, false, 1));
+                        rest = false;
+                    }
+                    path.push(name);
+                }
+                Event::Empty(e) => {
+                    let name = e.name();
+                    if name.as_ref() == b"rest" {
+                        rest = true;
+                    } else if name.as_ref() == b"chord" {
+                        if let Some(c) = cur.as_mut() {
+                            c.4 = true;
+                        }
+                    }
+                }
+                Event::Text(t) => {
+                    if let (Some(c), Some(tag)) = (cur.as_mut(), path.last()) {
+                        let v = t.unescape().unwrap().to_string();
+                        match tag.as_str() {
+                            "step" => c.1 = v,
+                            "alter" => c.2 = v.parse().unwrap(),
+                            "octave" => c.3 = v.parse().unwrap(),
+                            "staff" => c.5 = v.parse().unwrap(),
+                            _ => {}
+                        }
+                    }
+                }
+                Event::End(e) => {
+                    path.pop();
+                    if e.name().as_ref() == b"note" {
+                        let c = cur.take().unwrap();
+                        if !rest {
+                            notes.push(c);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            buf.clear();
+        }
+        (measures, notes)
+    }
+
+    #[test]
+    fn layout_describes_the_written_document_and_detect_repeats_off_unfolds() {
+        let (grid, notes) = repeated_piece();
+        let grid_inp = GridInput::from_v2(&grid);
+        let lmeta = LayoutMetadata {
+            metre_segments: None,
+            metre_qpb_segments: None,
+            pickup_quarters: None,
+            bar_start_quarters: None,
+        };
+        let meta = EngravingPipelineMetadata::default();
+        let engrave = |opts: &EngravingOptions| {
+            engrave_score_to_musicxml_bytes(
+                &notes,
+                &[],
+                0,
+                "major",
+                Some("T"),
+                None,
+                &grid_inp,
+                &lmeta,
+                Some(&grid),
+                &meta,
+                opts,
+            )
+        };
+        let with_layout = |o: EngravingOptions| EngravingOptions {
+            describe_layout: true,
+            layout_notes: true,
+            ..o
+        };
+
+        for base in [
+            EngravingOptions::default(),
+            EngravingOptions {
+                simplify: Some("easy".to_string()),
+                ..EngravingOptions::default()
+            },
+            EngravingOptions {
+                detect_repeats: false,
+                ..EngravingOptions::default()
+            },
+        ] {
+            let plain = engrave(&base).unwrap();
+            assert!(plain.layout.is_none());
+            let out = engrave(&with_layout(base.clone())).unwrap();
+            // Describing the layout never changes the document or the cached repeat map.
+            assert_eq!(out.xml_bytes, plain.xml_bytes);
+            assert_eq!(out.updated_repeat_map, plain.updated_repeat_map);
+            let lay = out.layout.unwrap();
+            assert_eq!(lay.schema_version, 1);
+            assert_eq!(lay.divisions, DIVISIONS_PER_QUARTER);
+
+            let (measures, written) = parse_written(&out.xml_bytes);
+            let printed: Vec<i32> = lay.printed_measures.iter().map(|m| m.number).collect();
+            assert_eq!(printed, measures);
+            let rows = lay.notes.as_ref().unwrap();
+            assert_eq!(rows.len(), written.len());
+            for (k, (row, w)) in rows.iter().zip(&written).enumerate() {
+                assert_eq!(row.index, k);
+                assert_eq!(
+                    (row.measure, row.step.clone(), row.alter, row.octave, row.chord, row.staff),
+                    w.clone(),
+                    "note {k}"
+                );
+                assert_eq!(lay.printed_measures[row.measure_index].number, row.measure);
+                assert!(row.note_id.is_some() && row.note_index.is_some(), "note {k}");
+            }
+            if base.simplify.is_none() {
+                // Without simplification every written note maps back to an input note with the
+                // same pitch.
+                for row in rows {
+                    let src = &notes[row.note_index.unwrap()];
+                    assert_eq!(Some(&src.note_id), row.note_id.as_ref());
+                    assert_eq!(src.pitch, row.pitch);
+                }
+            }
+            // Every unfolded measure is played by exactly one printed measure, in time order.
+            let mut played: Vec<(i32, f64)> = lay
+                .printed_measures
+                .iter()
+                .flat_map(|m| m.passes.iter().map(|p| (p.unfolded_measure, p.start_sec)))
+                .collect();
+            played.sort_by_key(|p| p.0);
+            assert_eq!(played.iter().map(|p| p.0).collect::<Vec<_>>(), (1..=16).collect::<Vec<_>>());
+            assert!(played.windows(2).all(|w| w[0].1 < w[1].1));
+            assert!(lay.printed_measures.iter().all(|m| m.clefs[0] == "treble" && m.clefs[1] == "bass"));
+
+            if base.detect_repeats {
+                assert!(lay.folded, "the repeated passage folds");
+                assert_eq!(lay.printed_measures.len(), 8);
+                assert!(lay.printed_measures.iter().all(|m| m.passes.len() == 2));
+                assert_eq!(lay.printed_measures[2].passes[1].unfolded_measure, 11);
+            } else {
+                assert!(!lay.folded && !lay.repeat_map.folded);
+                assert_eq!(lay.printed_measures.len(), 16);
+                assert!(lay
+                    .printed_measures
+                    .iter()
+                    .all(|m| m.passes.len() == 1 && m.source_measure == m.number));
+            }
+        }
+
+        // detect_repeats=false is the engraving a repeat config that never qualifies produces.
+        let off = engrave(&EngravingOptions {
+            detect_repeats: false,
+            ..EngravingOptions::default()
+        })
+        .unwrap();
+        let never = engrave(&EngravingOptions {
+            custom_repeat_config: Some(RepeatConfig {
+                min_bars: 1_000_000,
+                ..RepeatConfig::default()
+            }),
+            ..EngravingOptions::default()
+        })
+        .unwrap();
+        assert_eq!(off.xml_bytes, never.xml_bytes);
+        assert!(off.updated_repeat_map.is_none());
+        assert!(engrave(&EngravingOptions {
+            detect_repeats: false,
+            custom_repeat_config: Some(RepeatConfig::default()),
+            ..EngravingOptions::default()
+        })
+        .is_err());
+
+        // A cached folded map is not reused when detection is off.
+        let folded_rm = engrave(&EngravingOptions::default()).unwrap().updated_repeat_map.unwrap();
+        assert!(folded_rm.folded);
+        let cached_meta = EngravingPipelineMetadata {
+            repeat_map: Some(folded_rm),
+            ..EngravingPipelineMetadata::default()
+        };
+        let off_cached = engrave_score_to_musicxml_bytes(
+            &notes,
+            &[],
+            0,
+            "major",
+            Some("T"),
+            None,
+            &grid_inp,
+            &lmeta,
+            Some(&grid),
+            &cached_meta,
+            &EngravingOptions {
+                detect_repeats: false,
+                ..EngravingOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(off_cached.xml_bytes, off.xml_bytes);
     }
 
     #[test]

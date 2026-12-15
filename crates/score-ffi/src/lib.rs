@@ -346,6 +346,10 @@ struct ReEngraveOptionsJson {
     arpeggio_config: Option<serde_json::Value>,
     #[serde(default)]
     simplify_config: Option<serde_json::Value>,
+    #[serde(default)]
+    detect_repeats: Option<bool>,
+    #[serde(default)]
+    include_notes: Option<bool>,
 }
 
 thread_local! {
@@ -1186,9 +1190,12 @@ fn overlay_json_struct<T: Serialize + for<'de> Deserialize<'de>>(
     })
 }
 
+/// Parse the shared engrave options. `with_layout` is true for `mts_result_engrave`, which also
+/// accepts `include_notes` and always describes the layout.
 fn parse_re_engrave_options(
     result: &MTS_Result,
     options_json: *const c_char,
+    with_layout: bool,
 ) -> Result<(EngravingOptions, Option<String>, Option<String>), (MTS_Status, String)> {
     let mut opts = EngravingOptions {
         ottava_config: result
@@ -1198,6 +1205,7 @@ fn parse_re_engrave_options(
             .as_ref()
             .map(ottava_config_from_runtime)
             .or_else(|| Some(ottava_config_from_runtime(&result.config.ottava))),
+        describe_layout: with_layout,
         ..EngravingOptions::default()
     };
 
@@ -1260,7 +1268,51 @@ fn parse_re_engrave_options(
         })?;
         opts.simplify_config = Some(overlay_json_struct(&base_simp, patch, "simplify_config")?);
     }
+    if let Some(detect) = parsed.detect_repeats {
+        if !detect && opts.custom_repeat_config.is_some() {
+            return Err((
+                MTS_Status::InvalidArgument,
+                "detect_repeats=false cannot be combined with repeat_config".to_string(),
+            ));
+        }
+        opts.detect_repeats = detect;
+    }
+    if let Some(notes) = parsed.include_notes {
+        if !with_layout {
+            return Err((
+                MTS_Status::InvalidArgument,
+                "include_notes is only accepted by mts_result_engrave".to_string(),
+            ));
+        }
+        opts.layout_notes = notes;
+    }
     Ok((opts, parsed.title, parsed.composer))
+}
+
+/// Engrave `r`'s score with the parsed options (shared by both re-engrave entry points).
+fn engrave_result(
+    r: &MTS_Result,
+    options_json: *const c_char,
+    with_layout: bool,
+) -> Result<score_engine::EngravedMusicXmlOutput, (MTS_Status, String)> {
+    let Some(score_orig) = r.pipeline_result.score.as_ref() else {
+        return Err((
+            MTS_Status::StateError,
+            "result has no decoded Score (GridOnly session)".to_string(),
+        ));
+    };
+    let (opts, title_ovr, composer_ovr) = parse_re_engrave_options(r, options_json, with_layout)?;
+    let mut score_use = score_orig.clone();
+    if let Some(t) = title_ovr {
+        score_use.title = t;
+    }
+    if let Some(c) = composer_ovr {
+        score_use.composer = c;
+    }
+    let meta = r.pipeline_result.metadata.to_engraving_metadata();
+    let eng = Engine::new(r.config.clone());
+    eng.engrave_musicxml(&score_use, &meta, &opts)
+        .map_err(|e| (map_score_error_status(&e), e.to_string()))
 }
 
 fn copy_borrowed_cstr(
@@ -2112,34 +2164,9 @@ pub unsafe extern "C" fn mts_result_re_engrave_musicxml(
             return fail_with(&mut r.last_error, MTS_Status::NullPointer, "out_utf8 pointer is null");
         }
 
-        let Some(score_orig) = r.pipeline_result.score.as_ref() else {
-            return fail_with(
-                &mut r.last_error,
-                MTS_Status::StateError,
-                "result has no decoded Score (GridOnly session)",
-            );
-        };
-
-        let (opts, title_ovr, composer_ovr) = match parse_re_engrave_options(r, options_json) {
-            Ok(parsed) => parsed,
-            Err((st, msg)) => return fail_with(&mut r.last_error, st, msg),
-        };
-
-        let mut score_use = score_orig.clone();
-        if let Some(t) = title_ovr {
-            score_use.title = t;
-        }
-        if let Some(c) = composer_ovr {
-            score_use.composer = c;
-        }
-
-        let meta = r.pipeline_result.metadata.to_engraving_metadata();
-        let eng = Engine::new(r.config.clone());
-        let engraved = match eng.engrave_musicxml(&score_use, &meta, &opts) {
+        let engraved = match engrave_result(r, options_json, false) {
             Ok(out) => out,
-            Err(e) => {
-                return fail_with(&mut r.last_error, map_score_error_status(&e), e.to_string());
-            }
+            Err((st, msg)) => return fail_with(&mut r.last_error, st, msg),
         };
         let len = engraved.xml_bytes.len() as u64;
         let cstr = match CString::new(engraved.xml_bytes) {
@@ -2156,6 +2183,107 @@ pub unsafe extern "C" fn mts_result_re_engrave_musicxml(
             *out_utf8 = cstr.into_raw();
             if !out_len.is_null() {
                 *out_len = len;
+            }
+        }
+        MTS_Status::Ok as i32
+    })
+}
+
+/// Engrave like `mts_result_re_engrave_musicxml` and also describe the engraving: printed
+/// measures with their recording times, clefs, this rendition's measure and repeat maps, and
+/// (with `"include_notes": true`) the source note of every written note. Both outputs are owned
+/// and must be freed with `mts_string_free`; on failure both are NULL.
+///
+/// # Safety
+/// `result` must be a valid result handle; `options_json` NULL or a NUL-terminated UTF-8 string;
+/// `out_musicxml` and `out_layout_json` valid pointers; the length pointers NULL or valid.
+#[no_mangle]
+pub unsafe extern "C" fn mts_result_engrave(
+    result: *mut MTS_Result,
+    options_json: *const c_char,
+    out_musicxml: *mut *mut c_char,
+    out_musicxml_len: *mut u64,
+    out_layout_json: *mut *mut c_char,
+    out_layout_len: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        clear_global_error();
+        unsafe {
+            if !out_musicxml.is_null() {
+                *out_musicxml = ptr::null_mut();
+            }
+            if !out_musicxml_len.is_null() {
+                *out_musicxml_len = 0;
+            }
+            if !out_layout_json.is_null() {
+                *out_layout_json = ptr::null_mut();
+            }
+            if !out_layout_len.is_null() {
+                *out_layout_len = 0;
+            }
+        }
+        if result.is_null() {
+            return fail_global(MTS_Status::NullPointer, "result pointer is null");
+        }
+        let r = unsafe { &mut *result };
+        r.last_error = None;
+        if out_musicxml.is_null() || out_layout_json.is_null() {
+            return fail_with(
+                &mut r.last_error,
+                MTS_Status::NullPointer,
+                "out_musicxml and out_layout_json must not be null",
+            );
+        }
+        if std::ptr::eq(out_musicxml, out_layout_json) {
+            return fail_with(
+                &mut r.last_error,
+                MTS_Status::InvalidArgument,
+                "out_musicxml and out_layout_json must be different pointers",
+            );
+        }
+
+        let engraved = match engrave_result(r, options_json, true) {
+            Ok(out) => out,
+            Err((st, msg)) => return fail_with(&mut r.last_error, st, msg),
+        };
+        let Some(layout) = engraved.layout else {
+            return fail_with(
+                &mut r.last_error,
+                MTS_Status::StateError,
+                "engraving returned no layout",
+            );
+        };
+        let layout_json = match serde_json::to_string(&layout) {
+            Ok(s) => s,
+            Err(e) => {
+                return fail_with(
+                    &mut r.last_error,
+                    MTS_Status::InvalidArgument,
+                    format!("failed to serialize layout JSON: {e}"),
+                );
+            }
+        };
+        let xml_len = engraved.xml_bytes.len() as u64;
+        let layout_len = layout_json.len() as u64;
+        // Build both strings before handing either out.
+        let (xml_c, layout_c) = match (CString::new(engraved.xml_bytes), CString::new(layout_json)) {
+            (Ok(x), Ok(l)) => (x, l),
+            _ => {
+                return fail_with(
+                    &mut r.last_error,
+                    MTS_Status::InvalidArgument,
+                    "output contains an interior NUL byte",
+                );
+            }
+        };
+        unsafe {
+            *out_musicxml = xml_c.into_raw();
+            *out_layout_json = layout_c.into_raw();
+            if !out_musicxml_len.is_null() {
+                *out_musicxml_len = xml_len;
+            }
+            if !out_layout_len.is_null() {
+                *out_layout_len = layout_len;
             }
         }
         MTS_Status::Ok as i32
@@ -2737,7 +2865,98 @@ mod tests {
             let re_str = CStr::from_ptr(re_xml).to_str().unwrap();
             assert_eq!(re_str.len() as u64, re_len);
             assert!(re_str.contains("<work-title>Easy FFI</work-title>"));
+
+            // Engrave with layout: identical MusicXML, plus a layout describing it.
+            let lay_opts =
+                CString::new(r#"{"simplify":"easy","title":"Easy FFI","include_notes":true}"#).unwrap();
+            let (mut lx, mut lx_len, mut lj, mut lj_len) =
+                (ptr::null_mut::<c_char>(), 0u64, ptr::null_mut::<c_char>(), 0u64);
+            assert_eq!(
+                mts_result_engrave(res, lay_opts.as_ptr(), &mut lx, &mut lx_len, &mut lj, &mut lj_len),
+                MTS_Status::Ok as i32
+            );
+            let lx_str = CStr::from_ptr(lx).to_str().unwrap();
+            assert_eq!(lx_str, re_str);
+            assert_eq!(lx_len, re_len);
+            let lj_str = CStr::from_ptr(lj).to_str().unwrap();
+            assert_eq!(lj_str.len() as u64, lj_len);
+            let layout: serde_json::Value = serde_json::from_str(lj_str).unwrap();
+            assert_eq!(layout["schema_version"], 1);
+            assert_eq!(layout["divisions"], 24);
+            let printed = layout["printed_measures"].as_array().unwrap();
+            assert_eq!(printed.len(), lx_str.matches("<measure ").count());
+            let rows = layout["notes"].as_array().unwrap();
+            let pitched = lx_str.matches("<note").count() - lx_str.matches("<rest").count();
+            assert_eq!(rows.len(), pitched);
+            assert!(rows.iter().all(|r| r["note_id"].is_string()));
+            assert!(printed.iter().all(|m| !m["passes"].as_array().unwrap().is_empty()));
+            mts_string_free(lx);
+            mts_string_free(lj);
             mts_string_free(re_xml);
+
+            // Without include_notes the layout has no note rows.
+            let (mut lx, mut lj) = (ptr::null_mut::<c_char>(), ptr::null_mut::<c_char>());
+            assert_eq!(
+                mts_result_engrave(res, ptr::null(), &mut lx, ptr::null_mut(), &mut lj, ptr::null_mut()),
+                MTS_Status::Ok as i32
+            );
+            let layout: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(lj).to_str().unwrap()).unwrap();
+            assert!(layout.get("notes").is_none());
+            mts_string_free(lx);
+            mts_string_free(lj);
+
+            // detect_repeats=false is the engraving no repeat qualifies for.
+            let off = CString::new(r#"{"detect_repeats":false}"#).unwrap();
+            let never = CString::new(r#"{"repeat_config":{"min_bars":9999}}"#).unwrap();
+            let (mut a, mut b) = (ptr::null_mut::<c_char>(), ptr::null_mut::<c_char>());
+            assert_eq!(
+                mts_result_re_engrave_musicxml(res, off.as_ptr(), &mut a, ptr::null_mut()),
+                MTS_Status::Ok as i32
+            );
+            assert_eq!(
+                mts_result_re_engrave_musicxml(res, never.as_ptr(), &mut b, ptr::null_mut()),
+                MTS_Status::Ok as i32
+            );
+            assert_eq!(CStr::from_ptr(a), CStr::from_ptr(b));
+            mts_string_free(a);
+            mts_string_free(b);
+
+            // Contradictory or misplaced options, and null outputs, fail with both outputs NULL.
+            for bad in [
+                r#"{"detect_repeats":false,"repeat_config":{"min_bars":8}}"#,
+                r#"{"detect_repeats":"no"}"#,
+            ] {
+                let o = CString::new(bad).unwrap();
+                let (mut lx, mut lj) = (1usize as *mut c_char, 1usize as *mut c_char);
+                assert_eq!(
+                    mts_result_engrave(res, o.as_ptr(), &mut lx, ptr::null_mut(), &mut lj, ptr::null_mut()),
+                    MTS_Status::InvalidArgument as i32,
+                    "{bad}"
+                );
+                assert!(lx.is_null() && lj.is_null());
+                assert!(!mts_result_last_error(res).is_null());
+            }
+            let notes_on_plain = CString::new(r#"{"include_notes":true}"#).unwrap();
+            let mut px = ptr::null_mut::<c_char>();
+            assert_eq!(
+                mts_result_re_engrave_musicxml(res, notes_on_plain.as_ptr(), &mut px, ptr::null_mut()),
+                MTS_Status::InvalidArgument as i32
+            );
+            assert!(px.is_null());
+            let mut lx = 1usize as *mut c_char;
+            assert_eq!(
+                mts_result_engrave(res, ptr::null(), &mut lx, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+                MTS_Status::NullPointer as i32
+            );
+            assert!(lx.is_null());
+            let mut same = ptr::null_mut::<c_char>();
+            let same_p: *mut *mut c_char = &mut same;
+            assert_eq!(
+                mts_result_engrave(res, ptr::null(), same_p, ptr::null_mut(), same_p, ptr::null_mut()),
+                MTS_Status::InvalidArgument as i32
+            );
+            assert!(same.is_null());
 
             // Invalid re-engrave JSON sets result last error cleanly
             let bad_re = CString::new(r#"{"simplify":"bogus"}"#).unwrap();

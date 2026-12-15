@@ -6,7 +6,9 @@ pub mod directions;
 pub mod notes;
 pub mod writer;
 
-pub use writer::{write_musicxml, write_musicxml_body, XmlWriter};
+pub use writer::{
+    write_musicxml, write_musicxml_body, write_musicxml_with_notes, WrittenNote, XmlWriter,
+};
 
 #[cfg(test)]
 mod tests {
