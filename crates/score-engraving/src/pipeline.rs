@@ -776,6 +776,7 @@ pub fn engrave_score_to_musicxml_bytes_with(
         &doc,
         written.as_deref(),
         &work_notes,
+        orig_notes,
         repeat_map,
         measure_map,
     );
@@ -1038,58 +1039,230 @@ mod tests {
         (grid, notes)
     }
 
-    /// Measure numbers and pitched notes `(measure, step, alter, octave, chord, staff)` of a document.
-    fn parse_written(xml: &[u8]) -> (Vec<i32>, Vec<(i32, String, i32, i32, bool, i32)>) {
+    /// One-beat pickup, then eight 4/4 bars: a melody with a note tied over the bar line 2|3 and a
+    /// grace note before bar 4; a bass line that climbs high in bars 5-6 (clef change), and
+    /// four-note chords in bars 7-8 (which simplification thins).
+    fn notation_piece() -> (BeatGridV2, Vec<QuantizedNote>) {
+        let n_beats = 33;
+        let grid = BeatGridV2::new(
+            (0..n_beats).map(|i| i as f64 * 0.5).collect(),
+            (0..8).map(|b| 1 + b * 4).collect(),
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 9,
+                pulse_grouping_id: 2,
+                written_ts_id: ts_to_written_id(4, 4),
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 10.0,
+            }],
+            1,
+            120.0,
+            vec![0.9; n_beats],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let spell = |p: i32| -> (&'static str, i32) {
+            let names = ["C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B"];
+            let alters = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0];
+            let pc = p.rem_euclid(12) as usize;
+            (names[pc], alters[pc])
+        };
+        let mut notes: Vec<QuantizedNote> = Vec::new();
+        let mut push = |pitch: i32, staff: i32, beat: f64, dur: f64, grace: bool| {
+            let (step, alter) = spell(pitch);
+            let measure = if beat < 1.0 { 0 } else { ((beat - 1.0) / 4.0).floor() as i32 + 1 };
+            let bar_start = if measure == 0 { 0.0 } else { 1.0 + (measure - 1) as f64 * 4.0 };
+            notes.push(QuantizedNote {
+                note_id: format!("p{}", notes.len()),
+                pitch,
+                onset_sec: beat * 0.5,
+                offset_sec: (beat + dur) * 0.5 - 0.02,
+                velocity: 60 + (notes.len() % 30) as i32,
+                onset_beat: beat,
+                duration_beat: dur,
+                onset_quarter: beat,
+                duration_quarter: dur,
+                measure,
+                beat_in_measure: beat - bar_start,
+                subdivision: 4,
+                staff,
+                voice: if staff == 1 { 1 } else { 5 },
+                under_pedal: false,
+                is_grace: grace,
+                is_staccato: false,
+                step: step.to_string(),
+                alter,
+                octave: pitch / 12 - 1,
+            });
+        };
+        push(67, 1, 0.0, 1.0, false); // pickup
+        let melody = [72, 74, 76, 77, 79, 77, 76, 74];
+        for bar in 0..8 {
+            for k in 0..4 {
+                let beat = 1.0 + (bar * 4 + k) as f64;
+                if bar == 1 && k == 3 {
+                    push(81, 1, beat, 2.0, false); // tied over the bar line
+                    continue;
+                }
+                if bar == 2 && k == 0 {
+                    continue;
+                }
+                if bar == 3 && k == 0 {
+                    push(83, 1, beat - 0.125, 0.125, true); // grace note
+                }
+                let p = melody[(bar + k) % 8];
+                push(p, 1, beat, 1.0, false);
+                if bar >= 6 {
+                    push(p - 4, 1, beat, 1.0, false);
+                    push(p - 7, 1, beat, 1.0, false);
+                    push(p - 12, 1, beat, 1.0, false);
+                }
+            }
+            let bass = if (4..6).contains(&bar) { 69 + bar as i32 } else { 43 + bar as i32 };
+            push(bass, 2, 1.0 + (bar * 4) as f64, 2.0, false);
+            push(bass + 4, 2, 3.0 + (bar * 4) as f64, 2.0, false);
+        }
+        (grid, notes)
+    }
+
+    /// A `<measure>` as written: number, implicit flag and the clef in force on staves 1 and 2.
+    #[derive(Debug, Clone, PartialEq)]
+    struct ParsedMeasure {
+        number: i32,
+        implicit: bool,
+        clefs: [String; 2],
+    }
+
+    /// A pitched `<note>` as written; `onset_div` reconstructed from durations, chords,
+    /// `<backup>` and `<forward>`.
+    #[derive(Debug, Clone, PartialEq, Default)]
+    struct ParsedNote {
+        measure_index: usize,
+        measure: i32,
+        staff: i32,
+        voice: i32,
+        onset_div: i32,
+        duration_div: i32,
+        step: String,
+        alter: i32,
+        octave: i32,
+        grace: bool,
+        chord: bool,
+        tie_start: bool,
+        tie_stop: bool,
+    }
+
+    fn parse_document(xml: &[u8]) -> (Vec<ParsedMeasure>, Vec<ParsedNote>) {
         use quick_xml::events::Event;
         let mut rd = quick_xml::Reader::from_reader(xml);
         let mut buf = Vec::new();
-        let (mut measures, mut notes) = (Vec::new(), Vec::new());
+        let (mut measures, mut notes) = (Vec::<ParsedMeasure>::new(), Vec::new());
+        let mut clefs = [String::new(), String::new()];
         let mut path: Vec<String> = Vec::new();
-        let mut cur: Option<(i32, String, i32, i32, bool, i32)> = None;
-        let mut rest = false;
+        let mut note: Option<(ParsedNote, bool)> = None; // (note, is_rest)
+        let (mut cursor, mut last_onset) = (0i32, 0i32);
+        let mut clef_no = 1usize;
+        let mut move_dur = 0i32;
         loop {
-            match rd.read_event_into(&mut buf).unwrap() {
+            let ev = rd.read_event_into(&mut buf).unwrap();
+            match ev {
                 Event::Eof => break,
-                Event::Start(e) => {
+                Event::Start(ref e) | Event::Empty(ref e) => {
                     let name = String::from_utf8(e.name().as_ref().to_vec()).unwrap();
-                    if name == "measure" {
-                        let num = e.try_get_attribute("number").unwrap().unwrap();
-                        measures.push(std::str::from_utf8(&num.value).unwrap().parse().unwrap());
-                    } else if name == "note" {
-                        cur = Some((*measures.last().unwrap(), String::new(), 0, 0, false, 1));
-                        rest = false;
-                    }
-                    path.push(name);
-                }
-                Event::Empty(e) => {
-                    let name = e.name();
-                    if name.as_ref() == b"rest" {
-                        rest = true;
-                    } else if name.as_ref() == b"chord" {
-                        if let Some(c) = cur.as_mut() {
-                            c.4 = true;
+                    let attr = |k: &str| {
+                        e.try_get_attribute(k)
+                            .unwrap()
+                            .map(|a| String::from_utf8(a.value.to_vec()).unwrap())
+                    };
+                    match name.as_str() {
+                        "measure" => {
+                            measures.push(ParsedMeasure {
+                                number: attr("number").unwrap().parse().unwrap(),
+                                implicit: attr("implicit").as_deref() == Some("yes"),
+                                clefs: clefs.clone(),
+                            });
+                            cursor = 0;
                         }
+                        "note" => {
+                            let m = measures.last().unwrap();
+                            note = Some((
+                                ParsedNote {
+                                    measure_index: measures.len() - 1,
+                                    measure: m.number,
+                                    staff: 1,
+                                    voice: 1,
+                                    ..ParsedNote::default()
+                                },
+                                false,
+                            ));
+                        }
+                        "clef" => clef_no = attr("number").map_or(1, |n| n.parse().unwrap()),
+                        "rest" => note.as_mut().unwrap().1 = true,
+                        "chord" => note.as_mut().unwrap().0.chord = true,
+                        "grace" => note.as_mut().unwrap().0.grace = true,
+                        "tie" => {
+                            if let Some((n, _)) = note.as_mut() {
+                                match attr("type").as_deref() {
+                                    Some("start") => n.tie_start = true,
+                                    Some("stop") => n.tie_stop = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if matches!(ev, Event::Start(_)) {
+                        path.push(name);
                     }
                 }
                 Event::Text(t) => {
-                    if let (Some(c), Some(tag)) = (cur.as_mut(), path.last()) {
-                        let v = t.unescape().unwrap().to_string();
-                        match tag.as_str() {
-                            "step" => c.1 = v,
-                            "alter" => c.2 = v.parse().unwrap(),
-                            "octave" => c.3 = v.parse().unwrap(),
-                            "staff" => c.5 = v.parse().unwrap(),
+                    let v = t.unescape().unwrap().to_string();
+                    let tag = path.last().map(String::as_str).unwrap_or("");
+                    let parent = path.iter().rev().nth(1).map(String::as_str).unwrap_or("");
+                    if let Some((n, _)) = note.as_mut() {
+                        match tag {
+                            "step" => n.step = v,
+                            "alter" => n.alter = v.parse().unwrap(),
+                            "octave" => n.octave = v.parse().unwrap(),
+                            "staff" => n.staff = v.parse().unwrap(),
+                            "voice" => n.voice = v.parse().unwrap(),
+                            "duration" => n.duration_div = v.parse().unwrap(),
                             _ => {}
                         }
+                    } else if tag == "sign" && parent == "clef" {
+                        clefs[clef_no - 1] = match v.as_str() {
+                            "G" => "treble".to_string(),
+                            "F" => "bass".to_string(),
+                            other => other.to_string(),
+                        };
+                        // A clef at the start of a measure is in force for the whole measure.
+                        if cursor == 0 {
+                            measures.last_mut().unwrap().clefs = clefs.clone();
+                        }
+                    } else if tag == "duration" && (parent == "backup" || parent == "forward") {
+                        move_dur = v.parse().unwrap();
                     }
                 }
                 Event::End(e) => {
                     path.pop();
-                    if e.name().as_ref() == b"note" {
-                        let c = cur.take().unwrap();
-                        if !rest {
-                            notes.push(c);
+                    match e.name().as_ref() {
+                        b"note" => {
+                            let (mut n, rest) = note.take().unwrap();
+                            if n.chord {
+                                n.onset_div = last_onset;
+                            } else {
+                                n.onset_div = cursor;
+                                last_onset = cursor;
+                                cursor += n.duration_div;
+                            }
+                            if !rest {
+                                notes.push(n);
+                            }
                         }
+                        b"backup" => cursor -= move_dur,
+                        b"forward" => cursor += move_dur,
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -1097,6 +1270,173 @@ mod tests {
             buf.clear();
         }
         (measures, notes)
+    }
+
+    /// Check `lay` against the document it describes, field by field.
+    fn assert_layout_matches_document(lay: &EngravingLayout, xml: &[u8]) {
+        let (measures, written) = parse_document(xml);
+        assert_eq!(lay.printed_measures.len(), measures.len());
+        for (pm, m) in lay.printed_measures.iter().zip(&measures) {
+            assert_eq!(
+                (pm.number, pm.implicit, pm.clefs.clone()),
+                (m.number, m.implicit, m.clefs.clone()),
+                "measure {}",
+                m.number
+            );
+        }
+        let rows = lay.notes.as_ref().unwrap();
+        assert_eq!(rows.len(), written.len());
+        for (k, (r, w)) in rows.iter().zip(&written).enumerate() {
+            let got = ParsedNote {
+                measure_index: r.measure_index,
+                measure: r.measure,
+                staff: r.staff,
+                voice: r.voice,
+                onset_div: r.onset_div,
+                duration_div: r.duration_div,
+                step: r.step.clone(),
+                alter: r.alter,
+                octave: r.octave,
+                grace: r.grace,
+                chord: r.chord,
+                tie_start: r.tie_start,
+                tie_stop: r.tie_stop,
+            };
+            assert_eq!(&got, w, "note {k}");
+            assert_eq!(r.index, k);
+        }
+    }
+
+    #[test]
+    fn layout_matches_a_notation_rich_document_written_as_before() {
+        // The fixtures were written by the engraver before the layout existed (same input).
+        const BEFORE_DEFAULT: &[u8] =
+            include_bytes!("../tests/fixtures/notation_piece_default.musicxml");
+        const BEFORE_EASY: &[u8] = include_bytes!("../tests/fixtures/notation_piece_easy.musicxml");
+        let (grid, notes) = notation_piece();
+        let grid_inp = GridInput::from_v2(&grid);
+        let lmeta = LayoutMetadata {
+            metre_segments: None,
+            metre_qpb_segments: None,
+            pickup_quarters: None,
+            bar_start_quarters: None,
+        };
+        let meta = EngravingPipelineMetadata::default();
+        let engrave = |opts: &EngravingOptions| {
+            engrave_score_to_musicxml_bytes(
+                &notes,
+                &[],
+                0,
+                "major",
+                Some("Notation"),
+                None,
+                &grid_inp,
+                &lmeta,
+                Some(&grid),
+                &meta,
+                opts,
+            )
+            .unwrap()
+        };
+        let easy = EngravingOptions {
+            simplify: Some("easy".to_string()),
+            ..EngravingOptions::default()
+        };
+        assert_eq!(engrave(&EngravingOptions::default()).xml_bytes, BEFORE_DEFAULT);
+        assert_eq!(engrave(&easy).xml_bytes, BEFORE_EASY);
+
+        for (base, before) in [
+            (EngravingOptions::default(), Some(BEFORE_DEFAULT)),
+            (easy, Some(BEFORE_EASY)),
+            (
+                EngravingOptions {
+                    simplify: Some("clean".to_string()),
+                    detect_repeats: false,
+                    ..EngravingOptions::default()
+                },
+                None,
+            ),
+        ] {
+            let out = engrave(&EngravingOptions {
+                describe_layout: true,
+                layout_notes: true,
+                ..base.clone()
+            });
+            if let Some(before) = before {
+                assert_eq!(out.xml_bytes, before);
+            }
+            let lay = out.layout.unwrap();
+            assert_layout_matches_document(&lay, &out.xml_bytes);
+            let pm = &lay.printed_measures;
+            assert!(pm[0].implicit && pm[0].number == 0, "pickup");
+            assert_eq!(pm[0].passes[0].unfolded_measure, 0);
+            assert!(pm.iter().any(|m| m.clefs[1] == "treble"), "clef change on staff 2");
+            let rows = lay.notes.as_ref().unwrap();
+            assert!(rows.iter().any(|r| r.grace));
+            assert!(rows.iter().any(|r| r.tie_start) && rows.iter().any(|r| r.tie_stop));
+            // Identity survives simplification (which drops chord notes here): the row's
+            // note_index and note_id name the same input note, with the written pitch.
+            for r in rows {
+                let src = &notes[r.note_index.unwrap()];
+                assert_eq!(r.note_id.as_deref(), Some(src.note_id.as_str()));
+                assert_eq!(r.pitch, src.pitch);
+            }
+            if base.simplify.as_deref() == Some("easy") {
+                let kept: std::collections::BTreeSet<usize> =
+                    rows.iter().filter_map(|r| r.note_index).collect();
+                assert!(kept.len() < notes.len(), "easy drops notes");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_of_an_empty_score_agrees_with_its_repeat_map() {
+        let grid = BeatGridV2::new(
+            vec![0.0, 0.5, 1.0, 1.5],
+            vec![0],
+            Vec::new(),
+            0,
+            120.0,
+            vec![0.9; 4],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let grid_inp = GridInput::from_v2(&grid);
+        let lmeta = LayoutMetadata {
+            metre_segments: None,
+            metre_qpb_segments: None,
+            pickup_quarters: None,
+            bar_start_quarters: None,
+        };
+        let out = engrave_score_to_musicxml_bytes(
+            &[],
+            &[],
+            0,
+            "major",
+            None,
+            None,
+            &grid_inp,
+            &lmeta,
+            Some(&grid),
+            &EngravingPipelineMetadata::default(),
+            &EngravingOptions {
+                describe_layout: true,
+                layout_notes: true,
+                ..EngravingOptions::default()
+            },
+        )
+        .unwrap();
+        let lay = out.layout.unwrap();
+        assert_layout_matches_document(&lay, &out.xml_bytes);
+        for m in &lay.printed_measures {
+            let v = lay
+                .repeat_map
+                .visual_measure_times
+                .iter()
+                .find(|v| v.visual_measure == m.number);
+            assert_eq!(v.map(|v| v.passes.clone()).unwrap_or_default(), m.passes);
+        }
+        assert!(lay.notes.unwrap().is_empty());
     }
 
     #[test]
@@ -1152,29 +1492,14 @@ mod tests {
             assert_eq!(lay.schema_version, 1);
             assert_eq!(lay.divisions, DIVISIONS_PER_QUARTER);
 
-            let (measures, written) = parse_written(&out.xml_bytes);
-            let printed: Vec<i32> = lay.printed_measures.iter().map(|m| m.number).collect();
-            assert_eq!(printed, measures);
+            assert_layout_matches_document(&lay, &out.xml_bytes);
             let rows = lay.notes.as_ref().unwrap();
-            assert_eq!(rows.len(), written.len());
-            for (k, (row, w)) in rows.iter().zip(&written).enumerate() {
-                assert_eq!(row.index, k);
-                assert_eq!(
-                    (row.measure, row.step.clone(), row.alter, row.octave, row.chord, row.staff),
-                    w.clone(),
-                    "note {k}"
-                );
-                assert_eq!(lay.printed_measures[row.measure_index].number, row.measure);
-                assert!(row.note_id.is_some() && row.note_index.is_some(), "note {k}");
-            }
-            if base.simplify.is_none() {
-                // Without simplification every written note maps back to an input note with the
-                // same pitch.
-                for row in rows {
-                    let src = &notes[row.note_index.unwrap()];
-                    assert_eq!(Some(&src.note_id), row.note_id.as_ref());
-                    assert_eq!(src.pitch, row.pitch);
-                }
+            assert!(rows.iter().all(|r| r.note_id.is_some() && r.note_index.is_some()));
+            // Every written note maps back to the input note it was written from.
+            for row in rows {
+                let src = &notes[row.note_index.unwrap()];
+                assert_eq!(Some(&src.note_id), row.note_id.as_ref());
+                assert_eq!(src.pitch, row.pitch);
             }
             // Every unfolded measure is played by exactly one printed measure, in time order.
             let mut played: Vec<(i32, f64)> = lay

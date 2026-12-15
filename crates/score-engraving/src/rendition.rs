@@ -3,6 +3,8 @@
 //! comes from. Built from the planned document and the writer's note log, so it cannot disagree
 //! with the MusicXML it accompanies.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use score_domain::events::QuantizedNote;
@@ -16,16 +18,9 @@ use crate::planning::EngravingDocument;
 /// Schema version of [`EngravingLayout`] as serialized at the C interface.
 pub const ENGRAVING_LAYOUT_SCHEMA_VERSION: u32 = 1;
 
-/// One time a printed measure is played in the recording.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MeasurePass {
-    /// 1 for the first time through, 2 for the repeat.
-    pub pass_index: i32,
-    /// The unfolded measure played on this pass.
-    pub unfolded_measure: i32,
-    pub start_sec: f64,
-    pub end_sec: f64,
-}
+/// One time a printed measure is played in the recording (the repeat map's own pass record:
+/// `pass_index` 1 for the first time through, 2 for the repeat).
+pub use crate::interpretation::repeats::RepeatPassTime as MeasurePass;
 
 /// One `<measure>` element of the document, in document order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,9 +62,10 @@ pub struct LayoutNote {
     pub chord: bool,
     pub tie_start: bool,
     pub tie_stop: bool,
-    /// Index of the source note among the notes engraved for this rendition.
+    /// Index of the source note in the score's notes (the notes this engraving was made from,
+    /// in score-JSON order); `None` if it has no counterpart there.
     pub note_index: Option<usize>,
-    /// `note_id` of that source note (the score's note id).
+    /// `note_id` of the source note.
     pub note_id: Option<String>,
 }
 
@@ -82,7 +78,7 @@ pub struct EngravingLayout {
     /// Whether any repeat is folded in this rendition.
     pub folded: bool,
     pub printed_measures: Vec<PrintedMeasure>,
-    /// Unfolded measures of this rendition with their recording times.
+    /// Unfolded measures of this rendition with their recording times (empty without notes).
     pub measure_map: Vec<MeasureMapEntry>,
     /// Repeat structure of this rendition (`folded: false` and no repeats when nothing is folded).
     pub repeat_map: RepeatMapPayload,
@@ -92,43 +88,35 @@ pub struct EngravingLayout {
 }
 
 /// Assemble the layout of `doc`. `written` is the writer's note log for the same document,
-/// `notes` the note slice that was engraved, `repeat_map` the repeat payload the document was
-/// planned with and `measure_map` the unfolded measure map of `notes`.
+/// `engraved` the note slice the writer's source indices refer to, `score_notes` the score's notes
+/// (for `note_index`), `repeat_map` the repeat payload the document was planned with and
+/// `measure_map` the unfolded measure map of `engraved`.
 pub fn build_engraving_layout(
     doc: &EngravingDocument,
     written: Option<&[WrittenNote]>,
-    notes: &[QuantizedNote],
+    engraved: &[QuantizedNote],
+    score_notes: &[QuantizedNote],
     repeat_map: RepeatMapPayload,
     measure_map: Vec<MeasureMapEntry>,
 ) -> EngravingLayout {
     let folded = repeat_map.folded && !repeat_map.repeats.is_empty();
+    // The repeat payload is the authority for passes (folded or not); the measure map only fills
+    // in measures it does not list.
+    let visual_passes: HashMap<i32, &[MeasurePass]> = repeat_map
+        .visual_measure_times
+        .iter()
+        .map(|v| (v.visual_measure, v.passes.as_slice()))
+        .collect();
+    let mm_by_measure: HashMap<i32, &MeasureMapEntry> =
+        measure_map.iter().map(|e| (e.measure, e)).collect();
     let printed_measures = doc
         .measures
         .iter()
         .map(|m| {
-            let from_repeats = if folded {
-                repeat_map
-                    .visual_measure_times
-                    .iter()
-                    .find(|v| v.visual_measure == m.measure_num)
-                    .map(|v| {
-                        v.passes
-                            .iter()
-                            .map(|p| MeasurePass {
-                                pass_index: p.pass_index,
-                                unfolded_measure: p.unfolded_measure,
-                                start_sec: p.start_sec,
-                                end_sec: p.end_sec,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-            } else {
-                None
-            };
-            let passes = from_repeats.unwrap_or_else(|| {
-                measure_map
-                    .iter()
-                    .find(|e| e.measure == m.source_measure)
+            let passes = match visual_passes.get(&m.measure_num) {
+                Some(p) => p.to_vec(),
+                None => mm_by_measure
+                    .get(&m.source_measure)
                     .map(|e| {
                         vec![MeasurePass {
                             pass_index: 1,
@@ -137,8 +125,8 @@ pub fn build_engraving_layout(
                             end_sec: e.end_sec,
                         }]
                     })
-                    .unwrap_or_default()
-            });
+                    .unwrap_or_default(),
+            };
             PrintedMeasure {
                 number: m.measure_num,
                 implicit: m.implicit,
@@ -151,29 +139,40 @@ pub fn build_engraving_layout(
         .collect();
 
     let notes_out = written.map(|rows| {
+        let score_index: HashMap<&str, usize> = score_notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.note_id.as_str(), i))
+            .collect();
         rows.iter()
             .enumerate()
-            .map(|(index, w)| LayoutNote {
-                index,
-                measure_index: w.measure_index,
-                measure: w.measure_number,
-                staff: w.staff,
-                voice: w.voice,
-                onset_div: w.onset_div,
-                duration_div: w.duration_div,
-                pitch: w.pitch,
-                step: w.step.clone(),
-                alter: w.alter,
-                octave: w.octave,
-                grace: w.grace,
-                chord: w.chord,
-                tie_start: w.tie_start,
-                tie_stop: w.tie_stop,
-                note_index: w.source_index,
-                note_id: w
+            .map(|(index, w)| {
+                let note_id = w
                     .source_index
-                    .and_then(|i| notes.get(i))
-                    .map(|n| n.note_id.clone()),
+                    .and_then(|i| engraved.get(i))
+                    .map(|n| n.note_id.clone());
+                let note_index = note_id
+                    .as_deref()
+                    .and_then(|id| score_index.get(id).copied());
+                LayoutNote {
+                    index,
+                    measure_index: w.measure_index,
+                    measure: w.measure_number,
+                    staff: w.staff,
+                    voice: w.voice,
+                    onset_div: w.onset_div,
+                    duration_div: w.duration_div,
+                    pitch: w.pitch,
+                    step: w.step.clone(),
+                    alter: w.alter,
+                    octave: w.octave,
+                    grace: w.grace,
+                    chord: w.chord,
+                    tie_start: w.tie_start,
+                    tie_stop: w.tie_stop,
+                    note_index,
+                    note_id,
+                }
             })
             .collect()
     });

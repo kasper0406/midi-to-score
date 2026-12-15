@@ -2234,11 +2234,13 @@ pub unsafe extern "C" fn mts_result_engrave(
                 "out_musicxml and out_layout_json must not be null",
             );
         }
-        if std::ptr::eq(out_musicxml, out_layout_json) {
+        if std::ptr::eq(out_musicxml, out_layout_json)
+            || (!out_musicxml_len.is_null() && std::ptr::eq(out_musicxml_len, out_layout_len))
+        {
             return fail_with(
                 &mut r.last_error,
                 MTS_Status::InvalidArgument,
-                "out_musicxml and out_layout_json must be different pointers",
+                "the musicxml and layout outputs must be different pointers",
             );
         }
 
@@ -2957,6 +2959,15 @@ mod tests {
                 MTS_Status::InvalidArgument as i32
             );
             assert!(same.is_null());
+            let (mut lx, mut lj, mut shared_len) =
+                (1usize as *mut c_char, 1usize as *mut c_char, 7u64);
+            let len_p: *mut u64 = &mut shared_len;
+            assert_eq!(
+                mts_result_engrave(res, ptr::null(), &mut lx, len_p, &mut lj, len_p),
+                MTS_Status::InvalidArgument as i32
+            );
+            assert!(lx.is_null() && lj.is_null());
+            assert_eq!(shared_len, 0);
 
             // Invalid re-engrave JSON sets result last error cleanly
             let bad_re = CString::new(r#"{"simplify":"bogus"}"#).unwrap();
