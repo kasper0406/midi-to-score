@@ -10,7 +10,7 @@ use score_domain::numeric::round_ties_even;
 use crate::interpretation::ottava::{ClefSegment, OttavaConfig};
 use crate::interpretation::ornaments::{BeatGridContext, RolledChordConfig};
 use crate::interpretation::repeats::{
-    detect_repeat_sections, repeat_map_violates_velocity_contrast, ArpeggiateDirection,
+    detect_repeat_sections, repeat_map_violates_velocity_contrast, unfolded_repeat_map, ArpeggiateDirection,
     RepeatBarInput, RepeatConfig, RepeatMapPayload, RepeatSpan,
 };
 use crate::interpretation::simplify::{
@@ -92,9 +92,6 @@ pub struct EngravedMusicXmlOutput {
     pub layout: Option<EngravingLayout>,
 }
 
-/// `min_bars` large enough that repeat detection returns the unfolded payload straight away.
-const NO_REPEATS_MIN_BARS: usize = (i32::MAX / 4) as usize;
-
 /// Callback bridge for non-native beat grids passed from external callers (e.g. duck-typed Python grids).
 pub trait PipelineGridCallbacks: SimplifyGridCallbacks {
     fn beat_to_sec(&mut self, beat: f64) -> Option<f64>;
@@ -116,7 +113,47 @@ pub fn detect_repeat_sections_native_with<F>(
     config: &RepeatConfig,
     arpeggiate_by_index: Option<&HashMap<usize, String>>,
     max_bar_vel_diff: Option<f64>,
+    custom_beat_to_sec: Option<F>,
+) -> RepeatMapPayload
+where
+    F: FnMut(f64) -> Option<f64>,
+{
+    repeat_map_native_with(
+        notes,
+        pedal_lines,
+        key_fifths,
+        key_mode,
+        grid,
+        layout_meta,
+        explicit_grid_v2,
+        key_segments,
+        tempo_segments,
+        config,
+        arpeggiate_by_index,
+        max_bar_vel_diff,
+        custom_beat_to_sec,
+        true,
+    )
+}
+
+/// Repeat payload of the unfolded layout: with `detect`, repeat detection under `config`;
+/// without, the payload that folds nothing (every measure once, with its recording times).
+#[allow(clippy::too_many_arguments)]
+fn repeat_map_native_with<F>(
+    notes: &[QuantizedNote],
+    pedal_lines: &[PedalLine],
+    key_fifths: i32,
+    key_mode: &str,
+    grid: &GridInput<'_>,
+    layout_meta: &LayoutMetadata<'_>,
+    explicit_grid_v2: Option<&BeatGridV2>,
+    key_segments: Option<&[(i32, i32, i32, String)]>,
+    tempo_segments: Option<&[(i32, i32, f64)]>,
+    config: &RepeatConfig,
+    arpeggiate_by_index: Option<&HashMap<usize, String>>,
+    max_bar_vel_diff: Option<f64>,
     mut custom_beat_to_sec: Option<F>,
+    detect: bool,
 ) -> RepeatMapPayload
 where
     F: FnMut(f64) -> Option<f64>,
@@ -143,7 +180,7 @@ where
         };
 
     let min_bars = config.min_bars.max(1) as i32;
-    let need_detect = last_m >= 2 * min_bars && !notes.is_empty();
+    let need_detect = detect && last_m >= 2 * min_bars && !notes.is_empty();
 
     let tempo_by_measure: BTreeMap<i32, f64> = if need_detect {
         let pairs: Vec<(i32, i32)> = (first_m..=last_m).map(|m| (m, m)).collect();
@@ -235,6 +272,9 @@ where
     }
 
     let m_layout = layout.to_measure_layout();
+    if !detect {
+        return unfolded_repeat_map(&m_layout, &bars);
+    }
     let arp_dirs: Option<HashMap<usize, ArpeggiateDirection>> = arpeggiate_by_index.map(|raw| {
         raw.iter()
             .filter_map(|(&idx, s)| ArpeggiateDirection::parse(s).map(|d| (idx, d)))
@@ -620,7 +660,7 @@ pub fn engrave_score_to_musicxml_bytes_with(
         meta.repeat_map.as_ref()
     };
     let mut cached_dyn_compatible = true;
-    if let Some(ex_rm) = existing_rm.filter(|r| r.folded) {
+    if let Some(ex_rm) = existing_rm.filter(|r| r.folded && options.detect_repeats) {
         if repeat_map_violates_velocity_contrast_native(
             &work_notes,
             pedal_lines,
@@ -642,7 +682,7 @@ pub fn engrave_score_to_musicxml_bytes_with(
         let cb_rep = callbacks
             .as_deref_mut()
             .map(|c| move |bp: f64| c.beat_to_sec(bp));
-        let unfolded_rm = detect_repeat_sections_native_with(
+        let unfolded_rm = repeat_map_native_with(
             &work_notes,
             pedal_lines,
             key_fifths,
@@ -652,13 +692,11 @@ pub fn engrave_score_to_musicxml_bytes_with(
             explicit_grid_v2,
             meta.key_segments.as_deref(),
             meta.tempo_segments.as_deref(),
-            &RepeatConfig {
-                min_bars: NO_REPEATS_MIN_BARS,
-                ..RepeatConfig::default()
-            },
+            &RepeatConfig::default(),
             arpeggiate_by_index.as_ref(),
             Some(options.max_bar_vel_diff),
             cb_rep,
+            false,
         );
         active_repeat_spec = Some(repeat_payload_to_spec(&unfolded_rm));
         effective_repeat_map = Some(unfolded_rm);
@@ -1390,17 +1428,10 @@ mod tests {
     }
 
     #[test]
-    fn layout_of_an_empty_score_agrees_with_its_repeat_map() {
-        let grid = BeatGridV2::new(
-            vec![0.0, 0.5, 1.0, 1.5],
-            vec![0],
-            Vec::new(),
-            0,
-            120.0,
-            vec![0.9; 4],
-            Vec::new(),
-            BTreeMap::new(),
-        );
+    fn layout_note_index_is_none_for_ambiguous_ids() {
+        let (grid, mut notes) = notation_piece();
+        notes[2].note_id = notes[1].note_id.clone();
+        notes[3].note_id.clear();
         let grid_inp = GridInput::from_v2(&grid);
         let lmeta = LayoutMetadata {
             metre_segments: None,
@@ -1409,7 +1440,7 @@ mod tests {
             bar_start_quarters: None,
         };
         let out = engrave_score_to_musicxml_bytes(
-            &[],
+            &notes,
             &[],
             0,
             "major",
@@ -1426,17 +1457,81 @@ mod tests {
             },
         )
         .unwrap();
-        let lay = out.layout.unwrap();
-        assert_layout_matches_document(&lay, &out.xml_bytes);
-        for m in &lay.printed_measures {
-            let v = lay
-                .repeat_map
-                .visual_measure_times
-                .iter()
-                .find(|v| v.visual_measure == m.number);
-            assert_eq!(v.map(|v| v.passes.clone()).unwrap_or_default(), m.passes);
+        let rows = out.layout.unwrap().notes.unwrap();
+        let ambiguous = [notes[1].note_id.clone(), String::new()];
+        let mut seen = 0;
+        for r in &rows {
+            let id = r.note_id.clone().unwrap();
+            if ambiguous.contains(&id) {
+                assert_eq!(r.note_index, None, "{id:?}");
+                seen += 1;
+            } else {
+                assert_eq!(notes[r.note_index.unwrap()].note_id, id);
+            }
         }
-        assert!(lay.notes.unwrap().is_empty());
+        assert!(seen >= 3, "the three affected notes are written");
+    }
+
+    #[test]
+    fn layout_of_an_empty_score_agrees_with_its_repeat_map() {
+        // With a few beats, and with no beats at all (what the engine hands over for an empty
+        // piece): the printed measure's passes are the repeat payload's, never contradicting it.
+        for beats in [vec![0.0, 0.5, 1.0, 1.5], Vec::new()] {
+            let n = beats.len();
+            let grid = BeatGridV2::new(
+                beats,
+                if n > 0 { vec![0] } else { Vec::new() },
+                Vec::new(),
+                0,
+                120.0,
+                vec![0.9; n],
+                Vec::new(),
+                BTreeMap::new(),
+            );
+            let grid_inp = GridInput::from_v2(&grid);
+            let lmeta = LayoutMetadata {
+                metre_segments: None,
+                metre_qpb_segments: None,
+                pickup_quarters: None,
+                bar_start_quarters: None,
+            };
+            let out = engrave_score_to_musicxml_bytes(
+                &[],
+                &[],
+                0,
+                "major",
+                None,
+                None,
+                &grid_inp,
+                &lmeta,
+                Some(&grid),
+                &EngravingPipelineMetadata::default(),
+                &EngravingOptions {
+                    describe_layout: true,
+                    layout_notes: true,
+                    ..EngravingOptions::default()
+                },
+            )
+            .unwrap();
+            let lay = out.layout.unwrap();
+            assert_layout_matches_document(&lay, &out.xml_bytes);
+            assert!(!lay.printed_measures.is_empty(), "{n} beats");
+            if n == 0 {
+                assert!(lay.measure_map.is_empty());
+            }
+            for m in &lay.printed_measures {
+                let v = lay
+                    .repeat_map
+                    .visual_measure_times
+                    .iter()
+                    .find(|v| v.visual_measure == m.number);
+                if let Some(v) = v {
+                    assert!(!v.passes.is_empty());
+                    assert_eq!(v.passes, m.passes, "{n} beats");
+                }
+            }
+            assert!(lay.notes.unwrap().is_empty());
+        }
     }
 
     #[test]

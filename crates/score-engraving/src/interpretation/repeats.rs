@@ -793,6 +793,20 @@ fn cand_tie_cmp(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 }
 
 /// Detect non-overlapping, non-nested verbatim repeat sections without mutating inputs.
+/// The repeat payload of an engraving that folds nothing: every measure printed once, with its
+/// recording times from `bars`.
+pub fn unfolded_repeat_map(layout: &MeasureLayout, bars: &[RepeatBarInput]) -> RepeatMapPayload {
+    let starts_sec: HashMap<i32, f64> = bars.iter().map(|b| (b.measure, b.start_sec)).collect();
+    let ends_sec: HashMap<i32, f64> = bars.iter().map(|b| (b.measure, b.end_sec)).collect();
+    build_repeat_map_payload(
+        &[],
+        layout.first_measure,
+        layout.last_measure,
+        &starts_sec,
+        &ends_sec,
+    )
+}
+
 pub fn detect_repeat_sections(
     notes: &[QuantizedNote],
     layout: &MeasureLayout,

@@ -63,7 +63,8 @@ pub struct LayoutNote {
     pub tie_start: bool,
     pub tie_stop: bool,
     /// Index of the source note in the score's notes (the notes this engraving was made from,
-    /// in score-JSON order); `None` if it has no counterpart there.
+    /// in score-JSON order), matched by `note_id`; `None` if that id is empty or not unique there
+    /// (engine scores always have unique ids).
     pub note_index: Option<usize>,
     /// `note_id` of the source note.
     pub note_id: Option<String>,
@@ -139,11 +140,16 @@ pub fn build_engraving_layout(
         .collect();
 
     let notes_out = written.map(|rows| {
-        let score_index: HashMap<&str, usize> = score_notes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.note_id.as_str(), i))
-            .collect();
+        // Index by id; an id that is empty or not unique among the score's notes resolves to no
+        // index rather than to an arbitrary one of its notes.
+        let mut score_index: HashMap<&str, Option<usize>> = HashMap::new();
+        for (i, n) in score_notes.iter().enumerate() {
+            score_index
+                .entry(n.note_id.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+        score_index.remove("");
         rows.iter()
             .enumerate()
             .map(|(index, w)| {
@@ -153,7 +159,7 @@ pub fn build_engraving_layout(
                     .map(|n| n.note_id.clone());
                 let note_index = note_id
                     .as_deref()
-                    .and_then(|id| score_index.get(id).copied());
+                    .and_then(|id| score_index.get(id).copied().flatten());
                 LayoutNote {
                     index,
                     measure_index: w.measure_index,

@@ -2234,9 +2234,22 @@ pub unsafe extern "C" fn mts_result_engrave(
                 "out_musicxml and out_layout_json must not be null",
             );
         }
-        if std::ptr::eq(out_musicxml, out_layout_json)
-            || (!out_musicxml_len.is_null() && std::ptr::eq(out_musicxml_len, out_layout_len))
-        {
+        // Every output location the caller supplied must be distinct (no overlapping storage).
+        let spans: Vec<(usize, usize)> = [
+            (out_musicxml as usize, std::mem::size_of::<*mut c_char>()),
+            (out_layout_json as usize, std::mem::size_of::<*mut c_char>()),
+            (out_musicxml_len as usize, std::mem::size_of::<u64>()),
+            (out_layout_len as usize, std::mem::size_of::<u64>()),
+        ]
+        .into_iter()
+        .filter(|&(addr, _)| addr != 0)
+        .collect();
+        let overlapping = spans.iter().enumerate().any(|(i, &(a, la))| {
+            spans[i + 1..]
+                .iter()
+                .any(|&(b, lb)| a < b.saturating_add(lb) && b < a.saturating_add(la))
+        });
+        if overlapping {
             return fail_with(
                 &mut r.last_error,
                 MTS_Status::InvalidArgument,
@@ -2968,6 +2981,16 @@ mod tests {
             );
             assert!(lx.is_null() && lj.is_null());
             assert_eq!(shared_len, 0);
+            // A length pointer sharing storage with a string output.
+            let mut slot: u64 = 0;
+            let slot_p: *mut u64 = &mut slot;
+            let mut lj = 1usize as *mut c_char;
+            assert_eq!(
+                mts_result_engrave(res, ptr::null(), slot_p as *mut *mut c_char, ptr::null_mut(), &mut lj, slot_p),
+                MTS_Status::InvalidArgument as i32
+            );
+            assert!(lj.is_null());
+            assert_eq!(slot, 0);
 
             // Invalid re-engrave JSON sets result last error cleanly
             let bad_re = CString::new(r#"{"simplify":"bogus"}"#).unwrap();

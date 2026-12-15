@@ -269,8 +269,8 @@ int32_t mts_result_re_engrave_musicxml(
  * with measure, staff, voice, onset/duration in divisions, pitch and spelling, grace/chord/tie
  * flags, and the index (in the score JSON's notes) and id of the score note it was written
  * from. Both outputs are owned (free each with `mts_string_free`); on failure both are NULL and
- * lengths 0. `out_musicxml` and `out_layout_json` are required and must differ; the length
- * pointers may be NULL and, when both are given, must differ.
+ * lengths 0. `out_musicxml` and `out_layout_json` are required, the length pointers may be
+ * NULL, and every output location given must be distinct (no shared or overlapping storage).
  */
 int32_t mts_result_engrave(
     MTS_Result *result,
