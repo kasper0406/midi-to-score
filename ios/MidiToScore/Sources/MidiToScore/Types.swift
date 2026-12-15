@@ -417,6 +417,41 @@ public struct DiagnosticsPayload: Sendable, Hashable, Codable {
     }
 }
 
+/// One class (written time signature or pulse grouping) with its mean posterior.
+public struct MetreClassProbability: Sendable, Hashable, Codable {
+    public let id: Int
+    public let label: String
+    public let probability: Double
+}
+
+/// Evidence for the metre of a recording-time range, from `ScoreResult.metreEvidence(startSec:endSec:)`.
+///
+/// `writtenTS` and `pulseGrouping` list every class sorted by probability descending (ties by id
+/// ascending); both are empty when `sampleCount` is 0.
+public struct MetreEvidence: Sendable, Hashable, Codable {
+    public let schemaVersion: Int
+    /// `"beat_metre"` (final BeatMetre run) or `"model1"` (25 Hz fallback).
+    public let source: String
+    public let startSec: Double
+    public let endSec: Double
+    public let sampleCount: Int
+    /// `"beat"` or `"token_25hz"`.
+    public let sampleUnit: String
+    public let writtenTS: [MetreClassProbability]
+    public let pulseGrouping: [MetreClassProbability]
+
+    public enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case source
+        case startSec = "start_sec"
+        case endSec = "end_sec"
+        case sampleCount = "sample_count"
+        case sampleUnit = "sample_unit"
+        case writtenTS = "written_ts"
+        case pulseGrouping = "pulse_grouping"
+    }
+}
+
 internal struct RuntimeModelContractMeta: Decodable, Sendable {
     let file: String
     let coremlPackage: String?

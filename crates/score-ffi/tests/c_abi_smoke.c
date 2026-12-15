@@ -438,6 +438,31 @@ int main(void) {
     ASSERT_TRUE(bad_re_xml == NULL);
     ASSERT_TRUE(mts_result_last_error(result) != NULL);
 
+    /* Metre evidence: owned JSON, ranked posteriors, argument validation */
+    char *ev_json = NULL;
+    uint64_t ev_len = 0;
+    ASSERT_EQ_I32(mts_result_metre_evidence_json(result, 0.0, 1000.0, &ev_json, &ev_len), MTS_STATUS_OK);
+    ASSERT_TRUE(ev_json != NULL && ev_len > 0);
+    ASSERT_EQ_U32((uint32_t)strlen(ev_json), (uint32_t)ev_len);
+    ASSERT_TRUE(strstr(ev_json, "\"schema_version\":1") != NULL);
+    ASSERT_TRUE(strstr(ev_json, "\"source\":\"beat_metre\"") != NULL);
+    ASSERT_TRUE(strstr(ev_json, "\"written_ts\":[{") != NULL);
+    ASSERT_TRUE(strstr(ev_json, "\"pulse_grouping\":[{") != NULL);
+    mts_string_free(ev_json);
+
+    ev_json = NULL;
+    ASSERT_EQ_I32(mts_result_metre_evidence_json(result, 5000.0, 6000.0, &ev_json, NULL), MTS_STATUS_OK);
+    ASSERT_TRUE(strstr(ev_json, "\"sample_count\":0") != NULL);
+    ASSERT_TRUE(strstr(ev_json, "\"written_ts\":[]") != NULL);
+    mts_string_free(ev_json);
+
+    ev_json = NULL;
+    ASSERT_EQ_I32(mts_result_metre_evidence_json(result, 2.0, 2.0, &ev_json, &ev_len), MTS_STATUS_INVALID_ARGUMENT);
+    ASSERT_TRUE(ev_json == NULL && ev_len == 0u);
+    ASSERT_TRUE(mts_result_last_error(result) != NULL);
+    ASSERT_EQ_I32(mts_result_metre_evidence_json(NULL, 0.0, 1.0, &ev_json, &ev_len), MTS_STATUS_NULL_POINTER);
+    ASSERT_EQ_I32(mts_result_metre_evidence_json(result, 0.0, 1.0, NULL, &ev_len), MTS_STATUS_NULL_POINTER);
+
     mts_result_destroy(result);
     mts_session_destroy(session);
 

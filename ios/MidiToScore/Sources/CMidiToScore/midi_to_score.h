@@ -22,8 +22,8 @@ extern "C" {
  * - Borrowed pointers returned by `mts_result_musicxml`, `mts_result_score_json`, and
  *   `mts_result_diagnostics_json` remain valid for the entire lifetime of `MTS_Result` (until
  *   `mts_result_destroy(result)` is called); callers MUST NOT pass them to `mts_string_free`.
- * - Owned strings returned by `mts_result_re_engrave_musicxml` MUST be freed by the caller via
- *   `mts_string_free(ptr)`.
+ * - Owned strings returned by `mts_result_re_engrave_musicxml` and
+ *   `mts_result_metre_evidence_json` MUST be freed by the caller via `mts_string_free(ptr)`.
  * - Borrowed `MTS_TensorView` returned by `mts_buffer_view(buf, &view)` remains valid until
  *   `mts_buffer_release(buf)` is called on that buffer handle.
  * - `MTS_NextAction` returned by `mts_session_next` owns its `request.contract_key`,
@@ -220,6 +220,28 @@ int32_t mts_result_re_engrave_musicxml(
     MTS_Result *result,
     const char *options_json,
     char **out_utf8,
+    uint64_t *out_len
+);
+/* Evidence for the metre of recording time [start_sec, end_sec) (half-open; the same clock as the
+   input note events): written time signatures and pulse groupings ranked by mean posterior
+   (probability descending, ties by id ascending, all classes listed). Owned JSON; free with
+   mts_string_free.
+     {"schema_version":1,"source":"beat_metre","start_sec":12.0,"end_sec":40.5,
+      "sample_count":64,"sample_unit":"beat",
+      "written_ts":[{"id":3,"label":"3/4","probability":0.71},...],
+      "pulse_grouping":[{"id":3,"label":"...","probability":0.69},...]}
+   source "beat_metre": per-beat posteriors of the final BeatMetre run, averaged over the beats
+   whose time lies in the range (sample_unit "beat"). If the result has no BeatMetre outputs, falls
+   back to source "model1": Model 1's 25 Hz written-TS / grouping logits, softmaxed per token and
+   averaged over the tokens in the range (sample_unit "token_25hz"). A range without samples
+   yields sample_count 0 and empty lists (MTS_STATUS_OK). Non-finite start/end or end <= start
+   returns MTS_STATUS_INVALID_ARGUMENT; a result with neither source returns
+   MTS_STATUS_STATE_ERROR. *out_json is NULL and *out_len 0 on failure; out_len may be NULL. */
+int32_t mts_result_metre_evidence_json(
+    const MTS_Result *result,
+    double start_sec,
+    double end_sec,
+    char **out_json,
     uint64_t *out_len
 );
 const char *mts_result_last_error(const MTS_Result *result);
