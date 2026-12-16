@@ -249,7 +249,7 @@ internal final class CoreMLRunner: @unchecked Sendable {
             }
         }
         throw MidiToScoreError.bundleResourceMissing(
-            "could not find .mlmodelc or .mlpackage for '\(contractKey)' in \(bundleURL.path)"
+            "could not find .mlmodelc or .mlpackage for '\(slot.contractKey)' in \(bundleURL.path)"
         )
     }
 

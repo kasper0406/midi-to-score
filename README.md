@@ -140,6 +140,8 @@ JAX_PLATFORMS=cpu python -m scorer.m2.export_nnx \
 ./scripts/build_xcframework.sh
 ```
 
+Optional slices: `MTS_XCFW_SIM_ARCHS=arm64` builds only the Apple-silicon simulator slice (no `x86_64-apple-ios` target needed; default `"arm64 x86_64"`), and `MTS_XCFW_MACOS=0` leaves out the macOS slice (needed only for `swift test` on a Mac), e.g. `MTS_XCFW_SIM_ARCHS=arm64 MTS_XCFW_MACOS=0 ./scripts/build_xcframework.sh`.
+
 Run all workspace Rust tests (`--offline` when cached) and the Linux C ABI smoke test:
 
 ```bash

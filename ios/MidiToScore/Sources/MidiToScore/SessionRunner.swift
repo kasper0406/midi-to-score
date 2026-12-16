@@ -9,7 +9,9 @@ private enum NextStepDecision {
 }
 
 internal actor SessionRunner {
-    private var session: OpaquePointer?
+    /// Owned for the actor's whole life: set once in `init`, destroyed in `deinit`, used only by
+    /// the actor's own methods in between (hence safe to read from the nonisolated `deinit`).
+    nonisolated(unsafe) private let session: OpaquePointer
     private let runner: CoreMLRunner
 
     init(session: OpaquePointer, runner: CoreMLRunner) {
@@ -18,16 +20,11 @@ internal actor SessionRunner {
     }
 
     deinit {
-        if let ptr = session {
-            mts_session_destroy(ptr)
-            session = nil
-        }
+        mts_session_destroy(session)
     }
 
     func run() async throws -> ScoreResult {
-        guard let sess = session else {
-            throw MidiToScoreError.invalidState("session already destroyed")
-        }
+        let sess = session
 
         while true {
             if Task.isCancelled {
