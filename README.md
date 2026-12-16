@@ -133,7 +133,7 @@ JAX_PLATFORMS=cpu python -m scorer.m2.export_nnx \
 
 ### Unified Rust C ABI & iOS 18 Swift Package (`crates/score-ffi` & `ios/MidiToScore`)
 
-- `crates/score-ffi/` exports a complete, Python-free opaque-handle C ABI v1 (`crates/score-ffi/include/midi_to_score.h`) driving `score-engine` (`mts_engine_create`, `mts_session_from_events`, `mts_session_next` / `mts_session_submit`, `mts_session_take_result`, `mts_result_musicxml`, zero-model `mts_result_re_engrave_musicxml`, and refcounted `MTS_Buffer` tensor leasing).
+- `crates/score-ffi/` exports a complete, Python-free opaque-handle C ABI v1 (`crates/score-ffi/include/midi_to_score.h`) driving `score-engine` (`mts_engine_create`, `mts_session_from_events`, `mts_session_next` / `mts_session_submit`, `mts_session_take_result`, `mts_result_musicxml`, zero-model `mts_result_re_engrave_musicxml` and `mts_result_engrave` (MusicXML plus a layout JSON with printed-measure times, clefs and note identity), and refcounted `MTS_Buffer` tensor leasing).
 - `ios/MidiToScore/` provides the Swift 6 / iOS 18+ (`Core ML` + `SwiftPM`) wrapper (`MidiToScore`, `SessionRunner`, `CoreMLRunner`, `ScoreResult`, and `CMidiToScore`). On macOS with Xcode and Apple Rust targets installed (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`), build `ios/MidiToScore/ScoreFFI.xcframework` via:
 
 ```bash

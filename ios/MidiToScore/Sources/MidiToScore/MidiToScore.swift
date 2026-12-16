@@ -61,6 +61,60 @@ public final class ScoreResult: @unchecked Sendable {
         }
     }
 
+    /// Engrave with `options` and describe the result: printed measures with their recording
+    /// times and clefs, and with `includeNotes` the source note of every written note.
+    public func engrave(options: ReEngraveOptions = .init(), includeNotes: Bool = false) throws -> EngravedScore {
+        // One JSONEncoder pass, so the options encode exactly as for `reEngrave` (a
+        // JSONSerialization round trip could re-print floating-point values).
+        let jsonData: Data
+        do {
+            jsonData = try JSONEncoder().encode(EngraveRequest(options: options, includeNotes: includeNotes))
+        } catch {
+            throw MidiToScoreError.encodingError("failed to encode ReEngraveOptions: \(error)")
+        }
+        guard let jsonString = String(data: jsonData, encoding: .utf8) else {
+            throw MidiToScoreError.encodingError("failed to convert ReEngraveOptions JSON to UTF-8")
+        }
+
+        let (xml, layoutJSON): (String, String) = try jsonString.withCString { cOpts in
+            lock.lock()
+            defer { lock.unlock() }
+            guard let res = handle else {
+                throw MidiToScoreError.invalidState("ScoreResult handle already destroyed")
+            }
+            var xmlPtr: UnsafeMutablePointer<CChar>?
+            var xmlLen: UInt64 = 0
+            var layPtr: UnsafeMutablePointer<CChar>?
+            var layLen: UInt64 = 0
+            try CBridgeError.checkStatus(
+                mts_result_engrave(res, cOpts, &xmlPtr, &xmlLen, &layPtr, &layLen)
+            ) {
+                mts_result_last_error(res)
+            }
+            defer {
+                mts_string_free(xmlPtr)
+                mts_string_free(layPtr)
+            }
+            guard let xmlPtr, let layPtr else {
+                throw MidiToScoreError.nullPointer("mts_result_engrave returned a null pointer")
+            }
+            guard
+                let xml = String(bytes: UnsafeRawBufferPointer(start: xmlPtr, count: Int(xmlLen)), encoding: .utf8),
+                let lay = String(bytes: UnsafeRawBufferPointer(start: layPtr, count: Int(layLen)), encoding: .utf8)
+            else {
+                throw MidiToScoreError.encodingError("engraving output is not valid UTF-8")
+            }
+            return (xml, lay)
+        }
+        let layout: EngravingLayout
+        do {
+            layout = try JSONDecoder().decode(EngravingLayout.self, from: Data(layoutJSON.utf8))
+        } catch {
+            throw MidiToScoreError.encodingError("failed to decode EngravingLayout: \(error)")
+        }
+        return EngravedScore(musicXML: xml, layoutJSON: layoutJSON, layout: layout)
+    }
+
     public func reEngrave(options: ReEngraveOptions = .init()) throws -> String {
         let jsonData: Data
         do {
@@ -364,5 +418,23 @@ public final class MidiToScore: @unchecked Sendable {
             return try string.withCString { try body($0) }
         }
         return try body(nil)
+    }
+}
+
+/// `ReEngraveOptions` plus `include_notes`, encoded as one JSON object.
+internal struct EngraveRequest: Encodable {
+    let options: ReEngraveOptions
+    let includeNotes: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case includeNotes = "include_notes"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try options.encode(to: encoder)
+        if includeNotes {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(true, forKey: .includeNotes)
+        }
     }
 }

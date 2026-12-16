@@ -428,7 +428,49 @@ int main(void) {
     ASSERT_TRUE(re_xml != NULL && re_len > 0);
     ASSERT_EQ_U32((uint32_t)strlen(re_xml), (uint32_t)re_len);
     ASSERT_TRUE(strstr(re_xml, "<work-title>Easy C Smoke</work-title>") != NULL);
+
+    /* Engrave with layout: same MusicXML as the plain re-engrave, plus an owned layout JSON. */
+    char *lay_xml = NULL;
+    char *lay_json = NULL;
+    uint64_t lay_xml_len = 0;
+    uint64_t lay_json_len = 0;
+    ASSERT_EQ_I32(
+        mts_result_engrave(
+            result,
+            "{\"simplify\":\"easy\",\"title\":\"Easy C Smoke\",\"include_notes\":true}",
+            &lay_xml,
+            &lay_xml_len,
+            &lay_json,
+            &lay_json_len
+        ),
+        MTS_STATUS_OK
+    );
+    ASSERT_TRUE(lay_xml != NULL && lay_json != NULL);
+    ASSERT_EQ_U32((uint32_t)lay_xml_len, (uint32_t)re_len);
+    ASSERT_TRUE(strcmp(lay_xml, re_xml) == 0);
+    ASSERT_EQ_U32((uint32_t)strlen(lay_json), (uint32_t)lay_json_len);
+    ASSERT_TRUE(strstr(lay_json, "\"schema_version\":1") != NULL);
+    ASSERT_TRUE(strstr(lay_json, "\"printed_measures\"") != NULL);
+    ASSERT_TRUE(strstr(lay_json, "\"note_id\"") != NULL);
+    mts_string_free(lay_xml);
+    mts_string_free(lay_json);
     mts_string_free(re_xml);
+
+    /* Contradictory options: both outputs stay NULL. */
+    lay_xml = (char *)1;
+    lay_json = (char *)1;
+    ASSERT_EQ_I32(
+        mts_result_engrave(
+            result,
+            "{\"detect_repeats\":false,\"repeat_config\":{\"min_bars\":8}}",
+            &lay_xml,
+            NULL,
+            &lay_json,
+            NULL
+        ),
+        MTS_STATUS_INVALID_ARGUMENT
+    );
+    ASSERT_TRUE(lay_xml == NULL && lay_json == NULL);
 
     char *bad_re_xml = NULL;
     ASSERT_EQ_I32(
