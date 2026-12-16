@@ -138,4 +138,42 @@ final class MidiToScoreTests: XCTestCase {
             XCTAssertNil(r.1)
         }
     }
+
+    private func decodeMetadata(_ extra: String) throws -> ScoreMetadataPayload {
+        let json = """
+        {"model2_decoded":true,"model2_two_pass":true,"scale_probs":null,"num_segments":1,
+         "pickup_quarters":0.0,"bar_start_quarters":[0.0,4.0],"measure_map":[],
+         "trim_offset_sec":0.65\(extra)}
+        """
+        return try JSONDecoder().decode(ScoreMetadataPayload.self, from: Data(json.utf8))
+    }
+
+    func testScoreMetadataDecodesWithAndWithoutNotationLocks() throws {
+        // legacy payload: neither field present
+        let legacy = try decodeMetadata("")
+        XCTAssertNil(legacy.notationLocks)
+        XCTAssertNil(legacy.clefLocks)
+
+        let withLocks = try decodeMetadata("""
+        ,"notation_locks":[
+          {"kind":"key_major","fifths":-5,"time_sec":4.0,"end_time_sec":8.0,"start_bar":2,"end_bar":4},
+          {"kind":"clef_treble","staff":2,"time_sec":4.0,"start_bar":2,"end_bar":7},
+          {"kind":"clef_bass","staff":1,"time_sec":100.0,"no_bars":true}],
+         "clef_locks":{"2":[{"start_bar":2,"end_bar":7,"clef":"treble"}]}
+        """)
+        let locks = try XCTUnwrap(withLocks.notationLocks)
+        XCTAssertEqual(locks.count, 3)
+        XCTAssertEqual(locks[0].kind, "key_major")
+        XCTAssertEqual(locks[0].fifths, -5)
+        XCTAssertEqual(locks[0].endTimeSec, 8.0)
+        XCTAssertEqual(locks[0].startBar, 2)
+        XCTAssertEqual(locks[0].endBar, 4)
+        XCTAssertNil(locks[0].noBars)
+        XCTAssertEqual(locks[1].staff, 2)
+        XCTAssertNil(locks[1].endTimeSec)
+        XCTAssertEqual(locks[2].noBars, true)
+        XCTAssertNil(locks[2].startBar)
+        let clefs = try XCTUnwrap(withLocks.clefLocks)
+        XCTAssertEqual(clefs["2"], [ClefLockRange(startBar: 2, endBar: 7, clef: "treble")])
+    }
 }

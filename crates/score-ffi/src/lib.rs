@@ -3170,7 +3170,12 @@ mod tests {
             let cl = &j["metadata"]["clef_locks"]["2"];
             assert_eq!(cl[0]["start_bar"], 0);
             assert_eq!(cl[0]["end_bar"], extent);
-            assert!(measure_text(&xml, (n_down + 1) as i32).contains("<mode>minor</mode>"));
+            let first_locked = (n_down + 1) as i32;
+            assert!(measure_text(&xml, first_locked).contains("<fifths>-3</fifths>"));
+            assert!(measure_text(&xml, first_locked).contains("<mode>minor</mode>"));
+            for m in (first_locked + 1)..=(extent as i32) {
+                assert!(!measure_text(&xml, m).contains("<key>"), "key re-declared in m{m}");
+            }
             // the sustained-tail measures are still pinned in re-engravings
             let re = re_engrave(res, r#"{"simplify":"easy"}"#);
             assert!(measure_text(&re, (n_down + 1) as i32).contains("<fifths>-3</fifths>"));

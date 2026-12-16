@@ -363,6 +363,43 @@ public struct MeasureMapEntry: Sendable, Hashable, Codable {
     }
 }
 
+/// A notation lock as reported in `metadata.notation_locks`, with the bars it resolved to.
+/// Bars are 0-based half-open (`startBar ..< endBar`, bar 0 = measure 1, the pickup shares bar 0).
+public struct ResolvedNotationLockPayload: Sendable, Hashable, Codable {
+    /// `key_major`, `key_minor`, `clef_treble` or `clef_bass`.
+    public let kind: String
+    public let fifths: Int?
+    public let staff: Int?
+    public let timeSec: Double
+    public let endTimeSec: Double?
+    public let startBar: Int?
+    public let endBar: Int?
+    /// `true` when the lock covers no bar (it then has no effect).
+    public let noBars: Bool?
+
+    public enum CodingKeys: String, CodingKey {
+        case kind, fifths, staff
+        case timeSec = "time_sec"
+        case endTimeSec = "end_time_sec"
+        case startBar = "start_bar"
+        case endBar = "end_bar"
+        case noBars = "no_bars"
+    }
+}
+
+/// One pinned clef range of `metadata.clef_locks` (0-based half-open bars).
+public struct ClefLockRange: Sendable, Hashable, Codable {
+    public let startBar: Int
+    public let endBar: Int
+    public let clef: String
+
+    public enum CodingKeys: String, CodingKey {
+        case startBar = "start_bar"
+        case endBar = "end_bar"
+        case clef
+    }
+}
+
 public struct ScoreMetadataPayload: Sendable, Hashable, Codable {
     public let model2Decoded: Bool
     public let model2TwoPass: Bool
@@ -372,6 +409,10 @@ public struct ScoreMetadataPayload: Sendable, Hashable, Codable {
     public let barStartQuarters: [Double]
     public let measureMap: [MeasureMapEntry]
     public let trimOffsetSec: Double
+    /// Present only when notation locks were given.
+    public let notationLocks: [ResolvedNotationLockPayload]?
+    /// Pinned clef ranges keyed by staff (`"1"`, `"2"`); present only with clef locks.
+    public let clefLocks: [String: [ClefLockRange]]?
 
     public enum CodingKeys: String, CodingKey {
         case model2Decoded = "model2_decoded"
@@ -382,6 +423,8 @@ public struct ScoreMetadataPayload: Sendable, Hashable, Codable {
         case barStartQuarters = "bar_start_quarters"
         case measureMap = "measure_map"
         case trimOffsetSec = "trim_offset_sec"
+        case notationLocks = "notation_locks"
+        case clefLocks = "clef_locks"
     }
 }
 

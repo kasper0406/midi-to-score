@@ -20,7 +20,7 @@ pub use score_engraving::{
 pub use score_rhythm::{BeatLevelConfidence, CandidateRerankDiagnostic};
 
 pub use notation_locks::{
-    clef_lock_ranges, clip_clef_ranges, clip_key_segments, measure_starts_rec_sec,
+    clef_lock_ranges, clip_clef_ranges, clip_key_segments,
     overlay_key_locks, resolve_notation_locks, validate_notation_locks, ResolvedNotationLock,
 };
 pub use session::{parsimony_window_count, Session};
@@ -980,13 +980,13 @@ mod tests {
         assert_eq!(plain.score.as_ref().unwrap().key_fifths, 0);
         assert!(plain.metadata.key_segments.is_empty());
 
-        // [0, 3.5) covers the downbeats of bars 1-2 (0.0, 2.0)
+        // no notes: the engraved layout has a single measure, which is all a lock can reach
         let res = run(vec![key_lock(-3, KeyMode::Minor, 0.0, Some(3.5))]);
-        assert_eq!(res.metadata.notation_locks[0].bars, Some((0, 2)));
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((0, 1)));
         let sc = res.score.as_ref().unwrap();
         assert_eq!((sc.key_fifths, sc.key_mode.as_str()), (-3, "minor"));
-        assert_eq!(res.metadata.key_segments[0], (0, 2, -3, "minor".to_string()));
-        assert_eq!(res.metadata.key_segments[1], (2, i32::MAX, 0, "major".to_string()));
+        assert_eq!(res.metadata.key_segments[0], (0, 1, -3, "minor".to_string()));
+        assert_eq!(res.metadata.key_segments[1], (1, i32::MAX, 0, "major".to_string()));
         let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
         assert!(xml.contains("<fifths>-3</fifths>"));
         assert!(xml.contains("<mode>minor</mode>"));
@@ -1054,5 +1054,28 @@ mod tests {
         let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
         // handed back to the estimate (F# major) in the trailing measure
         assert!(measure_xml(&xml, n_down + 1).contains("<fifths>6</fifths>"));
+    }
+
+    #[test]
+    fn locks_resolve_against_exactly_the_published_measure_map() {
+        let plain = run_long_tail_session(Vec::new());
+        let mm = plain.metadata.measure_map.clone();
+        let last = mm.iter().map(|e| e.measure).max().unwrap();
+        assert!(last > plain.grid_v2.downbeat_indices.len() as i32); // extrapolated trailing measure
+        let start = |m: i32| mm.iter().find(|e| e.measure == m).unwrap().start_sec;
+        let bars = |lock: NotationLock| {
+            let res = run_long_tail_session(vec![lock]);
+            // locking never changes the published timeline
+            assert_eq!(res.metadata.measure_map, mm);
+            res.metadata.notation_locks[0].bars
+        };
+        // bounds equal to published starts: start inclusive, end exclusive
+        assert_eq!(bars(key_lock(1, KeyMode::Major, start(3), Some(start(5)))), Some((2, 4)));
+        assert_eq!(bars(clef_lock(1, ClefKind::Bass, start(last), Some(start(last) + 1.0))), Some((last - 1, last)));
+        // open end: end_bar is the last published measure (0-based half-open bars)
+        assert_eq!(bars(key_lock(1, KeyMode::Major, start(2), None)), Some((1, last)));
+        // past the last published measure nothing exists
+        assert_eq!(bars(key_lock(1, KeyMode::Major, start(last) + 1e-6, None)), None);
+        assert_eq!(bars(key_lock(1, KeyMode::Major, start(last) + 100.0, Some(start(last) + 200.0))), None);
     }
 }

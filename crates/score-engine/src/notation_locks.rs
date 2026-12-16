@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 
 use score_decode::pitch::KeySegment;
-use score_domain::grid::BeatGridV2;
 use score_domain::locks::{ClefKind, KeyMode, NotationLock, NotationLockKind};
 use score_domain::{ScoreError, ScoreResult};
 use score_engraving::{ClefSegment, MeasureMapEntry};
@@ -152,64 +151,43 @@ impl Serialize for ResolvedNotationLock {
     }
 }
 
-/// Recording-time start of every measure `1..=n` (index `m - 1`) of the unfolded score.
+/// Resolve locks to bar ranges against THE measure timeline: the measure map in recording time,
+/// exactly as published in score JSON `metadata.measure_map` (`start_sec` per measure).
 ///
-/// Measures that have a downbeat on `grid` use the downbeat time (`beats_sec[downbeat] +
-/// trim_offset_sec`, exact). Measures printed past the last detected downbeat (notes sustained
-/// beyond it) take their start from the engraver's own measure map (`mmap`, built on `grid` in
-/// *grid* time, which extrapolates the last beat interval), so locks can target them too.
-pub fn measure_starts_rec_sec(
-    grid: &BeatGridV2,
-    trim_offset_sec: f64,
-    mmap: &[MeasureMapEntry],
-) -> Vec<f64> {
-    let mut starts: Vec<f64> = grid
-        .downbeat_indices
-        .iter()
-        .filter_map(|&i| grid.beats_sec.get(i))
-        .map(|&t| t + trim_offset_sec)
-        .collect();
-    if starts.is_empty() {
-        return starts;
-    }
-    let mut extra: Vec<&MeasureMapEntry> = mmap
-        .iter()
-        .filter(|e| e.measure as usize > starts.len())
-        .collect();
-    extra.sort_by_key(|e| e.measure);
-    for e in extra {
-        if e.measure as usize == starts.len() + 1 {
-            starts.push(e.start_sec + trim_offset_sec);
-        }
-    }
-    starts
-}
-
-/// Resolve locks to bar ranges once the grid is final.
-///
-/// `measure_starts_rec_sec` is [`measure_starts_rec_sec`]'s output. Measure `m >= 1` is covered
-/// when its start lies in `[time_sec, end_time_sec)`; covered measures are contiguous because starts
-/// are ordered. The reported `end_bar` of an open-ended lock is the number of measures.
+/// Measure `m >= 1` is covered when its published `start_sec` lies in `[time_sec, end_time_sec)`
+/// (so a bound equal to a published start includes / excludes that measure exactly). Measures
+/// beyond the last published measure do not exist: a lock past it covers no bar, and an open end
+/// reaches the last published measure. Covered measures form a contiguous range because starts
+/// are ordered; `bars = (first_measure - 1, last_measure)` (0-based half-open, bar 0 = measure 1).
 pub fn resolve_notation_locks(
-    measure_starts_rec_sec: &[f64],
+    mmap: &[MeasureMapEntry],
     locks: &[NotationLock],
 ) -> Vec<ResolvedNotationLock> {
-    let starts = measure_starts_rec_sec;
-    let n_measures = starts.len() as i32;
+    let mut starts: Vec<(i32, f64)> = mmap
+        .iter()
+        .filter(|e| e.measure >= 1)
+        .map(|e| (e.measure, e.start_sec))
+        .collect();
+    starts.sort_by_key(|&(m, _)| m);
+    let last_measure = starts.last().map(|&(m, _)| m).unwrap_or(0);
     locks
         .iter()
         .map(|lk| {
             let end = lk.end_time_sec.unwrap_or(f64::INFINITY);
             let covered = |t: f64| t >= lk.time_sec && t < end;
-            let first = starts.iter().position(|&t| covered(t));
+            let first = starts.iter().find(|&&(_, t)| covered(t)).map(|&(m, _)| m);
             let bars = first.map(|f| {
-                let last = starts.iter().rposition(|&t| covered(t)).unwrap_or(f);
                 let end_bar = if lk.end_time_sec.is_none() {
-                    n_measures
+                    last_measure
                 } else {
-                    last as i32 + 1
+                    starts
+                        .iter()
+                        .rev()
+                        .find(|&&(_, t)| covered(t))
+                        .map(|&(m, _)| m)
+                        .unwrap_or(f)
                 };
-                (f as i32, end_bar)
+                (f - 1, end_bar)
             });
             ResolvedNotationLock {
                 lock: *lk,
@@ -368,8 +346,6 @@ pub fn overlay_key_locks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use score_domain::metre::MetreSegment;
-    use std::collections::BTreeMap as Map;
 
     fn key(f: i32, m: KeyMode, s: f64, e: Option<f64>) -> NotationLock {
         NotationLock {
@@ -386,31 +362,28 @@ mod tests {
         }
     }
 
-    /// 4/4 at 120 BPM, `n_bars` bars, first downbeat at beat `pickup` (beats 0.5 s apart, +1.0 s start).
-    fn grid(n_bars: usize, pickup: usize) -> BeatGridV2 {
-        let n_beats = pickup + 4 * n_bars;
-        BeatGridV2::new(
-            (0..n_beats).map(|i| 1.0 + i as f64 * 0.5).collect(),
-            (0..n_bars).map(|b| pickup + 4 * b).collect(),
-            vec![MetreSegment {
-                start_bar: 0,
-                end_bar: n_bars as i32,
-                pulse_grouping_id: 2,
-                written_ts_id: score_domain::vocabulary::ts_to_written_id(4, 4),
-                quarters_per_beat: 1.0,
-                runner_up_ts_id: None,
-                ts_margin: 10.0,
-            }],
-            pickup,
-            120.0,
-            vec![0.9; n_beats],
-            Vec::new(),
-            Map::new(),
-        )
+    fn entry(m: i32, start: f64) -> MeasureMapEntry {
+        MeasureMapEntry {
+            measure: m,
+            is_pickup: m == 0,
+            display_time_signature: "4/4".into(),
+            nominal_time_signature: "4/4".into(),
+            start_beat: 0.0,
+            end_beat: 0.0,
+            start_quarter: 0.0,
+            end_quarter: 0.0,
+            start_sec: start,
+            end_sec: start + 2.0,
+        }
     }
 
-    fn res(g: &BeatGridV2, trim: f64, locks: &[NotationLock]) -> Vec<ResolvedNotationLock> {
-        resolve_notation_locks(&measure_starts_rec_sec(g, trim, &[]), locks)
+    /// Published-style measure map: measure m (1-based) starts at `first + 2 (m - 1)`.
+    fn mmap(n: i32, first: f64) -> Vec<MeasureMapEntry> {
+        (1..=n).map(|m| entry(m, first + 2.0 * (m - 1) as f64)).collect()
+    }
+
+    fn res(m: &[MeasureMapEntry], locks: &[NotationLock]) -> Vec<ResolvedNotationLock> {
+        resolve_notation_locks(m, locks)
     }
 
     #[test]
@@ -475,74 +448,50 @@ mod tests {
     }
 
     #[test]
-    fn resolver_downbeat_rule_open_end_and_trim() {
-        // downbeats of measures 1..=5 at 1.0, 3.0, 5.0, 7.0, 9.0 s (work time)
-        let g = grid(5, 0);
-        let r = |lk: NotationLock, trim: f64| res(&g, trim, &[lk])[0].bars;
-        // [3.0, 7.0) covers downbeats 3.0 and 5.0 -> measures 2,3 -> bars [1, 3)
-        assert_eq!(r(key(1, KeyMode::Major, 3.0, Some(7.0)), 0.0), Some((1, 3)));
-        // start just after a downbeat excludes that measure, end exactly on a downbeat excludes it
-        assert_eq!(r(key(1, KeyMode::Major, 3.1, Some(7.0)), 0.0), Some((2, 3)));
-        // open end reaches the extent
-        assert_eq!(r(key(1, KeyMode::Major, 5.0, None), 0.0), Some((2, 5)));
-        // measures past the last downbeat come from the engraver's measure map (here 2 extra bars,
-        // extrapolated at 2 s per bar) and can be targeted too
-        let entry = |m: i32, start: f64| MeasureMapEntry {
-            measure: m,
-            is_pickup: false,
-            display_time_signature: "4/4".into(),
-            nominal_time_signature: "4/4".into(),
-            start_beat: 0.0,
-            end_beat: 0.0,
-            start_quarter: 0.0,
-            end_quarter: 0.0,
-            start_sec: start,
-            end_sec: start + 2.0,
-        };
-        let mm = vec![entry(5, 9.0), entry(6, 11.0), entry(7, 13.0)];
-        let starts = measure_starts_rec_sec(&g, 0.0, &mm);
-        assert_eq!(starts, vec![1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0]);
-        assert_eq!(starts.len(), 7);
-        let long = [
-            key(1, KeyMode::Major, 5.0, None),
-            key(2, KeyMode::Major, 100.0, None),
-            clef(2, ClefKind::Bass, 10.0, Some(12.0)),
-            clef(1, ClefKind::Bass, 12.0, Some(20.0)),
-        ];
-        let rs = resolve_notation_locks(&starts, &long);
-        assert_eq!(rs[0].bars, Some((2, 7)));
-        assert_eq!(rs[1].bars, None);
-        assert_eq!(rs[2].bars, Some((5, 6)));
-        assert_eq!(rs[3].bars, Some((6, 7)));
-        // no downbeats: extra measures are ignored
-        let empty = BeatGridV2::new(vec![], vec![], vec![], 0, 120.0, vec![], vec![], Map::new());
-        assert!(measure_starts_rec_sec(&empty, 0.0, &mm).is_empty());
-        // lock times are recording seconds: a 2 s trim offset shifts the grid beats later
-        assert_eq!(r(key(1, KeyMode::Major, 5.0, Some(7.0)), 2.0), Some((1, 2)));
-        // lock covering no downbeat
-        assert_eq!(r(key(1, KeyMode::Major, 3.1, Some(4.9)), 0.0), None);
-        assert_eq!(r(key(1, KeyMode::Major, 100.0, None), 0.0), None);
-        assert_eq!(r(key(1, KeyMode::Major, 0.0, Some(0.5)), 0.0), None);
+    fn resolver_uses_published_measure_starts() {
+        // measures 1..=7 start at 1, 3, 5, 7, 9, 11, 13 s (the last two extrapolated past the grid)
+        let m = mmap(7, 1.0);
+        let r = |lk: NotationLock| res(&m, &[lk])[0].bars;
+        // bounds equal to published starts: start inclusive, end exclusive
+        assert_eq!(r(key(1, KeyMode::Major, 3.0, Some(7.0))), Some((1, 3)));
+        assert_eq!(r(key(1, KeyMode::Major, 3.0, Some(7.0 + 1e-9))), Some((1, 4)));
+        assert_eq!(r(key(1, KeyMode::Major, 3.0 + 1e-9, Some(7.0))), Some((2, 3)));
+        assert_eq!(r(key(1, KeyMode::Major, 13.0, Some(14.0))), Some((6, 7))); // trailing measure
+        assert_eq!(r(key(1, KeyMode::Major, 13.0, None)), Some((6, 7)));
+        // open end reaches the last published measure (bars are 0-based half-open: end_bar == 7)
+        assert_eq!(r(key(1, KeyMode::Major, 5.0, None)), Some((2, 7)));
+        assert_eq!(r(key(1, KeyMode::Major, 0.0, None)), Some((0, 7)));
+        // lock covering no start / past the last published measure / before the first
+        assert_eq!(r(key(1, KeyMode::Major, 3.1, Some(4.9))), None);
+        assert_eq!(r(key(1, KeyMode::Major, 13.1, None)), None);
+        assert_eq!(r(key(1, KeyMode::Major, 100.0, Some(200.0))), None);
+        assert_eq!(r(key(1, KeyMode::Major, 0.0, Some(0.5))), None);
+        // recording time is the map's time: a pickup measure 0 (not addressable) is ignored
+        let mut with_pickup = vec![entry(0, 0.0)];
+        with_pickup.extend(mmap(3, 1.0));
+        assert_eq!(res(&with_pickup, &[key(1, KeyMode::Major, 0.0, Some(1.5))])[0].bars, Some((0, 1)));
+        // no measures at all
+        assert_eq!(res(&[], &[key(1, KeyMode::Major, 0.0, None)])[0].bars, None);
     }
 
     #[test]
     fn resolver_pickup_shares_bar_zero() {
-        // 2-beat pickup (beats at 1.0, 1.5), measure 1 downbeat at 2.0, measure 2 at 4.0
-        let g = grid(3, 2);
+        // pickup measure 0 at 1.0 s, measure 1 at 2.0 s, measure 2 at 4.0 s, measure 3 at 6.0 s
+        let mut m = vec![entry(0, 1.0)];
+        m.extend((1..=3).map(|k| entry(k, 2.0 * k as f64)));
         let rs = res(
-            &g,
-            0.0,
+            &m,
             &[
                 key(1, KeyMode::Major, 0.0, Some(3.0)),
+                // starts after the pickup began but covers measure 1: bar 0 (the pickup shares it)
                 key(1, KeyMode::Major, 1.2, Some(3.0)),
-                // starts after measure 1's downbeat: measure 1 not covered
+                // starts after measure 1's start: measure 1 not covered
                 key(1, KeyMode::Major, 2.5, Some(5.0)),
-                // covers only the pickup region: no downbeat inside -> no bars
+                // covers only the pickup region: no measure start inside -> no bars
                 key(1, KeyMode::Major, 0.0, Some(1.9)),
             ],
         );
         assert_eq!(rs[0].bars, Some((0, 1)));
-        // pickup beat is at 1.0, so 1.2 is after it, but measure 1 is covered: bar 0 (pickup shares it)
         assert_eq!(rs[1].bars, Some((0, 1)));
         assert_eq!(rs[2].bars, Some((1, 2)));
         assert_eq!(rs[3].bars, None);
@@ -550,10 +499,9 @@ mod tests {
 
     #[test]
     fn resolved_locks_json_and_clef_ranges() {
-        let g = grid(5, 0);
+        let m = mmap(5, 1.0);
         let rs = res(
-            &g,
-            0.0,
+            &m,
             &[
                 key(-3, KeyMode::Minor, 3.0, Some(7.0)),
                 clef(2, ClefKind::Treble, 3.0, Some(5.5)),
