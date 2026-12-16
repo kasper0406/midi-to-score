@@ -218,7 +218,7 @@ int32_t mts_result_diagnostics_json(
 );
 /*
  * Re-engrave options (`options_json`): NULL, "" or a JSON object. Every key is optional; an
- * unknown key is rejected with MTS_STATUS_INVALID_ARGUMENT.
+ * unknown or repeated key is rejected with MTS_STATUS_INVALID_ARGUMENT.
  *
  *   "simplify":         "clean" | "easy" | "none"   reading-level simplification (default none)
  *   "max_bar_vel_diff": number >= 0                 a passage is not folded into a repeat if
@@ -242,7 +242,7 @@ int32_t mts_result_diagnostics_json(
  *   "ottava_config":    object, any subset of the engine's ottava settings (min_notes,
  *        min_quarters, treble_min_pitch, treble_high_median, treble_high_peak, bass_max_pitch,
  *        bass_low_median, bass_low_trough, switch_cost, neural_weight, ...), applied on top of
- *        the session's
+ *        the session's; the six pitch settings must be MIDI pitches 0..=127
  *   "arpeggio_config":  object, any subset of the rolled-chord detector settings (min_notes,
  *        min_step_sec, max_step_sec, max_span_sec, ...)
  *   "simplify_config":  object, any subset of the simplification settings of its "mode"

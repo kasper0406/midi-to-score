@@ -1238,7 +1238,25 @@ fn parse_re_engrave_options(
             "include_notes is only accepted by mts_result_engrave".to_string(),
         ));
     }
-    let parsed: ReEngraveOptionsJson = serde_json::from_value(value).map_err(|e| {
+    for key in ["detect_repeats", "include_notes"] {
+        if obj.get(key).is_some_and(|v| v.is_null()) {
+            return Err((
+                MTS_Status::InvalidArgument,
+                format!("{key} must be a boolean, got null"),
+            ));
+        }
+    }
+    if obj.get("detect_repeats") == Some(&serde_json::Value::Bool(false))
+        && obj.contains_key("repeat_config")
+    {
+        return Err((
+            MTS_Status::InvalidArgument,
+            "detect_repeats=false cannot be combined with repeat_config".to_string(),
+        ));
+    }
+    // Typed parse of the original text: the derived deserializer rejects duplicate keys, which
+    // a `Value` would silently collapse.
+    let parsed: ReEngraveOptionsJson = serde_json::from_str(&raw).map_err(|e| {
         (
             MTS_Status::InvalidArgument,
             format!("invalid re-engrave options JSON: {e}"),
@@ -1269,7 +1287,23 @@ fn parse_re_engrave_options(
     }
     if let Some(ref patch) = parsed.ottava_config {
         let base_ott = opts.ottava_config.unwrap_or_default();
-        opts.ottava_config = Some(overlay_json_struct(&base_ott, patch, "ottava_config")?);
+        let ott = overlay_json_struct(&base_ott, patch, "ottava_config")?;
+        for (name, pitch) in [
+            ("treble_min_pitch", ott.treble_min_pitch),
+            ("treble_high_median", ott.treble_high_median),
+            ("treble_high_peak", ott.treble_high_peak),
+            ("bass_max_pitch", ott.bass_max_pitch),
+            ("bass_low_median", ott.bass_low_median),
+            ("bass_low_trough", ott.bass_low_trough),
+        ] {
+            if !(0..=127).contains(&pitch) {
+                return Err((
+                    MTS_Status::InvalidArgument,
+                    format!("ottava_config.{name} must be a MIDI pitch 0..=127, got {pitch}"),
+                ));
+            }
+        }
+        opts.ottava_config = Some(ott);
     }
     if let Some(ref patch) = parsed.repeat_config {
         let base_rep = RepeatConfig::default();
@@ -2997,6 +3031,13 @@ mod tests {
                 r#"[null,null,null,null,null,null,null,null,false,true]"#,
                 r#""easy""#,
                 r#"{"simplify_config":{"max_voices_per_staff":65}}"#,
+                r#"{"simplify":"clean","simplify":"easy"}"#,
+                r#"{"repeat_config":{"min_bars":4},"repeat_config":{"min_bars":5}}"#,
+                r#"{"detect_repeats":false,"repeat_config":null}"#,
+                r#"{"detect_repeats":null}"#,
+                r#"{"include_notes":null}"#,
+                r#"{"ottava_config":{"min_notes":1,"treble_min_pitch":-2147483648}}"#,
+                r#"{"ottava_config":{"min_notes":1,"bass_max_pitch":2147483647}}"#,
                 r#"{"simplify_config":{"max_voices_per_staff":18446744073709551615}}"#,
             ] {
                 let o = CString::new(bad).unwrap();
@@ -3009,7 +3050,13 @@ mod tests {
                 assert!(lx.is_null() && lj.is_null());
                 assert!(!mts_result_last_error(res).is_null());
             }
-            for notes_on_plain in [r#"{"include_notes":true}"#, r#"{"include_notes":null}"#, "[]"] {
+            for notes_on_plain in [
+                r#"{"include_notes":true}"#,
+                r#"{"include_notes":null}"#,
+                "[]",
+                r#"{"simplify":"clean","simplify":"easy"}"#,
+                r#"{"ottava_config":{"min_notes":1,"treble_min_pitch":-2147483648}}"#,
+            ] {
                 let notes_on_plain = CString::new(notes_on_plain).unwrap();
                 let mut px = ptr::null_mut::<c_char>();
                 assert_eq!(

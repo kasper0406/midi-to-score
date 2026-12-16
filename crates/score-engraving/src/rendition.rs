@@ -82,6 +82,11 @@ pub struct EngravingLayout {
     /// Unfolded measures of this rendition with their recording times (empty without notes).
     pub measure_map: Vec<MeasureMapEntry>,
     /// Repeat structure of this rendition (`folded: false` and no repeats when nothing is folded).
+    /// The repeat payload exactly as the engraving used it (the same payload the score stores).
+    /// Its times come from the engraving's timing grid; `printed_measures[].passes` and
+    /// `measure_map` use the measure map's times. The engine always engraves with one grid, so
+    /// they agree; a Rust caller passing an explicit grid that differs from its timing grid gets
+    /// each from its own grid.
     pub repeat_map: RepeatMapPayload,
     /// Present only when notes were requested.
     #[serde(skip_serializing_if = "Option::is_none", default)]

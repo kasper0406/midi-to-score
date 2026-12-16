@@ -77,6 +77,25 @@ final class MidiToScoreTests: XCTestCase {
         return try ScoreResult(handle: try XCTUnwrap(result))
     }
 
+    func testEngraveRequestEncodesOptionsLikeReEngrave() throws {
+        var opts = ReEngraveOptions(simplify: .clean, maxBarVelDiff: 27.0 / 7.0, title: "T")
+        opts.repeatConfig = RepeatConfig(minMeanNotesPerBar: 27.0 / 7.0)
+        let plain = try XCTUnwrap(String(data: try JSONEncoder().encode(opts), encoding: .utf8))
+        let without = try XCTUnwrap(
+            String(data: try JSONEncoder().encode(EngraveRequest(options: opts, includeNotes: false)), encoding: .utf8)
+        )
+        XCTAssertEqual(without, plain)
+        let with = try XCTUnwrap(
+            String(data: try JSONEncoder().encode(EngraveRequest(options: opts, includeNotes: true)), encoding: .utf8)
+        )
+        XCTAssertTrue(with.contains("\"include_notes\":true"))
+        // Every value is printed exactly as for reEngrave.
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(with.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded.count, (try JSONSerialization.jsonObject(with: Data(plain.utf8)) as! [String: Any]).count + 1)
+        XCTAssertTrue(with.contains(String(27.0 / 7.0)), with)
+        XCTAssertTrue(plain.contains(String(27.0 / 7.0)), plain)
+    }
+
     func testEngraveMatchesReEngraveAndDescribesTheDocument() throws {
         let result = try emptyPieceResult()
         let plain = try result.reEngrave(options: .init(title: "Empty"))

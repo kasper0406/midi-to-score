@@ -64,18 +64,13 @@ public final class ScoreResult: @unchecked Sendable {
     /// Engrave with `options` and describe the result: printed measures with their recording
     /// times and clefs, and with `includeNotes` the source note of every written note.
     public func engrave(options: ReEngraveOptions = .init(), includeNotes: Bool = false) throws -> EngravedScore {
-        var jsonData: Data
+        // One JSONEncoder pass, so the options encode exactly as for `reEngrave` (a
+        // JSONSerialization round trip could re-print floating-point values).
+        let jsonData: Data
         do {
-            jsonData = try JSONEncoder().encode(options)
+            jsonData = try JSONEncoder().encode(EngraveRequest(options: options, includeNotes: includeNotes))
         } catch {
             throw MidiToScoreError.encodingError("failed to encode ReEngraveOptions: \(error)")
-        }
-        if includeNotes {
-            guard var obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
-                throw MidiToScoreError.encodingError("ReEngraveOptions did not encode to a JSON object")
-            }
-            obj["include_notes"] = true
-            jsonData = try JSONSerialization.data(withJSONObject: obj)
         }
         guard let jsonString = String(data: jsonData, encoding: .utf8) else {
             throw MidiToScoreError.encodingError("failed to convert ReEngraveOptions JSON to UTF-8")
@@ -423,5 +418,23 @@ public final class MidiToScore: @unchecked Sendable {
             return try string.withCString { try body($0) }
         }
         return try body(nil)
+    }
+}
+
+/// `ReEngraveOptions` plus `include_notes`, encoded as one JSON object.
+internal struct EngraveRequest: Encodable {
+    let options: ReEngraveOptions
+    let includeNotes: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case includeNotes = "include_notes"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try options.encode(to: encoder)
+        if includeNotes {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(true, forKey: .includeNotes)
+        }
     }
 }
