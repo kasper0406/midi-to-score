@@ -20,8 +20,8 @@ pub use score_engraving::{
 pub use score_rhythm::{BeatLevelConfidence, CandidateRerankDiagnostic};
 
 pub use notation_locks::{
-    clef_lock_ranges, overlay_key_locks, resolve_notation_locks, validate_notation_locks,
-    ResolvedNotationLock,
+    clef_lock_ranges, clip_clef_ranges, clip_key_segments, measure_starts_rec_sec,
+    overlay_key_locks, resolve_notation_locks, validate_notation_locks, ResolvedNotationLock,
 };
 pub use session::{parsimony_window_count, Session};
 pub use timeline::{
@@ -990,5 +990,69 @@ mod tests {
         let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
         assert!(xml.contains("<fifths>-3</fifths>"));
         assert!(xml.contains("<mode>minor</mode>"));
+    }
+
+    /// Like `run_session_with`, but the last note is a breve (8 quarters = 2 bars), so the score
+    /// prints measures past the last detected downbeat.
+    fn run_long_tail_session(locks: Vec<NotationLock>) -> PipelineResult {
+        let cfg = RuntimeConfig::default();
+        let engine = Engine::try_new(cfg.clone()).unwrap();
+        let mut scfg = SessionConfig::from_runtime_config(&cfg);
+        scfg.engrave_musicxml = true;
+        scfg.notation_locks = locks;
+        let (notes, pedals) = black_key_notes();
+        let mut sess = engine.session_from_events(scfg, notes, pedals, Vec::new()).unwrap();
+        loop {
+            match sess.next().unwrap() {
+                NextAction::Done => break,
+                NextAction::Cancelled => panic!("cancelled"),
+                NextAction::RunModel(req) => {
+                    let mut out = make_dummy_output(&req);
+                    if let ModelOutputs::Model2Pass2 { duration_logits, .. } = &mut out {
+                        // note index 23 (the last): class 23 = 8 quarters instead of class 7
+                        let base = 23 * NUM_DURATION_CLASSES;
+                        duration_logits[base + 7] = -4.0;
+                        duration_logits[base + 23] = 4.0;
+                    }
+                    sess.submit(req.request_id, out).unwrap();
+                }
+            }
+        }
+        sess.take_result().unwrap()
+    }
+
+    #[test]
+    fn locks_can_target_measures_past_the_last_downbeat() {
+        let plain = run_long_tail_session(Vec::new());
+        let n_down = plain.grid_v2.downbeat_indices.len() as i32;
+        let mm = &plain.metadata.measure_map;
+        let n_print = mm.iter().map(|e| e.measure).max().unwrap();
+        assert!(n_print > n_down, "sustained note must add printed measures ({n_print} vs {n_down})");
+        let start = |m: i32| mm.iter().find(|e| e.measure == m).unwrap().start_sec;
+
+        // bounded lock over printed measures n_down .. n_print (1-based), i.e. incl. trailing ones
+        let first = n_down; // last measure with a downbeat
+        let lock = key_lock(-5, KeyMode::Major, start(first) - 0.3, Some(start(n_print) + 0.3));
+        let res = run_long_tail_session(vec![lock]);
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((first - 1, n_print)));
+        let xml = String::from_utf8(res.musicxml_bytes.clone().unwrap()).unwrap();
+        assert!(measure_xml(&xml, first).contains("<fifths>-5</fifths>"));
+        assert!(measure_xml(&xml, n_print).contains("<fifths>-5</fifths>") || !measure_xml(&xml, n_print).contains("<fifths>6</fifths>"));
+        // a lock that starts at a trailing measure resolves (it used to be "no_bars")
+        let lock = clef_lock(2, ClefKind::Treble, start(n_down + 1) - 0.3, None);
+        let res = run_long_tail_session(vec![lock]);
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((n_down, n_print)));
+        let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
+        assert_eq!(clef_sign(measure_xml(&xml, n_down + 1), 2), Some("G"));
+
+        // open-ended key lock beginning in the trailing measures; bounded lock ending before them
+        let res = run_long_tail_session(vec![key_lock(2, KeyMode::Major, start(n_down + 1) - 0.3, None)]);
+        assert_eq!(res.metadata.notation_locks[0].bars, Some((n_down, n_print)));
+        let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
+        assert!(measure_xml(&xml, n_down + 1).contains("<fifths>2</fifths>"));
+        let res = run_long_tail_session(vec![key_lock(-5, KeyMode::Major, start(n_down - 1) - 0.3, Some(start(n_down) + 0.3))]);
+        let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
+        // handed back to the estimate (F# major) in the trailing measure
+        assert!(measure_xml(&xml, n_down + 1).contains("<fifths>6</fifths>"));
     }
 }

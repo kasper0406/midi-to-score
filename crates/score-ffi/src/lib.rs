@@ -25,7 +25,7 @@ use score_domain::vocabulary::{
 };
 use score_domain::{OttavaRuntimeConfig, RuntimeConfig, ScoreError};
 use score_engine::{
-    get_simplify_config, ottava_config_from_runtime, parse_runtime_config_json,
+    clip_clef_ranges, clip_key_segments, get_simplify_config, ottava_config_from_runtime, parse_runtime_config_json,
     BeatLevelConfidence, CandidateRerankDiagnostic, ClefSegment, Engine, EngravingOptions, MeasureMapEntry,
     ModelKind, ModelOutputs, ModelRequest, NextAction, PipelineResult, RepeatConfig,
     RepeatMapPayload, RequestId, ResolvedNotationLock, RolledChordConfig, Session, SessionConfig, SessionMode,
@@ -1537,11 +1537,11 @@ pub unsafe extern "C" fn mts_session_from_events(
                 } else {
                     None
                 };
-                if lk.has_int_value == 0 || lk.has_float_value != 0 {
+                if lk.has_int_value != 1 || lk.has_float_value != 0 {
                     return fail_global(
                         MTS_Status::InvalidArgument,
                         format!(
-                            "locks[{i}] (kind {nk}) requires has_int_value and no float value"
+                            "locks[{i}] (kind {nk}) requires has_int_value == 1 and no float value"
                         ),
                     );
                 }
@@ -1962,6 +1962,28 @@ pub unsafe extern "C" fn mts_session_take_result(
             .as_deref()
             .and_then(|bytes| CString::new(bytes).ok());
 
+        // With notation locks, unbounded internal ranges (i32::MAX) are clipped to the printed
+        // score extent (last measure of the unfolded layout) before they reach the public JSON.
+        let (pub_key_segments, pub_clef_locks) = if res.metadata.notation_locks.is_empty() {
+            (None, None)
+        } else {
+            let extent = res
+                .metadata
+                .measure_map
+                .iter()
+                .map(|e| e.measure)
+                .max()
+                .unwrap_or(res.grid_v2.downbeat_indices.len() as i32)
+                .max(1);
+            (
+                Some(clip_key_segments(&res.metadata.key_segments, extent)),
+                res.metadata
+                    .clef_locks
+                    .as_ref()
+                    .map(|c| clip_clef_ranges(c, extent)),
+            )
+        };
+
         let score_payload = ScorePayloadJson {
             has_score: res.score.is_some(),
             trim_offset_sec: res.trim_offset_sec,
@@ -1977,7 +1999,9 @@ pub unsafe extern "C" fn mts_session_take_result(
                 metre_qpb_segments: &res.metadata.metre_qpb_segments,
                 pickup_quarters: res.metadata.pickup_quarters,
                 bar_start_quarters: &res.metadata.bar_start_quarters,
-                key_segments: &res.metadata.key_segments,
+                key_segments: pub_key_segments
+                    .as_deref()
+                    .unwrap_or(&res.metadata.key_segments),
                 tempo_segments: &res.metadata.tempo_segments,
                 note_ottava_probs: res.metadata.note_ottava_probs.as_ref(),
                 ottava_config: res.metadata.ottava_config.as_ref(),
@@ -1986,7 +2010,7 @@ pub unsafe extern "C" fn mts_session_take_result(
                 repeat_map: res.metadata.repeat_map.as_ref(),
                 trim_offset_sec: res.metadata.trim_offset_sec,
                 notation_locks: &res.metadata.notation_locks,
-                clef_locks: res.metadata.clef_locks.as_ref(),
+                clef_locks: pub_clef_locks.as_ref().or(res.metadata.clef_locks.as_ref()),
             },
         };
         let score_json = match serde_json::to_string(&score_payload) {
@@ -2885,6 +2909,7 @@ mod tests {
     unsafe fn run_ffi_session(
         eng: *const MTS_Engine,
         locks: &[MTS_UserLock],
+        long_tail: bool,
     ) -> (String, String, *mut MTS_Result) {
         let (_ids, notes, pedals) = make_c_notes();
         let mut sess: *mut MTS_Session = ptr::null_mut();
@@ -2907,12 +2932,18 @@ mod tests {
                 mts_next_action_release(&mut act);
                 break;
             }
-            let (_n, _b, views) = make_dummy_outputs(
+            let (_n, mut bufs, views) = make_dummy_outputs(
                 act.request.model,
                 act.request.batch_size as usize,
                 act.request.seq_len as usize,
                 false,
             );
+            if long_tail && act.request.model == MTS_ModelKind::Model2Pass2 as u32 {
+                // last note (index 23) becomes a breve (class 23 = 8 quarters): the score prints
+                // measures past the last detected downbeat
+                bufs[0][23 * NUM_DURATION_CLASSES + 7] = -4.0;
+                bufs[0][23 * NUM_DURATION_CLASSES + 23] = 4.0;
+            }
             assert_eq!(
                 mts_session_submit(sess, act.request.request_id, views.as_ptr(), views.len() as u32),
                 MTS_Status::Ok as i32
@@ -2971,6 +3002,11 @@ mod tests {
                 ("staff 0", vec![ulock(CLEF_BASS, 0.0, None, Some(0))]),
                 ("staff 3", vec![ulock(CLEF_TREBLE, 0.0, None, Some(3))]),
                 ("no int value", vec![ulock(KEY_MAJOR, 0.0, None, None)]),
+                ("has_int_value must be exactly 1", {
+                    let mut l = ulock(KEY_MAJOR, 0.0, None, Some(1));
+                    l.has_int_value = 2;
+                    vec![l]
+                }),
                 ("float value set", {
                     let mut l = ulock(KEY_MAJOR, 0.0, None, Some(1));
                     l.has_float_value = 1;
@@ -3031,7 +3067,7 @@ mod tests {
             );
 
             // --- default output has no notation fields
-            let (plain_xml, plain_json, plain_res) = run_ffi_session(eng, &[]);
+            let (plain_xml, plain_json, plain_res) = run_ffi_session(eng, &[], false);
             assert!(!plain_json.contains("notation_locks"));
             assert!(!plain_json.contains("clef_locks"));
             mts_result_destroy(plain_res);
@@ -3043,7 +3079,7 @@ mod tests {
                 ulock(CLEF_TREBLE, 5.0, Some(7.0), Some(2)),
                 ulock(CLEF_BASS, 100.0, None, Some(1)),
             ];
-            let (xml, json, res) = run_ffi_session(eng, &locks);
+            let (xml, json, res) = run_ffi_session(eng, &locks, false);
             assert!(json.contains(
                 r#""notation_locks":[{"kind":"key_major","fifths":-5,"time_sec":4.0,"end_time_sec":8.0,"start_bar":2,"end_bar":4}"#
             ), "{json}");
@@ -3079,9 +3115,66 @@ mod tests {
                 ulock(MTS_LockKind::Downbeat as u32, 0.65, None, None),
                 ulock(KEY_MINOR, 0.0, Some(3.0), Some(2)),
             ];
-            let (mxml, _mjson, mres) = run_ffi_session(eng, &mixed);
+            let (mxml, _mjson, mres) = run_ffi_session(eng, &mixed, false);
             assert!(measure_text(&mxml, 1).contains("<mode>minor</mode>"));
             mts_result_destroy(mres);
+            mts_engine_destroy(eng);
+        }
+    }
+
+    #[test]
+    fn notation_lock_json_is_finite_and_reaches_sustained_tail_through_the_c_abi() {
+        unsafe {
+            let mut eng: *mut MTS_Engine = ptr::null_mut();
+            assert_eq!(mts_engine_create(ptr::null(), &mut eng), MTS_Status::Ok as i32);
+            let (_x, plain_json, plain) = run_ffi_session(eng, &[], true);
+            let pj: serde_json::Value = serde_json::from_str(&plain_json).unwrap();
+            let n_down = pj["grid_v2"]["downbeat_indices"].as_array().unwrap().len() as i64;
+            let extent = pj["metadata"]["measure_map"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["measure"].as_i64().unwrap())
+                .max()
+                .unwrap();
+            assert!(extent > n_down, "sustained note adds measures: {extent} vs {n_down}");
+            let start = |m: i64| {
+                pj["metadata"]["measure_map"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["measure"].as_i64() == Some(m))
+                    .unwrap()["start_sec"]
+                    .as_f64()
+                    .unwrap()
+            };
+            mts_result_destroy(plain);
+
+            // open-ended key + clef locks that begin in a trailing measure, plus a bounded lock
+            let t_trail = start(n_down + 1) - 0.3;
+            let locks = [
+                ulock(MTS_LockKind::KeyMinor as u32, t_trail, None, Some(-3)),
+                ulock(MTS_LockKind::ClefTreble as u32, 0.0, None, Some(2)),
+                ulock(MTS_LockKind::ClefBass as u32, 0.0, Some(start(2) - 0.3), Some(1)),
+            ];
+            let (xml, json, res) = run_ffi_session(eng, &locks, true);
+            assert!(!json.contains("2147483647"), "{json}");
+            let j: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let nl = j["metadata"]["notation_locks"].as_array().unwrap();
+            assert_eq!(nl[0]["start_bar"], n_down);
+            assert_eq!(nl[0]["end_bar"], extent);
+            let ks = j["metadata"]["key_segments"].as_array().unwrap();
+            let last = ks.last().unwrap();
+            assert_eq!((last[0].as_i64(), last[1].as_i64()), (Some(n_down), Some(extent)));
+            assert_eq!((last[2].as_i64(), last[3].as_str()), (Some(-3), Some("minor")));
+            let cl = &j["metadata"]["clef_locks"]["2"];
+            assert_eq!(cl[0]["start_bar"], 0);
+            assert_eq!(cl[0]["end_bar"], extent);
+            assert!(measure_text(&xml, (n_down + 1) as i32).contains("<mode>minor</mode>"));
+            // the sustained-tail measures are still pinned in re-engravings
+            let re = re_engrave(res, r#"{"simplify":"easy"}"#);
+            assert!(measure_text(&re, (n_down + 1) as i32).contains("<fifths>-3</fifths>"));
+            mts_result_destroy(res);
             mts_engine_destroy(eng);
         }
     }

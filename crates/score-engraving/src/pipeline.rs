@@ -685,6 +685,23 @@ pub fn engrave_score_to_musicxml_bytes_with(
         let sig = |m: i32| clef_lock_signature(locks, m);
         cached_clef_compatible = !repeat_map_violates_clef_locks(ex_rm, &sig);
     }
+    // Same for key changes: a cached fold must not pair up bars whose effective key (fifths, mode)
+    // differs, which fresh detection already guarantees. Only checked when user key locks apply
+    // (default output must not change).
+    if cached_clef_compatible && meta.mode_aware_key_changes {
+        if let Some(ex_rm) = existing_rm.filter(|r| r.folded) {
+            let sig = |m: i32| {
+                let (kf, km) = key_for_bar(
+                    (m - 1).max(0),
+                    key_fifths,
+                    key_mode,
+                    meta.key_segments.as_deref(),
+                );
+                [(kf + 8) as u8, u8::from(km == "minor")]
+            };
+            cached_clef_compatible = !repeat_map_violates_clef_locks(ex_rm, &sig);
+        }
+    }
 
     let active_repeat_spec: Option<RepeatMapSpec>;
     let mut updated_repeat_map: Option<RepeatMapPayload> = None;
@@ -1447,5 +1464,43 @@ mod tests {
         assert!(!measure_xml(&xml_off, 4).contains("<key>"));
         assert!(measure_xml(&xml_on, 4).contains("<mode>minor</mode>"));
         assert!(!measure_xml(&xml_on, 5).contains("<key>"));
+    }
+
+    #[test]
+    fn cached_fold_is_dropped_when_key_locks_make_the_passes_differ() {
+        let (grid, notes) = repeated_piece();
+        let opts = EngravingOptions::default();
+        let plain_map = engrave_piece(&grid, &notes, &EngravingPipelineMetadata::default(), &opts)
+            .updated_repeat_map
+            .unwrap();
+        assert!(plain_map.folded);
+        let meta = |segs: Vec<(i32, i32, i32, String)>, aware: bool| EngravingPipelineMetadata {
+            key_segments: Some(segs),
+            mode_aware_key_changes: aware,
+            repeat_map: Some(plain_map.clone()),
+            ..EngravingPipelineMetadata::default()
+        };
+        let printed = |m: &EngravingPipelineMetadata| {
+            let out = engrave_piece(&grid, &notes, m, &opts);
+            let n = String::from_utf8(out.xml_bytes).unwrap().matches("<measure number=").count();
+            (n, out.updated_repeat_map)
+        };
+        // same key on both passes: cached fold is reused (no new map), 4 printed measures
+        let (n, upd) = printed(&meta(vec![(0, i32::MAX, -2, "minor".into())], true));
+        assert_eq!((n, upd.is_none()), (4, true));
+        // fifths differ between the passes: the cached fold must go
+        let (n, upd) = printed(&meta(
+            vec![(0, 4, 0, "major".into()), (4, i32::MAX, 2, "major".into())],
+            true,
+        ));
+        assert_eq!(n, 8);
+        assert!(!upd.unwrap().folded);
+        // mode-only difference between the passes: also dropped
+        let (n, upd) = printed(&meta(
+            vec![(0, 4, -2, "major".into()), (4, i32::MAX, -2, "minor".into())],
+            true,
+        ));
+        assert_eq!(n, 8);
+        assert!(!upd.unwrap().folded);
     }
 }
