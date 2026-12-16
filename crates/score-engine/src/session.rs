@@ -1486,7 +1486,8 @@ impl Session {
             .iter()
             .map(|s| (s.start_bar, s.end_bar, s.quarters_per_beat))
             .collect();
-        let resolved_locks = self.resolve_session_notation_locks(&self.notation_lock_measure_map(&work_grid, &[], &[]));
+        let lock_mmap = self.notation_lock_measure_map(&work_grid, &[], &[]);
+        let resolved_locks = self.resolve_session_notation_locks(&lock_mmap);
         // No notes to estimate from: the estimate is C major, key locks overlay it.
         let mut key_segments: Vec<(i32, i32, i32, String)> = Vec::new();
         let (mut open_kf, mut open_km) = (0i32, "major".to_string());
@@ -1524,6 +1525,8 @@ impl Session {
             trim_offset_sec: self.trim_offset_sec,
             clef_locks: clef_lock_ranges(&resolved_locks),
             notation_locks: resolved_locks,
+            // locks are reported against this map, so publish it (lock-free: stays empty)
+            measure_map: lock_mmap,
             ..ScoreMetadata::default()
         };
         let score = Score {
@@ -2435,19 +2438,19 @@ impl Session {
         // User notation locks are resolved once, on the final grid, and applied to notation only:
         // key locks replace the estimated segments here (before spelling); clef locks travel in
         // the metadata and are overlaid by the engraver.
+        let pedal_lines = simplify_pedals(
+            &self.work_pedals,
+            &p2.eff_grid.beats_sec,
+            p2.eff_grid.tempo_bpm_median,
+            p2.eff_grid.time_signature().quarters_per_beat(),
+            Some(&p2.eff_grid),
+            0.08,
+            0.12,
+        );
         let nl_mmap = if self.session_config.notation_locks.is_empty() {
             Vec::new()
         } else {
-            let pedal_lines_nl = simplify_pedals(
-                &self.work_pedals,
-                &p2.eff_grid.beats_sec,
-                p2.eff_grid.tempo_bpm_median,
-                p2.eff_grid.time_signature().quarters_per_beat(),
-                Some(&p2.eff_grid),
-                0.08,
-                0.12,
-            );
-            self.notation_lock_measure_map(&p2.eff_grid, &qnotes, &pedal_lines_nl)
+            self.notation_lock_measure_map(&p2.eff_grid, &qnotes, &pedal_lines)
         };
         let resolved_locks = self.resolve_session_notation_locks(&nl_mmap);
         let has_key_locks = resolved_locks
@@ -2484,15 +2487,6 @@ impl Session {
             DIVISIONS_PER_QUARTER,
         );
 
-        let pedal_lines = simplify_pedals(
-            &self.work_pedals,
-            &p2.eff_grid.beats_sec,
-            p2.eff_grid.tempo_bpm_median,
-            p2.eff_grid.time_signature().quarters_per_beat(),
-            Some(&p2.eff_grid),
-            0.08,
-            0.12,
-        );
         let metre_qpb_segments: Vec<(i32, i32, f64)> = p2
             .eff_grid
             .metre_segments

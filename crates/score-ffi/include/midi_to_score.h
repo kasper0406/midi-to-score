@@ -76,9 +76,15 @@ typedef enum MTS_NextActionKind {
  *
  * Notation locks require has_int_value = 1 and has_float_value = 0. time_sec / end_time_sec are
  * recording seconds (not shifted by silence trimming); no end (has_end_time = 0) means "to the end
- * of the piece". A bar is pinned when its first beat (downbeat) lies in [time_sec, end_time_sec);
- * a lock that covers no bar has no effect (it is reported with "no_bars" in the score JSON
- * metadata.notation_locks). Two locks of the same category (key; clef of the same staff) that
+ * of the piece". A measure is pinned when its start_sec in the score JSON metadata.measure_map
+ * lies in [time_sec, end_time_sec); measures beyond the last published measure do not exist, so
+ * an open end reaches the last published measure. The pickup shares bar 0 with measure 1, so
+ * pinning measure 1 also pins the pickup. The reported start_bar/end_bar are 0-based half-open
+ * bars as in key_segments. A lock that covers no measure has no effect (it is reported with
+ * "no_bars" in the score JSON metadata.notation_locks). Known limitation: notes the engraver moves
+ * across a bar line (grace notes rounded onto the next bar, rolled chords) are spelled with their
+ * quantized measure's key, so at a locked key boundary such a note can keep the previous key's
+ * spelling. Two locks of the same category (key; clef of the same staff) that
  * overlap in time with different values are rejected (MTS_STATUS_INVALID_ARGUMENT); identical
  * overlapping locks are fine. The ABI version is unchanged (additive).
  *

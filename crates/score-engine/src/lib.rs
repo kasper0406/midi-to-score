@@ -983,6 +983,11 @@ mod tests {
         // no notes: the engraved layout has a single measure, which is all a lock can reach
         let res = run(vec![key_lock(-3, KeyMode::Minor, 0.0, Some(3.5))]);
         assert_eq!(res.metadata.notation_locks[0].bars, Some((0, 1)));
+        // the reported range matches the published (non-empty) measure map
+        let mm = &res.metadata.measure_map;
+        assert_eq!(mm.iter().map(|e| e.measure).max(), Some(1));
+        assert!(mm.iter().any(|e| e.measure == 1 && e.start_sec >= 0.0 && e.start_sec < 3.5));
+        assert!(plain.metadata.measure_map.is_empty());
         let sc = res.score.as_ref().unwrap();
         assert_eq!((sc.key_fifths, sc.key_mode.as_str()), (-3, "minor"));
         assert_eq!(res.metadata.key_segments[0], (0, 1, -3, "minor".to_string()));
@@ -1037,7 +1042,10 @@ mod tests {
         assert_eq!(res.metadata.notation_locks[0].bars, Some((first - 1, n_print)));
         let xml = String::from_utf8(res.musicxml_bytes.clone().unwrap()).unwrap();
         assert!(measure_xml(&xml, first).contains("<fifths>-5</fifths>"));
-        assert!(measure_xml(&xml, n_print).contains("<fifths>-5</fifths>") || !measure_xml(&xml, n_print).contains("<fifths>6</fifths>"));
+        // no other key element anywhere in the rest of the locked range
+        for m in (first + 1)..=n_print {
+            assert!(!measure_xml(&xml, m).contains("<key>"), "key re-declared in m{m}");
+        }
         // a lock that starts at a trailing measure resolves (it used to be "no_bars")
         let lock = clef_lock(2, ClefKind::Treble, start(n_down + 1) - 0.3, None);
         let res = run_long_tail_session(vec![lock]);

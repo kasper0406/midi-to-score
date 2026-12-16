@@ -86,7 +86,9 @@ public struct UserOverrideLock: Sendable, Hashable, Codable {
 
     /// Pin the key signature of the section `[start, end)` (recording seconds; `end == nil` = to the
     /// end of the piece). `fifths` is -7...7 (negative = flats); `minor` selects the mode.
-    /// A bar is pinned when its first beat lies in the section.
+    /// A measure is pinned when its `start_sec` in the score JSON `metadata.measure_map` lies in
+    /// `[start, end)` (measures beyond the last published one do not exist; the pickup shares bar 0
+    /// with measure 1). Reported bars are 0-based half-open, as in `key_segments`.
     public static func key(
         fifths: Int,
         minor: Bool = false,
@@ -102,7 +104,9 @@ public struct UserOverrideLock: Sendable, Hashable, Codable {
     }
 
     /// Pin the clef of `staff` (1 = upper, 2 = lower) over the section `[start, end)` (recording
-    /// seconds; `end == nil` = to the end of the piece) to treble or bass.
+    /// seconds; `end == nil` = to the end of the piece) to treble or bass. A measure is pinned when
+    /// its `start_sec` in `metadata.measure_map` lies in `[start, end)`; the pickup shares bar 0 with
+    /// measure 1; reported bars are 0-based half-open.
     public static func clef(
         staff: Int,
         treble: Bool,
