@@ -2162,6 +2162,86 @@ pub unsafe extern "C" fn mts_result_re_engrave_musicxml(
     })
 }
 
+/// Evidence for the metre of recording time `[start_sec, end_sec)`: written time signatures and
+/// pulse groupings ranked by mean posterior, as an owned JSON string (`schema_version` 1).
+///
+/// Caller owns `*out_json` and MUST free it via `mts_string_free(*out_json)`.
+///
+/// # Safety
+/// `result` and `out_json` must be valid non-null pointers; `out_len` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn mts_result_metre_evidence_json(
+    result: *mut MTS_Result,
+    start_sec: f64,
+    end_sec: f64,
+    out_json: *mut *mut c_char,
+    out_len: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        clear_global_error();
+        if !out_json.is_null() {
+            unsafe {
+                *out_json = ptr::null_mut();
+            }
+        }
+        if !out_len.is_null() {
+            unsafe {
+                *out_len = 0;
+            }
+        }
+        if result.is_null() {
+            return fail_global(MTS_Status::NullPointer, "result pointer is null");
+        }
+        let r = unsafe { &mut *result };
+        r.last_error = None;
+        if out_json.is_null() {
+            return fail_with(&mut r.last_error, MTS_Status::NullPointer, "out_json pointer is null");
+        }
+
+        let evidence = match score_engine::metre_evidence(&r.pipeline_result, start_sec, end_sec) {
+            Ok(Some(ev)) => ev,
+            Ok(None) => {
+                return fail_with(
+                    &mut r.last_error,
+                    MTS_Status::StateError,
+                    "result holds no metre outputs (no BeatMetre or Model 1 data)",
+                );
+            }
+            Err(e) => {
+                return fail_with(&mut r.last_error, map_score_error_status(&e), e.to_string());
+            }
+        };
+        let bytes = match serde_json::to_vec(&evidence) {
+            Ok(b) => b,
+            Err(e) => {
+                return fail_with(
+                    &mut r.last_error,
+                    MTS_Status::InvalidArgument,
+                    format!("failed to serialize metre evidence: {e}"),
+                );
+            }
+        };
+        let len = bytes.len() as u64;
+        let cstr = match CString::new(bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                return fail_with(
+                    &mut r.last_error,
+                    MTS_Status::InvalidArgument,
+                    format!("metre evidence JSON contains interior NUL byte: {e}"),
+                );
+            }
+        };
+        unsafe {
+            *out_json = cstr.into_raw();
+            if !out_len.is_null() {
+                *out_len = len;
+            }
+        }
+        MTS_Status::Ok as i32
+    })
+}
+
 /// # Safety
 /// `result` must be NULL or a valid pointer returned by `mts_session_take_result`.
 #[no_mangle]
@@ -2338,10 +2418,11 @@ pub unsafe extern "C" fn mts_buffer_release(buf: *mut MTS_Buffer) {
     });
 }
 
-/// Free an owned UTF-8 string returned by `mts_result_re_engrave_musicxml`.
+/// Free an owned UTF-8 string returned by `mts_result_re_engrave_musicxml` or
+/// `mts_result_metre_evidence_json`.
 ///
 /// # Safety
-/// `utf8_str` must be NULL or a pointer returned by `mts_result_re_engrave_musicxml`.
+/// `utf8_str` must be NULL or a pointer returned by one of those functions.
 #[no_mangle]
 pub unsafe extern "C" fn mts_string_free(utf8_str: *mut c_char) {
     guard_ffi_void(|| {
@@ -2749,6 +2830,98 @@ mod tests {
             assert!(bad_xml.is_null());
             assert!(!mts_result_last_error(res).is_null());
 
+            // Metre evidence: final BeatMetre outputs (uniform dummy logits -> uniform posteriors).
+            // Notes span 1.0..12.5 s of recording time.
+            let mut ev_json: *mut c_char = ptr::null_mut();
+            let mut ev_len: u64 = 0;
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 0.0, 1000.0, &mut ev_json, &mut ev_len),
+                MTS_Status::Ok as i32
+            );
+            assert!(mts_result_last_error(res).is_null());
+            let ev_str = CStr::from_ptr(ev_json).to_str().unwrap().to_string();
+            assert_eq!(ev_str.len() as u64, ev_len);
+            mts_string_free(ev_json);
+            let ev: serde_json::Value = serde_json::from_str(&ev_str).unwrap();
+            assert_eq!(ev["schema_version"], 1);
+            assert_eq!(ev["source"], "beat_metre");
+            assert_eq!(ev["sample_unit"], "beat");
+            assert!(ev["sample_count"].as_u64().unwrap() > 0);
+            assert_eq!(ev["start_sec"], 0.0);
+            assert_eq!(ev["end_sec"], 1000.0);
+            for (key, n) in [("written_ts", NUM_WRITTEN_TS), ("pulse_grouping", NUM_PULSE_GROUPINGS)] {
+                let list = ev[key].as_array().unwrap();
+                assert_eq!(list.len(), n);
+                let sum: f64 = list.iter().map(|c| c["probability"].as_f64().unwrap()).sum();
+                assert!((sum - 1.0).abs() < 1e-4, "{key} probabilities sum to {sum}");
+                assert!(list[0]["label"].is_string());
+            }
+
+            // Empty range is OK with zero samples.
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 5000.0, 6000.0, &mut ev_json, &mut ev_len),
+                MTS_Status::Ok as i32
+            );
+            let ev0: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(ev_json).to_str().unwrap()).unwrap();
+            mts_string_free(ev_json);
+            assert_eq!(ev0["sample_count"], 0);
+            assert!(ev0["written_ts"].as_array().unwrap().is_empty());
+            assert!(ev0["pulse_grouping"].as_array().unwrap().is_empty());
+
+            // Invalid ranges and NULL pointers null the outputs and set the right status.
+            for (s0, e0) in [(1.0, 1.0), (2.0, 1.0), (f64::NAN, 1.0), (0.0, f64::INFINITY)] {
+                ev_json = 0x1 as *mut c_char;
+                ev_len = 99;
+                assert_eq!(
+                    mts_result_metre_evidence_json(res, s0, e0, &mut ev_json, &mut ev_len),
+                    MTS_Status::InvalidArgument as i32
+                );
+                assert!(ev_json.is_null());
+                assert_eq!(ev_len, 0);
+                assert!(!mts_result_last_error(res).is_null());
+            }
+            ev_json = 0x1 as *mut c_char;
+            assert_eq!(
+                mts_result_metre_evidence_json(ptr::null_mut(), 0.0, 1.0, &mut ev_json, &mut ev_len),
+                MTS_Status::NullPointer as i32
+            );
+            assert!(ev_json.is_null());
+            // A previous range error is replaced by the NULL-output error on the result.
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 2.0, 1.0, &mut ev_json, &mut ev_len),
+                MTS_Status::InvalidArgument as i32
+            );
+            assert!(CStr::from_ptr(mts_result_last_error(res)).to_str().unwrap().contains("range"));
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 0.0, 1.0, ptr::null_mut(), &mut ev_len),
+                MTS_Status::NullPointer as i32
+            );
+            assert!(CStr::from_ptr(mts_result_last_error(res))
+                .to_str()
+                .unwrap()
+                .contains("out_json"));
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 0.0, 1.0, &mut ev_json, ptr::null_mut()),
+                MTS_Status::Ok as i32
+            );
+            mts_string_free(ev_json);
+
+            // Non-finite model outputs in the selected samples are an error, never `null` JSON.
+            (*res).pipeline_result.final_bm.as_mut().unwrap().written_ts_probs[0] = f32::NAN;
+            ev_json = 0x1 as *mut c_char;
+            ev_len = 99;
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 0.0, 1000.0, &mut ev_json, &mut ev_len),
+                MTS_Status::InvalidArgument as i32
+            );
+            assert!(ev_json.is_null());
+            assert_eq!(ev_len, 0);
+            assert!(CStr::from_ptr(mts_result_last_error(res))
+                .to_str()
+                .unwrap()
+                .contains("non-finite"));
+
             mts_result_destroy(res);
             mts_session_destroy(sess);
 
@@ -2781,6 +2954,137 @@ mod tests {
             assert!(res_c.is_null());
             mts_session_destroy(sess_c);
 
+            mts_engine_destroy(eng);
+        }
+    }
+
+    #[test]
+    fn metre_evidence_falls_back_to_model1_when_beat_metre_disabled() {
+        unsafe {
+            let mut eng: *mut MTS_Engine = ptr::null_mut();
+            assert_eq!(mts_engine_create(ptr::null(), &mut eng), MTS_Status::Ok as i32);
+            let (_ids, notes, pedals) = make_c_notes();
+            let mut opts = MTS_SessionOptions::default();
+            assert_eq!(mts_session_options_default(&mut opts), MTS_Status::Ok as i32);
+            opts.mode = MTS_SESSION_MODE_GRID_ONLY;
+            opts.has_beat_metre = MTS_BEAT_METRE_DISABLED;
+            opts.engrave_musicxml = 0;
+            let mut sess: *mut MTS_Session = ptr::null_mut();
+            assert_eq!(
+                mts_session_from_events(
+                    eng,
+                    notes.as_ptr(),
+                    notes.len() as u32,
+                    pedals.as_ptr(),
+                    pedals.len() as u32,
+                    ptr::null(),
+                    0,
+                    &opts,
+                    &mut sess,
+                ),
+                MTS_Status::Ok as i32
+            );
+            loop {
+                let mut act = MTS_NextAction::default();
+                assert_eq!(mts_session_next(sess, &mut act), MTS_Status::Ok as i32);
+                if act.kind == MTS_NextActionKind::Done as u32 {
+                    mts_next_action_release(&mut act);
+                    break;
+                }
+                assert_ne!(act.request.model, MTS_ModelKind::BeatMetre as u32);
+                let (_n, _b, views) = make_dummy_outputs(
+                    act.request.model,
+                    act.request.batch_size as usize,
+                    act.request.seq_len as usize,
+                    false,
+                );
+                assert_eq!(
+                    mts_session_submit(
+                        sess,
+                        act.request.request_id,
+                        views.as_ptr(),
+                        views.len() as u32
+                    ),
+                    MTS_Status::Ok as i32
+                );
+                mts_next_action_release(&mut act);
+            }
+            let mut res: *mut MTS_Result = ptr::null_mut();
+            assert_eq!(mts_session_take_result(sess, &mut res), MTS_Status::Ok as i32);
+
+            let mut json: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 0.0, 1000.0, &mut json, ptr::null_mut()),
+                MTS_Status::Ok as i32
+            );
+            let ev: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
+            mts_string_free(json);
+            assert_eq!(ev["source"], "model1");
+            assert_eq!(ev["sample_unit"], "token_25hz");
+            assert!(ev["sample_count"].as_u64().unwrap() > 0);
+            // Dummy Model 1 logits favour written-TS class 0 ("4/4") and grouping 2 ("4-sim").
+            assert_eq!(ev["written_ts"][0]["label"], "4/4");
+            assert_eq!(ev["pulse_grouping"][0]["label"], "4-sim");
+            let sum: f64 = ev["written_ts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["probability"].as_f64().unwrap())
+                .sum();
+            assert!((sum - 1.0).abs() < 1e-4);
+
+            mts_result_destroy(res);
+            mts_session_destroy(sess);
+            mts_engine_destroy(eng);
+        }
+    }
+
+    #[test]
+    fn metre_evidence_without_any_source_is_a_state_error() {
+        unsafe {
+            let mut eng: *mut MTS_Engine = ptr::null_mut();
+            assert_eq!(mts_engine_create(ptr::null(), &mut eng), MTS_Status::Ok as i32);
+            let mut opts = MTS_SessionOptions::default();
+            assert_eq!(mts_session_options_default(&mut opts), MTS_Status::Ok as i32);
+            opts.engrave_musicxml = 0;
+            let mut sess: *mut MTS_Session = ptr::null_mut();
+            assert_eq!(
+                mts_session_from_events(
+                    eng,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    &opts,
+                    &mut sess,
+                ),
+                MTS_Status::Ok as i32
+            );
+            let mut act = MTS_NextAction::default();
+            assert_eq!(mts_session_next(sess, &mut act), MTS_Status::Ok as i32);
+            assert_eq!(act.kind, MTS_NextActionKind::Done as u32);
+            mts_next_action_release(&mut act);
+            let mut res: *mut MTS_Result = ptr::null_mut();
+            assert_eq!(mts_session_take_result(sess, &mut res), MTS_Status::Ok as i32);
+
+            let mut json: *mut c_char = 0x1 as *mut c_char;
+            let mut len: u64 = 99;
+            assert_eq!(
+                mts_result_metre_evidence_json(res, 0.0, 10.0, &mut json, &mut len),
+                MTS_Status::StateError as i32
+            );
+            assert!(json.is_null());
+            assert_eq!(len, 0);
+            assert!(CStr::from_ptr(mts_result_last_error(res))
+                .to_str()
+                .unwrap()
+                .contains("no metre outputs"));
+
+            mts_result_destroy(res);
+            mts_session_destroy(sess);
             mts_engine_destroy(eng);
         }
     }

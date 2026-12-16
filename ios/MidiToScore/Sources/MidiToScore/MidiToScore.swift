@@ -97,6 +97,42 @@ public final class ScoreResult: @unchecked Sendable {
         }
     }
 
+    /// Evidence for the metre of recording time `[startSec, endSec)` (the clock of the input note events):
+    /// written time signatures and pulse groupings ranked by mean posterior.
+    public func metreEvidence(startSec: Double, endSec: Double) throws -> MetreEvidence {
+        let json: String = try {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let res = handle else {
+                throw MidiToScoreError.invalidState("ScoreResult handle already destroyed")
+            }
+            var outPtr: UnsafeMutablePointer<CChar>?
+            var outLen: UInt64 = 0
+            try CBridgeError.checkStatus(
+                mts_result_metre_evidence_json(res, startSec, endSec, &outPtr, &outLen)
+            ) {
+                mts_result_last_error(res)
+            }
+            guard let jsonPtr = outPtr else {
+                throw MidiToScoreError.nullPointer("mts_result_metre_evidence_json returned null pointer")
+            }
+            defer { mts_string_free(jsonPtr) }
+            let buf = UnsafeRawBufferPointer(start: jsonPtr, count: Int(outLen))
+            guard let str = String(bytes: buf, encoding: .utf8) else {
+                throw MidiToScoreError.encodingError("metre evidence JSON is not valid UTF-8")
+            }
+            return str
+        }()
+        guard let data = json.data(using: .utf8) else {
+            throw MidiToScoreError.encodingError("metre evidence JSON is not valid UTF-8")
+        }
+        do {
+            return try JSONDecoder().decode(MetreEvidence.self, from: data)
+        } catch {
+            throw MidiToScoreError.encodingError("failed to decode MetreEvidence: \(error)")
+        }
+    }
+
     private static func readRequiredBorrowedString(
         handle: OpaquePointer,
         getter: (OpaquePointer, UnsafeMutablePointer<UnsafePointer<CChar>?>, UnsafeMutablePointer<UInt64>) -> Int32
