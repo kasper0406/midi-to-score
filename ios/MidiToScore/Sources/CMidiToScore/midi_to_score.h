@@ -67,12 +67,41 @@ typedef enum MTS_NextActionKind {
     MTS_ACTION_CANCELLED = 3
 } MTS_NextActionKind;
 
+/*
+ * Lock kinds 1-5 steer beat tracking, metre and rhythm (they change what the engine hears and
+ * how bars are laid out). Kinds 6-9 are "notation locks": they only pin how a section is
+ * written and never influence rhythm, grid or model inputs. They are honoured by the session's
+ * own MusicXML and by every later re-engraving (mts_result_re_engrave_musicxml, folded or not,
+ * simplified or not).
+ *
+ * Notation locks require has_int_value = 1 and has_float_value = 0. time_sec / end_time_sec are
+ * recording seconds (not shifted by silence trimming); no end (has_end_time = 0) means "to the end
+ * of the piece". A measure is pinned when its start_sec in the score JSON metadata.measure_map
+ * lies in [time_sec, end_time_sec); measures beyond the last published measure do not exist, so
+ * an open end reaches the last published measure. The pickup shares bar 0 with measure 1, so
+ * pinning measure 1 also pins the pickup. The reported start_bar/end_bar are 0-based half-open
+ * bars as in key_segments. A lock that covers no measure has no effect (it is reported with
+ * "no_bars" in the score JSON metadata.notation_locks). Known limitation: notes the engraver moves
+ * across a bar line (grace notes rounded onto the next bar, rolled chords) are spelled with their
+ * quantized measure's key, so at a locked key boundary such a note can keep the previous key's
+ * spelling. Two locks of the same category (key; clef of the same staff) that
+ * overlap in time with different values are rejected (MTS_STATUS_INVALID_ARGUMENT); identical
+ * overlapping locks are fine. The ABI version is unchanged (additive).
+ *
+ *   MTS_LOCK_KEY_MAJOR / MTS_LOCK_KEY_MINOR: int_value = key-signature fifths, -7..=7
+ *       (negative = flats). The mode (major/minor) is part of the lock.
+ *   MTS_LOCK_CLEF_TREBLE / MTS_LOCK_CLEF_BASS: int_value = staff, 1 (upper) or 2 (lower).
+ */
 typedef enum MTS_LockKind {
     MTS_LOCK_DOWNBEAT = 1,
     MTS_LOCK_BEAT = 2,
     MTS_LOCK_GROUPING = 3,
     MTS_LOCK_TEMPO_SCALE = 4,
-    MTS_LOCK_WRITTEN_TS = 5
+    MTS_LOCK_WRITTEN_TS = 5,
+    MTS_LOCK_KEY_MAJOR = 6,
+    MTS_LOCK_KEY_MINOR = 7,
+    MTS_LOCK_CLEF_TREBLE = 8,
+    MTS_LOCK_CLEF_BASS = 9
 } MTS_LockKind;
 
 #define MTS_SESSION_MODE_FULL_SCORE 0u

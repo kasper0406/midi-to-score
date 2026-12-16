@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use score_domain::config::OttavaRuntimeConfig;
 use score_domain::events::{NoteEvent, PedalInterval, TimeSignature};
 use score_domain::grid::BeatGridV2;
-use score_domain::locks::UserOverrideLock;
+use score_domain::locks::{NotationLock, UserOverrideLock};
 use score_domain::score::Score;
 use score_domain::vocabulary::{M1_GLOBAL_TOKENS, M2_VOICE_LOOKBACK};
 use score_domain::RuntimeConfig;
@@ -153,6 +153,10 @@ pub struct ScoreMetadata {
     pub beat_level_confidence: Option<BeatLevelConfidence>,
     pub repeat_map: Option<RepeatMapPayload>,
     pub trim_offset_sec: f64,
+    /// Notation locks with the bar ranges they resolved to (empty when none were given).
+    pub notation_locks: Vec<crate::notation_locks::ResolvedNotationLock>,
+    /// Per-staff clef-lock bar ranges (0-based half-open, bar 0 = measure 1); `None` without clef locks.
+    pub clef_locks: Option<BTreeMap<i32, Vec<ClefSegment>>>,
 }
 
 /// Convert authoritative [`OttavaRuntimeConfig`] settings to engraving [`OttavaConfig`].
@@ -216,6 +220,11 @@ impl ScoreMetadata {
             } else {
                 Some(self.measure_map.clone())
             },
+            clef_locks: self.clef_locks.clone(),
+            mode_aware_key_changes: self.notation_locks.iter().any(|r| {
+                r.bars.is_some()
+                    && matches!(r.lock.kind, score_domain::locks::NotationLockKind::Key { .. })
+            }),
         }
     }
 }
@@ -274,6 +283,8 @@ pub struct SessionConfig {
     pub engraving_options: EngravingOptions,
     pub title: String,
     pub composer: String,
+    /// User notation locks (key signature / per-staff clef), recording seconds. Validated at session creation.
+    pub notation_locks: Vec<NotationLock>,
 }
 
 impl SessionConfig {
@@ -339,6 +350,7 @@ impl SessionConfig {
             },
             title: String::new(),
             composer: String::new(),
+            notation_locks: Vec::new(),
         }
     }
 }
