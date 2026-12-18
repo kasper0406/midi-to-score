@@ -636,6 +636,7 @@ def _refine_metre_boundaries_locally(
     grouping_weight: float = 1.0,
     downbeat_weight: float = 1.2,
     incomplete_bar_switch_cost: float = 9.0,
+    bar_phase_resync_cost: float = 28.0,
     max_shift_bars: int = 2,
     min_score_margin: float = 2.0,
     locked_db_beats: Optional[Sequence[int]] = None,
@@ -673,6 +674,7 @@ def _refine_metre_boundaries_locally(
             if beat_locked_wts is None
             else [[int(w) for w in s] for s in beat_locked_wts]
         ),
+        bar_phase_resync_cost=float(bar_phase_resync_cost),
     )
 
 
@@ -697,6 +699,8 @@ def refine_grid_with_beat_metre(
     notes: Optional[Sequence[NoteEvent]] = None,
     local_boundary_max_shift_bars: int = 2,
     local_onset_stats: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
+    bar_phase_resync_cost: float = 28.0,
+    bar_phase_resync_min_dwell_bars: int = 6,
 ) -> BeatGridV2:
     """Refine a candidate `BeatGridV2`'s bar phase, pulse grouping & written TS via conservative conditional Viterbi."""
     from .reconciler import _grid_from_native
@@ -721,6 +725,8 @@ def refine_grid_with_beat_metre(
         notes=notes,
         local_boundary_max_shift_bars=int(local_boundary_max_shift_bars),
         local_onset_stats=local_onset_stats,
+        bar_phase_resync_cost=float(bar_phase_resync_cost),
+        bar_phase_resync_min_dwell_bars=int(bar_phase_resync_min_dwell_bars),
     )
     out_grid = _grid_from_native(raw)
     merged_debug = dict(grid.debug)

@@ -175,3 +175,42 @@ pub fn extract_beat_ts_change_peaks(
     }
     peaks
 }
+
+/// Resolve `(log_db, log_not_db)` from finite `downbeat_probs` or finite `downbeat_logits`.
+pub fn resolve_downbeat_log_probs(
+    downbeat_probs: Option<&[f64]>,
+    downbeat_logits: Option<&[f64]>,
+    expected_beats: usize,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    if expected_beats == 0 {
+        return None;
+    }
+    let probs_to_pair = |probs: &[f64]| -> (Vec<f64>, Vec<f64>) {
+        let mut log_db = Vec::with_capacity(expected_beats);
+        let mut log_not_db = Vec::with_capacity(expected_beats);
+        for &raw in probs {
+            let p = raw.clamp(1e-5, 1.0 - 1e-5);
+            log_db.push(p.ln());
+            log_not_db.push((1.0 - p).ln());
+        }
+        (log_db, log_not_db)
+    };
+    if let Some(p) = downbeat_probs {
+        if p.len() == expected_beats && p.iter().all(|v| v.is_finite()) {
+            return Some(probs_to_pair(p));
+        }
+    }
+    if let Some(lg) = downbeat_logits {
+        if lg.len() == expected_beats && lg.iter().all(|v| v.is_finite()) {
+            let probs: Vec<f64> = lg
+                .iter()
+                .map(|&raw_l| {
+                    let clamped = raw_l.clamp(-30.0, 30.0);
+                    1.0 / (1.0 + (-clamped).exp())
+                })
+                .collect();
+            return Some(probs_to_pair(&probs));
+        }
+    }
+    None
+}

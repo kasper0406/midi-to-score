@@ -9,7 +9,7 @@ use score_domain::vocabulary::NUM_PULSE_GROUPINGS;
 use crate::reconcile::config::ReconcilerError;
 use crate::reconcile::locks::respects_user_locks;
 
-use super::boundaries::{refine_metre_boundaries_locally, LocalBeatOnsetStats};
+use super::boundaries::{refine_metre_boundaries_locally_with_relax, LocalBeatOnsetStats};
 use super::grouping::{
     build_beat_constraint_table, candidate_satisfies_pickup_and_wts,
     enumerate_constant_metre_hypotheses, evaluate_incoming_grid_hypothesis,
@@ -37,6 +37,8 @@ pub struct BeatMetreRefinerConfig {
     pub joint_wts_change_frac: f64,
     pub incomplete_bar_switch_cost: f64,
     pub local_boundary_max_shift_bars: usize,
+    pub bar_phase_resync_cost: f64,
+    pub bar_phase_resync_min_dwell_bars: usize,
 }
 
 impl Default for BeatMetreRefinerConfig {
@@ -55,6 +57,8 @@ impl Default for BeatMetreRefinerConfig {
             joint_wts_change_frac: 0.25,
             incomplete_bar_switch_cost: 9.0,
             local_boundary_max_shift_bars: 2,
+            bar_phase_resync_cost: 28.0,
+            bar_phase_resync_min_dwell_bars: 6,
         }
     }
 }
@@ -188,6 +192,7 @@ pub fn refine_grid_with_beat_metre(
         cfg.grouping_weight,
         cfg.downbeat_weight,
         cfg.incomplete_bar_switch_cost,
+        cfg.bar_phase_resync_cost,
         &parsed,
         &tbl,
     );
@@ -207,6 +212,8 @@ pub fn refine_grid_with_beat_metre(
         cfg.downbeat_weight,
         cfg.min_dwell_bars,
         cfg.incomplete_bar_switch_cost,
+        cfg.bar_phase_resync_cost,
+        cfg.bar_phase_resync_min_dwell_bars,
         &parsed,
         &tbl,
     );
@@ -221,10 +228,19 @@ pub fn refine_grid_with_beat_metre(
     if inc_valid && !inc_dbs.is_empty() {
         raw_hypotheses.push((inc_dbs, inc_bar_grps));
     }
+    let mut dp_dropped_post_refine = 0.0_f64;
     if dp_valid && !dp_db_indices.is_empty() {
+        let relax_mask: Vec<bool> = (0..n_b)
+            .map(|i| {
+                parsed.locked_db_beats.contains(&i)
+                    || tbl.constraint_changed[i]
+                    || tbl.force_db_boundary[i]
+                    || tbl.in_wts_split_zone[i]
+            })
+            .collect();
         let (dp_ref_dbs, dp_ref_grps) =
             if has_local_notes_or_stats && cfg.local_boundary_max_shift_bars > 0 {
-                refine_metre_boundaries_locally(
+                refine_metre_boundaries_locally_with_relax(
                     &dp_db_indices,
                     &dp_bar_groupings,
                     &beats_sec,
@@ -238,22 +254,39 @@ pub fn refine_grid_with_beat_metre(
                     cfg.grouping_weight,
                     cfg.downbeat_weight,
                     cfg.incomplete_bar_switch_cost,
+                    cfg.bar_phase_resync_cost,
                     cfg.local_boundary_max_shift_bars,
                     2.0,
                     Some(&parsed.locked_db_beats),
                     Some(&tbl.beat_allowed_g),
                     Some(&tbl.force_db_boundary),
                     Some(&tbl.beat_locked_wts),
+                    Some(&relax_mask),
                 )
             } else {
-                (dp_db_indices, dp_bar_groupings)
+                (dp_db_indices.clone(), dp_bar_groupings.clone())
             };
-        if !tbl.has_eff_locks
+        let chosen_dp = if !tbl.has_eff_locks
             || candidate_satisfies_pickup_and_wts(&dp_ref_dbs, &dp_ref_grps, &parsed, &tbl, n_b)
         {
+            Some((dp_ref_dbs, dp_ref_grps))
+        } else if candidate_satisfies_pickup_and_wts(
+            &dp_db_indices,
+            &dp_bar_groupings,
+            &parsed,
+            &tbl,
+            n_b,
+        ) {
+            Some((dp_db_indices, dp_bar_groupings))
+        } else {
+            dp_dropped_post_refine = 1.0;
+            dp_sc = f64::NAN;
+            None
+        };
+        if let Some((use_dbs, use_grps)) = chosen_dp {
             dp_sc = score_gp_sequence(
-                &dp_ref_dbs,
-                &dp_ref_grps,
+                &use_dbs,
+                &use_grps,
                 n_b,
                 &grp_lp,
                 n_gc,
@@ -263,10 +296,11 @@ pub fn refine_grid_with_beat_metre(
                 cfg.grouping_weight,
                 cfg.downbeat_weight,
                 cfg.incomplete_bar_switch_cost,
+                cfg.bar_phase_resync_cost,
                 &parsed,
                 &tbl,
             );
-            raw_hypotheses.push((dp_ref_dbs, dp_ref_grps));
+            raw_hypotheses.push((use_dbs, use_grps));
         }
     }
 
@@ -300,6 +334,7 @@ pub fn refine_grid_with_beat_metre(
             cfg.grouping_weight,
             cfg.downbeat_weight,
             cfg.incomplete_bar_switch_cost,
+            cfg.bar_phase_resync_cost,
             &parsed,
             &tbl,
         );
@@ -370,6 +405,10 @@ pub fn refine_grid_with_beat_metre(
         if inc_valid { inc_sc } else { f64::NAN },
     );
     new_debug.insert("bm_dp_score".to_string(), dp_sc);
+    new_debug.insert(
+        "bm_dp_dropped_post_refine".to_string(),
+        dp_dropped_post_refine,
+    );
     new_debug.insert("bm_num_segments".to_string(), segments.len() as f64);
     new_debug.insert("beat_metre_refined".to_string(), 1.0);
     new_debug.insert("bm_joint_decoder".to_string(), 1.0);

@@ -297,6 +297,7 @@ fn score_boundary_window(
     beat_w_lo: usize,
     beat_w_hi: usize,
     g_left: usize,
+    g_right: usize,
     bpb_l: usize,
     bpb_r: usize,
     scores: &WindowBeatScores,
@@ -305,6 +306,8 @@ fn score_boundary_window(
     log_not_db: &[f64],
     downbeat_weight: f64,
     incomp_cost: f64,
+    bar_phase_resync_cost: f64,
+    relax_cur: Option<&[bool]>,
 ) -> f64 {
     let mut sc = 0.0_f64;
     if let Some(esc) = eff_switch_cost {
@@ -320,8 +323,17 @@ fn score_boundary_window(
         };
         let is_left = cand_grps[j] == g_left;
         let exp_bpb = if is_left { bpb_l } else { bpb_r };
-        if db_e - db_s != exp_bpb {
-            sc -= incomp_cost;
+        let is_relaxed = relax_cur.is_some_and(|r| db_e < r.len() && r[db_e]);
+        if db_e - db_s != exp_bpb && !is_relaxed {
+            let next_g = cand_grps.get(j + 1).copied().unwrap_or(g_right);
+            if cand_grps[j] == next_g {
+                sc -= super::grouping::same_grouping_incomp_penalty(
+                    bar_phase_resync_cost,
+                    incomp_cost,
+                );
+            } else {
+                sc -= incomp_cost;
+            }
         }
         for i in db_s..db_e {
             let off_i = i - beat_w_lo;
@@ -353,6 +365,7 @@ pub fn refine_metre_boundaries_locally(
     grouping_weight: f64,
     downbeat_weight: f64,
     incomplete_bar_switch_cost: f64,
+    bar_phase_resync_cost: f64,
     max_shift_bars: usize,
     min_score_margin: f64,
     locked_db_beats: Option<&BTreeSet<usize>>,
@@ -360,9 +373,82 @@ pub fn refine_metre_boundaries_locally(
     force_db_boundaries: Option<&[bool]>,
     beat_locked_wts: Option<&[BTreeSet<usize>]>,
 ) -> (Vec<usize>, Vec<usize>) {
+    refine_metre_boundaries_locally_with_relax(
+        downbeat_indices,
+        bar_groupings,
+        beats_sec,
+        grp_lp,
+        n_gc,
+        log_db,
+        log_not_db,
+        notes,
+        local_onset_stats,
+        eff_switch_cost,
+        grouping_weight,
+        downbeat_weight,
+        incomplete_bar_switch_cost,
+        bar_phase_resync_cost,
+        max_shift_bars,
+        min_score_margin,
+        locked_db_beats,
+        beat_allowed_groupings,
+        force_db_boundaries,
+        beat_locked_wts,
+        None,
+    )
+}
+
+/// Locally refine compound<->simple grouping change boundaries with optional full relax mask.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refine_metre_boundaries_locally_with_relax(
+    downbeat_indices: &[usize],
+    bar_groupings: &[usize],
+    beats_sec: &[f64],
+    grp_lp: &[f64],
+    n_gc: usize,
+    log_db: &[f64],
+    log_not_db: &[f64],
+    notes: Option<&[NoteEvent]>,
+    local_onset_stats: Option<&LocalBeatOnsetStats>,
+    eff_switch_cost: Option<&[f64]>,
+    grouping_weight: f64,
+    downbeat_weight: f64,
+    incomplete_bar_switch_cost: f64,
+    bar_phase_resync_cost: f64,
+    max_shift_bars: usize,
+    min_score_margin: f64,
+    locked_db_beats: Option<&BTreeSet<usize>>,
+    beat_allowed_groupings: Option<&[BTreeSet<usize>]>,
+    force_db_boundaries: Option<&[bool]>,
+    beat_locked_wts: Option<&[BTreeSet<usize>]>,
+    relax_mask: Option<&[bool]>,
+) -> (Vec<usize>, Vec<usize>) {
     let mut dbs = downbeat_indices.to_vec();
     let mut grps = bar_groupings.to_vec();
     let n_b = beats_sec.len();
+    let owned_relax: Vec<bool>;
+    let relax_cur_slice: &[bool] = match relax_mask {
+        Some(r) => r,
+        None => {
+            let mut r = vec![false; n_b];
+            if let Some(ldb) = locked_db_beats {
+                for &x in ldb {
+                    if x < n_b {
+                        r[x] = true;
+                    }
+                }
+            }
+            if let Some(fdb) = force_db_boundaries {
+                for (i, &v) in fdb.iter().take(n_b).enumerate() {
+                    if v {
+                        r[i] = true;
+                    }
+                }
+            }
+            owned_relax = r;
+            &owned_relax
+        }
+    };
     let has_stats = local_onset_stats.is_some_and(|s| s.subdiv.len() == n_b);
     let has_notes = notes.is_some_and(|ns| !ns.is_empty());
     if (!has_notes && !has_stats)
@@ -437,6 +523,7 @@ pub fn refine_metre_boundaries_locally(
             beat_w_lo,
             beat_w_hi,
             g_left,
+            g_right,
             bpb_l,
             bpb_r,
             &scores,
@@ -445,6 +532,8 @@ pub fn refine_metre_boundaries_locally(
             log_not_db,
             downbeat_weight,
             incomplete_bar_switch_cost,
+            bar_phase_resync_cost,
+            Some(relax_cur_slice),
         );
         let mut best_sc = base_sc;
         let mut best_dbs = base_dbs.clone();
@@ -537,6 +626,7 @@ pub fn refine_metre_boundaries_locally(
                 beat_w_lo,
                 beat_w_hi,
                 g_left,
+                g_right,
                 bpb_l,
                 bpb_r,
                 &scores,
@@ -545,6 +635,8 @@ pub fn refine_metre_boundaries_locally(
                 log_not_db,
                 downbeat_weight,
                 incomplete_bar_switch_cost,
+                bar_phase_resync_cost,
+                Some(relax_cur_slice),
             );
             if c_sc > best_sc {
                 best_sc = c_sc;

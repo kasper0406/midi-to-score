@@ -180,6 +180,8 @@ class BeatMetreRefinerConfig:
     joint_wts_change_frac: float = float(_BM_REFINER_RUST_DEFAULTS["joint_wts_change_frac"])
     incomplete_bar_switch_cost: float = float(_BM_REFINER_RUST_DEFAULTS["incomplete_bar_switch_cost"])
     local_boundary_max_shift_bars: int = int(_BM_REFINER_RUST_DEFAULTS["local_boundary_max_shift_bars"])
+    bar_phase_resync_cost: float = float(_BM_REFINER_RUST_DEFAULTS["bar_phase_resync_cost"])
+    bar_phase_resync_min_dwell_bars: int = int(_BM_REFINER_RUST_DEFAULTS["bar_phase_resync_min_dwell_bars"])
 
 
 @dataclass(frozen=True)

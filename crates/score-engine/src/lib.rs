@@ -570,4 +570,274 @@ mod tests {
         let res = sess.take_result().unwrap();
         assert!(!res.grid_v2.beats_sec.is_empty());
     }
+
+    fn make_2_2_notes_and_model_outputs(
+        req: &ModelRequest,
+        pass1_calls: &mut usize,
+        qpb_calls: &mut usize,
+        pass2_calls: &mut usize,
+        accept_qpb: bool,
+    ) -> ModelOutputs {
+        let bs = req.batch_size;
+        let sl = req.seq_len;
+        match req.model_kind {
+            ModelKind::Model1 => {
+                let tw = sl / 2;
+                let mut ev = vec![0.0_f32; bs * sl * NUM_EVENT_CLASSES];
+                for b in 0..bs {
+                    for f in (0..sl).step_by(25) {
+                        let idx = (b * sl + f) * NUM_EVENT_CLASSES;
+                        if (f / 25) % 2 == 0 {
+                            ev[idx + 2] = 6.0;
+                        } else {
+                            ev[idx + 1] = 6.0;
+                        }
+                    }
+                }
+                let mut ibi = vec![-6.0_f32; bs * sl * NUM_IBI_BINS];
+                for b in 0..bs {
+                    for f in 0..sl {
+                        ibi[(b * sl + f) * NUM_IBI_BINS + 20] = 6.0;
+                    }
+                }
+                let mut grp = vec![-4.0_f32; bs * tw * NUM_PULSE_GROUPINGS];
+                for b in 0..bs {
+                    for t in 0..tw {
+                        grp[(b * tw + t) * NUM_PULSE_GROUPINGS] = 4.0; // 2-sim
+                    }
+                }
+                let mut wts = vec![-4.0_f32; bs * tw * NUM_WRITTEN_TS];
+                for b in 0..bs {
+                    for t in 0..tw {
+                        wts[(b * tw + t) * NUM_WRITTEN_TS + 4] = 4.0; // 2/2
+                    }
+                }
+                ModelOutputs::Model1 {
+                    event_logits: ev,
+                    ibi_logits: ibi,
+                    phase_sc: vec![0.0_f32; bs * sl * 2],
+                    subframe: vec![0.0_f32; bs * sl],
+                    subbeat_logits: Some(vec![0.0_f32; bs * sl]),
+                    grouping_logits: grp,
+                    written_ts_logits: wts,
+                    ts_change_logits: vec![-5.0_f32; bs * tw],
+                }
+            }
+            ModelKind::BeatMetre => {
+                let mut db = vec![-4.0_f32; bs * sl];
+                let mut grp = vec![-4.0_f32; bs * sl * NUM_PULSE_GROUPINGS];
+                let mut wts = vec![-4.0_f32; bs * sl * NUM_WRITTEN_TS];
+                let mut oct = vec![-4.0_f32; bs * sl * 3];
+                for b in 0..bs {
+                    for i in 0..sl {
+                        if i % 2 == 0 {
+                            db[b * sl + i] = if i % 4 == 0 { 4.5 } else { 2.5 };
+                        }
+                        grp[(b * sl + i) * NUM_PULSE_GROUPINGS] = 4.5; // 2-sim
+                        wts[(b * sl + i) * NUM_WRITTEN_TS + 4] = 4.5; // 2/2
+                        wts[(b * sl + i) * NUM_WRITTEN_TS] = 2.0; // 4/4
+                        wts[(b * sl + i) * NUM_WRITTEN_TS + 2] = 2.0; // 2/4
+                        oct[(b * sl + i) * 3 + 1] = 4.0;
+                    }
+                }
+                ModelOutputs::BeatMetre {
+                    downbeat_logits: db,
+                    grouping_logits: grp,
+                    written_ts_logits: wts,
+                    octave_logits: oct,
+                }
+            }
+            ModelKind::Model2Pass1 => {
+                let mut on = vec![-4.0_f32; bs * M2_WINDOW_NOTES * NUM_ONSET_CLASSES];
+                for b in 0..bs {
+                    for n in 0..M2_WINDOW_NOTES {
+                        on[(b * M2_WINDOW_NOTES + n) * NUM_ONSET_CLASSES + 13] = 4.0;
+                    }
+                }
+                let mut sc = vec![-4.0_f32; bs * 3];
+                if bs > 1 {
+                    *qpb_calls += 1;
+                    // Grid 0 = orig (2/2): p_half high
+                    sc[0] = 4.0;
+                    sc[1] = 0.0;
+                    sc[2] = -2.0;
+                    // Remaining grids = repair candidates
+                    for bi in 1..bs {
+                        if accept_qpb {
+                            sc[bi * 3 + 1] = if bi == 1 { 5.0 } else { 2.5 };
+                        } else {
+                            // p_1x = 0.50 < 0.65 -> reject!
+                            sc[bi * 3] = 0.0;
+                            sc[bi * 3 + 1] = 0.0;
+                            sc[bi * 3 + 2] = -20.0;
+                        }
+                    }
+                } else {
+                    *pass1_calls += 1;
+                    // Trigger Half on initial Pass 1 (and even if still noisy on post-repair Pass 1,
+                    // single-shot guard must prevent re-entering QPB repair).
+                    sc[0] = 4.0;
+                    sc[1] = 0.0;
+                    sc[2] = -2.0;
+                }
+                ModelOutputs::Model2Pass1 {
+                    onset_logits: on,
+                    staff_logits: vec![0.0_f32; bs * M2_WINDOW_NOTES * 2],
+                    scale_logits: sc,
+                    hidden: None,
+                }
+            }
+            ModelKind::Model2Pass2 => {
+                *pass2_calls += 1;
+                let mut dur = vec![-4.0_f32; bs * M2_WINDOW_NOTES * NUM_DURATION_CLASSES];
+                for b in 0..bs {
+                    for n in 0..M2_WINDOW_NOTES {
+                        dur[(b * M2_WINDOW_NOTES + n) * NUM_DURATION_CLASSES + 7] = 4.0;
+                    }
+                }
+                let v_dim = M2_WINDOW_NOTES + 2;
+                ModelOutputs::Model2Pass2 {
+                    duration_logits: dur,
+                    duration_log_q: vec![0.0_f32; bs * M2_WINDOW_NOTES],
+                    spelling_logits: vec![0.0_f32; bs * M2_WINDOW_NOTES * NUM_SPELLING_STEPS],
+                    voice_logits: vec![0.0_f32; bs * M2_WINDOW_NOTES * v_dim],
+                    ottava_logits: Some(vec![0.0_f32; bs * M2_WINDOW_NOTES * NUM_OTTAVA_CLASSES]),
+                }
+            }
+        }
+    }
+
+    fn run_qpb_mock_session(
+        locks: Vec<UserOverrideLock>,
+        accept_qpb: bool,
+    ) -> (PipelineResult, usize, usize, usize) {
+        let cfg = RuntimeConfig::default();
+        let mut scfg = SessionConfig::from_runtime_config(&cfg);
+        scfg.topk_rerank = 1;
+        let mut notes = Vec::new();
+        for i in 0..32 {
+            let t = (i as f64) * 0.5;
+            notes.push(NoteEvent {
+                onset_sec: t,
+                offset_sec: t + 0.45,
+                pitch: if i % 4 == 0 { 48 } else { 60 },
+                velocity: 80,
+                note_id: format!("q_{i}"),
+            });
+        }
+        let mut sess = Session::from_events(cfg, scfg, notes, Vec::new(), locks).unwrap();
+        let (mut p1, mut qpb, mut p2) = (0usize, 0usize, 0usize);
+        loop {
+            match sess.next().unwrap() {
+                NextAction::Done => break,
+                NextAction::Cancelled => panic!("unexpected cancel"),
+                NextAction::RunModel(req) => {
+                    let out =
+                        make_2_2_notes_and_model_outputs(&req, &mut p1, &mut qpb, &mut p2, accept_qpb);
+                    sess.submit(req.request_id, out).unwrap();
+                }
+            }
+        }
+        (sess.take_result().unwrap(), p1, qpb, p2)
+    }
+
+    #[test]
+    fn session_qpb_scale_repair_accept_reject_decode_with_grid_and_locks() {
+        use score_domain::locks::{LockKind, LockValue};
+        use score_domain::metre::MetreSegment;
+        use std::collections::BTreeMap;
+
+        // 1. Accept path: 2/2 -> 4/4, triggers exactly 1 repair probe, restarts Pass 1 once, no re-entry.
+        let (res_acc, p1_acc, qpb_acc, p2_acc) = run_qpb_mock_session(Vec::new(), true);
+        assert_eq!(qpb_acc, 1, "expected 1 QPB repair batch");
+        assert_eq!(p1_acc, 2, "expected fresh full Pass 1 restart after accept");
+        assert_eq!(p2_acc, 1, "expected 1 Pass 2");
+        assert_eq!(res_acc.work_grid_v2.time_signature().label(), "4/4");
+        assert_eq!(
+            res_acc.work_grid_v2.debug.get("qpb_scale_repaired").copied(),
+            Some(1.0)
+        );
+
+        // 2. Reject path: p_1x=0.50 < 0.65 guard resumes Pass 2 from saved Pass1Collect (0 extra Pass 1).
+        let (res_rej, p1_rej, qpb_rej, p2_rej) = run_qpb_mock_session(Vec::new(), false);
+        assert_eq!(qpb_rej, 1);
+        assert_eq!(p1_rej, 1, "reject must resume with 0 Pass-1 recomputation");
+        assert_eq!(p2_rej, 1);
+        assert_eq!(res_rej.work_grid_v2.time_signature().label(), "2/2");
+
+        // 3. WrittenTs=2/2 lock skips QPB repair cleanly
+        let wts_lock = vec![UserOverrideLock {
+            kind: LockKind::WrittenTs,
+            time_sec: 0.0,
+            end_time_sec: None,
+            value: LockValue::Int(4), // 2/2
+        }];
+        let (res_wl, p1_wl, qpb_wl, p2_wl) = run_qpb_mock_session(wts_lock, true);
+        assert_eq!(qpb_wl, 0);
+        assert_eq!(p1_wl, 1);
+        assert_eq!(p2_wl, 1);
+        assert_eq!(res_wl.work_grid_v2.time_signature().label(), "2/2");
+
+        // 4. Downbeat lock at t=1.0s (beat 2) blocks cross-grouping 2/2->4/4 (which would drop beat 2
+        //    or beat 0), while permitting same-downbeat 2/2->2/4 cleanly!
+        let db_lock = vec![UserOverrideLock {
+            kind: LockKind::Downbeat,
+            time_sec: 1.0,
+            end_time_sec: None,
+            value: LockValue::None,
+        }];
+        let (res_dl, p1_dl, qpb_dl, _p2_dl) = run_qpb_mock_session(db_lock, true);
+        assert_eq!(qpb_dl, 1);
+        assert_eq!(p1_dl, 2);
+        assert_eq!(res_dl.work_grid_v2.time_signature().label(), "2/4");
+        assert!(res_dl
+            .grid_v2
+            .downbeats_sec()
+            .iter()
+            .any(|&d| (d - 1.0).abs() <= 0.05));
+
+        // 5. DecodeWithGrid must skip QPB repair even when Pass 1 emits p_half > 0.90
+        let cfg = RuntimeConfig::default();
+        let scfg = SessionConfig::from_runtime_config(&cfg);
+        let engine = Engine::try_new(cfg).unwrap();
+        let (notes, pedals) = make_synthetic_notes();
+        let fixed_22 = BeatGridV2::new(
+            (0..24).map(|i| 1.0 + (i as f64) * 0.5).collect(),
+            (0..24).step_by(2).collect(),
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 12,
+                pulse_grouping_id: 0, // 2-sim
+                written_ts_id: 4,     // 2/2
+                quarters_per_beat: 2.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            120.0,
+            vec![0.9; 24],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let mut sess_dwg = engine
+            .session_decode_with_grid(scfg, notes, pedals, fixed_22, None, 0.0)
+            .unwrap();
+        let (mut p1_d, mut qpb_d, mut p2_d) = (0usize, 0usize, 0usize);
+        loop {
+            match sess_dwg.next().unwrap() {
+                NextAction::Done => break,
+                NextAction::Cancelled => panic!("unexpected cancel"),
+                NextAction::RunModel(req) => {
+                    let out =
+                        make_2_2_notes_and_model_outputs(&req, &mut p1_d, &mut qpb_d, &mut p2_d, true);
+                    sess_dwg.submit(req.request_id, out).unwrap();
+                }
+            }
+        }
+        let res_dwg = sess_dwg.take_result().unwrap();
+        assert_eq!(qpb_d, 0, "DecodeWithGrid must never trigger QPB repair");
+        assert_eq!(p1_d, 1);
+        assert_eq!(p2_d, 1);
+        assert_eq!(res_dwg.grid_v2.time_signature().label(), "2/2");
+    }
 }

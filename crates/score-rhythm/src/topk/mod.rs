@@ -21,5 +21,7 @@ pub use rerank::{
     RerankConfig,
 };
 pub use scale::{
-    select_best_written_scale_sibling, WrittenScaleDecision, WrittenScaleSelection,
+    build_qpb_scale_candidates, detect_qpb_scale_direction, select_best_written_scale_sibling,
+    select_qpb_scale_candidate, QpbScaleCandidate, QpbScaleDecision, QpbScaleDirection,
+    QpbScaleRepairConfig, WrittenScaleDecision, WrittenScaleSelection,
 };

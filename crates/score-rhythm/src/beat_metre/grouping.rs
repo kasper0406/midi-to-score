@@ -489,6 +489,27 @@ pub(crate) fn enumerate_constant_metre_hypotheses(
     (const_sc, const_hyps)
 }
 
+/// Shared same-grouping incomplete-bar penalty used identically by the DP, boundary local
+/// refiner, and sequence scorer.
+#[inline]
+pub(crate) fn paid_resync_enabled(bar_phase_resync_cost: f64, incomplete_bar_switch_cost: f64) -> bool {
+    incomplete_bar_switch_cost.is_finite()
+        && incomplete_bar_switch_cost < 1e5
+        && bar_phase_resync_cost.is_finite()
+        && bar_phase_resync_cost < 1e5
+}
+
+pub(crate) fn same_grouping_incomp_penalty(
+    bar_phase_resync_cost: f64,
+    incomplete_bar_switch_cost: f64,
+) -> f64 {
+    if paid_resync_enabled(bar_phase_resync_cost, incomplete_bar_switch_cost) {
+        bar_phase_resync_cost
+    } else {
+        incomplete_bar_switch_cost
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_incoming_grid_hypothesis(
     grid: &BeatGridV2,
@@ -501,6 +522,7 @@ pub(crate) fn evaluate_incoming_grid_hypothesis(
     grouping_weight: f64,
     downbeat_weight: f64,
     incomplete_bar_switch_cost: f64,
+    bar_phase_resync_cost: f64,
     parsed: &ParsedRefinerLocks,
     tbl: &BeatMetreConstraintTable,
 ) -> (bool, f64, Vec<usize>, Vec<usize>) {
@@ -552,11 +574,19 @@ pub(crate) fn evaluate_incoming_grid_hypothesis(
             if let Some(p_db) = prev_db_i {
                 let prev_g = inc_g[p_db];
                 let exp_bpb = PULSE_GROUPING_BEATS_PER_BAR[prev_g] as usize;
-                if (i - p_db) != exp_bpb
-                    && !parsed.locked_db_beats.contains(&i)
-                    && !tbl.force_db_boundary[i]
-                {
-                    inc_sc -= incomplete_bar_switch_cost;
+                let relax_cur = parsed.locked_db_beats.contains(&i)
+                    || tbl.constraint_changed[i]
+                    || tbl.force_db_boundary[i]
+                    || tbl.in_wts_split_zone[i];
+                if (i - p_db) != exp_bpb && !relax_cur {
+                    inc_sc -= if inc_g[i] == prev_g {
+                        same_grouping_incomp_penalty(
+                            bar_phase_resync_cost,
+                            incomplete_bar_switch_cost,
+                        )
+                    } else {
+                        incomplete_bar_switch_cost
+                    };
                 }
             }
             prev_db_i = Some(i);
@@ -584,6 +614,7 @@ pub(crate) fn score_gp_sequence(
     grouping_weight: f64,
     downbeat_weight: f64,
     incomplete_bar_switch_cost: f64,
+    bar_phase_resync_cost: f64,
     parsed: &ParsedRefinerLocks,
     tbl: &BeatMetreConstraintTable,
 ) -> f64 {
@@ -628,7 +659,11 @@ pub(crate) fn score_gp_sequence(
             || tbl.force_db_boundary[cur_db]
             || tbl.in_wts_split_zone[cur_db];
         if (cur_db - prev_db) != exp_bpb && !relax_cur {
-            sc_tot -= incomplete_bar_switch_cost;
+            sc_tot -= if g_cur == g_prev {
+                same_grouping_incomp_penalty(bar_phase_resync_cost, incomplete_bar_switch_cost)
+            } else {
+                incomplete_bar_switch_cost
+            };
         }
     }
     sc_tot
@@ -649,6 +684,8 @@ fn run_bm_grouping_dp_single(
     downbeat_weight: f64,
     min_dwell_bars: usize,
     incomplete_bar_switch_cost: f64,
+    bar_phase_resync_cost: f64,
+    bar_phase_resync_min_dwell_bars: usize,
     parsed: &ParsedRefinerLocks,
     tbl: &BeatMetreConstraintTable,
     no_pickup: bool,
@@ -715,7 +752,14 @@ fn run_bm_grouping_dp_single(
     }
 
     let eff_dwell_cap = min_dwell_bars.max(1);
-    let eff_nd = eff_dwell_cap + 1;
+    let use_paid_resync = paid_resync_enabled(bar_phase_resync_cost, incomplete_bar_switch_cost);
+    let req_d_resync = bar_phase_resync_min_dwell_bars.max(1);
+    let dp_dwell_cap = if use_paid_resync {
+        eff_dwell_cap.max(req_d_resync)
+    } else {
+        eff_dwell_cap
+    };
+    let eff_nd = dp_dwell_cap + 1;
     let non_db_pairs: Vec<(usize, usize)> = states
         .iter()
         .enumerate()
@@ -786,30 +830,30 @@ fn run_bm_grouping_dp_single(
             let pickup_bar0_ok = !tbl.has_eff_locks
                 || (tbl.prefix_wts_count[i] <= 1 && tbl.prefix_g_allowed[i].contains(&g_id));
 
-            if eff_dwell_cap >= 2 {
+            if dp_dwell_cap >= 2 {
                 if pickup_bar0_ok {
                     dp_cur[db_s * eff_nd + 1] = dp_prev[eob_s * eff_nd] + em_v;
                     bp[(i * n_s + db_s) * eff_nd + 1] = (eob_s * eff_nd) as i32;
                 }
-                for d in 2..eff_dwell_cap {
+                for d in 2..dp_dwell_cap {
                     dp_cur[db_s * eff_nd + d] = dp_prev[eob_s * eff_nd + (d - 1)] + em_v;
                     bp[(i * n_s + db_s) * eff_nd + d] = (eob_s * eff_nd + (d - 1)) as i32;
                 }
             }
-            let s_dm1 = if eff_dwell_cap == 1 && !pickup_bar0_ok {
+            let s_dm1 = if dp_dwell_cap == 1 && !pickup_bar0_ok {
                 neg_inf
             } else {
-                dp_prev[eob_s * eff_nd + (eff_dwell_cap - 1)]
+                dp_prev[eob_s * eff_nd + (dp_dwell_cap - 1)]
             };
-            let s_d = dp_prev[eob_s * eff_nd + eff_dwell_cap];
+            let s_d = dp_prev[eob_s * eff_nd + dp_dwell_cap];
             if s_d >= s_dm1 {
-                dp_cur[db_s * eff_nd + eff_dwell_cap] = s_d + em_v;
-                bp[(i * n_s + db_s) * eff_nd + eff_dwell_cap] =
-                    (eob_s * eff_nd + eff_dwell_cap) as i32;
+                dp_cur[db_s * eff_nd + dp_dwell_cap] = s_d + em_v;
+                bp[(i * n_s + db_s) * eff_nd + dp_dwell_cap] =
+                    (eob_s * eff_nd + dp_dwell_cap) as i32;
             } else {
-                dp_cur[db_s * eff_nd + eff_dwell_cap] = s_dm1 + em_v;
-                bp[(i * n_s + db_s) * eff_nd + eff_dwell_cap] =
-                    (eob_s * eff_nd + (eff_dwell_cap - 1)) as i32;
+                dp_cur[db_s * eff_nd + dp_dwell_cap] = s_dm1 + em_v;
+                bp[(i * n_s + db_s) * eff_nd + dp_dwell_cap] =
+                    (eob_s * eff_nd + (dp_dwell_cap - 1)) as i32;
             }
         }
 
@@ -874,7 +918,7 @@ fn run_bm_grouping_dp_single(
             } else if strong_peak {
                 argmax_range(eob_s_p, 1)
             } else {
-                eff_dwell_cap
+                argmax_range(eob_s_p, eff_dwell_cap)
             };
             let cand_eob = dp_prev[eob_s_p * eff_nd + d_eob] - sw_cost;
             let flat_eob = (eob_s_p * eff_nd + d_eob) as i32;
@@ -910,10 +954,10 @@ fn run_bm_grouping_dp_single(
 
                 for ph_prev in 0..(bpb_prev - 1) {
                     let prev_s = state_lookup[g_prev * 16 + ph_prev];
-                    let d_prev_cross = if min_d_req_cross < eff_dwell_cap {
+                    let d_prev_cross = if min_d_req_cross < dp_dwell_cap {
                         argmax_range(prev_s, min_d_req_cross)
                     } else {
-                        eff_dwell_cap
+                        dp_dwell_cap
                     };
                     let raw_prev_cross = dp_prev[prev_s * eff_nd + d_prev_cross];
                     let cand_inc = raw_prev_cross - sw_cost - incomp_pen_val;
@@ -927,10 +971,10 @@ fn run_bm_grouping_dp_single(
                     } else {
                         eff_dwell_cap.min(1)
                     };
-                    let d_prev_same = if start_d_same < eff_dwell_cap {
+                    let d_prev_same = if start_d_same < dp_dwell_cap {
                         argmax_range(prev_s, start_d_same)
                     } else {
-                        eff_dwell_cap
+                        dp_dwell_cap
                     };
                     let raw_prev_same = dp_prev[prev_s * eff_nd + d_prev_same];
                     if raw_prev_same - incomp_pen_val > best_incomp_raw_sc {
@@ -961,41 +1005,68 @@ fn run_bm_grouping_dp_single(
                 continue;
             }
             let bpb_new = PULSE_GROUPING_BEATS_PER_BAR[g_new] as usize;
-            if !strong_peak
-                && !relax_here
-                && !tbl.future_locked[i]
-                && rem_beats < eff_dwell_cap * bpb_new
+            if strong_peak
+                || relax_here
+                || tbl.future_locked[i]
+                || rem_beats >= eff_dwell_cap * bpb_new
             {
-                continue;
-            }
-            let allow_incomp =
-                relax_here || strong_peak || (db_p_i >= 0.90 && grp_p[i * n_gc + g_new] >= 0.85);
-            let (mut best_sw_sc, mut best_sw_flat) = if allow_incomp {
-                if g_new == a1_g {
-                    (a2_sc, a2_flat)
+                let allow_incomp =
+                    relax_here || strong_peak || (db_p_i >= 0.90 && grp_p[i * n_gc + g_new] >= 0.85);
+                let (mut best_sw_sc, mut best_sw_flat) = if allow_incomp {
+                    if g_new == a1_g {
+                        (a2_sc, a2_flat)
+                    } else {
+                        (a1_sc, a1_flat)
+                    }
+                } else if g_new == e1_g {
+                    (e2_sc, e2_flat)
                 } else {
-                    (a1_sc, a1_flat)
+                    (e1_sc, e1_flat)
+                };
+                if allow_same_g_resync {
+                    if let Some((sg_sc, sg_flat)) = same_g_resync[g_new] {
+                        if sg_sc > best_sw_sc {
+                            best_sw_sc = sg_sc;
+                            best_sw_flat = sg_flat;
+                        }
+                    }
                 }
-            } else if g_new == e1_g {
-                (e2_sc, e2_flat)
-            } else {
-                (e1_sc, e1_flat)
-            };
-            if allow_same_g_resync {
-                if let Some((sg_sc, sg_flat)) = same_g_resync[g_new] {
-                    if sg_sc > best_sw_sc {
-                        best_sw_sc = sg_sc;
-                        best_sw_flat = sg_flat;
+                if best_sw_sc > -1e17 {
+                    let total_cand = best_sw_sc + em_mat[i * n_s + db_s];
+                    if total_cand > dp_cur[db_s * eff_nd + 1] {
+                        dp_cur[db_s * eff_nd + 1] = total_cand;
+                        bp[(i * n_s + db_s) * eff_nd + 1] = best_sw_flat;
                     }
                 }
             }
-            if best_sw_sc <= -1e17 {
-                continue;
-            }
-            let total_cand = best_sw_sc + em_mat[i * n_s + db_s];
-            if total_cand > dp_cur[db_s * eff_nd + 1] {
-                dp_cur[db_s * eff_nd + 1] = total_cand;
-                bp[(i * n_s + db_s) * eff_nd + 1] = best_sw_flat;
+
+            // (d) Bounded same-grouping phase-slip resync
+            if use_paid_resync
+                && !relax_here
+                && bpb_new >= 2
+                && rem_beats >= req_d_resync * bpb_new
+            {
+                debug_assert!(!allow_same_g_resync);
+                let mut best_raw = neg_inf;
+                let mut best_flat_r = 0_i32;
+                for ph_prev in 0..(bpb_new - 1) {
+                    let prev_s = state_lookup[g_new * 16 + ph_prev];
+                    let base = prev_s * eff_nd;
+                    for d_p in req_d_resync..eff_nd {
+                        let v = dp_prev[base + d_p];
+                        if v > best_raw {
+                            best_raw = v;
+                            best_flat_r = (base + d_p) as i32;
+                        }
+                    }
+                }
+                if best_raw > -1e17 {
+                    let tot_r = best_raw - bar_phase_resync_cost + em_mat[i * n_s + db_s];
+                    if tot_r > dp_cur[db_s * eff_nd + 1] {
+                        dp_cur[db_s * eff_nd + 1] = tot_r;
+                        bp[(i * n_s + db_s) * eff_nd + 1] = best_flat_r;
+                    }
+                }
             }
         }
 
@@ -1056,6 +1127,8 @@ pub(crate) fn run_dp_with_pickup_guard(
     downbeat_weight: f64,
     min_dwell_bars: usize,
     incomplete_bar_switch_cost: f64,
+    bar_phase_resync_cost: f64,
+    bar_phase_resync_min_dwell_bars: usize,
     parsed: &ParsedRefinerLocks,
     tbl: &BeatMetreConstraintTable,
 ) -> (f64, bool, Vec<usize>, Vec<usize>) {
@@ -1073,6 +1146,8 @@ pub(crate) fn run_dp_with_pickup_guard(
         downbeat_weight,
         min_dwell_bars,
         incomplete_bar_switch_cost,
+        bar_phase_resync_cost,
+        bar_phase_resync_min_dwell_bars,
         parsed,
         tbl,
         false,
@@ -1094,6 +1169,8 @@ pub(crate) fn run_dp_with_pickup_guard(
             downbeat_weight,
             min_dwell_bars,
             incomplete_bar_switch_cost,
+            bar_phase_resync_cost,
+            bar_phase_resync_min_dwell_bars,
             parsed,
             tbl,
             true,
@@ -1104,4 +1181,402 @@ pub(crate) fn run_dp_with_pickup_guard(
         return (-1e18, false, Vec::new(), Vec::new());
     }
     (sc_r, ok_r, dbs_r, grps_r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use score_domain::locks::{LockKind, LockValue};
+    use score_domain::vocabulary::NUM_WRITTEN_TS;
+
+    #[test]
+    fn dp_score_gp_sequence_exact_penalty_parity_and_dwell_floor() {
+        let n_b = 96usize; // 24 bars of 4/4
+        let n_gc = NUM_PULSE_GROUPINGS;
+        let grp_4s = 2usize;
+
+        let build_fixture = |slip_beat: usize, strong_peak_at_slip: bool| {
+            let mut db_p = vec![0.02_f64; n_b];
+            for b in (0..slip_beat).step_by(4) {
+                db_p[b] = 0.94;
+            }
+            for b in (slip_beat..n_b).step_by(4) {
+                db_p[b] = 0.94;
+            }
+            let log_db: Vec<f64> = db_p.iter().map(|&p| p.ln()).collect();
+            let log_not_db: Vec<f64> = db_p.iter().map(|&p| (1.0 - p).ln()).collect();
+            let mut grp_lp = vec![-6.0_f64; n_b * n_gc];
+            let mut grp_p = vec![0.0_f64; n_b * n_gc];
+            for i in 0..n_b {
+                grp_lp[i * n_gc + grp_4s] = -0.05;
+                grp_p[i * n_gc + grp_4s] = 0.95;
+            }
+            let mut eff_sw = vec![120.0_f64; n_b];
+            let mut strong = vec![false; n_b];
+            if strong_peak_at_slip {
+                eff_sw[slip_beat] = 80.0;
+                strong[slip_beat] = true;
+            }
+            (db_p, grp_lp, grp_p, log_db, log_not_db, eff_sw, strong)
+        };
+
+        // 1. Half-bar 4/4 slip (2 beats, at beat 34 after 8.5 bars) + ±1-beat slip (beat 35)
+        //    under strong_peak on/off, locked_db (relax_here on/off), wts_change / constraint_changed on/off.
+        for &(slip_b, strong_pk, use_db_lock, use_wts_change, use_grp_end) in &[
+            (34, false, false, false, false),
+            (34, true, false, false, false),
+            (35, false, false, false, false),
+            (34, false, true, false, false),
+            (34, false, false, true, false),
+            (34, false, false, false, true),
+        ] {
+            let (db_p, grp_lp, grp_p, log_db, log_not_db, eff_sw, strong) =
+                build_fixture(slip_b, strong_pk);
+            let beats: Vec<f64> = (0..n_b).map(|i| i as f64 * 0.5).collect();
+            let mut locks = Vec::new();
+            if use_db_lock {
+                locks.push(UserOverrideLock {
+                    kind: LockKind::Downbeat,
+                    time_sec: beats[slip_b],
+                    end_time_sec: None,
+                    value: LockValue::None,
+                });
+            }
+            if use_wts_change {
+                locks.push(UserOverrideLock {
+                    kind: LockKind::WrittenTs,
+                    time_sec: 0.0,
+                    end_time_sec: Some(beats[slip_b] - 0.1),
+                    value: LockValue::Int(0), // 4/4
+                });
+                locks.push(UserOverrideLock {
+                    kind: LockKind::WrittenTs,
+                    time_sec: beats[slip_b],
+                    end_time_sec: None,
+                    value: LockValue::Int(4), // 2/2
+                });
+            }
+            if use_grp_end {
+                locks.push(UserOverrideLock {
+                    kind: LockKind::Grouping,
+                    time_sec: 0.0,
+                    end_time_sec: Some(beats[slip_b] + 0.01),
+                    value: LockValue::Int(grp_4s as i32), // constraint_changed at slip_b, same g
+                });
+            }
+            let parsed = parse_and_validate_refiner_locks(&beats, &locks, &[], n_gc).unwrap();
+            let tbl = build_beat_constraint_table(&beats, &parsed, n_gc).unwrap();
+
+            let (dp_sc, ok, dbs, grps) = run_dp_with_pickup_guard(
+                n_b,
+                &db_p,
+                &grp_lp,
+                &grp_p,
+                n_gc,
+                &log_db,
+                &log_not_db,
+                &eff_sw,
+                &strong,
+                1.0,
+                1.2,
+                6,
+                9.0,
+                28.0,
+                6,
+                &parsed,
+                &tbl,
+            );
+            assert!(ok && !dbs.is_empty());
+            let scored = score_gp_sequence(
+                &dbs,
+                &grps,
+                n_b,
+                &grp_lp,
+                n_gc,
+                &log_db,
+                &log_not_db,
+                &eff_sw,
+                1.0,
+                1.2,
+                9.0,
+                28.0,
+                &parsed,
+                &tbl,
+            );
+            assert!(
+                (dp_sc - scored).abs() < 1e-9,
+                "DP vs scorer mismatch: dp={dp_sc}, scored={scored} (slip={slip_b}, strong={strong_pk}, db_lk={use_db_lock}, wts_chg={use_wts_change})"
+            );
+        }
+
+        // 2. When bar_phase_resync_min_dwell_bars (8) > min_dwell_bars (6), a strong_peak slip at
+        //    beat 26 (bar 6, dwell=7 < 8) is blocked by req_d_resync=8, while a slip at beat 34
+        //    (bar 8, dwell=9 >= 8) succeeds, and DP still matches score_gp_sequence within 1e-9.
+        let beats: Vec<f64> = (0..n_b).map(|i| i as f64 * 0.5).collect();
+        let parsed_empty = parse_and_validate_refiner_locks(&beats, &[], &[], n_gc).unwrap();
+        let tbl_empty = build_beat_constraint_table(&beats, &parsed_empty, n_gc).unwrap();
+
+        let (db_p6, grp_lp6, grp_p6, log_db6, log_not_db6, eff_sw6, strong6) =
+            build_fixture(26, true);
+        let (_sc6, ok6, dbs6, grps6) = run_dp_with_pickup_guard(
+            n_b,
+            &db_p6,
+            &grp_lp6,
+            &grp_p6,
+            n_gc,
+            &log_db6,
+            &log_not_db6,
+            &eff_sw6,
+            &strong6,
+            1.0,
+            1.2,
+            6,
+            9.0,
+            28.0,
+            8,
+            &parsed_empty,
+            &tbl_empty,
+        );
+        assert!(ok6);
+        assert!(
+            !dbs6.contains(&26),
+            "dwell 7 < resync_min_dwell=8 must block same-g resync even with strong_peak"
+        );
+        let scored6 = score_gp_sequence(
+            &dbs6,
+            &grps6,
+            n_b,
+            &grp_lp6,
+            n_gc,
+            &log_db6,
+            &log_not_db6,
+            &eff_sw6,
+            1.0,
+            1.2,
+            9.0,
+            28.0,
+            &parsed_empty,
+            &tbl_empty,
+        );
+        assert!((_sc6 - scored6).abs() < 1e-9);
+
+        let (db_p8, grp_lp8, grp_p8, log_db8, log_not_db8, eff_sw8, strong8) =
+            build_fixture(34, false);
+        let (sc8, ok8, dbs8, grps8) = run_dp_with_pickup_guard(
+            n_b,
+            &db_p8,
+            &grp_lp8,
+            &grp_p8,
+            n_gc,
+            &log_db8,
+            &log_not_db8,
+            &eff_sw8,
+            &strong8,
+            1.0,
+            1.2,
+            6,
+            9.0,
+            28.0,
+            8,
+            &parsed_empty,
+            &tbl_empty,
+        );
+        assert!(ok8 && dbs8.contains(&34));
+        let scored8 = score_gp_sequence(
+            &dbs8,
+            &grps8,
+            n_b,
+            &grp_lp8,
+            n_gc,
+            &log_db8,
+            &log_not_db8,
+            &eff_sw8,
+            1.0,
+            1.2,
+            9.0,
+            28.0,
+            &parsed_empty,
+            &tbl_empty,
+        );
+        assert!((sc8 - scored8).abs() < 1e-9);
+
+        // 3. Tail lock feasibility: locked downbeat in final 3 beats must NOT be blocked by
+        //    paid-resync tail gate.
+        let tail_lock = [UserOverrideLock {
+            kind: LockKind::Downbeat,
+            time_sec: beats[n_b - 2],
+            end_time_sec: None,
+            value: LockValue::None,
+        }];
+        let parsed_tail = parse_and_validate_refiner_locks(&beats, &tail_lock, &[], n_gc).unwrap();
+        let tbl_tail = build_beat_constraint_table(&beats, &parsed_tail, n_gc).unwrap();
+        let (db_pt, grp_lpt, grp_pt, log_dbt, log_not_dbt, eff_swt, strongt) =
+            build_fixture(n_b - 2, false);
+        let (sct, okt, dbst, grpst) = run_dp_with_pickup_guard(
+            n_b,
+            &db_pt,
+            &grp_lpt,
+            &grp_pt,
+            n_gc,
+            &log_dbt,
+            &log_not_dbt,
+            &eff_swt,
+            &strongt,
+            1.0,
+            1.2,
+            6,
+            9.0,
+            28.0,
+            6,
+            &parsed_tail,
+            &tbl_tail,
+        );
+        assert!(okt && dbst.contains(&(n_b - 2)));
+        let scoredt = score_gp_sequence(
+            &dbst,
+            &grpst,
+            n_b,
+            &grp_lpt,
+            n_gc,
+            &log_dbt,
+            &log_not_dbt,
+            &eff_swt,
+            1.0,
+            1.2,
+            9.0,
+            28.0,
+            &parsed_tail,
+            &tbl_tail,
+        );
+        assert!((sct - scoredt).abs() < 1e-9);
+
+        // 4. no_pickup=true forces beat 0 as initial downbeat even with strong pickup DB at beat 2,
+        //    while still allowing a downstream paid phase resync with exact penalty parity.
+        let (db_pnp, grp_lpnp, grp_pnp, log_dbnp, log_not_dbnp, eff_swnp, strongnp) =
+            build_fixture(34, false);
+        let (scnp, oknp, dbsnp, grpsnp) = run_bm_grouping_dp_single(
+            n_b,
+            &db_pnp,
+            &grp_lpnp,
+            &grp_pnp,
+            n_gc,
+            &log_dbnp,
+            &log_not_dbnp,
+            &eff_swnp,
+            &strongnp,
+            1.0,
+            1.2,
+            6,
+            9.0,
+            28.0,
+            6,
+            &parsed_empty,
+            &tbl_empty,
+            true,
+        );
+        assert!(oknp && dbsnp.first() == Some(&0));
+        let scorednp = score_gp_sequence(
+            &dbsnp,
+            &grpsnp,
+            n_b,
+            &grp_lpnp,
+            n_gc,
+            &log_dbnp,
+            &log_not_dbnp,
+            &eff_swnp,
+            1.0,
+            1.2,
+            9.0,
+            28.0,
+            &parsed_empty,
+            &tbl_empty,
+        );
+        assert!((scnp - scorednp).abs() < 1e-9);
+
+        // 5. Prohibitive incomplete_bar_switch_cost (e.g. 1e6) disables paid same-grouping resync
+        //    even when bar_phase_resync_cost < 1e5; min_dwell_bars=1 preserves DP/scorer parity.
+        let (db_p5, grp_lp5, grp_p5, log_db5, log_not_db5, eff_sw5, strong5) =
+            build_fixture(34, false);
+        let (sc_incomp_off, ok_incomp_off, dbs_incomp_off, grps_incomp_off) = run_bm_grouping_dp_single(
+            n_b,
+            &db_p5,
+            &grp_lp5,
+            &grp_p5,
+            n_gc,
+            &log_db5,
+            &log_not_db5,
+            &eff_sw5,
+            &strong5,
+            1.0,
+            1.2,
+            6,
+            1e6,
+            28.0,
+            6,
+            &parsed_empty,
+            &tbl_empty,
+            false,
+        );
+        assert!(
+            ok_incomp_off && dbs_incomp_off.windows(2).all(|w| w[1] - w[0] == 4),
+            "incomplete_bar_switch_cost=1e6 must block same-grouping incomplete-bar resync"
+        );
+        let scored_incomp_off = score_gp_sequence(
+            &dbs_incomp_off,
+            &grps_incomp_off,
+            n_b,
+            &grp_lp5,
+            n_gc,
+            &log_db5,
+            &log_not_db5,
+            &eff_sw5,
+            1.0,
+            1.2,
+            1e6,
+            28.0,
+            &parsed_empty,
+            &tbl_empty,
+        );
+        assert!((sc_incomp_off - scored_incomp_off).abs() < 1e-9);
+
+        let (sc_dw1, ok_dw1, dbs_dw1, grps_dw1) = run_bm_grouping_dp_single(
+            n_b,
+            &db_p5,
+            &grp_lp5,
+            &grp_p5,
+            n_gc,
+            &log_db5,
+            &log_not_db5,
+            &eff_sw5,
+            &strong5,
+            1.0,
+            1.2,
+            1,
+            9.0,
+            28.0,
+            6,
+            &parsed_empty,
+            &tbl_empty,
+            false,
+        );
+        assert!(ok_dw1 && dbs_dw1.contains(&0) && dbs_dw1.contains(&34));
+        let scored_dw1 = score_gp_sequence(
+            &dbs_dw1,
+            &grps_dw1,
+            n_b,
+            &grp_lp5,
+            n_gc,
+            &log_db5,
+            &log_not_db5,
+            &eff_sw5,
+            1.0,
+            1.2,
+            9.0,
+            28.0,
+            &parsed_empty,
+            &tbl_empty,
+        );
+        assert!((sc_dw1 - scored_dw1).abs() < 1e-9);
+        let _ = NUM_WRITTEN_TS;
+    }
 }

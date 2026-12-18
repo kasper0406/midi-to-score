@@ -24,18 +24,20 @@ use score_features::{
     stitch_beat_metre_predictions, M1SummaryInput, MatrixF32,
 };
 use score_rhythm::{
-    aggregate_candidate_window_metrics, beat_sequence_key, compute_beat_metre_candidate_score,
-    compute_model2_grid_metrics_from_logits, contiguous_bar_runs, decode_octave_viterbi_and_locks,
-    detect_disputed_time_span, extract_beat_ts_change_peaks, extract_local_beat_onset_stats,
+    aggregate_candidate_window_metrics, beat_sequence_key, build_qpb_scale_candidates,
+    compute_beat_metre_candidate_score, compute_model2_grid_metrics_from_logits,
+    contiguous_bar_runs, decode_octave_viterbi_and_locks, detect_disputed_time_span,
+    detect_qpb_scale_direction, extract_beat_ts_change_peaks, extract_local_beat_onset_stats,
     extract_mean_written_ts_log_probs, grid_written_ts_log_prior, has_finite_scale_evidence,
     parse_scale_probs, refine_grid_with_beat_metre, refine_metre_boundaries_locally,
     repair_grid_local_octaves_two_pass, rerank_beatgrids_with_model2,
-    resolve_comparable_dp_norms, score_candidate_grid_with_beat_metre,
-    select_best_written_scale_sibling, select_disputed_note_windows,
+    resolve_comparable_dp_norms, resolve_downbeat_log_probs,
+    score_candidate_grid_with_beat_metre,
+    select_best_written_scale_sibling, select_disputed_note_windows, select_qpb_scale_candidate,
     select_representative_note_windows, BeatMetrePredsView, BeatMetreRefinerConfig,
     DisputedGridRef, LocalBeatOnsetStats, M1PriorInputs, M1RefinerInputs, Model1WrittenTsSummary,
-    Model2GridMetrics, NotePedalWindow, ReconcilerConfig, ReconcilerError, RerankCandidate,
-    RerankConfig,
+    Model2GridMetrics, NotePedalWindow, QpbScaleCandidate, QpbScaleDirection,
+    QpbScaleRepairConfig, ReconcilerConfig, ReconcilerError, RerankCandidate, RerankConfig,
 };
 
 fn domain_err(err: score_domain::ScoreError) -> PyErr {
@@ -1269,6 +1271,7 @@ fn bm_extract_local_beat_onset_stats<'py>(
     beat_allowed_groupings=None,
     force_db_boundaries=None,
     beat_locked_wts=None,
+    bar_phase_resync_cost=28.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn bm_refine_metre_boundaries_locally(
@@ -1291,6 +1294,7 @@ fn bm_refine_metre_boundaries_locally(
     beat_allowed_groupings: Option<&Bound<'_, PyAny>>,
     force_db_boundaries: Option<Vec<bool>>,
     beat_locked_wts: Option<&Bound<'_, PyAny>>,
+    bar_phase_resync_cost: f64,
 ) -> PyResult<(Vec<usize>, Vec<usize>)> {
     let b_vec = extract_f64_1d_any(py, beats_sec, "beats_sec")?;
     let (grp_buf, _r, n_gc) = extract_f64_2d_any(py, grp_lp, "grp_lp")?;
@@ -1375,6 +1379,7 @@ fn bm_refine_metre_boundaries_locally(
             grouping_weight,
             downbeat_weight,
             incomplete_bar_switch_cost,
+            bar_phase_resync_cost,
             max_shift_bars,
             min_score_margin,
             locked_set.as_ref(),
@@ -1406,6 +1411,8 @@ fn bm_refine_metre_boundaries_locally(
     notes=None,
     local_boundary_max_shift_bars=2,
     local_onset_stats=None,
+    bar_phase_resync_cost=28.0,
+    bar_phase_resync_min_dwell_bars=6,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn bm_refine_grid_with_beat_metre(
@@ -1429,6 +1436,8 @@ fn bm_refine_grid_with_beat_metre(
     notes: Option<&Bound<'_, PyAny>>,
     local_boundary_max_shift_bars: usize,
     local_onset_stats: Option<&Bound<'_, PyAny>>,
+    bar_phase_resync_cost: f64,
+    bar_phase_resync_min_dwell_bars: usize,
 ) -> PyResult<PyObject> {
     let (inner_grid, _) = extract_py_grid(py, grid)?;
     let preds_owned = OwnedBmPreds::from_py(py, bm_preds)?;
@@ -1474,6 +1483,8 @@ fn bm_refine_grid_with_beat_metre(
         joint_wts_change_frac,
         incomplete_bar_switch_cost,
         local_boundary_max_shift_bars,
+        bar_phase_resync_cost,
+        bar_phase_resync_min_dwell_bars,
     };
 
     let out_grid = py
@@ -1962,6 +1973,161 @@ fn rhythm_parse_scale_probs(
     Ok(parse_scale_probs(sp).map(|a| (a[0], a[1], a[2])))
 }
 
+fn bm_db_log_probs_from_view(
+    view: &BeatMetrePredsView<'_>,
+    n_b: usize,
+) -> PyResult<(Vec<f64>, Vec<f64>)> {
+    if n_b == 0 {
+        return Err(PyValueError::new_err("BeatMetre predictions require n_beats > 0"));
+    }
+    if let Some(p) = view.downbeat_probs {
+        if p.len() != n_b {
+            return Err(PyValueError::new_err(format!(
+                "downbeat_probs length {} != n_beats {n_b}",
+                p.len()
+            )));
+        }
+    }
+    resolve_downbeat_log_probs(view.downbeat_probs, view.downbeat_logits, n_b).ok_or_else(|| {
+        PyValueError::new_err("Missing or non-finite BeatMetre downbeat predictions")
+    })
+}
+
+#[pyfunction]
+fn rhythm_detect_qpb_scale_direction(
+    py: Python<'_>,
+    scale_probs: &Bound<'_, PyAny>,
+) -> PyResult<Option<String>> {
+    let Some(sp) = extract_scale_probs_py(py, scale_probs)? else {
+        return Ok(None);
+    };
+    let cfg = QpbScaleRepairConfig::default();
+    Ok(detect_qpb_scale_direction(sp, &cfg).map(|d| match d {
+        QpbScaleDirection::Half => "half".to_string(),
+        QpbScaleDirection::Double => "double".to_string(),
+    }))
+}
+
+#[pyfunction]
+#[pyo3(signature = (grid, bm_preds, direction, n_wts_classes=None))]
+fn rhythm_build_qpb_scale_candidates(
+    py: Python<'_>,
+    grid: &Bound<'_, PyAny>,
+    bm_preds: &Bound<'_, PyAny>,
+    direction: &str,
+    n_wts_classes: Option<usize>,
+) -> PyResult<Vec<(String, PyObject, bool)>> {
+    let (inner_grid, _) = extract_py_grid(py, grid)?;
+    let preds_owned = OwnedBmPreds::from_py(py, bm_preds)?;
+    let view = preds_owned.as_view();
+    let n_b = inner_grid.beats_sec.len();
+    let (log_db, log_not_db) = bm_db_log_probs_from_view(&view, n_b)?;
+    let dir = match direction {
+        "half" => QpbScaleDirection::Half,
+        "double" => QpbScaleDirection::Double,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Invalid QPB scale direction {other:?}; expected 'half' or 'double'"
+            )));
+        }
+    };
+    let n_wc = n_wts_classes
+        .or_else(|| view.written_ts_logits.map(|(_, c)| c))
+        .unwrap_or(NUM_WRITTEN_TS);
+    let cands = build_qpb_scale_candidates(&inner_grid, &log_db, &log_not_db, dir, n_wc);
+    let mut out = Vec::with_capacity(cands.len());
+    for c in cands {
+        let g_obj = grid_to_py_raw(py, &c.grid)?;
+        out.push((c.tag, g_obj, c.preserves_bar_quarters));
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn rhythm_select_qpb_scale_candidate(
+    py: Python<'_>,
+    orig_grid: &Bound<'_, PyAny>,
+    orig_scale_probs: &Bound<'_, PyAny>,
+    cand_grids: &Bound<'_, PyAny>,
+    cand_tags: Vec<String>,
+    cand_preserves: Vec<bool>,
+    cand_scale_probs: &Bound<'_, PyAny>,
+    bm_preds: &Bound<'_, PyAny>,
+) -> PyResult<Option<(PyObject, (String, String, String, f64, f64, f64))>> {
+    let (inner_orig, _) = extract_py_grid(py, orig_grid)?;
+    let orig_sp = extract_scale_probs_py(py, orig_scale_probs)?
+        .ok_or_else(|| PyValueError::new_err("Missing or invalid orig_scale_probs"))?;
+    let mut grids_vec = Vec::new();
+    for item in cand_grids.try_iter()? {
+        grids_vec.push(extract_py_grid(py, &item?)?.0);
+    }
+    if grids_vec.len() != cand_tags.len() || grids_vec.len() != cand_preserves.len() {
+        return Err(PyValueError::new_err(
+            "cand_grids, cand_tags, and cand_preserves length mismatch",
+        ));
+    }
+    let mut cands = Vec::with_capacity(grids_vec.len());
+    for ((g, tag), preserves) in grids_vec
+        .into_iter()
+        .zip(cand_tags)
+        .zip(cand_preserves)
+    {
+        cands.push(QpbScaleCandidate {
+            tag,
+            grid: g,
+            preserves_bar_quarters: preserves,
+        });
+    }
+    let mut sps_vec = Vec::new();
+    for item in cand_scale_probs.try_iter()? {
+        sps_vec.push(extract_scale_probs_py(py, &item?)?);
+    }
+    if sps_vec.len() != cands.len() {
+        return Err(PyValueError::new_err(
+            "cand_scale_probs length mismatch vs cand_grids",
+        ));
+    }
+
+    let preds_owned = OwnedBmPreds::from_py(py, bm_preds)?;
+    let view = preds_owned.as_view();
+    let n_b = inner_orig.beats_sec.len();
+    let (log_db, log_not_db) = bm_db_log_probs_from_view(&view, n_b)?;
+    let (wts_buf, n_wc) = view
+        .written_ts_logits
+        .ok_or_else(|| PyValueError::new_err("Missing BeatMetre written_ts_logits"))?;
+    let cfg = QpbScaleRepairConfig::default();
+
+    let sel = select_qpb_scale_candidate(
+        &inner_orig,
+        orig_sp,
+        &cands,
+        &sps_vec,
+        wts_buf,
+        n_wc,
+        &log_db,
+        &log_not_db,
+        &cfg,
+    );
+    match sel {
+        Some((chosen, dec)) => {
+            let g_obj = grid_to_py_raw(py, &chosen)?;
+            Ok(Some((
+                g_obj,
+                (
+                    dec.from_ts,
+                    dec.to_ts,
+                    dec.tag,
+                    dec.p1x_old,
+                    dec.p1x_new,
+                    dec.gate_margin,
+                ),
+            )))
+        }
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(features_softmax_np, m)?)?;
     m.add_function(wrap_pyfunction!(features_bidirectional_lag_cosine, m)?)?;
@@ -1997,5 +2163,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rhythm_select_best_written_scale_sibling, m)?)?;
     m.add_function(wrap_pyfunction!(rhythm_rerank_beatgrids_with_model2, m)?)?;
     m.add_function(wrap_pyfunction!(rhythm_parse_scale_probs, m)?)?;
+    m.add_function(wrap_pyfunction!(rhythm_detect_qpb_scale_direction, m)?)?;
+    m.add_function(wrap_pyfunction!(rhythm_build_qpb_scale_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(rhythm_select_qpb_scale_candidate, m)?)?;
     Ok(())
 }

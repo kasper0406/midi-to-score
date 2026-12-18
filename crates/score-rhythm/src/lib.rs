@@ -12,8 +12,8 @@ pub use beat_metre::{
     contiguous_bar_runs, decode_octave_viterbi_and_locks, evaluate_octave_repair_acceptance,
     extract_beat_ts_change_peaks, extract_local_beat_onset_stats, log_softmax_rows_f64,
     prepare_octave_repair_pass2, refine_grid_with_beat_metre, refine_metre_boundaries_locally,
-    repair_grid_local_octaves_two_pass, resolve_downbeat_probs, resolve_probs_2d,
-    score_candidate_grid_with_beat_metre, softmax_rows_f64, BeatMetrePredsView,
+    repair_grid_local_octaves_two_pass, resolve_downbeat_log_probs, resolve_downbeat_probs,
+    resolve_probs_2d, score_candidate_grid_with_beat_metre, softmax_rows_f64, BeatMetrePredsView,
     BeatMetreRefinerConfig, LocalBeatOnsetStats, M1RefinerInputs, OctaveRepairPlan,
     BM_DP_GROUPINGS, OCTAVE_DOUBLE, OCTAVE_HALF, OCTAVE_ONE,
 };
@@ -40,15 +40,16 @@ pub use reconcile::{
     MIN_IBI_FRAMES, WRITTEN_TS_DEFAULT_GROUPING_ID,
 };
 pub use topk::{
-    aggregate_candidate_window_metrics, beat_sequence_key, blake2b_128,
+    aggregate_candidate_window_metrics, beat_sequence_key, blake2b_128, build_qpb_scale_candidates,
     compute_beat_metre_candidate_score, compute_model2_grid_metrics_from_logits,
-    detect_disputed_time_span, extract_mean_written_ts_log_probs, grid_written_ts_log_prior,
-    has_finite_scale_evidence, parse_scale_probs, rerank_beatgrids_with_model2,
-    resolve_comparable_dp_norms, scale_mismatch_penalty, select_best_written_scale_sibling,
-    select_disputed_note_windows, select_representative_note_windows, slice_pedals_for_notes,
-    CandidateRerankDiagnostic, DisputedGridRef, M1PriorInputs, Model1WrittenTsSummary,
-    Model2GridMetrics, NotePedalWindow, RerankCandidate, RerankConfig, WrittenScaleDecision,
-    WrittenScaleSelection,
+    detect_disputed_time_span, detect_qpb_scale_direction, extract_mean_written_ts_log_probs,
+    grid_written_ts_log_prior, has_finite_scale_evidence, parse_scale_probs,
+    rerank_beatgrids_with_model2, resolve_comparable_dp_norms, scale_mismatch_penalty,
+    select_best_written_scale_sibling, select_disputed_note_windows, select_qpb_scale_candidate,
+    select_representative_note_windows, slice_pedals_for_notes, CandidateRerankDiagnostic,
+    DisputedGridRef, M1PriorInputs, Model1WrittenTsSummary, Model2GridMetrics, NotePedalWindow,
+    QpbScaleCandidate, QpbScaleDecision, QpbScaleDirection, QpbScaleRepairConfig, RerankCandidate,
+    RerankConfig, WrittenScaleDecision, WrittenScaleSelection,
 };
 
 #[cfg(test)]
@@ -1521,5 +1522,305 @@ mod tests {
             Some(&ref_fast_disjoint),
             false
         ));
+    }
+
+    #[test]
+    fn bar_phase_resync_inert_and_lock_feasibility() {
+        // 88 beats of 4/4: 12 bars (0..48) at phase 0, then 10 bars (50..88) shifted by +2 beats
+        // so phase-0 constant metre (12 matching DBs) strictly dominates phase-2 (10 matching DBs).
+        let n_b = 88usize;
+        let beats_sec: Vec<f64> = (0..n_b).map(|i| i as f64 * 0.5).collect();
+        let mut db_p = vec![0.02_f64; n_b];
+        for b in (0..48).step_by(4).chain((50..n_b).step_by(4)) {
+            db_p[b] = 0.94;
+        }
+        let db_lg: Vec<f64> = db_p.iter().map(|&p| (p / (1.0 - p)).ln()).collect();
+        let mut grp_lg = vec![-6.0_f64; n_b * NUM_PULSE_GROUPINGS];
+        let mut wts_lg = vec![-6.0_f64; n_b * NUM_WRITTEN_TS];
+        for b in 0..n_b {
+            grp_lg[b * NUM_PULSE_GROUPINGS + 2] = 5.0; // 4-sim
+            wts_lg[b * NUM_WRITTEN_TS] = 5.0; // 4/4
+        }
+        let oct_p: Vec<f64> = (0..n_b).flat_map(|_| [0.01, 0.98, 0.01]).collect();
+        let oct_lg: Vec<f64> = (0..n_b).flat_map(|_| [-5.0, 5.0, -5.0]).collect();
+        let preds = BeatMetrePredsView {
+            n_beats: n_b,
+            downbeat_logits: Some(&db_lg),
+            downbeat_probs: Some(&db_p),
+            grouping_logits: Some((&grp_lg, NUM_PULSE_GROUPINGS)),
+            grouping_probs: None,
+            written_ts_logits: Some((&wts_lg, NUM_WRITTEN_TS)),
+            written_ts_probs: None,
+            octave_logits: Some((&oct_lg, 3)),
+            octave_probs: Some((&oct_p, 3)),
+        };
+        let init_grid = BeatGridV2::new(
+            beats_sec.clone(),
+            (0..n_b).step_by(4).collect(),
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 22,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            120.0,
+            vec![0.9; n_b],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let m1_empty = M1RefinerInputs::default();
+
+        // Default config (bar_phase_resync_cost=28.0) recovers beat 50 phase slip cleanly
+        let cfg_on = BeatMetreRefinerConfig::default();
+        let g_resync = refine_grid_with_beat_metre(
+            &init_grid,
+            &preds,
+            &m1_empty,
+            &[],
+            &cfg_on,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(g_resync.downbeat_indices.contains(&44));
+        assert!(g_resync.downbeat_indices.contains(&50));
+        assert_eq!(g_resync.debug.get("bm_dp_dropped_post_refine").copied(), Some(0.0));
+
+        // Setting 1e9 or INFINITY disables paid resync (falls back to single constant 4/4 phase 0)
+        for &off_cost in &[1e9_f64, f64::INFINITY] {
+            let mut cfg_off = cfg_on;
+            cfg_off.bar_phase_resync_cost = off_cost;
+            let g_off = refine_grid_with_beat_metre(
+                &init_grid,
+                &preds,
+                &m1_empty,
+                &[],
+                &cfg_off,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!g_off.downbeat_indices.contains(&50));
+            assert_eq!(g_off.downbeat_indices, (0..n_b).step_by(4).collect::<Vec<_>>());
+        }
+
+        // Tail lock in the final 3 bars must converge cleanly without InfeasibleLocks
+        let tail_locks = [UserOverrideLock {
+            kind: LockKind::Downbeat,
+            time_sec: beats_sec[n_b - 2],
+            end_time_sec: None,
+            value: LockValue::None,
+        }];
+        let g_tail = refine_grid_with_beat_metre(
+            &init_grid,
+            &preds,
+            &m1_empty,
+            &tail_locks,
+            &cfg_on,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(respects_user_locks(&g_tail, &tail_locks, None, 0, None, false));
+
+        // Prefix/pickup + wts_spans lock converges cleanly and honors written TS
+        let wts_locks = [
+            UserOverrideLock {
+                kind: LockKind::Downbeat,
+                time_sec: beats_sec[2],
+                end_time_sec: None,
+                value: LockValue::None,
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: beats_sec[2],
+                end_time_sec: Some(beats_sec[47]),
+                value: LockValue::Int(0), // 4/4
+            },
+            UserOverrideLock {
+                kind: LockKind::WrittenTs,
+                time_sec: beats_sec[50],
+                end_time_sec: None,
+                value: LockValue::Int(1), // 3/4
+            },
+        ];
+        let g_split_in = init_grid;
+        let g_wts = refine_grid_with_beat_metre(
+            &g_split_in,
+            &preds,
+            &m1_empty,
+            &wts_locks,
+            &cfg_on,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(respects_user_locks(&g_wts, &wts_locks, None, 0, None, false));
+        assert_eq!(g_wts.segment_at_beat(2).written_ts_id, 0);
+        assert_eq!(g_wts.segment_at_beat(50).written_ts_id, 1);
+    }
+
+    #[test]
+    fn qpb_scale_repair_candidates_and_selection() {
+        let cfg = QpbScaleRepairConfig::default();
+
+        // Ambiguous p_half ≈ p_dbl (0.46 vs 0.46) must not trigger
+        assert_eq!(detect_qpb_scale_direction([0.46, 0.08, 0.46], &cfg), None);
+        assert_eq!(
+            detect_qpb_scale_direction([0.80, 0.15, 0.05], &cfg),
+            Some(QpbScaleDirection::Half)
+        );
+        assert_eq!(
+            detect_qpb_scale_direction([0.05, 0.15, 0.80], &cfg),
+            Some(QpbScaleDirection::Double)
+        );
+        assert_eq!(detect_qpb_scale_direction([f64::NAN, 0.5, 0.5], &cfg), None);
+
+        // Build 2/2 homogeneous grid with 1-beat pickup so beat 1 aligns 4/4 downbeats!
+        let n_b = 16usize;
+        let mut is_db4 = vec![false; n_b];
+        for i in (1..n_b).step_by(4) {
+            is_db4[i] = true;
+        }
+        let log_db: Vec<f64> = (0..n_b)
+            .map(|i| if is_db4[i] { -0.05 } else { -3.5 })
+            .collect();
+        let log_not_db: Vec<f64> = (0..n_b)
+            .map(|i| if is_db4[i] { -3.5 } else { -0.05 })
+            .collect();
+        let g22 = BeatGridV2::new(
+            (0..n_b).map(|i| i as f64 * 0.5).collect(),
+            (1..n_b).step_by(2).collect(),
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 8,
+                pulse_grouping_id: 0, // 2-sim
+                written_ts_id: 4,     // 2/2
+                quarters_per_beat: 2.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            1,
+            120.0,
+            vec![0.9; n_b],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+
+        let cands_22 = build_qpb_scale_candidates(
+            &g22,
+            &log_db,
+            &log_not_db,
+            QpbScaleDirection::Half,
+            NUM_WRITTEN_TS,
+        );
+        assert_eq!(cands_22.len(), 2);
+        assert_eq!(cands_22[0].tag, "2/2->4/4");
+        assert!(cands_22[0].preserves_bar_quarters);
+        assert_eq!(cands_22[0].grid.pickup_beats, 1);
+        assert_eq!(cands_22[0].grid.downbeat_indices, vec![1, 5, 9, 13]);
+        assert_eq!(cands_22[1].tag, "2/2->2/4");
+        assert!(!cands_22[1].preserves_bar_quarters);
+
+        let mut bm_wts_logits = vec![-2.0_f64; n_b * NUM_WRITTEN_TS];
+        for b in 0..n_b {
+            bm_wts_logits[b * NUM_WRITTEN_TS + 4] = 2.0; // 2/2 slight BM prior
+            bm_wts_logits[b * NUM_WRITTEN_TS] = 2.5; // 4/4
+            bm_wts_logits[b * NUM_WRITTEN_TS + 2] = 2.5; // 2/4
+        }
+
+        // Guard rejects p_1x_c = 0.60 (< 0.65 min_p1x_new) even if +0.45 gain over p_1x_0 = 0.15
+        assert!(select_qpb_scale_candidate(
+            &g22,
+            [0.80, 0.15, 0.05],
+            &cands_22,
+            &[Some([0.30, 0.60, 0.10]), Some([0.30, 0.60, 0.10])],
+            &bm_wts_logits,
+            NUM_WRITTEN_TS,
+            &log_db,
+            &log_not_db,
+            &cfg,
+        )
+        .is_none());
+
+        // Guard rejects small gain (< +0.20) when p_1x_0 = 0.50 -> 0.68
+        assert!(select_qpb_scale_candidate(
+            &g22,
+            [0.48, 0.50, 0.02],
+            &cands_22,
+            &[Some([0.28, 0.68, 0.04]), Some([0.28, 0.68, 0.04])],
+            &bm_wts_logits,
+            NUM_WRITTEN_TS,
+            &log_db,
+            &log_not_db,
+            &cfg,
+        )
+        .is_none());
+
+        // Tied p_1x_c = 0.90 selects 2/2->4/4 via bar-quarters preservation + DB tie-break
+        let (chosen_44, dec_44) = select_qpb_scale_candidate(
+            &g22,
+            [0.80, 0.15, 0.05],
+            &cands_22,
+            &[Some([0.05, 0.90, 0.05]), Some([0.05, 0.90, 0.05])],
+            &bm_wts_logits,
+            NUM_WRITTEN_TS,
+            &log_db,
+            &log_not_db,
+            &cfg,
+        )
+        .expect("should select 4/4");
+        assert_eq!(dec_44.to_ts, "4/4");
+        assert_eq!(dec_44.tag, "2/2->4/4");
+        assert_eq!(chosen_44.debug.get("qpb_scale_repaired"), Some(&1.0));
+
+        // 4/4 Double builds 4/4->2/2 with preserves_bar_quarters=true
+        let g44 = &cands_22[0].grid;
+        let cands_44 = build_qpb_scale_candidates(
+            g44,
+            &log_db,
+            &log_not_db,
+            QpbScaleDirection::Double,
+            NUM_WRITTEN_TS,
+        );
+        assert_eq!(cands_44.len(), 1);
+        assert_eq!(cands_44[0].tag, "4/4->2/2");
+        assert!(cands_44[0].preserves_bar_quarters);
+
+        // 6/4 Half builds 6/4->6/8 (false) and 6/4->12/8 (true)
+        let g64 = BeatGridV2::new(
+            (0..n_b).map(|i| i as f64 * 0.5).collect(),
+            (0..n_b).step_by(2).collect(),
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 8,
+                pulse_grouping_id: 3, // 2-cmp
+                written_ts_id: 10,    // 6/4
+                quarters_per_beat: 3.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            120.0,
+            vec![0.9; n_b],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let cands_64 = build_qpb_scale_candidates(
+            &g64,
+            &log_db,
+            &log_not_db,
+            QpbScaleDirection::Half,
+            NUM_WRITTEN_TS,
+        );
+        assert_eq!(cands_64.len(), 2);
+        assert_eq!(cands_64[0].tag, "6/4->6/8");
+        assert!(!cands_64[0].preserves_bar_quarters);
+        assert_eq!(cands_64[1].tag, "6/4->12/8");
+        assert!(cands_64[1].preserves_bar_quarters);
     }
 }

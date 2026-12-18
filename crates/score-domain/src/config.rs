@@ -170,6 +170,9 @@ pub struct BeatMetreRefinerRuntimeConfig {
     pub joint_wts_change_frac: f64,
     pub incomplete_bar_switch_cost: f64,
     pub local_boundary_max_shift_bars: usize,
+    /// Penalty for paid same-grouping bar-phase resync; values `>= 1e5` (e.g. `1e9` in JSON) disable it.
+    pub bar_phase_resync_cost: f64,
+    pub bar_phase_resync_min_dwell_bars: usize,
 }
 
 impl Default for BeatMetreRefinerRuntimeConfig {
@@ -188,6 +191,8 @@ impl Default for BeatMetreRefinerRuntimeConfig {
             joint_wts_change_frac: 0.25,
             incomplete_bar_switch_cost: 9.0,
             local_boundary_max_shift_bars: 2,
+            bar_phase_resync_cost: 28.0,
+            bar_phase_resync_min_dwell_bars: 6,
         }
     }
 }
@@ -654,6 +659,7 @@ impl RuntimeConfig {
 
         if self.beat_metre_refiner.min_dwell_bars == 0
             || self.beat_metre_refiner.written_ts_min_dwell_bars == 0
+            || self.beat_metre_refiner.bar_phase_resync_min_dwell_bars == 0
         {
             return Err(ScoreError::ConfigError(
                 "beat_metre_refiner dwell bar minimums must be >= 1".to_string(),
@@ -701,6 +707,10 @@ impl RuntimeConfig {
         check_finite_nonneg(
             "beat_metre_refiner.incomplete_bar_switch_cost",
             self.beat_metre_refiner.incomplete_bar_switch_cost,
+        )?;
+        check_finite_nonneg(
+            "beat_metre_refiner.bar_phase_resync_cost",
+            self.beat_metre_refiner.bar_phase_resync_cost,
         )?;
 
         if self.rerank.window_notes == 0 || self.rerank.disputed_window_min_notes == 0 {

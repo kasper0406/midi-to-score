@@ -41,19 +41,21 @@ use score_features::{
     plan_beat_metre_windows, plan_model1_windows, plan_model2_pass2_batches,
     stitch_beat_metre_predictions, stitch_model1_predictions, stitch_model2_pass1_predictions,
     stitch_model2_pass2_predictions, BeatMetreWindowPlan, M1SummaryInput, MatrixF32,
-    Model1WindowPlan, Model2Pass1Plan, Model2Pass2Batch, Model2Pass2Stitched,
+    Model1WindowPlan, Model2Pass1Plan, Model2Pass1Stitched, Model2Pass2Batch, Model2Pass2Stitched,
 };
 use score_rhythm::{
     aggregate_candidate_window_metrics, beat_sequence_key, build_beat_level_confidence,
-    build_short_piece_fallback_grid, compute_model2_grid_metrics_from_logits,
+    build_qpb_scale_candidates, build_short_piece_fallback_grid,
+    compute_model2_grid_metrics_from_logits, detect_qpb_scale_direction,
     prepend_opening_beats_for_notes, reconcile_beats_semi_markov,
     reconcile_beats_semi_markov_with_ref, reconcile_beats_topk_with_stats_with_ref,
-    refine_grid_with_beat_metre, rerank_beatgrids_with_model2, respects_user_locks,
+    refine_grid_with_beat_metre, rerank_beatgrids_with_model2, resolve_downbeat_log_probs,
+    respects_user_locks,
     score_beatgrid_under_emissions, score_candidate_grid_with_beat_metre,
-    select_disputed_note_windows, select_representative_note_windows, BeatMetrePredsView,
-    BeatMetreRefinerConfig, CandidateRerankDiagnostic, EmissionsView, M1PriorInputs,
-    M1RefinerInputs, MeasureSpanRow, ReconcilerConfig, ReconcilerError, RerankCandidate,
-    RerankConfig,
+    select_disputed_note_windows, select_qpb_scale_candidate, select_representative_note_windows,
+    BeatMetrePredsView, BeatMetreRefinerConfig, CandidateRerankDiagnostic, EmissionsView,
+    M1PriorInputs, M1RefinerInputs, MeasureSpanRow, QpbScaleCandidate, QpbScaleDirection,
+    QpbScaleRepairConfig, ReconcilerConfig, ReconcilerError, RerankCandidate, RerankConfig,
 };
 
 use crate::timeline::{restore_score_timestamps_native, shift_events_by_origin};
@@ -136,6 +138,18 @@ struct Pass2State {
     ottava_windows: Option<Vec<f32>>,
 }
 
+struct QpbScaleRepairState {
+    direction: QpbScaleDirection,
+    orig_grid: BeatGridV2,
+    candidates: Vec<QpbScaleCandidate>,
+    n_wins: usize,
+    window_notes: usize,
+    pad_b: usize,
+    window_note_counts: Vec<f64>,
+    x_batch: Vec<f32>,
+    m_batch: Vec<f32>,
+}
+
 enum EngineState {
     RunModel1 {
         plan: Model1WindowPlan,
@@ -154,6 +168,10 @@ enum EngineState {
     },
     RunFinalPass1 {
         collect: Pass1Collect,
+    },
+    RunQpbScaleRepairPass1 {
+        state: QpbScaleRepairState,
+        saved_collect: Pass1Collect,
     },
     RunFinalPass2 {
         state: Pass2State,
@@ -212,6 +230,8 @@ fn to_bm_refiner_config(c: &score_domain::BeatMetreRefinerRuntimeConfig) -> Beat
         joint_wts_change_frac: c.joint_wts_change_frac,
         incomplete_bar_switch_cost: c.incomplete_bar_switch_cost,
         local_boundary_max_shift_bars: c.local_boundary_max_shift_bars,
+        bar_phase_resync_cost: c.bar_phase_resync_cost,
+        bar_phase_resync_min_dwell_bars: c.bar_phase_resync_min_dwell_bars,
     }
 }
 
@@ -408,6 +428,7 @@ pub struct Session {
     cand_kinds: Vec<String>,
     bm_cache: HashMap<[u8; 16], BeatMetreOutputsOwned>,
     work_grid_v2: Option<BeatGridV2>,
+    qpb_scale_repaired: bool,
     rerank_diagnostics: Option<Vec<CandidateRerankDiagnostic>>,
     effective_topk_rerank: usize,
     rerank_executed: bool,
@@ -444,6 +465,7 @@ impl Session {
             cand_kinds: Vec::new(),
             bm_cache: HashMap::new(),
             work_grid_v2: None,
+            qpb_scale_repaired: false,
             rerank_diagnostics: None,
             effective_topk_rerank: 1,
             rerank_executed: false,
@@ -989,6 +1011,44 @@ impl Session {
                 }
             }
             (
+                EngineState::RunQpbScaleRepairPass1 { state, .. },
+                ModelKind::Model2Pass1,
+                ModelOutputs::Model2Pass1 {
+                    onset_logits,
+                    staff_logits,
+                    scale_logits,
+                    hidden: _,
+                },
+            ) => {
+                let wn = state.window_notes;
+                check_exact_len(
+                    "qpb repair onset_logits",
+                    onset_logits.len(),
+                    pad_b * wn * NUM_ONSET_CLASSES,
+                )?;
+                check_exact_len(
+                    "qpb repair staff_logits",
+                    staff_logits.len(),
+                    pad_b * wn * 2,
+                )?;
+                check_exact_len("qpb repair scale_logits", scale_logits.len(), pad_b * 3)?;
+
+                self.pending_request = None;
+                let (repair_state, saved_collect) =
+                    match std::mem::replace(&mut self.state, EngineState::Taken) {
+                        EngineState::RunQpbScaleRepairPass1 {
+                            state,
+                            saved_collect,
+                        } => (state, saved_collect),
+                        _ => {
+                            return Err(ScoreError::InvalidArgument(
+                                "Unexpected engine state in RunQpbScaleRepairPass1".to_string(),
+                            ));
+                        }
+                    };
+                self.finish_qpb_scale_repair(repair_state, saved_collect, &scale_logits)?;
+            }
+            (
                 EngineState::RunFinalPass2 { state },
                 ModelKind::Model2Pass2,
                 ModelOutputs::Model2Pass2 {
@@ -1215,6 +1275,20 @@ impl Session {
                     global_mask: None,
                 }
             }
+            EngineState::RunQpbScaleRepairPass1 { state, .. } => ModelRequest {
+                request_id: req_id,
+                model_kind: ModelKind::Model2Pass1,
+                contract_key: ModelKind::Model2Pass1.contract_key().to_string(),
+                batch_size: state.pad_b,
+                seq_len: state.window_notes,
+                feature_dim: M2_PASS1_DIM,
+                global_tokens: None,
+                global_dim: None,
+                x: state.x_batch.clone(),
+                valid_mask: state.m_batch.clone(),
+                x_global: None,
+                global_mask: None,
+            },
             EngineState::RunFinalPass2 { state } => {
                 let b = &state.batches[state.batch_idx];
                 ModelRequest {
@@ -2129,9 +2203,13 @@ impl Session {
     }
 
     fn transition_pass1_to_pass2(&mut self) -> ScoreResult<()> {
-        let collect = match std::mem::replace(&mut self.state, EngineState::Done) {
+        let collect = match std::mem::replace(&mut self.state, EngineState::Taken) {
             EngineState::RunFinalPass1 { collect } => collect,
-            _ => unreachable!(),
+            _ => {
+                return Err(ScoreError::InvalidArgument(
+                    "Unexpected engine state in transition_pass1_to_pass2".to_string(),
+                ));
+            }
         };
         let n_total = self.work_notes.len();
         let stitched_p1 = stitch_model2_pass1_predictions(
@@ -2141,6 +2219,267 @@ impl Session {
             &collect.staff_windows,
             &collect.scale_windows,
         )?;
+
+        if !self.qpb_scale_repaired
+            && self.session_config.mode != SessionMode::DecodeWithGrid
+            && !self.work_notes.is_empty()
+            && !collect.scale_windows.is_empty()
+        {
+            if let Some(repair_state) = self.try_prepare_qpb_scale_repair(&collect, &stitched_p1)?
+            {
+                self.state = EngineState::RunQpbScaleRepairPass1 {
+                    state: repair_state,
+                    saved_collect: collect,
+                };
+                self.prepare_next_request()?;
+                return Ok(());
+            }
+        }
+
+        self.finish_pass1_into_pass2(collect, Some(stitched_p1))
+    }
+
+    fn try_prepare_qpb_scale_repair(
+        &self,
+        collect: &Pass1Collect,
+        stitched_p1: &Model2Pass1Stitched,
+    ) -> ScoreResult<Option<QpbScaleRepairState>> {
+        let Some(orig_grid) = self.work_grid_v2.as_ref() else {
+            return Ok(None);
+        };
+        let bkey = beat_sequence_key(&orig_grid.beats_sec);
+        let Some(bm) = self.bm_cache.get(&bkey) else {
+            return Ok(None);
+        };
+        let n_b = orig_grid.beats_sec.len();
+        if n_b < 4 || bm.n_beats != n_b || bm.written_ts_logits.len() != n_b * NUM_WRITTEN_TS {
+            return Ok(None);
+        }
+        let Some((log_db, log_not_db)) = bm_db_log_probs(bm) else {
+            return Ok(None);
+        };
+
+        let qpb_cfg = QpbScaleRepairConfig::default();
+        let stitched_sp = stitched_p1.scale_probs.map(|v| v as f64);
+        let rep2_sp = compute_rep2_scale_probs_from_collect(self.work_notes.len(), collect);
+        let Some(direction) = detect_qpb_scale_direction(stitched_sp, &qpb_cfg)
+            .or_else(|| rep2_sp.and_then(|sp| detect_qpb_scale_direction(sp, &qpb_cfg)))
+        else {
+            return Ok(None);
+        };
+
+        let raw_cands = build_qpb_scale_candidates(
+            orig_grid,
+            &log_db,
+            &log_not_db,
+            direction,
+            NUM_WRITTEN_TS,
+        );
+        if raw_cands.is_empty() {
+            return Ok(None);
+        }
+
+        let valid_cands: Vec<QpbScaleCandidate> = if self.work_locks.is_empty() {
+            raw_cands
+        } else {
+            let em = self.m1_emissions.as_ref();
+            let ibi_f64: Option<Vec<f64>> =
+                em.map(|e| e.ibi_probs.iter().map(|&v| v as f64).collect());
+            let em_frames = em.map(|e| e.total_frames).unwrap_or(0);
+            raw_cands
+                .into_iter()
+                .filter(|cand| {
+                    respects_user_locks(
+                        &cand.grid,
+                        &self.work_locks,
+                        ibi_f64.as_deref(),
+                        em_frames,
+                        self.tempo_ref_grid.as_ref(),
+                        self.req_tempo_ev,
+                    )
+                })
+                .collect()
+        };
+        if valid_cands.is_empty() {
+            return Ok(None);
+        }
+
+        let rerank_max_wins = self.runtime_config.rerank.max_windows.clamp(1, 2);
+        let wn = M2_WINDOW_NOTES;
+        let windows = select_representative_note_windows(
+            &self.work_notes,
+            &self.work_pedals,
+            wn,
+            rerank_max_wins,
+        );
+        if windows.is_empty() {
+            return Ok(None);
+        }
+        let n_wins = windows.len();
+        let window_note_counts: Vec<f64> = windows
+            .iter()
+            .map(|w| w.notes.len().min(wn).max(1) as f64)
+            .collect();
+        let n_eval_grids = 1 + valid_cands.len();
+        let total_b = n_eval_grids * n_wins;
+        let pad_b = if total_b <= 2 {
+            2
+        } else if total_b <= 4 {
+            4
+        } else if total_b <= 8 {
+            8
+        } else {
+            total_b.div_ceil(8) * 8
+        };
+
+        let mut x_batch = Vec::with_capacity(pad_b * wn * M2_PASS1_DIM);
+        let mut m_batch = Vec::with_capacity(pad_b * wn);
+        let mut last_x: Option<Vec<f32>> = None;
+        let mut last_m: Option<Vec<f32>> = None;
+        for g in std::iter::once(orig_grid).chain(valid_cands.iter().map(|c| &c.grid)) {
+            for win in &windows {
+                let n = win.notes.len().min(wn);
+                let sub = &win.notes[..n];
+                let ngi = extract_note_grid_inputs(sub, g);
+                let nwf = encode_note_window_features(
+                    sub,
+                    &win.pedals,
+                    &ngi.beat_positions,
+                    &ngi.beat_in_bar,
+                    &ngi.local_ibis,
+                    &ngi.pulse_grouping_ids,
+                    &ngi.quarters_per_beat,
+                    &ngi.grid_confidence,
+                    self.runtime_config.offset_semantics,
+                    wn,
+                )?;
+                x_batch.extend_from_slice(&nwf.features.data);
+                m_batch.extend_from_slice(&nwf.mask);
+                last_x = Some(nwf.features.data);
+                last_m = Some(nwf.mask);
+            }
+        }
+        if let (Some(lx), Some(lm)) = (&last_x, &last_m) {
+            for _ in total_b..pad_b {
+                x_batch.extend_from_slice(lx);
+                m_batch.extend_from_slice(lm);
+            }
+        }
+
+        Ok(Some(QpbScaleRepairState {
+            direction,
+            orig_grid: orig_grid.clone(),
+            candidates: valid_cands,
+            n_wins,
+            window_notes: wn,
+            pad_b,
+            window_note_counts,
+            x_batch,
+            m_batch,
+        }))
+    }
+
+    fn finish_qpb_scale_repair(
+        &mut self,
+        state: QpbScaleRepairState,
+        saved_collect: Pass1Collect,
+        scale_logits: &[f32],
+    ) -> ScoreResult<()> {
+        self.qpb_scale_repaired = true;
+        let n_eval_grids = 1 + state.candidates.len();
+        let grid_sps = aggregate_qpb_scale_probs(
+            scale_logits,
+            n_eval_grids,
+            state.n_wins,
+            &state.window_note_counts,
+        );
+
+        let orig_sp = grid_sps.first().and_then(|v| *v);
+        let accepted_grid = if let Some(orig_sp_v) = orig_sp {
+            let qpb_cfg = QpbScaleRepairConfig::default();
+            if detect_qpb_scale_direction(orig_sp_v, &qpb_cfg) == Some(state.direction) {
+                let bkey = beat_sequence_key(&state.orig_grid.beats_sec);
+                if let Some(bm) = self.bm_cache.get(&bkey) {
+                    if let Some((log_db, log_not_db)) = bm_db_log_probs(bm) {
+                        let bm_wts_f64: Vec<f64> =
+                            bm.written_ts_logits.iter().map(|&v| v as f64).collect();
+                        select_qpb_scale_candidate(
+                            &state.orig_grid,
+                            orig_sp_v,
+                            &state.candidates,
+                            &grid_sps[1..],
+                            &bm_wts_f64,
+                            NUM_WRITTEN_TS,
+                            &log_db,
+                            &log_not_db,
+                            &qpb_cfg,
+                        )
+                        .map(|(repaired_grid, _decision)| repaired_grid)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(mut repaired_grid) = accepted_grid {
+            let final_ok = if self.work_locks.is_empty() {
+                true
+            } else {
+                let em = self.m1_emissions.as_ref();
+                let ibi_f64: Option<Vec<f64>> =
+                    em.map(|e| e.ibi_probs.iter().map(|&v| v as f64).collect());
+                respects_user_locks(
+                    &repaired_grid,
+                    &self.work_locks,
+                    ibi_f64.as_deref(),
+                    em.map(|e| e.total_frames).unwrap_or(0),
+                    self.tempo_ref_grid.as_ref(),
+                    self.req_tempo_ev,
+                )
+            };
+            if final_ok {
+                repaired_grid
+                    .debug
+                    .insert("qpb_scale_probe_ran".to_string(), 1.0);
+                self.work_grid_v2 = Some(repaired_grid);
+                drop(saved_collect);
+                return self.start_final_model2_pass1();
+            }
+        }
+
+        if let Some(ref mut wg) = self.work_grid_v2 {
+            wg.debug.insert("qpb_scale_probe_ran".to_string(), 1.0);
+            wg.debug.insert("qpb_scale_rejected".to_string(), 1.0);
+            if let Some(sp0) = orig_sp {
+                wg.debug.insert("qpb_scale_p1x_old".to_string(), sp0[1]);
+            }
+        }
+        self.finish_pass1_into_pass2(saved_collect, None)
+    }
+
+    fn finish_pass1_into_pass2(
+        &mut self,
+        collect: Pass1Collect,
+        pre_stitched: Option<Model2Pass1Stitched>,
+    ) -> ScoreResult<()> {
+        let n_total = self.work_notes.len();
+        let stitched_p1 = match pre_stitched {
+            Some(s) => s,
+            None => stitch_model2_pass1_predictions(
+                n_total,
+                &collect.plan.starts,
+                &collect.onset_windows,
+                &collect.staff_windows,
+                &collect.scale_windows,
+            )?,
+        };
 
         let grid = self.work_grid_v2.as_ref().unwrap();
         let ngi = extract_note_grid_inputs(&self.work_notes, grid);
@@ -2232,9 +2571,13 @@ impl Session {
     }
 
     fn finish_model2_decode(&mut self) -> ScoreResult<()> {
-        let p2 = match std::mem::replace(&mut self.state, EngineState::Done) {
+        let p2 = match std::mem::replace(&mut self.state, EngineState::Taken) {
             EngineState::RunFinalPass2 { state } => state,
-            _ => unreachable!(),
+            _ => {
+                return Err(ScoreError::InvalidArgument(
+                    "Unexpected engine state in finish_model2_decode".to_string(),
+                ));
+            }
         };
 
         let n_total = self.work_notes.len();
@@ -2659,4 +3002,99 @@ fn check_exact_len(name: &str, actual: usize, expected: usize) -> ScoreResult<()
 /// Optional parsable `window_notes` helper re-exported for tests/callers.
 pub fn parsimony_window_count(n_notes: usize, max_windows: Option<usize>) -> usize {
     plan_parsimony_windows(n_notes, max_windows).len()
+}
+
+fn bm_db_log_probs(bm: &BeatMetreOutputsOwned) -> Option<(Vec<f64>, Vec<f64>)> {
+    let n_b = bm.n_beats;
+    let p_opt = (!bm.downbeat_probs.is_empty())
+        .then(|| bm.downbeat_probs.iter().map(|&v| v as f64).collect::<Vec<f64>>());
+    let l_opt = (!bm.downbeat_logits.is_empty())
+        .then(|| bm.downbeat_logits.iter().map(|&v| v as f64).collect::<Vec<f64>>());
+    resolve_downbeat_log_probs(p_opt.as_deref(), l_opt.as_deref(), n_b)
+}
+
+#[inline]
+fn softmax_scale3(logits: &[f32]) -> Option<[f64; 3]> {
+    if logits.len() < 3 || !logits[..3].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let a = logits[0] as f64;
+    let b = logits[1] as f64;
+    let c = logits[2] as f64;
+    let m = a.max(b).max(c);
+    let ea = (a - m).exp();
+    let eb = (b - m).exp();
+    let ec = (c - m).exp();
+    let s = ea + eb + ec;
+    if !(s.is_finite() && s > 0.0) {
+        return None;
+    }
+    Some([ea / s, eb / s, ec / s])
+}
+
+fn compute_rep2_scale_probs_from_collect(
+    n_total: usize,
+    collect: &Pass1Collect,
+) -> Option<[f64; 3]> {
+    let w_count = collect.plan.starts.len();
+    if w_count == 0 || collect.scale_windows.len() != w_count * 3 {
+        return None;
+    }
+    let idxs: Vec<usize> = if w_count == 1 {
+        vec![0]
+    } else {
+        vec![0, w_count / 2]
+    };
+    let mut acc = [0.0_f64; 3];
+    let mut w_sum = 0.0_f64;
+    for wi in idxs {
+        let sp = softmax_scale3(&collect.scale_windows[wi * 3..(wi + 1) * 3])?;
+        let s = collect.plan.starts[wi];
+        let cnt = n_total.saturating_sub(s).clamp(1, M2_WINDOW_NOTES) as f64;
+        acc[0] += cnt * sp[0];
+        acc[1] += cnt * sp[1];
+        acc[2] += cnt * sp[2];
+        w_sum += cnt;
+    }
+    if w_sum <= 0.0 {
+        return None;
+    }
+    Some([acc[0] / w_sum, acc[1] / w_sum, acc[2] / w_sum])
+}
+
+fn aggregate_qpb_scale_probs(
+    scale_logits: &[f32],
+    n_grids: usize,
+    n_wins: usize,
+    window_note_counts: &[f64],
+) -> Vec<Option<[f64; 3]>> {
+    let mut out = Vec::with_capacity(n_grids);
+    let mut cursor = 0usize;
+    for _gi in 0..n_grids {
+        let mut acc = [0.0_f64; 3];
+        let mut w_sum = 0.0_f64;
+        let mut all_valid = n_wins > 0;
+        for &w_cnt in window_note_counts.iter().take(n_wins) {
+            if cursor * 3 + 3 > scale_logits.len() {
+                all_valid = false;
+                break;
+            }
+            match softmax_scale3(&scale_logits[cursor * 3..cursor * 3 + 3]) {
+                Some(sp) => {
+                    acc[0] += w_cnt * sp[0];
+                    acc[1] += w_cnt * sp[1];
+                    acc[2] += w_cnt * sp[2];
+                    w_sum += w_cnt;
+                }
+                None => all_valid = false,
+            }
+            cursor += 1;
+        }
+        if all_valid && w_sum > 0.0 {
+            out.push(Some([acc[0] / w_sum, acc[1] / w_sum, acc[2] / w_sum]));
+        } else {
+            out.push(None);
+        }
+    }
+    out
 }

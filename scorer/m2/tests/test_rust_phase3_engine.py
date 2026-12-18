@@ -567,61 +567,167 @@ def test_pipeline_golden_fixtures_native_session_and_musicxml(stem: str, tmp_pat
         g = _grid_from_native(raw["grid_v2"])
         sc = _score_from_native_pipeline(raw["score"])
 
-        assert np.allclose(wg.beats_sec, d["work_grid_v2"]["beats_sec"], atol=1e-6)
-        assert wg.downbeat_indices == d["work_grid_v2"]["downbeat_indices"]
-        assert [(s.start_bar, s.end_bar, s.pulse_grouping_id, s.written_ts_id) for s in wg.metre_segments] == [
-            (s["start_bar"], s["end_bar"], s["pulse_grouping_id"], s["written_ts_id"])
-            for s in d["work_grid_v2"]["metre_segments"]
-        ]
+        def _assert_matches_golden(wg_c, g_c, sc_c, xml_bytes, raw_wn, raw_wp):
+            assert np.allclose(wg_c.beats_sec, d["work_grid_v2"]["beats_sec"], atol=1e-6)
+            assert wg_c.downbeat_indices == d["work_grid_v2"]["downbeat_indices"]
+            assert [
+                (s.start_bar, s.end_bar, s.pulse_grouping_id, s.written_ts_id)
+                for s in wg_c.metre_segments
+            ] == [
+                (s["start_bar"], s["end_bar"], s["pulse_grouping_id"], s["written_ts_id"])
+                for s in d["work_grid_v2"]["metre_segments"]
+            ]
 
-        assert np.allclose(g.beats_sec, d["grid_v2"]["beats_sec"], atol=1e-6)
-        assert g.downbeat_indices == d["grid_v2"]["downbeat_indices"]
-        assert g.pickup_beats == d["grid_v2"]["pickup_beats"]
-        assert g.tempo_bpm_median == pytest.approx(d["grid_v2"]["tempo_bpm_median"], abs=1e-5)
+            assert np.allclose(g_c.beats_sec, d["grid_v2"]["beats_sec"], atol=1e-6)
+            assert g_c.downbeat_indices == d["grid_v2"]["downbeat_indices"]
+            assert g_c.pickup_beats == d["grid_v2"]["pickup_beats"]
+            assert g_c.tempo_bpm_median == pytest.approx(d["grid_v2"]["tempo_bpm_median"], abs=1e-5)
 
-        assert sc.key_fifths == d["score"]["key_fifths"]
-        assert sc.key_mode == d["score"]["key_mode"]
-        assert len(sc.notes) == len(gold_notes)
-        for q_est, q_gold in zip(sc.notes, gold_notes):
-            assert (
-                q_est.note_id,
-                q_est.pitch,
-                q_est.velocity,
-                q_est.measure,
-                q_est.subdivision,
-                q_est.staff,
-                q_est.voice,
-                q_est.step,
-                q_est.alter,
-                q_est.octave,
-                q_est.under_pedal,
-                q_est.is_grace,
-            ) == (
-                q_gold["note_id"],
-                q_gold["pitch"],
-                q_gold["velocity"],
-                q_gold["measure"],
-                q_gold["subdivision"],
-                q_gold["staff"],
-                q_gold["voice"],
-                q_gold["step"],
-                q_gold["alter"],
-                q_gold["octave"],
-                q_gold["under_pedal"],
-                q_gold["is_grace"],
+            assert sc_c.key_fifths == d["score"]["key_fifths"]
+            assert sc_c.key_mode == d["score"]["key_mode"]
+            assert len(sc_c.notes) == len(gold_notes)
+            for q_est, q_gold in zip(sc_c.notes, gold_notes):
+                assert (
+                    q_est.note_id,
+                    q_est.pitch,
+                    q_est.velocity,
+                    q_est.measure,
+                    q_est.subdivision,
+                    q_est.staff,
+                    q_est.voice,
+                    q_est.step,
+                    q_est.alter,
+                    q_est.octave,
+                    q_est.under_pedal,
+                    q_est.is_grace,
+                ) == (
+                    q_gold["note_id"],
+                    q_gold["pitch"],
+                    q_gold["velocity"],
+                    q_gold["measure"],
+                    q_gold["subdivision"],
+                    q_gold["staff"],
+                    q_gold["voice"],
+                    q_gold["step"],
+                    q_gold["alter"],
+                    q_gold["octave"],
+                    q_gold["under_pedal"],
+                    q_gold["is_grace"],
+                )
+                assert q_est.onset_sec == pytest.approx(q_gold["onset_sec"], abs=1e-6)
+                assert q_est.offset_sec == pytest.approx(q_gold["offset_sec"], abs=1e-6)
+                assert q_est.onset_beat == pytest.approx(q_gold["onset_beat"], abs=1e-6)
+                assert q_est.duration_beat == pytest.approx(q_gold["duration_beat"], abs=1e-6)
+
+            assert xml_bytes == gold_xml
+
+            # Also assert full 64-channel `m2_x1_w0` (including beat_confidences ch 57) matches NPZ
+            wn_live = [NoteEvent(on, off, p, v, nid) for on, off, p, v, nid in raw_wn]
+            wp_live = [PedalInterval(on, off, val) for on, off, val in raw_wp]
+            _, x1_live, _, _ = _native.m2_build_pass1_plan(
+                wn_live, wp_live, wg_c, offset_semantics=offset_sem
             )
-            assert q_est.onset_sec == pytest.approx(q_gold["onset_sec"], abs=1e-6)
-            assert q_est.offset_sec == pytest.approx(q_gold["offset_sec"], abs=1e-6)
-            assert q_est.onset_beat == pytest.approx(q_gold["onset_beat"], abs=1e-6)
-            assert q_est.duration_beat == pytest.approx(q_gold["duration_beat"], abs=1e-6)
+            assert np.allclose(x1_live[0], npz["m2_x1_w0"], atol=1e-5)
 
-        assert bytes(raw["musicxml_bytes"]) == gold_xml
+        if wg.debug.get("qpb_scale_repaired") == 1.0:
+            # Cycle 3A Pass-1 QPB scale repair upgrades asap_shi05m_clean from 2/2 to 4/4,
+            # while the non-QPB path still matches the frozen v0.5.0 golden fixture byte-for-byte.
+            assert stem == "asap_shi05m_clean"
+            assert wg.time_signature.label == "4/4"
+            assert wg.debug.get("qpb_scale_probe_ran") == 1.0
+            assert wg.pickup_beats == 2
+            assert wg.downbeat_indices == list(range(2, 107, 4))
+            assert [
+                (s.start_bar, s.end_bar, s.pulse_grouping_id, s.written_ts_id)
+                for s in wg.metre_segments
+            ] == [(0, 27, 2, 0)]
+            assert np.allclose(wg.beats_sec, d["work_grid_v2"]["beats_sec"], atol=1e-6)
+            assert g.downbeat_indices == list(range(2, 107, 4))
+            assert sc.key_fifths == 0 and sc.key_mode == "major"
+            assert len(sc.notes) == len(gold_notes)
+            import hashlib
 
-        # Also assert full 64-channel `m2_x1_w0` (including beat_confidences ch 57) matches NPZ
-        wn_live = [NoteEvent(on, off, p, v, nid) for on, off, p, v, nid in raw["work_notes"]]
-        wp_live = [PedalInterval(on, off, val) for on, off, val in raw["work_pedals"]]
-        _, x1_live, _, _ = _native.m2_build_pass1_plan(wn_live, wp_live, wg, offset_semantics=offset_sem)
-        assert np.allclose(x1_live[0], npz["m2_x1_w0"], atol=1e-5)
+            c3a_digest = hashlib.sha256(
+                json.dumps(
+                    [
+                        (
+                            n.note_id,
+                            n.pitch,
+                            n.measure,
+                            n.subdivision,
+                            n.staff,
+                            n.voice,
+                            n.step,
+                            n.alter,
+                            n.octave,
+                            round(n.onset_beat, 6),
+                            round(n.duration_beat, 6),
+                        )
+                        for n in sc.notes
+                    ]
+                ).encode()
+            ).hexdigest()[:16]
+            assert c3a_digest == "4471b4a552a53f73"
+            c3a_xml = tmp_path / f"{stem}_c3a.musicxml"
+            c3a_xml.write_bytes(bytes(raw["musicxml_bytes"]))
+            assert validate_musicxml(c3a_xml)["valid"] is True
+
+            kw_grid = dict(kw)
+            kw_grid["has_model2"] = False
+            kw_grid["engrave_musicxml"] = False
+            raw_g = _run_native_session_with_jax(
+                eng_full.session_infer_grid(notes, pedals, **kw_grid),
+                model1=m1,
+                beat_metre_model=bm,
+                model2=None,
+            )
+            wg_g = _grid_from_native(raw_g["work_grid_v2"])
+            wn_g = [NoteEvent(on, off, p, v, nid) for on, off, p, v, nid in raw_g["work_notes"]]
+            wp_g = [PedalInterval(on, off, val) for on, off, val in raw_g["work_pedals"]]
+            m2_kw = {
+                k: v
+                for k, v in kw.items()
+                if k
+                in (
+                    "model2_batch_size",
+                    "model2_shared_encoder",
+                    "model2_d_model",
+                    "model2_full_window_voice_pointer",
+                    "model2_voice_lookback",
+                    "model2_extra_dim",
+                    "engrave_musicxml",
+                    "title",
+                    "composer",
+                )
+            }
+            raw_dec = _run_native_session_with_jax(
+                eng_full.session_decode_with_grid(
+                    wn_g,
+                    wp_g,
+                    wg_g,
+                    tempo_reference_grid=None,
+                    trim_offset_sec=float(raw_g["trim_offset_sec"]),
+                    **m2_kw,
+                ),
+                model2=m2,
+            )
+            _assert_matches_golden(
+                _grid_from_native(raw_dec["work_grid_v2"]),
+                _grid_from_native(raw_dec["grid_v2"]),
+                _score_from_native_pipeline(raw_dec["score"]),
+                bytes(raw_dec["musicxml_bytes"]),
+                raw_dec["work_notes"],
+                raw_dec["work_pedals"],
+            )
+        else:
+            _assert_matches_golden(
+                wg,
+                g,
+                sc,
+                bytes(raw["musicxml_bytes"]),
+                raw["work_notes"],
+                raw["work_pedals"],
+            )
 
 
 def test_engine_preserves_runtime_dims_shape_checks_ottava_rerank_and_clefs():
@@ -820,3 +926,155 @@ def test_session_model_kwargs_defaults_model1_batch_size_by_platform(monkeypatch
 
     monkeypatch.setattr(eval_m2.jax, "devices", _boom)
     assert _session_model_kwargs(include_trim_silence=True)["model1_batch_size"] == 8
+
+
+def test_cycle3a_rust_bar_phase_resync_qpb_helpers_and_native_session() -> None:
+    """Verify Cycle 3A Python<->Rust bindings for bar-phase resync and Pass-1 QPB scale repair."""
+    from scorer.m2.beat_metre_nnx import refine_grid_with_beat_metre
+    from scorer.m2.vocab import NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS, PULSE_GROUPING_TO_ID, WRITTEN_TS_TO_ID
+
+    n_b = 88
+    beats_sec = [i * 0.5 for i in range(n_b)]
+    db_p = np.full((n_b,), 0.02, dtype=np.float32)
+    for b in list(range(0, 48, 4)) + list(range(50, n_b, 4)):
+        db_p[b] = 0.94
+    grp_lg = np.full((n_b, NUM_PULSE_GROUPINGS), -6.0, dtype=np.float32)
+    grp_lg[:, PULSE_GROUPING_TO_ID["4-sim"]] = 5.0
+    wts_lg = np.full((n_b, NUM_WRITTEN_TS), -6.0, dtype=np.float32)
+    wts_lg[:, WRITTEN_TS_TO_ID["4/4"]] = 5.0
+    bm_preds = {
+        "downbeat_logits": np.log(db_p / (1.0 - db_p)),
+        "downbeat_probs": db_p,
+        "grouping_logits": grp_lg,
+        "written_ts_logits": wts_lg,
+        "octave_probs": np.tile(np.array([0.01, 0.98, 0.01], dtype=np.float32), (n_b, 1)),
+    }
+    init_44 = BeatGridV2(
+        beats_sec=beats_sec,
+        downbeat_indices=list(range(0, n_b, 4)),
+        metre_segments=[MetreSegment(0, 22, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+        tempo_bpm_median=120.0,
+    )
+    g_resync = refine_grid_with_beat_metre(init_44, bm_preds)
+    assert 50 in g_resync.downbeat_indices
+    g_off = refine_grid_with_beat_metre(init_44, bm_preds, bar_phase_resync_cost=float("inf"))
+    assert g_off.downbeat_indices == list(range(0, n_b, 4))
+
+    # PyO3 QPB helpers
+    assert _native.rhythm_detect_qpb_scale_direction([0.80, 0.15, 0.05]) == "half"
+    assert _native.rhythm_detect_qpb_scale_direction([0.46, 0.08, 0.46]) is None
+    g22 = BeatGridV2(
+        beats_sec=[i * 0.5 for i in range(16)],
+        downbeat_indices=list(range(0, 16, 2)),
+        metre_segments=[MetreSegment(0, 8, PULSE_GROUPING_TO_ID["2-sim"], WRITTEN_TS_TO_ID["2/2"], 2.0)],
+        tempo_bpm_median=120.0,
+    )
+    db_p22 = np.full((16,), 0.05, dtype=np.float32)
+    db_p22[list(range(0, 16, 4))] = 0.95
+    wts_22 = np.full((16, NUM_WRITTEN_TS), -2.0, dtype=np.float32)
+    wts_22[:, WRITTEN_TS_TO_ID["2/2"]] = 2.0
+    wts_22[:, WRITTEN_TS_TO_ID["4/4"]] = 2.5
+    wts_22[:, WRITTEN_TS_TO_ID["2/4"]] = 2.5
+    bm_22 = {"downbeat_probs": db_p22, "written_ts_logits": wts_22}
+    cands = _native.rhythm_build_qpb_scale_candidates(g22, bm_22, "half")
+    assert [tag for tag, _raw, _pres in cands] == ["2/2->4/4", "2/2->2/4"]
+    sel = _native.rhythm_select_qpb_scale_candidate(
+        g22,
+        [0.80, 0.15, 0.05],
+        [_grid_from_native(raw) for _tag, raw, _pres in cands],
+        [tag for tag, _raw, _pres in cands],
+        [pres for _tag, _raw, pres in cands],
+        [[0.05, 0.90, 0.05], [0.05, 0.90, 0.05]],
+        bm_22,
+    )
+    assert sel is not None
+    sel_grid = _grid_from_native(sel[0])
+    assert sel_grid.time_signature.label == "4/4"
+    assert sel[1][:3] == ("2/2", "4/4", "2/2->4/4")
+
+    # Full NativeEngine lifecycle triggering RunQpbScaleRepairPass1 via Python bindings
+    eng = _native.NativeEngine(_native.default_runtime_config_json())
+    notes = [
+        NoteEvent(i * 0.5, i * 0.5 + 0.4, 48 if (i % 4 == 0) else 60, 80, f"c3a_{i}")
+        for i in range(32)
+    ]
+    sess = eng.session_from_events(notes, [], topk_rerank=1, trim_silence=False, engrave_musicxml=False)
+    p1_full, qpb_batches = 0, 0
+    while True:
+        req = sess.next()
+        if req is None or req == "cancelled":
+            break
+        mk = req["model_kind"]
+        bs = int(req["batch_size"])
+        sl = int(req["seq_len"])
+        if mk == "model1":
+            tw = sl // 2
+            ev = np.zeros((bs, sl, 3), dtype=np.float32)
+            ev[:, :, 0] = 4.0
+            for f in range(0, sl, 25):
+                ev[:, f, 0] = -4.0
+                ev[:, f, 2 if ((f // 25) % 2 == 0) else 1] = 6.0
+            ibi = np.full((bs, sl, 49), -6.0, dtype=np.float32)
+            ibi[:, :, 20] = 6.0
+            grp = np.full((bs, tw, NUM_PULSE_GROUPINGS), -4.0, dtype=np.float32)
+            grp[:, :, PULSE_GROUPING_TO_ID["2-sim"]] = 4.0
+            wts = np.full((bs, tw, NUM_WRITTEN_TS), -4.0, dtype=np.float32)
+            wts[:, :, WRITTEN_TS_TO_ID["2/2"]] = 4.0
+            sess.submit(req["request_id"], {
+                "event_logits": ev,
+                "ibi_logits": ibi,
+                "phase_sc": np.zeros((bs, sl, 2), dtype=np.float32),
+                "subframe": np.zeros((bs, sl), dtype=np.float32),
+                "subbeat_logits": np.zeros((bs, sl), dtype=np.float32),
+                "grouping_logits": grp,
+                "written_ts_logits": wts,
+                "ts_change_logits": np.full((bs, tw), -5.0, dtype=np.float32),
+            })
+        elif mk == "beat_metre":
+            db = np.full((bs, sl), -4.0, dtype=np.float32)
+            db[:, 0::2] = 2.5
+            db[:, 0::4] = 4.5
+            grp = np.full((bs, sl, NUM_PULSE_GROUPINGS), -4.0, dtype=np.float32)
+            grp[:, :, PULSE_GROUPING_TO_ID["2-sim"]] = 4.5
+            wts = np.full((bs, sl, NUM_WRITTEN_TS), -4.0, dtype=np.float32)
+            wts[:, :, WRITTEN_TS_TO_ID["2/2"]] = 4.5
+            wts[:, :, WRITTEN_TS_TO_ID["4/4"]] = 2.0
+            oct_l = np.full((bs, sl, 3), -4.0, dtype=np.float32)
+            oct_l[:, :, 1] = 4.0
+            sess.submit(req["request_id"], {
+                "downbeat_logits": db,
+                "grouping_logits": grp,
+                "written_ts_logits": wts,
+                "octave_logits": oct_l,
+            })
+        elif mk == "model2_pass1":
+            on = np.full((bs, sl, NUM_ONSET_CLASSES), -4.0, dtype=np.float32)
+            on[:, :, 13] = 4.0
+            sc = np.full((bs, 3), -4.0, dtype=np.float32)
+            if bs > 1:
+                qpb_batches += 1
+                sc[0] = [4.0, 0.0, -2.0]
+                sc[1:, 1] = 5.0
+            else:
+                p1_full += 1
+                sc[:, :] = [4.0, 0.0, -2.0]
+            sess.submit(req["request_id"], {
+                "onset_logits": on,
+                "staff_logits": np.zeros((bs, sl, 2), dtype=np.float32),
+                "scale_logits": sc,
+            })
+        elif mk == "model2_pass2":
+            dur = np.full((bs, sl, 25), -4.0, dtype=np.float32)
+            dur[:, :, 10] = 4.0
+            sess.submit(req["request_id"], {
+                "duration_logits": dur,
+                "duration_log_q": np.zeros((bs, sl), dtype=np.float32),
+                "spelling_logits": np.zeros((bs, sl, 7), dtype=np.float32),
+                "voice_logits": np.zeros((bs, sl, M2_WINDOW_NOTES + 2), dtype=np.float32),
+                "ottava_logits": np.zeros((bs, sl, 3), dtype=np.float32),
+            })
+    out = sess.take_result()
+    out_grid = _grid_from_native(out["work_grid_v2"])
+    assert qpb_batches == 1 and p1_full == 2
+    assert out_grid.time_signature.label == "4/4"
+    assert out_grid.debug.get("qpb_scale_repaired") == 1.0
