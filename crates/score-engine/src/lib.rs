@@ -1,6 +1,7 @@
 //! Native production scoring engine, resumable session orchestration, timeline helpers,
 //! and zero-model re-engraving entrypoints.
 
+pub mod metre_evidence;
 pub mod session;
 pub mod timeline;
 pub mod types;
@@ -18,6 +19,9 @@ pub use score_engraving::{
 };
 pub use score_rhythm::{BeatLevelConfidence, CandidateRerankDiagnostic};
 
+pub use metre_evidence::{
+    metre_evidence, MetreClassProbability, MetreEvidence, METRE_EVIDENCE_SCHEMA_VERSION,
+};
 pub use session::{parsimony_window_count, Session};
 pub use timeline::{
     restore_score_timestamps_native, shift_events_by_origin, shift_repeat_map_timestamps,
