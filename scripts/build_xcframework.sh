@@ -40,11 +40,39 @@ if echo "${TREE_OUT}" | grep -Eq '\b(pyo3|numpy|score-baseline)\b'; then
     exit 1
 fi
 
-IOS_TARGETS=(
-    "aarch64-apple-ios"
-    "aarch64-apple-ios-sim"
-    "x86_64-apple-ios"
-)
+# Optional slices:
+#   MTS_XCFW_SIM_ARCHS  simulator architectures, space separated: "arm64", "x86_64" or both
+#                       (default "arm64 x86_64"). "arm64" alone skips the Intel simulator slice.
+#   MTS_XCFW_MACOS      "1" (default) builds the macOS slice, "0" leaves it out (the Swift
+#                       package's own `swift test` on a Mac needs it; iOS apps do not).
+SIM_ARCHS="${MTS_XCFW_SIM_ARCHS:-arm64 x86_64}"
+BUILD_MACOS="${MTS_XCFW_MACOS:-1}"
+SIM_TARGETS=()
+SEEN_ARCHS=" "
+for arch in ${SIM_ARCHS}; do
+    case "${SEEN_ARCHS}" in
+        *" ${arch} "*) continue ;; # listed twice
+    esac
+    SEEN_ARCHS+="${arch} "
+    case "${arch}" in
+        arm64) SIM_TARGETS+=("aarch64-apple-ios-sim") ;;
+        x86_64) SIM_TARGETS+=("x86_64-apple-ios") ;;
+        *)
+            echo "error: MTS_XCFW_SIM_ARCHS: unknown architecture '${arch}' (expected arm64 and/or x86_64)." >&2
+            exit 1
+            ;;
+    esac
+done
+if [[ ${#SIM_TARGETS[@]} -eq 0 ]]; then
+    echo "error: MTS_XCFW_SIM_ARCHS must name at least one simulator architecture." >&2
+    exit 1
+fi
+if [[ "${BUILD_MACOS}" != "0" && "${BUILD_MACOS}" != "1" ]]; then
+    echo "error: MTS_XCFW_MACOS must be 0 or 1, got '${BUILD_MACOS}'." >&2
+    exit 1
+fi
+
+IOS_TARGETS=("aarch64-apple-ios" "${SIM_TARGETS[@]}")
 
 INSTALLED_TARGETS="$(rustup target list --installed)"
 for t in "${IOS_TARGETS[@]}"; do
@@ -70,13 +98,21 @@ cleanup() {
 trap cleanup EXIT
 
 SIM_FAT_LIB="${WORK_TMP}/libscore_ffi_sim.a"
-lipo -create \
-    "${TARGET_DIR}/aarch64-apple-ios-sim/release/libscore_ffi.a" \
-    "${TARGET_DIR}/x86_64-apple-ios/release/libscore_ffi.a" \
-    -output "${SIM_FAT_LIB}"
+SIM_LIBS=()
+for t in "${SIM_TARGETS[@]}"; do
+    SIM_LIBS+=("${TARGET_DIR}/${t}/release/libscore_ffi.a")
+done
+lipo -create "${SIM_LIBS[@]}" -output "${SIM_FAT_LIB}"
+
+XCFW_LIBS=(
+    -library "${TARGET_DIR}/aarch64-apple-ios/release/libscore_ffi.a"
+    -library "${SIM_FAT_LIB}"
+)
 
 MACOS_LIB="${WORK_TMP}/libscore_ffi_macos.a"
-if echo "${INSTALLED_TARGETS}" | grep -qx "aarch64-apple-darwin" && echo "${INSTALLED_TARGETS}" | grep -qx "x86_64-apple-darwin"; then
+if [[ "${BUILD_MACOS}" == "0" ]]; then
+    echo "Skipping the macOS slice (MTS_XCFW_MACOS=0)."
+elif echo "${INSTALLED_TARGETS}" | grep -qx "aarch64-apple-darwin" && echo "${INSTALLED_TARGETS}" | grep -qx "x86_64-apple-darwin"; then
     for t in "aarch64-apple-darwin" "x86_64-apple-darwin"; do
         echo "Building score-ffi (release + LTO, macOS 15) for ${t}..."
         MACOSX_DEPLOYMENT_TARGET="15.0" cargo build --release -p score-ffi --target "${t}" \
@@ -93,12 +129,11 @@ else
         ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --manifest-path "${ROOT_DIR}/Cargo.toml"
     cp "${TARGET_DIR}/${MACOS_HOST_TARGET}/release/libscore_ffi.a" "${MACOS_LIB}"
 fi
+if [[ "${BUILD_MACOS}" == "1" ]]; then
+    XCFW_LIBS+=(-library "${MACOS_LIB}")
+fi
 
 rm -rf "${OUT_XCFW}"
-xcodebuild -create-xcframework \
-    -library "${TARGET_DIR}/aarch64-apple-ios/release/libscore_ffi.a" \
-    -library "${SIM_FAT_LIB}" \
-    -library "${MACOS_LIB}" \
-    -output "${OUT_XCFW}"
+xcodebuild -create-xcframework "${XCFW_LIBS[@]}" -output "${OUT_XCFW}"
 
 echo "Successfully built ${OUT_XCFW}"

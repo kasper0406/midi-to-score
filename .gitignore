@@ -31,3 +31,7 @@ scorer/results/
 datasets/
 piano-examples/
 .DS_Store
+
+# SwiftPM build output and the generated xcframework
+/ios/MidiToScore/.build/
+/ios/MidiToScore/ScoreFFI.xcframework/
