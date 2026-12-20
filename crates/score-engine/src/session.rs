@@ -31,8 +31,14 @@ use score_domain::vocabulary::{
 };
 use score_domain::config::OttavaRuntimeConfig;
 use score_domain::{RuntimeConfig, ScoreError, ScoreResult};
+use crate::notation_locks::{
+    clef_lock_ranges, overlay_key_locks, resolve_notation_locks,
+    validate_notation_locks, ResolvedNotationLock,
+};
+use score_decode::pitch::KeySegment;
+use score_domain::locks::NotationLockKind;
 use score_engraving::{
-    build_measure_map, engrave_score_to_musicxml_bytes, estimate_tempo_segments,
+    build_measure_map, MeasureMapEntry, engrave_score_to_musicxml_bytes, estimate_tempo_segments,
     DIVISIONS_PER_QUARTER, GridInput, LayoutMetadata,
 };
 use score_features::{
@@ -486,6 +492,7 @@ impl Session {
         locks: Vec<UserOverrideLock>,
     ) -> ScoreResult<Self> {
         config.validate()?;
+        validate_notation_locks(&session_config.notation_locks)?;
         session_config.mode = SessionMode::FullScore;
         Self::init_from_events(config, session_config, notes, pedals, locks)
     }
@@ -499,6 +506,7 @@ impl Session {
         locks: Vec<UserOverrideLock>,
     ) -> ScoreResult<Self> {
         config.validate()?;
+        validate_notation_locks(&session_config.notation_locks)?;
         session_config.mode = SessionMode::GridOnly;
         Self::init_from_events(config, session_config, notes, pedals, locks)
     }
@@ -581,6 +589,7 @@ impl Session {
         mut emissions: M1EmissionsOwned,
     ) -> ScoreResult<Self> {
         config.validate()?;
+        validate_notation_locks(&session_config.notation_locks)?;
         let (ordered, ordered_p) = sort_events_canonical(&notes, &pedals);
         let em_origin = if emissions.timeline_origin_sec.is_finite()
             && emissions.timeline_origin_sec >= 0.0
@@ -622,6 +631,7 @@ impl Session {
         trim_offset_sec: f64,
     ) -> ScoreResult<Self> {
         config.validate()?;
+        validate_notation_locks(&session_config.notation_locks)?;
         session_config.mode = SessionMode::DecodeWithGrid;
         session_config.has_model2 = true;
         let (ordered, ordered_p) = sort_events_canonical(&notes, &pedals);
@@ -1386,6 +1396,67 @@ impl Session {
         Ok((x_batch, m_batch))
     }
 
+    /// Resolve the session's notation locks against THE measure timeline (`mmap`: the measure
+    /// map in recording time, built exactly as the published `metadata.measure_map`).
+    fn resolve_session_notation_locks(&self, mmap: &[MeasureMapEntry]) -> Vec<ResolvedNotationLock> {
+        if self.session_config.notation_locks.is_empty() {
+            return Vec::new();
+        }
+        resolve_notation_locks(mmap, &self.session_config.notation_locks)
+    }
+
+    /// The measure map in recording time, built the same way `finalize_grid_and_post` builds the
+    /// published one (restored grid and notes, same layout metadata), for lock resolution before
+    /// the final metadata exists. Empty when there are no notation locks.
+    fn notation_lock_measure_map(
+        &self,
+        work_grid: &BeatGridV2,
+        notes: &[QuantizedNote],
+        pedal_lines: &[score_domain::events::PedalLine],
+    ) -> Vec<MeasureMapEntry> {
+        if self.session_config.notation_locks.is_empty() {
+            return Vec::new();
+        }
+        let Ok(grid_v2) = work_grid.shift_time(self.trim_offset_sec) else {
+            return Vec::new();
+        };
+        let mut shifted: Vec<QuantizedNote> = notes.to_vec();
+        if self.trim_offset_sec != 0.0 {
+            for qn in &mut shifted {
+                if qn.onset_sec.is_finite() {
+                    qn.onset_sec += self.trim_offset_sec;
+                }
+                if qn.offset_sec.is_finite() {
+                    qn.offset_sec += self.trim_offset_sec;
+                }
+            }
+        }
+        let metre_segments = work_grid.measure_time_signatures();
+        let metre_qpb: Vec<(i32, i32, f64)> = work_grid
+            .metre_segments
+            .iter()
+            .map(|s| (s.start_bar, s.end_bar, s.quarters_per_beat))
+            .collect();
+        let bar_starts: Vec<f64> = work_grid
+            .downbeat_indices
+            .iter()
+            .map(|&db| work_grid.beat_to_quarter(db as f64))
+            .collect();
+        let lmeta = LayoutMetadata {
+            metre_segments: if metre_segments.is_empty() { None } else { Some(&metre_segments) },
+            metre_qpb_segments: if metre_qpb.is_empty() { None } else { Some(&metre_qpb) },
+            pickup_quarters: Some(work_grid.beat_to_quarter(work_grid.pickup_beats as f64)),
+            bar_start_quarters: if bar_starts.is_empty() { None } else { Some(&bar_starts) },
+        };
+        build_measure_map(
+            &shifted,
+            pedal_lines,
+            &GridInput::from_v2(&grid_v2),
+            Some(&grid_v2),
+            &lmeta,
+        )
+    }
+
     fn finish_empty_piece(&mut self) {
         let empty_grid = BeatGridV2::new(
             Vec::new(),
@@ -1405,11 +1476,14 @@ impl Session {
             self.orig_locks.clone(),
             BTreeMap::new(),
         );
+        let resolved_locks = self.resolve_session_notation_locks(&[]);
         let meta = ScoreMetadata {
             metre_segments: empty_grid.measure_time_signatures(),
             metre_qpb_segments: vec![(0, 1, 1.0)],
             pickup_quarters: 0.0,
             trim_offset_sec: 0.0,
+            clef_locks: clef_lock_ranges(&resolved_locks),
+            notation_locks: resolved_locks,
             ..ScoreMetadata::default()
         };
         let score = if self.session_config.mode == SessionMode::GridOnly {
@@ -1486,7 +1560,35 @@ impl Session {
             .iter()
             .map(|s| (s.start_bar, s.end_bar, s.quarters_per_beat))
             .collect();
+        let lock_mmap = self.notation_lock_measure_map(&work_grid, &[], &[]);
+        let resolved_locks = self.resolve_session_notation_locks(&lock_mmap);
+        // No notes to estimate from: the estimate is C major, key locks overlay it.
+        let mut key_segments: Vec<(i32, i32, i32, String)> = Vec::new();
+        let (mut open_kf, mut open_km) = (0i32, "major".to_string());
+        if resolved_locks
+            .iter()
+            .any(|r| r.bars.is_some() && matches!(r.lock.kind, NotationLockKind::Key { .. }))
+        {
+            let segs = overlay_key_locks(
+                vec![KeySegment {
+                    start_bar: 0,
+                    end_bar: 1,
+                    fifths: 0,
+                    mode: "major".to_string(),
+                }],
+                &resolved_locks,
+            );
+            if let Some(first) = segs.first() {
+                open_kf = first.fifths;
+                open_km = first.mode.clone();
+            }
+            key_segments = segs
+                .into_iter()
+                .map(|s| (s.start_bar as i32, s.end_bar as i32, s.fifths, s.mode))
+                .collect();
+        }
         let meta = ScoreMetadata {
+            key_segments,
             model2_decoded: true,
             model2_two_pass: true,
             scale_probs: Some([0.0, 1.0, 0.0]),
@@ -1495,12 +1597,16 @@ impl Session {
             metre_qpb_segments,
             pickup_quarters: grid_v2.beat_to_quarter(grid_v2.pickup_beats as f64),
             trim_offset_sec: self.trim_offset_sec,
+            clef_locks: clef_lock_ranges(&resolved_locks),
+            notation_locks: resolved_locks,
+            // locks are reported against this map, so publish it (lock-free: stays empty)
+            measure_map: lock_mmap,
             ..ScoreMetadata::default()
         };
         let score = Score {
             beat_grid: grid_v2.clone(),
-            key_fifths: 0,
-            key_mode: "major".to_string(),
+            key_fifths: open_kf,
+            key_mode: open_km,
             notes: Vec::new(),
             pedal_lines: Vec::new(),
             title: self.session_config.title.clone(),
@@ -2665,18 +2771,42 @@ impl Session {
             &coupled_cfg,
         )?;
 
-        let key_segs = estimate_key_segments(
+        let mut key_segs = estimate_key_segments(
             &qnotes,
             &KeySegmentConfig {
                 initial_key: Some((p2.key_fifths_init, p2.key_mode_init.clone())),
                 ..KeySegmentConfig::default()
             },
         );
+        // User notation locks are resolved once, on the final grid, and applied to notation only:
+        // key locks replace the estimated segments here (before spelling); clef locks travel in
+        // the metadata and are overlaid by the engraver.
+        let pedal_lines = simplify_pedals(
+            &self.work_pedals,
+            &p2.eff_grid.beats_sec,
+            p2.eff_grid.tempo_bpm_median,
+            p2.eff_grid.time_signature().quarters_per_beat(),
+            Some(&p2.eff_grid),
+            0.08,
+            0.12,
+        );
+        let nl_mmap = if self.session_config.notation_locks.is_empty() {
+            Vec::new()
+        } else {
+            self.notation_lock_measure_map(&p2.eff_grid, &qnotes, &pedal_lines)
+        };
+        let resolved_locks = self.resolve_session_notation_locks(&nl_mmap);
+        let has_key_locks = resolved_locks
+            .iter()
+            .any(|r| r.bars.is_some() && matches!(r.lock.kind, NotationLockKind::Key { .. }));
+        if has_key_locks {
+            key_segs = overlay_key_locks(key_segs, &resolved_locks);
+        }
         let (open_kf, open_km): (i32, String) = key_segs
             .first()
             .map(|s| (s.fifths, s.mode.clone()))
             .unwrap_or((p2.key_fifths_init, p2.key_mode_init.clone()));
-        let note_kfs = if key_segs.len() > 1 {
+        let note_kfs = if key_segs.len() > 1 || has_key_locks {
             Some(key_fifths_for_notes(&qnotes, &key_segs, open_kf))
         } else {
             None
@@ -2700,15 +2830,6 @@ impl Session {
             DIVISIONS_PER_QUARTER,
         );
 
-        let pedal_lines = simplify_pedals(
-            &self.work_pedals,
-            &p2.eff_grid.beats_sec,
-            p2.eff_grid.tempo_bpm_median,
-            p2.eff_grid.time_signature().quarters_per_beat(),
-            Some(&p2.eff_grid),
-            0.08,
-            0.12,
-        );
         let metre_qpb_segments: Vec<(i32, i32, f64)> = p2
             .eff_grid
             .metre_segments
@@ -2758,6 +2879,8 @@ impl Session {
             } else {
                 None
             },
+            clef_locks: clef_lock_ranges(&resolved_locks),
+            notation_locks: resolved_locks,
             ..ScoreMetadata::default()
         };
 

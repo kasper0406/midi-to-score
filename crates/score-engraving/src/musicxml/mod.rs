@@ -377,6 +377,8 @@ mod tests {
             key_segments: None,
             tempo_segments: None,
             explicit_clef_segments: None,
+            clef_locks: None,
+            mode_aware_key_changes: false,
             note_ottava_probs: None,
             ottava_config: None,
             repeat_map: Some(&rep),

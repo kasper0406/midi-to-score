@@ -304,26 +304,7 @@ public final class MidiToScore: @unchecked Sendable {
             MTS_PedalInterval(onset_sec: $0.onsetSec, offset_sec: $0.offsetSec, value: $0.value)
         }
 
-        let cLocks: [MTS_UserLock] = locks.map { lk in
-            var cLock = MTS_UserLock()
-            cLock.kind = lk.kind.rawValue
-            cLock.time_sec = lk.timeSec
-            if let endSec = lk.endTimeSec {
-                cLock.has_end_time = 1
-                cLock.end_time_sec = endSec
-            }
-            switch lk.value {
-            case .none:
-                break
-            case .int(let v):
-                cLock.has_int_value = 1
-                cLock.int_value = v
-            case .float(let v):
-                cLock.has_float_value = 1
-                cLock.float_value = v
-            }
-            return cLock
-        }
+        let cLocks: [MTS_UserLock] = locks.map { $0.makeCLock() }
 
         var packedNoteIDs = ContiguousArray<CChar>()
         packedNoteIDs.reserveCapacity(notes.count * 12)
@@ -400,5 +381,29 @@ public final class MidiToScore: @unchecked Sendable {
             return try string.withCString { try body($0) }
         }
         return try body(nil)
+    }
+}
+
+extension UserOverrideLock {
+    /// C-ABI representation (`MTS_UserLock`) of this lock.
+    internal func makeCLock() -> MTS_UserLock {
+        var cLock = MTS_UserLock()
+        cLock.kind = kind.rawValue
+        cLock.time_sec = timeSec
+        if let endSec = endTimeSec {
+            cLock.has_end_time = 1
+            cLock.end_time_sec = endSec
+        }
+        switch value {
+        case .none:
+            break
+        case .int(let v):
+            cLock.has_int_value = 1
+            cLock.int_value = v
+        case .float(let v):
+            cLock.has_float_value = 1
+            cLock.float_value = v
+        }
+        return cLock
     }
 }

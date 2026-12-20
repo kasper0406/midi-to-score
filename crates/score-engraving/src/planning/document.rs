@@ -8,7 +8,8 @@ use score_domain::numeric::round_ties_even;
 
 use crate::interpretation::clefs::{
     clef_for_bar, clef_segments_from_by_measure, default_staff_clef,
-    estimate_clef_segments_from_records, ClefEstimationConfig,
+    estimate_clef_segments_from_records, lock_clef_for_bar, overlay_clef_locks,
+    ClefEstimationConfig,
 };
 use crate::interpretation::dynamics::{
     estimate_dynamics_and_wedges, DynamicEvent, DynamicsConfig, WedgeEvent,
@@ -134,6 +135,11 @@ pub struct EngravingInput<'a> {
     pub key_segments: Option<&'a [(i32, i32, i32, String)]>,
     pub tempo_segments: Option<&'a [(i32, i32, f64)]>,
     pub explicit_clef_segments: Option<BTreeMap<i32, Vec<ClefSegment>>>,
+    /// User clef pins per staff in 0-based *unfolded* bars; applied after clef estimation, so only
+    /// pinned bars change (and they win over `explicit_clef_segments`).
+    pub clef_locks: Option<&'a BTreeMap<i32, Vec<ClefSegment>>>,
+    /// Print a new `<key>` when only the mode changes (set when user key locks are present).
+    pub mode_aware_key_changes: bool,
     pub note_ottava_probs: Option<&'a HashMap<String, [f64; 3]>>,
     pub ottava_config: Option<&'a OttavaConfig>,
     pub repeat_map: Option<&'a RepeatMapSpec>,
@@ -315,6 +321,14 @@ where
                         clef: default_staff_clef(staff).to_string(),
                     }],
                 );
+            }
+        }
+        if let Some(locks) = input.clef_locks {
+            for staff in [1i32, 2i32] {
+                if let Some(lock_segs) = locks.get(&staff).filter(|l| !l.is_empty()) {
+                    let base = resolved_clef_segs.get(&staff).cloned().unwrap_or_default();
+                    resolved_clef_segs.insert(staff, overlay_clef_locks(&base, lock_segs));
+                }
             }
         }
 
@@ -687,6 +701,16 @@ where
                 } else {
                     c_pair[s_idx] = default_staff_clef(staff).to_string();
                 }
+                // User pins are keyed by the unfolded bar a printed measure came from.
+                if let Some(c) = lock_clef_for_bar(
+                    input
+                        .clef_locks
+                        .and_then(|l| l.get(&staff))
+                        .map(|v| v.as_slice()),
+                    u_bar_0,
+                ) {
+                    c_pair[s_idx] = c.to_string();
+                }
             }
             clef_by_measure.insert(v_m, (c_pair[0].clone(), c_pair[1].clone()));
         }
@@ -913,6 +937,7 @@ where
     let mut measures = Vec::with_capacity((last_m - first_m + 1).max(0) as usize);
     let mut prev_ts: Option<TimeSignature> = None;
     let mut prev_kf: Option<i32> = None;
+    let mut prev_km: Option<String> = None;
     let mut prev_tempo_sig: Option<(String, bool, i32, String)> = None;
     let mut prev_clefs: Option<(String, String)> = None;
 
@@ -950,7 +975,12 @@ where
                     }),
                 )
             } else {
-                let key_changed = prev_kf.is_some_and(|pk| *kf_m != pk);
+                // Historically only `fifths` triggered a new <key>. With user key locks present a
+                // mode-only change (e.g. -2 major -> -2 minor) must print one too; the mode-aware
+                // comparison is gated so default output stays byte-identical.
+                let key_changed = prev_kf.is_some_and(|pk| *kf_m != pk)
+                    || (input.mode_aware_key_changes
+                        && prev_km.as_deref().is_some_and(|pm| pm != km_m.as_str()));
                 let ts_changed = prev_ts.is_some_and(|pts| {
                     (ts_m.numerator, ts_m.denominator) != (pts.numerator, pts.denominator)
                 });
@@ -996,6 +1026,7 @@ where
 
         prev_ts = Some(ts_m);
         prev_kf = Some(*kf_m);
+        prev_km = Some(km_m.clone());
         prev_tempo_sig = Some(tempo_sig);
         prev_clefs = Some((c1_m.clone(), c2_m.clone()));
 

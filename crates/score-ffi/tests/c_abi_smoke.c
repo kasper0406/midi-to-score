@@ -115,6 +115,203 @@ static void free_owned_tensors(OwnedTensor *items, size_t count) {
     }
 }
 
+/* Fill zero/crisp-pulse dummy model outputs for `model` (same values as the main scenario below). */
+static size_t build_dummy_outputs(uint32_t model, uint64_t bs, uint64_t sl,
+                                  OwnedTensor *out_tensors) {
+    size_t out_count = 0;
+    if (model == MTS_MODEL_MODEL1) {
+        uint64_t tw = sl / 2u;
+        size_t n_ev = (size_t)(bs * sl * 3u);
+        size_t n_ibi = (size_t)(bs * sl * 49u);
+        size_t n_ph = (size_t)(bs * sl * 2u);
+        size_t n_1 = (size_t)(bs * sl);
+        size_t n_grp = (size_t)(bs * tw * 10u);
+        size_t n_wts = (size_t)(bs * tw * 18u);
+        size_t n_chg = (size_t)(bs * tw);
+
+        float *ev = (float *)calloc(n_ev, sizeof(float));
+        float *ibi = (float *)calloc(n_ibi, sizeof(float));
+        float *ph = (float *)calloc(n_ph, sizeof(float));
+        float *sf = (float *)calloc(n_1, sizeof(float));
+        float *sb = (float *)calloc(n_1, sizeof(float));
+        float *grp = (float *)calloc(n_grp, sizeof(float));
+        float *wts = (float *)calloc(n_wts, sizeof(float));
+        float *chg = (float *)calloc(n_chg, sizeof(float));
+        ASSERT_TRUE(ev && ibi && ph && sf && sb && grp && wts && chg);
+
+        for (uint64_t b = 0; b < bs; ++b) {
+            for (uint64_t f = 0; f < sl; f += 25u) {
+                size_t idx = (size_t)((b * sl + f) * 3u);
+                ev[idx + (((f / 25u) % 4u == 0u) ? 2u : 1u)] = 6.0f;
+            }
+            for (uint64_t f = 0; f < sl; ++f) {
+                for (uint64_t k = 0; k < 49u; ++k) {
+                    ibi[(b * sl + f) * 49u + k] = (k == 20u) ? 6.0f : -6.0f;
+                }
+            }
+            for (uint64_t t = 0; t < tw; ++t) {
+                for (uint64_t k = 0; k < 10u; ++k) {
+                    grp[(b * tw + t) * 10u + k] = (k == 2u) ? 4.0f : -4.0f;
+                }
+                for (uint64_t k = 0; k < 18u; ++k) {
+                    wts[(b * tw + t) * 18u + k] = (k == 0u) ? 4.0f : -4.0f;
+                }
+                chg[b * tw + t] = -5.0f;
+            }
+        }
+
+        out_tensors[0] = make_strided_f32_tensor("event_logits", 3u, bs, sl, 3u, ev);
+        out_tensors[1] = make_strided_f32_tensor("ibi_logits", 3u, bs, sl, 49u, ibi);
+        out_tensors[2] = make_strided_f32_tensor("phase_sc", 3u, bs, sl, 2u, ph);
+        out_tensors[3] = make_strided_f32_tensor("subframe", 2u, bs, sl, 1u, sf);
+        out_tensors[4] = make_strided_f32_tensor("subbeat_logits", 2u, bs, sl, 1u, sb);
+        out_tensors[5] = make_strided_f32_tensor("grouping_logits", 3u, bs, tw, 10u, grp);
+        out_tensors[6] = make_strided_f32_tensor("written_ts_logits", 3u, bs, tw, 18u, wts);
+        out_tensors[7] = make_strided_f32_tensor("ts_change_logits", 2u, bs, tw, 1u, chg);
+        out_count = 8;
+
+        free(ev); free(ibi); free(ph); free(sf); free(sb); free(grp); free(wts); free(chg);
+    } else if (model == MTS_MODEL_BEAT_METRE) {
+        float *db = (float *)calloc((size_t)(bs * sl), sizeof(float));
+        float *grp = (float *)calloc((size_t)(bs * sl * 10u), sizeof(float));
+        float *wts = (float *)calloc((size_t)(bs * sl * 18u), sizeof(float));
+        float *oct = (float *)calloc((size_t)(bs * sl * 3u), sizeof(float));
+        ASSERT_TRUE(db && grp && wts && oct);
+
+        for (uint64_t b = 0; b < bs; ++b) {
+            for (uint64_t i = 0; i < sl; ++i) {
+                db[b * sl + i] = ((i % 4u) == 0u) ? 4.0f : -4.0f;
+                for (uint64_t k = 0; k < 3u; ++k) {
+                    oct[(b * sl + i) * 3u + k] = (k == 1u) ? 4.0f : -4.0f;
+                }
+            }
+        }
+        out_tensors[0] = make_strided_f32_tensor("downbeat_logits", 2u, bs, sl, 1u, db);
+        out_tensors[1] = make_strided_f32_tensor("grouping_logits", 3u, bs, sl, 10u, grp);
+        out_tensors[2] = make_strided_f32_tensor("written_ts_logits", 3u, bs, sl, 18u, wts);
+        out_tensors[3] = make_strided_f32_tensor("octave_logits", 3u, bs, sl, 3u, oct);
+        out_count = 4;
+
+        free(db); free(grp); free(wts); free(oct);
+    } else if (model == MTS_MODEL_MODEL2_PASS1) {
+        size_t n_on = (size_t)(bs * 512u * 29u);
+        size_t n_stf = (size_t)(bs * 512u * 2u);
+        size_t n_scl = (size_t)(bs * 3u);
+        float *on = (float *)calloc(n_on, sizeof(float));
+        float *stf = (float *)calloc(n_stf, sizeof(float));
+        float *scl = (float *)calloc(n_scl, sizeof(float));
+        ASSERT_TRUE(on && stf && scl);
+
+        for (uint64_t b = 0; b < bs; ++b) {
+            for (uint64_t n = 0; n < 512u; ++n) {
+                for (uint64_t k = 0; k < 29u; ++k) {
+                    on[(b * 512u + n) * 29u + k] = (k == 13u) ? 4.0f : -4.0f;
+                }
+            }
+            scl[b * 3u + 1u] = 5.0f;
+        }
+        out_tensors[0] = make_strided_f32_tensor("onset_logits", 3u, bs, 512u, 29u, on);
+        out_tensors[1] = make_strided_f32_tensor("staff_logits", 3u, bs, 512u, 2u, stf);
+        out_tensors[2] = make_strided_f32_tensor("scale_logits", 2u, bs, 3u, 1u, scl);
+        out_count = 3;
+
+        free(on); free(stf); free(scl);
+    } else {
+        ASSERT_EQ_U32(model, (uint32_t)MTS_MODEL_MODEL2_PASS2);
+        size_t n_dur = (size_t)(bs * 512u * 25u);
+        size_t n_dlq = (size_t)(bs * 512u);
+        size_t n_sp = (size_t)(bs * 512u * 7u);
+        size_t n_vo = (size_t)(bs * 512u * 514u);
+        size_t n_ott = (size_t)(bs * 512u * 3u);
+        float *dur = (float *)calloc(n_dur, sizeof(float));
+        float *dlq = (float *)calloc(n_dlq, sizeof(float));
+        float *sp = (float *)calloc(n_sp, sizeof(float));
+        float *vo = (float *)calloc(n_vo, sizeof(float));
+        float *ott = (float *)calloc(n_ott, sizeof(float));
+        ASSERT_TRUE(dur && dlq && sp && vo && ott);
+
+        for (uint64_t b = 0; b < bs; ++b) {
+            for (uint64_t n = 0; n < 512u; ++n) {
+                for (uint64_t k = 0; k < 25u; ++k) {
+                    dur[(b * 512u + n) * 25u + k] = (k == 7u) ? 4.0f : -4.0f;
+                }
+            }
+        }
+        out_tensors[0] = make_strided_f32_tensor("duration_logits", 3u, bs, 512u, 25u, dur);
+        out_tensors[1] = make_strided_f32_tensor("duration_log_q", 2u, bs, 512u, 1u, dlq);
+        out_tensors[2] = make_strided_f32_tensor("spelling_logits", 3u, bs, 512u, 7u, sp);
+        out_tensors[3] = make_strided_f32_tensor("voice_logits", 3u, bs, 512u, 514u, vo);
+        out_tensors[4] = make_strided_f32_tensor("ottava_logits", 3u, bs, 512u, 3u, ott);
+        out_count = 5;
+
+        free(dur); free(dlq); free(sp); free(vo); free(ott);
+    }
+
+    return out_count;
+}
+
+/* Lock kinds are ABI: rhythm locks 1-5, notation locks (key / clef) 6-9. */
+_Static_assert(MTS_LOCK_DOWNBEAT == 1, "MTS_LOCK_DOWNBEAT");
+_Static_assert(MTS_LOCK_WRITTEN_TS == 5, "MTS_LOCK_WRITTEN_TS");
+_Static_assert(MTS_LOCK_KEY_MAJOR == 6, "MTS_LOCK_KEY_MAJOR");
+_Static_assert(MTS_LOCK_KEY_MINOR == 7, "MTS_LOCK_KEY_MINOR");
+_Static_assert(MTS_LOCK_CLEF_TREBLE == 8, "MTS_LOCK_CLEF_TREBLE");
+_Static_assert(MTS_LOCK_CLEF_BASS == 9, "MTS_LOCK_CLEF_BASS");
+
+/* Run a full session with `locks` (notation locks only here) and return its MusicXML (malloc'd). */
+static char *run_key_lock_session(MTS_Engine *engine, const MTS_NoteEvent *notes, uint32_t n,
+                                  const MTS_PedalInterval *pedal, const MTS_UserLock *locks,
+                                  uint32_t n_locks, char **score_json_out) {
+    MTS_Session *sess = NULL;
+    ASSERT_EQ_I32(
+        mts_session_from_events(engine, notes, n, pedal, 1u, locks, n_locks, NULL, &sess),
+        MTS_STATUS_OK
+    );
+    for (;;) {
+        MTS_NextAction action;
+        memset(&action, 0, sizeof(action));
+        ASSERT_EQ_I32(mts_session_next(sess, &action), MTS_STATUS_OK);
+        if (action.kind == MTS_ACTION_DONE) {
+            mts_next_action_release(&action);
+            break;
+        }
+        OwnedTensor out_tensors[8];
+        MTS_NamedTensorView c_views[8];
+        size_t out_count = build_dummy_outputs(
+            action.request.model, (uint64_t)action.request.batch_size,
+            (uint64_t)action.request.seq_len, out_tensors);
+        for (size_t i = 0; i < out_count; ++i) {
+            c_views[i].name = out_tensors[i].name;
+            c_views[i].view = out_tensors[i].view;
+        }
+        ASSERT_EQ_I32(
+            mts_session_submit(sess, action.request.request_id, c_views, (uint32_t)out_count),
+            MTS_STATUS_OK
+        );
+        free_owned_tensors(out_tensors, out_count);
+        mts_next_action_release(&action);
+    }
+    MTS_Result *res = NULL;
+    ASSERT_EQ_I32(mts_session_take_result(sess, &res), MTS_STATUS_OK);
+    const char *xml = NULL;
+    ASSERT_EQ_I32(mts_result_musicxml(res, &xml, NULL), MTS_STATUS_OK);
+    const char *sj = NULL;
+    ASSERT_EQ_I32(mts_result_score_json(res, &sj, NULL), MTS_STATUS_OK);
+    char *xml_copy = strdup(xml);
+    *score_json_out = strdup(sj);
+    /* re-engraving keeps the pins */
+    char *re_xml = NULL;
+    ASSERT_EQ_I32(
+        mts_result_re_engrave_musicxml(res, "{\"simplify\":\"easy\"}", &re_xml, NULL),
+        MTS_STATUS_OK
+    );
+    ASSERT_TRUE(strstr(re_xml, "<fifths>-2</fifths>") != NULL);
+    mts_string_free(re_xml);
+    mts_result_destroy(res);
+    mts_session_destroy(sess);
+    return xml_copy;
+}
+
 int main(void) {
     ASSERT_EQ_U32(mts_abi_version(), MTS_ABI_VERSION);
 
@@ -483,6 +680,47 @@ int main(void) {
     ASSERT_EQ_I32(mts_session_take_result(cancel_sess, &cancel_res), MTS_STATUS_CANCELLED);
     ASSERT_TRUE(cancel_res == NULL);
     mts_session_destroy(cancel_sess);
+
+    /* Notation locks (kinds 6-9): a separate session with a key lock for the whole piece. */
+    {
+        MTS_UserLock key_lock;
+        memset(&key_lock, 0, sizeof(key_lock));
+        key_lock.kind = MTS_LOCK_KEY_MAJOR;
+        key_lock.time_sec = 0.0;
+        key_lock.has_int_value = 1;
+        key_lock.int_value = -2; /* B-flat major */
+        char *kl_json = NULL;
+        char *kl_xml = run_key_lock_session(engine, notes, 16u, &pedal, &key_lock, 1u, &kl_json);
+        ASSERT_TRUE(strstr(kl_xml, "<fifths>-2</fifths>") != NULL);
+        ASSERT_TRUE(strstr(kl_json, "\"notation_locks\":[{\"kind\":\"key_major\",\"fifths\":-2") != NULL);
+        free(kl_xml);
+        free(kl_json);
+
+        /* Invalid notation locks are rejected with INVALID_ARGUMENT and no session. */
+        MTS_UserLock bad = key_lock;
+        MTS_Session *bad_sess = NULL;
+        bad.int_value = 8; /* fifths out of -7..=7 */
+        ASSERT_EQ_I32(
+            mts_session_from_events(engine, notes, 16u, &pedal, 1u, &bad, 1u, NULL, &bad_sess),
+            MTS_STATUS_INVALID_ARGUMENT
+        );
+        ASSERT_TRUE(bad_sess == NULL);
+        bad = key_lock;
+        bad.kind = MTS_LOCK_CLEF_BASS;
+        bad.int_value = 3; /* staff must be 1 or 2 */
+        ASSERT_EQ_I32(
+            mts_session_from_events(engine, notes, 16u, &pedal, 1u, &bad, 1u, NULL, &bad_sess),
+            MTS_STATUS_INVALID_ARGUMENT
+        );
+        ASSERT_TRUE(bad_sess == NULL);
+        bad = key_lock;
+        bad.has_int_value = 0; /* notation locks need an int value */
+        ASSERT_EQ_I32(
+            mts_session_from_events(engine, notes, 16u, &pedal, 1u, &bad, 1u, NULL, &bad_sess),
+            MTS_STATUS_INVALID_ARGUMENT
+        );
+        ASSERT_TRUE(bad_sess == NULL);
+    }
 
     mts_engine_destroy(engine);
     printf("c_abi_smoke: all checks passed.\n");

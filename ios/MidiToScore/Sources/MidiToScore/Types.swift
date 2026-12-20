@@ -41,6 +41,23 @@ public enum LockKind: UInt32, Sendable, Hashable, Codable {
     case grouping = 3
     case tempoScale = 4
     case writtenTS = 5
+    /// Notation lock: key signature, `.int(fifths)` in -7...7 (negative = flats), major.
+    case keyMajor = 6
+    /// Notation lock: key signature, `.int(fifths)` in -7...7 (negative = flats), minor.
+    case keyMinor = 7
+    /// Notation lock: pin a staff to the treble clef, `.int(staff)` 1 (upper) or 2 (lower).
+    case clefTreble = 8
+    /// Notation lock: pin a staff to the bass clef, `.int(staff)` 1 (upper) or 2 (lower).
+    case clefBass = 9
+
+    /// Notation locks only pin how a section is written (key signature, clefs); they never
+    /// change beat tracking, metre or rhythm, and every engraving of the result honours them.
+    public var isNotation: Bool {
+        switch self {
+        case .keyMajor, .keyMinor, .clefTreble, .clefBass: return true
+        case .downbeat, .beat, .grouping, .tempoScale, .writtenTS: return false
+        }
+    }
 }
 
 public enum LockValue: Sendable, Hashable, Codable {
@@ -65,6 +82,43 @@ public struct UserOverrideLock: Sendable, Hashable, Codable {
         self.timeSec = timeSec
         self.endTimeSec = endTimeSec
         self.value = value
+    }
+
+    /// Pin the key signature of the section `[start, end)` (recording seconds; `end == nil` = to the
+    /// end of the piece). `fifths` is -7...7 (negative = flats); `minor` selects the mode.
+    /// A measure is pinned when its `start_sec` in the score JSON `metadata.measure_map` lies in
+    /// `[start, end)` (measures beyond the last published one do not exist; the pickup shares bar 0
+    /// with measure 1). Reported bars are 0-based half-open, as in `key_segments`.
+    public static func key(
+        fifths: Int,
+        minor: Bool = false,
+        start: Double,
+        end: Double? = nil
+    ) -> UserOverrideLock {
+        UserOverrideLock(
+            kind: minor ? .keyMinor : .keyMajor,
+            timeSec: start,
+            endTimeSec: end,
+            value: .int(Int32(clamping: fifths))
+        )
+    }
+
+    /// Pin the clef of `staff` (1 = upper, 2 = lower) over the section `[start, end)` (recording
+    /// seconds; `end == nil` = to the end of the piece) to treble or bass. A measure is pinned when
+    /// its `start_sec` in `metadata.measure_map` lies in `[start, end)`; the pickup shares bar 0 with
+    /// measure 1; reported bars are 0-based half-open.
+    public static func clef(
+        staff: Int,
+        treble: Bool,
+        start: Double,
+        end: Double? = nil
+    ) -> UserOverrideLock {
+        UserOverrideLock(
+            kind: treble ? .clefTreble : .clefBass,
+            timeSec: start,
+            endTimeSec: end,
+            value: .int(Int32(clamping: staff))
+        )
     }
 }
 
@@ -313,6 +367,43 @@ public struct MeasureMapEntry: Sendable, Hashable, Codable {
     }
 }
 
+/// A notation lock as reported in `metadata.notation_locks`, with the bars it resolved to.
+/// Bars are 0-based half-open (`startBar ..< endBar`, bar 0 = measure 1, the pickup shares bar 0).
+public struct ResolvedNotationLockPayload: Sendable, Hashable, Codable {
+    /// `key_major`, `key_minor`, `clef_treble` or `clef_bass`.
+    public let kind: String
+    public let fifths: Int?
+    public let staff: Int?
+    public let timeSec: Double
+    public let endTimeSec: Double?
+    public let startBar: Int?
+    public let endBar: Int?
+    /// `true` when the lock covers no bar (it then has no effect).
+    public let noBars: Bool?
+
+    public enum CodingKeys: String, CodingKey {
+        case kind, fifths, staff
+        case timeSec = "time_sec"
+        case endTimeSec = "end_time_sec"
+        case startBar = "start_bar"
+        case endBar = "end_bar"
+        case noBars = "no_bars"
+    }
+}
+
+/// One pinned clef range of `metadata.clef_locks` (0-based half-open bars).
+public struct ClefLockRange: Sendable, Hashable, Codable {
+    public let startBar: Int
+    public let endBar: Int
+    public let clef: String
+
+    public enum CodingKeys: String, CodingKey {
+        case startBar = "start_bar"
+        case endBar = "end_bar"
+        case clef
+    }
+}
+
 public struct ScoreMetadataPayload: Sendable, Hashable, Codable {
     public let model2Decoded: Bool
     public let model2TwoPass: Bool
@@ -322,6 +413,10 @@ public struct ScoreMetadataPayload: Sendable, Hashable, Codable {
     public let barStartQuarters: [Double]
     public let measureMap: [MeasureMapEntry]
     public let trimOffsetSec: Double
+    /// Present only when notation locks were given.
+    public let notationLocks: [ResolvedNotationLockPayload]?
+    /// Pinned clef ranges keyed by staff (`"1"`, `"2"`); present only with clef locks.
+    public let clefLocks: [String: [ClefLockRange]]?
 
     public enum CodingKeys: String, CodingKey {
         case model2Decoded = "model2_decoded"
@@ -332,6 +427,8 @@ public struct ScoreMetadataPayload: Sendable, Hashable, Codable {
         case barStartQuarters = "bar_start_quarters"
         case measureMap = "measure_map"
         case trimOffsetSec = "trim_offset_sec"
+        case notationLocks = "notation_locks"
+        case clefLocks = "clef_locks"
     }
 }
 

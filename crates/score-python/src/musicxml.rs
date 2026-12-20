@@ -2048,6 +2048,8 @@ fn musicxml_render_bytes<'py>(
             key_segments: lmeta.key_segments.as_deref(),
             tempo_segments: lmeta.tempo_segments.as_deref(),
             explicit_clef_segments,
+            clef_locks: None,
+            mode_aware_key_changes: false,
             note_ottava_probs: lmeta.note_ottava_probs.as_ref(),
             ottava_config: None,
             repeat_map: rep_spec.as_ref(),

@@ -6,7 +6,7 @@
 #![allow(non_camel_case_types)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use score_domain::events::{NoteEvent, PedalInterval, TimeSignature};
 use score_domain::grid::BeatGridV2;
-use score_domain::locks::{LockKind, LockValue, UserOverrideLock};
+use score_domain::locks::{
+    ClefKind, KeyMode, LockKind, LockValue, NotationLock, NotationLockKind, UserOverrideLock,
+};
 use score_domain::score::Score;
 use score_domain::vocabulary::{
     M1_STRIDE, M2_WINDOW_NOTES, NUM_DURATION_CLASSES, NUM_EVENT_CLASSES, NUM_IBI_BINS,
@@ -23,10 +25,10 @@ use score_domain::vocabulary::{
 };
 use score_domain::{OttavaRuntimeConfig, RuntimeConfig, ScoreError};
 use score_engine::{
-    get_simplify_config, ottava_config_from_runtime, parse_runtime_config_json,
-    BeatLevelConfidence, CandidateRerankDiagnostic, Engine, EngravingOptions, MeasureMapEntry,
+    clip_clef_ranges, clip_key_segments, get_simplify_config, ottava_config_from_runtime, parse_runtime_config_json,
+    BeatLevelConfidence, CandidateRerankDiagnostic, ClefSegment, Engine, EngravingOptions, MeasureMapEntry,
     ModelKind, ModelOutputs, ModelRequest, NextAction, PipelineResult, RepeatConfig,
-    RepeatMapPayload, RequestId, RolledChordConfig, Session, SessionConfig, SessionMode,
+    RepeatMapPayload, RequestId, ResolvedNotationLock, RolledChordConfig, Session, SessionConfig, SessionMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +88,10 @@ pub enum MTS_LockKind {
     Grouping = 3,
     TempoScale = 4,
     WrittenTs = 5,
+    KeyMajor = 6,
+    KeyMinor = 7,
+    ClefTreble = 8,
+    ClefBass = 9,
 }
 
 #[repr(C)]
@@ -302,6 +308,12 @@ struct ScoreMetadataJson<'a> {
     beat_level_confidence: Option<&'a BeatLevelConfidence>,
     repeat_map: Option<&'a RepeatMapPayload>,
     trim_offset_sec: f64,
+    /// User notation locks with resolved bars; omitted when none were given.
+    #[serde(skip_serializing_if = "<[ResolvedNotationLock]>::is_empty")]
+    notation_locks: &'a [ResolvedNotationLock],
+    /// Per-staff clef-lock bar ranges (0-based half-open); omitted without clef locks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clef_locks: Option<&'a BTreeMap<i32, Vec<ClefSegment>>>,
 }
 
 #[derive(Serialize)]
@@ -1500,7 +1512,73 @@ pub unsafe extern "C" fn mts_session_from_events(
             unsafe { std::slice::from_raw_parts(locks, lock_count as usize) }
         };
         let mut lock_vec = Vec::with_capacity(lock_slice.len());
+        let mut notation_lock_vec: Vec<NotationLock> = Vec::new();
         for (i, lk) in lock_slice.iter().enumerate() {
+            // Notation locks (key / clef) never reach the rhythm pipeline: they are split off here.
+            let notation_kind = match lk.kind {
+                6 | 7 | 8 | 9 => Some(lk.kind),
+                _ => None,
+            };
+            if let Some(nk) = notation_kind {
+                if !lk.time_sec.is_finite() {
+                    return fail_global(
+                        MTS_Status::InvalidArgument,
+                        format!("locks[{i}].time_sec must be finite"),
+                    );
+                }
+                let end_time_sec = if lk.has_end_time != 0 {
+                    if !lk.end_time_sec.is_finite() {
+                        return fail_global(
+                            MTS_Status::InvalidArgument,
+                            format!("locks[{i}].end_time_sec must be finite"),
+                        );
+                    }
+                    Some(lk.end_time_sec)
+                } else {
+                    None
+                };
+                if lk.has_int_value != 1 || lk.has_float_value != 0 {
+                    return fail_global(
+                        MTS_Status::InvalidArgument,
+                        format!(
+                            "locks[{i}] (kind {nk}) requires has_int_value == 1 and no float value"
+                        ),
+                    );
+                }
+                let v = lk.int_value;
+                let kind = match nk {
+                    6 | 7 => {
+                        if !(-7..=7).contains(&v) {
+                            return fail_global(
+                                MTS_Status::InvalidArgument,
+                                format!("locks[{i}] key fifths must be in -7..=7, got {v}"),
+                            );
+                        }
+                        NotationLockKind::Key {
+                            fifths: v,
+                            mode: if nk == 6 { KeyMode::Major } else { KeyMode::Minor },
+                        }
+                    }
+                    _ => {
+                        if v != 1 && v != 2 {
+                            return fail_global(
+                                MTS_Status::InvalidArgument,
+                                format!("locks[{i}] clef staff must be 1 or 2, got {v}"),
+                            );
+                        }
+                        NotationLockKind::Clef {
+                            staff: v as u8,
+                            clef: if nk == 8 { ClefKind::Treble } else { ClefKind::Bass },
+                        }
+                    }
+                };
+                notation_lock_vec.push(NotationLock {
+                    kind,
+                    time_sec: lk.time_sec,
+                    end_time_sec,
+                });
+                continue;
+            }
             let kind = match lk.kind {
                 1 => LockKind::Downbeat,
                 2 => LockKind::Beat,
@@ -1560,6 +1638,7 @@ pub unsafe extern "C" fn mts_session_from_events(
 
         let mut scfg = SessionConfig::from_runtime_config(&eff_cfg);
         scfg.engrave_musicxml = true;
+        scfg.notation_locks = notation_lock_vec;
         if !options.is_null() {
             let opt = unsafe { &*options };
             scfg.mode = match opt.mode {
@@ -1883,6 +1962,28 @@ pub unsafe extern "C" fn mts_session_take_result(
             .as_deref()
             .and_then(|bytes| CString::new(bytes).ok());
 
+        // With notation locks, unbounded internal ranges (i32::MAX) are clipped to the printed
+        // score extent (last measure of the unfolded layout) before they reach the public JSON.
+        let (pub_key_segments, pub_clef_locks) = if res.metadata.notation_locks.is_empty() {
+            (None, None)
+        } else {
+            let extent = res
+                .metadata
+                .measure_map
+                .iter()
+                .map(|e| e.measure)
+                .max()
+                .unwrap_or(res.grid_v2.downbeat_indices.len() as i32)
+                .max(1);
+            (
+                Some(clip_key_segments(&res.metadata.key_segments, extent)),
+                res.metadata
+                    .clef_locks
+                    .as_ref()
+                    .map(|c| clip_clef_ranges(c, extent)),
+            )
+        };
+
         let score_payload = ScorePayloadJson {
             has_score: res.score.is_some(),
             trim_offset_sec: res.trim_offset_sec,
@@ -1898,7 +1999,9 @@ pub unsafe extern "C" fn mts_session_take_result(
                 metre_qpb_segments: &res.metadata.metre_qpb_segments,
                 pickup_quarters: res.metadata.pickup_quarters,
                 bar_start_quarters: &res.metadata.bar_start_quarters,
-                key_segments: &res.metadata.key_segments,
+                key_segments: pub_key_segments
+                    .as_deref()
+                    .unwrap_or(&res.metadata.key_segments),
                 tempo_segments: &res.metadata.tempo_segments,
                 note_ottava_probs: res.metadata.note_ottava_probs.as_ref(),
                 ottava_config: res.metadata.ottava_config.as_ref(),
@@ -1906,6 +2009,8 @@ pub unsafe extern "C" fn mts_session_take_result(
                 beat_level_confidence: res.metadata.beat_level_confidence.as_ref(),
                 repeat_map: res.metadata.repeat_map.as_ref(),
                 trim_offset_sec: res.metadata.trim_offset_sec,
+                notation_locks: &res.metadata.notation_locks,
+                clef_locks: pub_clef_locks.as_ref().or(res.metadata.clef_locks.as_ref()),
             },
         };
         let score_json = match serde_json::to_string(&score_payload) {
@@ -3085,6 +3190,300 @@ mod tests {
 
             mts_result_destroy(res);
             mts_session_destroy(sess);
+            mts_engine_destroy(eng);
+        }
+    }
+
+    fn ulock(kind: u32, t0: f64, t1: Option<f64>, int_value: Option<i32>) -> MTS_UserLock {
+        MTS_UserLock {
+            kind,
+            has_end_time: t1.is_some() as u8,
+            has_int_value: int_value.is_some() as u8,
+            has_float_value: 0,
+            _reserved: 0,
+            time_sec: t0,
+            end_time_sec: t1.unwrap_or(0.0),
+            int_value: int_value.unwrap_or(0),
+            _pad: 0,
+            float_value: 0.0,
+        }
+    }
+
+    /// Run a session with `locks` to completion and return `(musicxml, score_json, result)`.
+    unsafe fn run_ffi_session(
+        eng: *const MTS_Engine,
+        locks: &[MTS_UserLock],
+        long_tail: bool,
+    ) -> (String, String, *mut MTS_Result) {
+        let (_ids, notes, pedals) = make_c_notes();
+        let mut sess: *mut MTS_Session = ptr::null_mut();
+        let rc = mts_session_from_events(
+            eng,
+            notes.as_ptr(),
+            notes.len() as u32,
+            pedals.as_ptr(),
+            pedals.len() as u32,
+            if locks.is_empty() { ptr::null() } else { locks.as_ptr() },
+            locks.len() as u32,
+            ptr::null(),
+            &mut sess,
+        );
+        assert_eq!(rc, MTS_Status::Ok as i32);
+        loop {
+            let mut act = MTS_NextAction::default();
+            assert_eq!(mts_session_next(sess, &mut act), MTS_Status::Ok as i32);
+            if act.kind == MTS_NextActionKind::Done as u32 {
+                mts_next_action_release(&mut act);
+                break;
+            }
+            let (_n, mut bufs, views) = make_dummy_outputs(
+                act.request.model,
+                act.request.batch_size as usize,
+                act.request.seq_len as usize,
+                false,
+            );
+            if long_tail && act.request.model == MTS_ModelKind::Model2Pass2 as u32 {
+                // last note (index 23) becomes a breve (class 23 = 8 quarters): the score prints
+                // measures past the last detected downbeat
+                bufs[0][23 * NUM_DURATION_CLASSES + 7] = -4.0;
+                bufs[0][23 * NUM_DURATION_CLASSES + 23] = 4.0;
+            }
+            assert_eq!(
+                mts_session_submit(sess, act.request.request_id, views.as_ptr(), views.len() as u32),
+                MTS_Status::Ok as i32
+            );
+            mts_next_action_release(&mut act);
+        }
+        let mut res: *mut MTS_Result = ptr::null_mut();
+        assert_eq!(mts_session_take_result(sess, &mut res), MTS_Status::Ok as i32);
+        mts_session_destroy(sess);
+        let mut xml_ptr: *const c_char = ptr::null();
+        assert_eq!(
+            mts_result_musicxml(res, &mut xml_ptr, ptr::null_mut()),
+            MTS_Status::Ok as i32
+        );
+        let xml = CStr::from_ptr(xml_ptr).to_str().unwrap().to_string();
+        let mut sj: *const c_char = ptr::null();
+        assert_eq!(mts_result_score_json(res, &mut sj, ptr::null_mut()), MTS_Status::Ok as i32);
+        (xml, CStr::from_ptr(sj).to_str().unwrap().to_string(), res)
+    }
+
+    unsafe fn re_engrave(res: *mut MTS_Result, opts_json: &str) -> String {
+        let o = CString::new(opts_json).unwrap();
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            mts_result_re_engrave_musicxml(res, o.as_ptr(), &mut out, ptr::null_mut()),
+            MTS_Status::Ok as i32
+        );
+        let s = CStr::from_ptr(out).to_str().unwrap().to_string();
+        mts_string_free(out);
+        s
+    }
+
+    fn measure_text(xml: &str, n: i32) -> &str {
+        let tag = format!("<measure number=\"{n}\">");
+        let start = xml.find(&tag).unwrap();
+        let rest = &xml[start + tag.len()..];
+        &rest[..rest.find("<measure number=").unwrap_or(rest.len())]
+    }
+
+    #[test]
+    fn notation_locks_validation_and_end_to_end_through_the_c_abi() {
+        const KEY_MAJOR: u32 = MTS_LockKind::KeyMajor as u32;
+        const KEY_MINOR: u32 = MTS_LockKind::KeyMinor as u32;
+        const CLEF_TREBLE: u32 = MTS_LockKind::ClefTreble as u32;
+        const CLEF_BASS: u32 = MTS_LockKind::ClefBass as u32;
+        assert_eq!((KEY_MAJOR, KEY_MINOR, CLEF_TREBLE, CLEF_BASS), (6, 7, 8, 9));
+        unsafe {
+            let mut eng: *mut MTS_Engine = ptr::null_mut();
+            assert_eq!(mts_engine_create(ptr::null(), &mut eng), MTS_Status::Ok as i32);
+            let (_ids, notes, pedals) = make_c_notes();
+
+            // --- validation: every rejection is MTS_STATUS_INVALID_ARGUMENT and leaves out_session NULL
+            let bad_cases: Vec<(&str, Vec<MTS_UserLock>)> = vec![
+                ("key fifths too large", vec![ulock(KEY_MAJOR, 0.0, None, Some(8))]),
+                ("key fifths too small", vec![ulock(KEY_MINOR, 0.0, None, Some(-8))]),
+                ("staff 0", vec![ulock(CLEF_BASS, 0.0, None, Some(0))]),
+                ("staff 3", vec![ulock(CLEF_TREBLE, 0.0, None, Some(3))]),
+                ("no int value", vec![ulock(KEY_MAJOR, 0.0, None, None)]),
+                ("has_int_value must be exactly 1", {
+                    let mut l = ulock(KEY_MAJOR, 0.0, None, Some(1));
+                    l.has_int_value = 2;
+                    vec![l]
+                }),
+                ("float value set", {
+                    let mut l = ulock(KEY_MAJOR, 0.0, None, Some(1));
+                    l.has_float_value = 1;
+                    vec![l]
+                }),
+                ("end == start", vec![ulock(CLEF_BASS, 2.0, Some(2.0), Some(1))]),
+                ("end < start", vec![ulock(CLEF_BASS, 2.0, Some(1.0), Some(1))]),
+                ("non-finite time", vec![ulock(KEY_MAJOR, f64::NAN, None, Some(1))]),
+                ("non-finite end", vec![ulock(KEY_MAJOR, 0.0, Some(f64::INFINITY), Some(1))]),
+                (
+                    "conflicting key overlap",
+                    vec![
+                        ulock(KEY_MAJOR, 0.0, Some(5.0), Some(1)),
+                        ulock(KEY_MINOR, 4.0, None, Some(1)),
+                    ],
+                ),
+                (
+                    "conflicting clef overlap on one staff",
+                    vec![
+                        ulock(CLEF_BASS, 0.0, Some(5.0), Some(2)),
+                        ulock(CLEF_TREBLE, 1.0, Some(2.0), Some(2)),
+                    ],
+                ),
+            ];
+            for (name, locks) in &bad_cases {
+                let mut sess: *mut MTS_Session = ptr::null_mut();
+                let rc = mts_session_from_events(
+                    eng,
+                    notes.as_ptr(),
+                    notes.len() as u32,
+                    pedals.as_ptr(),
+                    pedals.len() as u32,
+                    locks.as_ptr(),
+                    locks.len() as u32,
+                    ptr::null(),
+                    &mut sess,
+                );
+                assert_eq!(rc, MTS_Status::InvalidArgument as i32, "{name}");
+                assert!(sess.is_null(), "{name}");
+                assert!(!mts_last_error_message().is_null(), "{name}");
+            }
+            // unknown kinds stay rejected
+            let mut sess: *mut MTS_Session = ptr::null_mut();
+            let unk = [ulock(10, 0.0, None, Some(1))];
+            assert_eq!(
+                mts_session_from_events(
+                    eng,
+                    notes.as_ptr(),
+                    notes.len() as u32,
+                    pedals.as_ptr(),
+                    pedals.len() as u32,
+                    unk.as_ptr(),
+                    1,
+                    ptr::null(),
+                    &mut sess,
+                ),
+                MTS_Status::InvalidArgument as i32
+            );
+
+            // --- default output has no notation fields
+            let (plain_xml, plain_json, plain_res) = run_ffi_session(eng, &[], false);
+            assert!(!plain_json.contains("notation_locks"));
+            assert!(!plain_json.contains("clef_locks"));
+            mts_result_destroy(plain_res);
+
+            // --- key + clef locks (identical overlap and distinct staves are accepted)
+            let locks = [
+                ulock(KEY_MAJOR, 4.0, Some(8.0), Some(-5)),
+                ulock(CLEF_TREBLE, 4.0, Some(8.0), Some(2)),
+                ulock(CLEF_TREBLE, 5.0, Some(7.0), Some(2)),
+                ulock(CLEF_BASS, 100.0, None, Some(1)),
+            ];
+            let (xml, json, res) = run_ffi_session(eng, &locks, false);
+            assert!(json.contains(
+                r#""notation_locks":[{"kind":"key_major","fifths":-5,"time_sec":4.0,"end_time_sec":8.0,"start_bar":2,"end_bar":4}"#
+            ), "{json}");
+            assert!(json.contains(r#"{"kind":"clef_bass","staff":1,"time_sec":100.0,"no_bars":true}"#));
+            assert!(json.contains(r#""clef_locks":{"2":[{"start_bar":2,"end_bar":4,"clef":"treble"}]}"#));
+            assert_ne!(xml, plain_xml);
+            assert!(measure_text(&xml, 3).contains("<fifths>-5</fifths>"));
+            assert!(measure_text(&xml, 3).contains("<clef number=\"2\">\n          <sign>G</sign>"));
+            assert!(measure_text(&xml, 5).contains("<clef number=\"2\">\n          <sign>F</sign>"));
+
+            // --- every later re-engraving honours the pins
+            for re_opts in [
+                r#"{}"#,
+                r#"{"simplify":"easy"}"#,
+                r#"{"simplify":"clean"}"#,
+                r#"{"repeat_config":{"min_bars":4}}"#,
+            ] {
+                let re = re_engrave(res, re_opts);
+                assert!(measure_text(&re, 3).contains("<fifths>-5</fifths>"), "{re_opts}");
+                assert!(
+                    measure_text(&re, 3).contains("<clef number=\"2\">\n          <sign>G</sign>"),
+                    "{re_opts}"
+                );
+                assert!(
+                    measure_text(&re, 5).contains("<clef number=\"2\">\n          <sign>F</sign>"),
+                    "{re_opts}"
+                );
+            }
+            mts_result_destroy(res);
+
+            // --- a notation lock mixed with rhythm locks: both kinds are accepted together
+            let mixed = [
+                ulock(MTS_LockKind::Downbeat as u32, 0.65, None, None),
+                ulock(KEY_MINOR, 0.0, Some(3.0), Some(2)),
+            ];
+            let (mxml, _mjson, mres) = run_ffi_session(eng, &mixed, false);
+            assert!(measure_text(&mxml, 1).contains("<mode>minor</mode>"));
+            mts_result_destroy(mres);
+            mts_engine_destroy(eng);
+        }
+    }
+
+    #[test]
+    fn notation_lock_json_is_finite_and_reaches_sustained_tail_through_the_c_abi() {
+        unsafe {
+            let mut eng: *mut MTS_Engine = ptr::null_mut();
+            assert_eq!(mts_engine_create(ptr::null(), &mut eng), MTS_Status::Ok as i32);
+            let (_x, plain_json, plain) = run_ffi_session(eng, &[], true);
+            let pj: serde_json::Value = serde_json::from_str(&plain_json).unwrap();
+            let n_down = pj["grid_v2"]["downbeat_indices"].as_array().unwrap().len() as i64;
+            let extent = pj["metadata"]["measure_map"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["measure"].as_i64().unwrap())
+                .max()
+                .unwrap();
+            assert!(extent > n_down, "sustained note adds measures: {extent} vs {n_down}");
+            let start = |m: i64| {
+                pj["metadata"]["measure_map"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["measure"].as_i64() == Some(m))
+                    .unwrap()["start_sec"]
+                    .as_f64()
+                    .unwrap()
+            };
+            mts_result_destroy(plain);
+
+            // open-ended key + clef locks that begin in a trailing measure, plus a bounded lock
+            let t_trail = start(n_down + 1) - 0.3;
+            let locks = [
+                ulock(MTS_LockKind::KeyMinor as u32, t_trail, None, Some(-3)),
+                ulock(MTS_LockKind::ClefTreble as u32, 0.0, None, Some(2)),
+                ulock(MTS_LockKind::ClefBass as u32, 0.0, Some(start(2) - 0.3), Some(1)),
+            ];
+            let (xml, json, res) = run_ffi_session(eng, &locks, true);
+            assert!(!json.contains("2147483647"), "{json}");
+            let j: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let nl = j["metadata"]["notation_locks"].as_array().unwrap();
+            assert_eq!(nl[0]["start_bar"], n_down);
+            assert_eq!(nl[0]["end_bar"], extent);
+            let ks = j["metadata"]["key_segments"].as_array().unwrap();
+            let last = ks.last().unwrap();
+            assert_eq!((last[0].as_i64(), last[1].as_i64()), (Some(n_down), Some(extent)));
+            assert_eq!((last[2].as_i64(), last[3].as_str()), (Some(-3), Some("minor")));
+            let cl = &j["metadata"]["clef_locks"]["2"];
+            assert_eq!(cl[0]["start_bar"], 0);
+            assert_eq!(cl[0]["end_bar"], extent);
+            let first_locked = (n_down + 1) as i32;
+            assert!(measure_text(&xml, first_locked).contains("<fifths>-3</fifths>"));
+            assert!(measure_text(&xml, first_locked).contains("<mode>minor</mode>"));
+            for m in (first_locked + 1)..=(extent as i32) {
+                assert!(!measure_text(&xml, m).contains("<key>"), "key re-declared in m{m}");
+            }
+            // the sustained-tail measures are still pinned in re-engravings
+            let re = re_engrave(res, r#"{"simplify":"easy"}"#);
+            assert!(measure_text(&re, (n_down + 1) as i32).contains("<fifths>-3</fifths>"));
+            mts_result_destroy(res);
             mts_engine_destroy(eng);
         }
     }
