@@ -16,6 +16,7 @@ stablehlo/
 *.mlpackage/
 *.tgz
 *.musicxml
+!/crates/score-engraving/tests/fixtures/*.musicxml
 *.xml
 scorer/results/
 

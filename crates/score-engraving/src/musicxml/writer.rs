@@ -5,6 +5,7 @@ use std::io;
 use quick_xml::escape::{escape, partial_escape};
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::Writer;
+use serde::{Deserialize, Serialize};
 
 use crate::notation::secondary_voices::SecondaryEventKind;
 use crate::notation::tuplets::compute_tuplet_brackets;
@@ -20,9 +21,44 @@ use super::notes::{
 
 const MUSICXML_HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE score-partwise PUBLIC \"-//Recordare//DTD MusicXML 3.1 Partwise//EN\" \"http://www.musicxml.org/dtds/partwise.dtd\">\n";
 
+/// One pitched `<note>` element exactly as written, in document order
+/// (see [`write_musicxml_with_notes`]). Rests and hidden rests are not listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenNote {
+    /// 0-based index of the containing `<measure>` element in the document.
+    pub measure_index: usize,
+    /// The containing measure's `number` attribute.
+    pub measure_number: i32,
+    pub staff: i32,
+    /// The `<voice>` value written for the note.
+    pub voice: i32,
+    /// Onset within the measure, in `<divisions>` units (grace notes: the onset they precede).
+    pub onset_div: i32,
+    /// Written `<duration>` (0 for grace notes).
+    pub duration_div: i32,
+    /// Sounding MIDI pitch of the source note (the written step/octave may differ under an ottava).
+    pub pitch: i32,
+    pub step: String,
+    pub alter: i32,
+    pub octave: i32,
+    pub grace: bool,
+    pub chord: bool,
+    pub tie_start: bool,
+    pub tie_stop: bool,
+    /// Index of the source note in the note slice that was engraved.
+    pub source_index: Option<usize>,
+}
+
+struct NoteLog {
+    measure_index: usize,
+    measure_number: i32,
+    rows: Vec<WrittenNote>,
+}
+
 /// Indented `quick-xml` writer producing ElementTree-identical `<empty />` spacing & CDATA escaping.
 pub struct XmlWriter {
     inner: Writer<Vec<u8>>,
+    note_log: Option<NoteLog>,
 }
 
 impl XmlWriter {
@@ -30,7 +66,45 @@ impl XmlWriter {
     pub fn new() -> Self {
         Self {
             inner: Writer::new_with_indent(Vec::new(), b' ', 2),
+            note_log: None,
         }
+    }
+
+    /// Record every pitched `<note>` written from now on (does not change the bytes written).
+    pub fn enable_note_log(&mut self) {
+        self.note_log = Some(NoteLog {
+            measure_index: 0,
+            measure_number: 0,
+            rows: Vec::new(),
+        });
+    }
+
+    pub(crate) fn note_log_enter_measure(&mut self, measure_index: usize, measure_number: i32) {
+        if let Some(log) = self.note_log.as_mut() {
+            log.measure_index = measure_index;
+            log.measure_number = measure_number;
+        }
+    }
+
+    /// Log one pitched note; `row` gets the current measure filled in.
+    pub(crate) fn note_log_push(&mut self, mut row: WrittenNote) {
+        if let Some(log) = self.note_log.as_mut() {
+            row.measure_index = log.measure_index;
+            row.measure_number = log.measure_number;
+            log.rows.push(row);
+        }
+    }
+
+    pub(crate) fn note_logging(&self) -> bool {
+        self.note_log.is_some()
+    }
+
+    /// Take the recorded notes (empty when logging was never enabled).
+    pub fn take_note_log(&mut self) -> Vec<WrittenNote> {
+        self.note_log
+            .as_mut()
+            .map(|l| std::mem::take(&mut l.rows))
+            .unwrap_or_default()
     }
 
     fn make_start(tag: &str, attrs: &[(&str, &str)]) -> BytesStart<'static> {
@@ -101,6 +175,11 @@ impl Default for XmlWriter {
 /// Serialize `doc` to MusicXML 3.1 `<score-partwise>` body bytes (without XML decl / DOCTYPE).
 pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
     let mut w = XmlWriter::new();
+    write_musicxml_body_into(&mut w, doc)?;
+    Ok(w.into_bytes())
+}
+
+fn write_musicxml_body_into(w: &mut XmlWriter, doc: &EngravingDocument) -> io::Result<()> {
 
     w.start_tag("score-partwise", &[("version", "3.1")])?;
     w.start_tag("work", &[])?;
@@ -124,7 +203,8 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
 
     w.start_tag("part", &[("id", "P1")])?;
 
-    for m in &doc.measures {
+    for (m_idx, m) in doc.measures.iter().enumerate() {
+        w.note_log_enter_measure(m_idx, m.measure_num);
         let m_num_s = m.measure_num.to_string();
         if m.implicit {
             w.start_tag(
@@ -136,12 +216,12 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
         }
 
         if let Some(ref lb) = m.left_barline {
-            emit_barline(&mut w, lb)?;
+            emit_barline(w, lb)?;
         }
 
-        emit_measure_attributes(&mut w, m)?;
+        emit_measure_attributes(w, m)?;
         if let Some(ref tempo) = m.tempo {
-            emit_tempo_direction(&mut w, tempo)?;
+            emit_tempo_direction(w, tempo)?;
         }
 
         let m_len_s = m.length_div.to_string();
@@ -170,11 +250,11 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                             && (d_events[d_ptr].ev_div < cur
                                 || (d_events[d_ptr].ev_div == cur && d_events[d_ptr].rank < 7))
                         {
-                            emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                            emit_direction(w, &d_events[d_ptr], 0)?;
                             d_ptr += 1;
                         }
                         emit_grace_at_onset(
-                            &mut w,
+                            w,
                             &stream.grace_by_on[&grace_onsets[g_ptr]],
                             staff,
                             xml_voice,
@@ -182,14 +262,14 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                         g_ptr += 1;
                     }
                     while d_ptr < d_events.len() && d_events[d_ptr].ev_div <= sev.onset_div {
-                        emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                        emit_direction(w, &d_events[d_ptr], 0)?;
                         d_ptr += 1;
                     }
 
                     match sev.kind {
                         SecondaryEventKind::Forward => {
                             d_ptr = emit_forward_with_directions(
-                                &mut w,
+                                w,
                                 cur,
                                 cur + sev.dur_div,
                                 staff,
@@ -205,11 +285,11 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                                 && d_events[d_ptr].ev_div < cur + sev.dur_div
                             {
                                 let off = d_events[d_ptr].ev_div - cur;
-                                emit_direction(&mut w, &d_events[d_ptr], off)?;
+                                emit_direction(w, &d_events[d_ptr], off)?;
                                 d_ptr += 1;
                             }
                             append_note_element(
-                                &mut w,
+                                w,
                                 &NoteElementArgs {
                                     is_rest: true,
                                     dur_div: sev.dur_div,
@@ -229,6 +309,9 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                                     arpeggiate_dir: None,
                                     arpeggiate_number: None,
                                     print_object: false,
+                                    onset_div: sev.onset_div,
+                                    pitch: 0,
+                                    source_index: None,
                                 },
                             )?;
                         }
@@ -241,7 +324,7 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                                 && d_events[d_ptr].ev_div < cur + sev.dur_div
                             {
                                 let off = d_events[d_ptr].ev_div - cur;
-                                emit_direction(&mut w, &d_events[d_ptr], off)?;
+                                emit_direction(w, &d_events[d_ptr], off)?;
                                 d_ptr += 1;
                             }
                             let beam_slice = stream.beams[cidx].as_slice();
@@ -252,7 +335,7 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                                         .copied()
                                 });
                                 append_note_element(
-                                    &mut w,
+                                    w,
                                     &NoteElementArgs {
                                         is_rest: false,
                                         dur_div: sev.dur_div,
@@ -280,6 +363,9 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                                         arpeggiate_dir: seg.arpeggiate_dir.as_deref(),
                                         arpeggiate_number: arp_num,
                                         print_object: true,
+                                        onset_div: sev.onset_div,
+                                        pitch: seg.pitch,
+                                        source_index: usize::try_from(seg.tie_group_id).ok(),
                                     },
                                 )?;
                             }
@@ -293,23 +379,23 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                         && (d_events[d_ptr].ev_div < cur
                             || (d_events[d_ptr].ev_div == cur && d_events[d_ptr].rank < 7))
                     {
-                        emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                        emit_direction(w, &d_events[d_ptr], 0)?;
                         d_ptr += 1;
                     }
                     emit_grace_at_onset(
-                        &mut w,
+                        w,
                         &stream.grace_by_on[&grace_onsets[g_ptr]],
                         staff,
                         xml_voice,
                     )?;
                     g_ptr += 1;
                     while d_ptr < d_events.len() && d_events[d_ptr].ev_div <= cur {
-                        emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                        emit_direction(w, &d_events[d_ptr], 0)?;
                         d_ptr += 1;
                     }
                 }
                 while d_ptr < d_events.len() {
-                    emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                    emit_direction(w, &d_events[d_ptr], 0)?;
                     d_ptr += 1;
                 }
                 continue;
@@ -330,7 +416,7 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                     let g_on = grace_onsets[g_ptr];
                     if g_on > cur {
                         d_ptr = emit_rests_with_directions(
-                            &mut w,
+                            w,
                             cur,
                             g_on,
                             staff,
@@ -350,20 +436,20 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                         && (d_events[d_ptr].ev_div < cur
                             || (d_events[d_ptr].ev_div == cur && d_events[d_ptr].rank < 7))
                     {
-                        emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                        emit_direction(w, &d_events[d_ptr], 0)?;
                         d_ptr += 1;
                     }
-                    emit_grace_at_onset(&mut w, &stream.grace_by_on[&g_on], staff, xml_voice)?;
+                    emit_grace_at_onset(w, &stream.grace_by_on[&g_on], staff, xml_voice)?;
                     g_ptr += 1;
                     while d_ptr < d_events.len() && d_events[d_ptr].ev_div <= cur {
-                        emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                        emit_direction(w, &d_events[d_ptr], 0)?;
                         d_ptr += 1;
                     }
                 }
 
                 if rec.onset_div > cur {
                     d_ptr = emit_rests_with_directions(
-                        &mut w,
+                        w,
                         cur,
                         rec.onset_div,
                         staff,
@@ -380,13 +466,13 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                     cur = rec.onset_div;
                 }
                 while d_ptr < d_events.len() && d_events[d_ptr].ev_div <= cur {
-                    emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                    emit_direction(w, &d_events[d_ptr], 0)?;
                     d_ptr += 1;
                 }
 
                 while g_ptr < grace_onsets.len() && grace_onsets[g_ptr] <= rec.onset_div {
                     emit_grace_at_onset(
-                        &mut w,
+                        w,
                         &stream.grace_by_on[&grace_onsets[g_ptr]],
                         staff,
                         xml_voice,
@@ -399,7 +485,7 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                     && d_events[d_ptr].ev_div < cur + rec.dur_div
                 {
                     let off = d_events[d_ptr].ev_div - cur;
-                    emit_direction(&mut w, &d_events[d_ptr], off)?;
+                    emit_direction(w, &d_events[d_ptr], off)?;
                     d_ptr += 1;
                 }
 
@@ -411,7 +497,7 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                             .copied()
                     });
                     append_note_element(
-                        &mut w,
+                        w,
                         &NoteElementArgs {
                             is_rest: false,
                             dur_div: rec.dur_div,
@@ -439,6 +525,9 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                             arpeggiate_dir: seg.arpeggiate_dir.as_deref(),
                             arpeggiate_number: arp_num,
                             print_object: true,
+                            onset_div: rec.onset_div,
+                            pitch: seg.pitch,
+                            source_index: usize::try_from(seg.tie_group_id).ok(),
                         },
                     )?;
                 }
@@ -449,7 +538,7 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                 let g_on = grace_onsets[g_ptr].min(m.length_div);
                 if g_on > cur {
                     d_ptr = emit_rests_with_directions(
-                        &mut w,
+                        w,
                         cur,
                         g_on,
                         staff,
@@ -469,25 +558,25 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
                     && (d_events[d_ptr].ev_div < cur
                         || (d_events[d_ptr].ev_div == cur && d_events[d_ptr].rank < 7))
                 {
-                    emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                    emit_direction(w, &d_events[d_ptr], 0)?;
                     d_ptr += 1;
                 }
                 emit_grace_at_onset(
-                    &mut w,
+                    w,
                     &stream.grace_by_on[&grace_onsets[g_ptr]],
                     staff,
                     xml_voice,
                 )?;
                 g_ptr += 1;
                 while d_ptr < d_events.len() && d_events[d_ptr].ev_div <= cur {
-                    emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                    emit_direction(w, &d_events[d_ptr], 0)?;
                     d_ptr += 1;
                 }
             }
 
             if cur < m.length_div {
                 d_ptr = emit_rests_with_directions(
-                    &mut w,
+                    w,
                     cur,
                     m.length_div,
                     staff,
@@ -505,28 +594,42 @@ pub fn write_musicxml_body(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
             }
 
             while d_ptr < d_events.len() {
-                emit_direction(&mut w, &d_events[d_ptr], 0)?;
+                emit_direction(w, &d_events[d_ptr], 0)?;
                 d_ptr += 1;
             }
         }
 
         if let Some(ref rb) = m.right_barline {
-            emit_barline(&mut w, rb)?;
+            emit_barline(w, rb)?;
         }
         w.end_tag("measure")?;
     }
 
     w.end_tag("part")?;
     w.end_tag("score-partwise")?;
-    Ok(w.into_bytes())
+    Ok(())
 }
 
 /// Serialize `doc` into a complete MusicXML 3.1 UTF-8 document (XML decl + DOCTYPE + body + `\n`).
 pub fn write_musicxml(doc: &EngravingDocument) -> io::Result<Vec<u8>> {
     let body = write_musicxml_body(doc)?;
+    Ok(wrap_document(&body))
+}
+
+/// [`write_musicxml`] plus one [`WrittenNote`] per pitched `<note>`, in document order. The bytes
+/// are identical to [`write_musicxml`]'s.
+pub fn write_musicxml_with_notes(doc: &EngravingDocument) -> io::Result<(Vec<u8>, Vec<WrittenNote>)> {
+    let mut w = XmlWriter::new();
+    w.enable_note_log();
+    write_musicxml_body_into(&mut w, doc)?;
+    let notes = w.take_note_log();
+    Ok((wrap_document(&w.into_bytes()), notes))
+}
+
+fn wrap_document(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(MUSICXML_HEADER.len() + body.len() + 1);
     out.extend_from_slice(MUSICXML_HEADER.as_bytes());
-    out.extend_from_slice(&body);
+    out.extend_from_slice(body);
     out.push(b'\n');
-    Ok(out)
+    out
 }

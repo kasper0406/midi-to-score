@@ -1942,6 +1942,7 @@ fn engrave_score_to_musicxml_bytes_inner<'py>(
             simplify_config: simp_cfg,
             ottava_config: explicit_ott_cfg,
             max_bar_vel_diff,
+            ..EngravingOptions::default()
         },
         cb_dyn,
     )

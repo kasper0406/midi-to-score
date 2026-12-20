@@ -22,8 +22,9 @@ extern "C" {
  * - Borrowed pointers returned by `mts_result_musicxml`, `mts_result_score_json`, and
  *   `mts_result_diagnostics_json` remain valid for the entire lifetime of `MTS_Result` (until
  *   `mts_result_destroy(result)` is called); callers MUST NOT pass them to `mts_string_free`.
- * - Owned strings returned by `mts_result_re_engrave_musicxml` and
- *   `mts_result_metre_evidence_json` MUST be freed by the caller via `mts_string_free(ptr)`.
+ * - Owned strings returned by `mts_result_re_engrave_musicxml`, `mts_result_engrave` (both
+ *   outputs), and `mts_result_metre_evidence_json` MUST be freed by the caller via
+ *   `mts_string_free(ptr)`.
  * - Borrowed `MTS_TensorView` returned by `mts_buffer_view(buf, &view)` remains valid until
  *   `mts_buffer_release(buf)` is called on that buffer handle.
  * - `MTS_NextAction` returned by `mts_session_next` owns its `request.contract_key`,
@@ -245,6 +246,46 @@ int32_t mts_result_diagnostics_json(
     const char **out_utf8,
     uint64_t *out_len
 );
+/*
+ * Re-engrave options (`options_json`): NULL, "" or a JSON object. Every key is optional; an
+ * unknown or repeated key is rejected with MTS_STATUS_INVALID_ARGUMENT.
+ *
+ *   "simplify":         "clean" | "easy" | "none"   reading-level simplification (default none)
+ *   "max_bar_vel_diff": number >= 0                 a passage is not folded into a repeat if
+ *                                                    a bar's velocity statistics differ between
+ *                                                    the two passes by this much or more
+ *                                                    (default 28; 0 prevents folding bars with
+ *                                                    notes)
+ *   "title", "composer": string                     replace the score's title / composer
+ *   "detect_repeats":   bool (default true)         false: no repeat folding at all; every bar
+ *                                                    is printed as played (the same document a
+ *                                                    `repeat_config` no passage qualifies for
+ *                                                    gives). Cannot be combined with
+ *                                                    "repeat_config".
+ *   "repeat_config":    object, any subset of       repeat detection thresholds; given keys
+ *        min_bars (int, default 4), max_volta_bars (2), min_mean_notes_per_bar (2.0),
+ *        min_total_notes_per_pass (16), coarse_cosine_thresh (0.85),
+ *        pitch_onset_f1_thresh (0.90), pitch_f1_thresh (0.92), min_bar_pitch_f1_thresh (0.75),
+ *        per_staff_f1_thresh (0.88), volta_distinct_f1_max (0.70)
+ *                                                    override the defaults; giving it always
+ *                                                    re-runs detection
+ *   "ottava_config":    object, any subset of the engine's ottava settings (min_notes,
+ *        min_quarters, treble_min_pitch, treble_high_median, treble_high_peak, bass_max_pitch,
+ *        bass_low_median, bass_low_trough, switch_cost, neural_weight, ...), applied on top of
+ *        the session's; the six pitch settings must be MIDI pitches 0..=127
+ *   "arpeggio_config":  object, any subset of the rolled-chord detector settings (min_notes,
+ *        min_step_sec, max_step_sec, max_span_sec, ...)
+ *   "simplify_config":  object, any subset of the simplification settings of its "mode"
+ *        (or of "simplify", default "clean"): drop_ghost_notes, cap_chords,
+ *        max_rh_chord_notes, max_lh_chord_notes, max_hand_span_semitones,
+ *        max_voices_per_staff (at most 64), ...
+ *   "include_notes":    bool (default false)        `mts_result_engrave` only: add the
+ *                                                    per-note rows to the layout JSON
+ *
+ * Keys inside the nested objects must be fields of that settings structure (unknown keys are
+ * rejected); see the Rust `RepeatConfig`, `OttavaConfig`, `RolledChordConfig` and
+ * `SimplifyConfig` for the full lists.
+ */
 int32_t mts_result_re_engrave_musicxml(
     MTS_Result *result,
     const char *options_json,
@@ -274,6 +315,26 @@ int32_t mts_result_metre_evidence_json(
     double end_sec,
     char **out_json,
     uint64_t *out_len
+);
+/*
+ * Engrave like `mts_result_re_engrave_musicxml` (same options, same MusicXML bytes) and also
+ * return a layout JSON describing this engraving (schema_version 1): `divisions`, `folded`,
+ * `printed_measures` (number as printed, implicit pickup flag, time signature, the clef in force
+ * on each staff, source measure, and every pass with its recording times), `measure_map`,
+ * `repeat_map`, and with `include_notes` a `notes` array: every written note in document order
+ * with measure, staff, voice, onset/duration in divisions, pitch and spelling, grace/chord/tie
+ * flags, and the index (in the score JSON's notes) and id of the score note it was written
+ * from. Both outputs are owned (free each with `mts_string_free`); on failure both are NULL and
+ * lengths 0. `out_musicxml` and `out_layout_json` are required, the length pointers may be
+ * NULL, and every output location given must be distinct (no shared or overlapping storage).
+ */
+int32_t mts_result_engrave(
+    MTS_Result *result,
+    const char *options_json,
+    char **out_musicxml,
+    uint64_t *out_musicxml_len,
+    char **out_layout_json,
+    uint64_t *out_layout_len
 );
 const char *mts_result_last_error(const MTS_Result *result);
 void mts_result_destroy(MTS_Result *result);

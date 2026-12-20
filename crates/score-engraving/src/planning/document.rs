@@ -93,6 +93,11 @@ pub struct VoiceStreamPlan {
 #[derive(Debug, Clone)]
 pub struct MeasureOutputPlan {
     pub measure_num: i32,
+    /// Unfolded measure whose content this printed measure carries (itself when not folded; the
+    /// kept pass's measure inside a folded repeat).
+    pub source_measure: i32,
+    /// Clef in force on staff 1 and staff 2 at the start of this measure (not only changes).
+    pub staff_clefs: (String, String),
     pub implicit: bool,
     pub length_div: i32,
     pub time_sig: TimeSignature,
@@ -283,6 +288,7 @@ where
     let tempo_by_measure: BTreeMap<i32, f64>;
     let mut qpb_by_measure: BTreeMap<i32, f64> = BTreeMap::new();
     let mut clef_by_measure: BTreeMap<i32, (String, String)> = BTreeMap::new();
+    let mut source_by_measure: BTreeMap<i32, i32> = BTreeMap::new();
     let mut pedal_events_by_measure: BTreeMap<i32, Vec<(i32, String)>> = BTreeMap::new();
     let mut visual_blocked_boundaries: Vec<i32> = Vec::new();
     let eff_clef_segs_for_ottava: BTreeMap<i32, Vec<ClefSegment>>;
@@ -333,6 +339,7 @@ where
         }
 
         let pairs: Vec<(i32, i32)> = (first_m..=last_m).map(|m| (m, m)).collect();
+        source_by_measure.extend(pairs.iter().copied());
         tempo_by_measure = resolve_tempo_by_measure_with(
             input.grid,
             input.explicit_grid_v2,
@@ -513,6 +520,7 @@ where
 
         first_m = kept_pairs[0].0;
         last_m = kept_pairs.last().unwrap().0;
+        source_by_measure.extend(kept_pairs.iter().copied());
         layout = UnfoldedLayout {
             first_measure: first_m,
             last_measure: last_m,
@@ -1060,6 +1068,8 @@ where
 
         measures.push(MeasureOutputPlan {
             measure_num: m,
+            source_measure: source_by_measure.get(&m).copied().unwrap_or(m),
+            staff_clefs: (c1_m.clone(), c2_m.clone()),
             implicit,
             length_div: m_len,
             time_sig: ts_m,
