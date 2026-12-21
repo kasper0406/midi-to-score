@@ -120,13 +120,25 @@ On Linux or macOS, validate `runtime_config.json` and all 8 StableHLO `@main` si
 python convert_coreml.py --mlir-dir ./stablehlo --validate-only
 ```
 
-On macOS (with `coremltools` and `stablehlo-coreml` installed), convert the unpacked StableHLO `.mlir` graphs directly to Core ML `.mlpackage` bundles (emits iOS 18 multifunction `MidiToScore_BeatTrackerLong.mlpackage` by default, selective FP32 ops on Model 1, and strictly FP32 `MidiToScore_BeatMetre.mlpackage`):
+On macOS (with `coremltools` and `stablehlo-coreml` installed), convert the unpacked StableHLO `.mlir` graphs directly to Core ML `.mlpackage` bundles (emits iOS 18 multifunction `MidiToScore_BeatTrackerLong.mlpackage` by default, selective FP32 ops on Model 1 (including everything that computes frame, beat and event positions), and strictly FP32 `MidiToScore_BeatMetre.mlpackage`):
 
 ```bash
 python convert_coreml.py --mlir-dir ./stablehlo --output-dir ./coreml_models
 # Or emit standalone per-bucket Model 1 Long packages:
 python convert_coreml.py --mlir-dir ./stablehlo --output-dir ./coreml_models --no-multifunction
 ```
+
+Model 1 positions must stay FP32: rounded to FP16, the arguments of the rotary and event-time sinusoids become too coarse as pieces get longer. Measured on the GPU against JAX, on up to 6 minutes of music:
+
+| Package | Music | Same beat interval as JAX, FP16 → FP32 positions | Largest logit error, FP16 → FP32 positions |
+| :--- | :--- | :--- | :--- |
+| Long `XS` | 0.3 min | 99.3% → 100% of frames | 0.13 → 0.012 |
+| Long `S` | 1.2 min | 96.8% → 99.97% | 0.91 → 0.012 |
+| Long `M` | 3.4 min | 66.4% → 99.95% | 7.0 → 0.014 |
+| Long `L` | 5.7 min | 59.8% → 99.91% | 7.0 → 0.019 |
+| Short (windowed) | all of the above | 99.75% → 99.86% | 0.066 → 0.030 |
+
+The multifunction package grows from 291 MB to 319 MB. (One synthetic piece per long bucket.)
 
 Or re-export directly from the JAX checkpoints (also supports standalone `DualDomainM1V13` without `--model1-long-ckpt`):
 
@@ -143,11 +155,11 @@ JAX_PLATFORMS=cpu python -m scorer.m2.export_nnx \
 
 | Model Key | Core ML Package / Precision | Inputs (`float32`) | Outputs (`float32`, exact graph order) |
 |---|---|---|---|
-| **`model1_long_beat_tracker:XS`** | `MidiToScore_BeatTrackerLong.mlpackage` fn `XS` (`fp16` selective) | `x (1, 3072, 290)`, `valid_mask (1, 3072)`, `ev_feats (1, 1024, 48)`, `ev_times (1, 1024)`, `ev_mask (1, 1024)` | `event_logits (1, 3072, 3)`, `grouping_logits (1, 1536, 10)`, `ibi_logits (1, 3072, 55)`, `phase_sc (1, 3072, 2)`, `subbeat_logits (1, 3072)`, `subframe (1, 3072)`, `ts_change_logits (1, 1536)`, `written_ts_logits (1, 1536, 18)` |
-| **`model1_long_beat_tracker:S`** | `MidiToScore_BeatTrackerLong.mlpackage` fn `S` (`fp16` selective) | `x (1, 6144, 290)`, `valid_mask (1, 6144)`, `ev_feats (1, 1536, 48)`, `ev_times (1, 1536)`, `ev_mask (1, 1536)` | same 8 heads at `T=6144` / `T/2=3072` |
-| **`model1_long_beat_tracker:M`** | `MidiToScore_BeatTrackerLong.mlpackage` fn `M` (`fp16` selective) | `x (1, 12288, 290)`, `valid_mask (1, 12288)`, `ev_feats (1, 3072, 48)`, `ev_times (1, 3072)`, `ev_mask (1, 3072)` | same 8 heads at `T=12288` / `T/2=6144` |
-| **`model1_long_beat_tracker:L`** | `MidiToScore_BeatTrackerLong.mlpackage` fn `L` (`fp16` selective) | `x (1, 20480, 290)`, `valid_mask (1, 20480)`, `ev_feats (1, 4096, 48)`, `ev_times (1, 4096)`, `ev_mask (1, 4096)` | same 8 heads at `T=20480` / `T/2=10240` |
-| **`model1_beat_tracker`** | `MidiToScore_BeatTracker.mlpackage` (`fp16` selective) | `x (1, 1536, 290)`, `valid_mask (1, 1536)`, `x_global (1, 192, 70)`, `global_mask (1, 192)`, `ev_feats (1, 512, 48)`, `ev_times (1, 512)`, `ev_mask (1, 512)` | same 8 heads at `T=1536` / `T/2=768` |
+| **`model1_long_beat_tracker:XS`** | `MidiToScore_BeatTrackerLong.mlpackage` fn `XS` (`fp16`, FP32 positions) | `x (1, 3072, 290)`, `valid_mask (1, 3072)`, `ev_feats (1, 1024, 48)`, `ev_times (1, 1024)`, `ev_mask (1, 1024)` | `event_logits (1, 3072, 3)`, `grouping_logits (1, 1536, 10)`, `ibi_logits (1, 3072, 55)`, `phase_sc (1, 3072, 2)`, `subbeat_logits (1, 3072)`, `subframe (1, 3072)`, `ts_change_logits (1, 1536)`, `written_ts_logits (1, 1536, 18)` |
+| **`model1_long_beat_tracker:S`** | `MidiToScore_BeatTrackerLong.mlpackage` fn `S` (`fp16`, FP32 positions) | `x (1, 6144, 290)`, `valid_mask (1, 6144)`, `ev_feats (1, 1536, 48)`, `ev_times (1, 1536)`, `ev_mask (1, 1536)` | same 8 heads at `T=6144` / `T/2=3072` |
+| **`model1_long_beat_tracker:M`** | `MidiToScore_BeatTrackerLong.mlpackage` fn `M` (`fp16`, FP32 positions) | `x (1, 12288, 290)`, `valid_mask (1, 12288)`, `ev_feats (1, 3072, 48)`, `ev_times (1, 3072)`, `ev_mask (1, 3072)` | same 8 heads at `T=12288` / `T/2=6144` |
+| **`model1_long_beat_tracker:L`** | `MidiToScore_BeatTrackerLong.mlpackage` fn `L` (`fp16`, FP32 positions) | `x (1, 20480, 290)`, `valid_mask (1, 20480)`, `ev_feats (1, 4096, 48)`, `ev_times (1, 4096)`, `ev_mask (1, 4096)` | same 8 heads at `T=20480` / `T/2=10240` |
+| **`model1_beat_tracker`** | `MidiToScore_BeatTracker.mlpackage` (`fp16`, FP32 positions) | `x (1, 1536, 290)`, `valid_mask (1, 1536)`, `x_global (1, 192, 70)`, `global_mask (1, 192)`, `ev_feats (1, 512, 48)`, `ev_times (1, 512)`, `ev_mask (1, 512)` | same 8 heads at `T=1536` / `T/2=768` |
 | **`beat_metre_transformer`** | `MidiToScore_BeatMetre.mlpackage` (**strict `fp32`**, off-ANE) | `x_beats (1, 1024, 138)`, `valid_mask (1, 1024)` | `downbeat_logits (1, 1024)`, `grouping_logits (1, 1024, 10)`, `octave_logits (1, 1024, 3)`, `written_ts_logits (1, 1024, 18)` |
 | **`model2_pass1`** | `MidiToScore_NoteRefinerPass1.mlpackage` (`fp16`) | `x (1, 512, 64)`, `valid_mask (1, 512)` | `onset_logits (1, 512, 29)`, `scale_logits (1, 3)`, `staff_logits (1, 512, 2)` |
 | **`model2_pass2`** | `MidiToScore_NoteRefinerPass2.mlpackage` (`fp16`) | `x (1, 512, 102)`, `valid_mask (1, 512)` | `duration_log_q (1, 512)`, `duration_logits (1, 512, 25)`, `spelling_logits (1, 512, 7)`, `voice_logits (1, 512, 514)`, `ottava_logits (1, 512, 3)` |

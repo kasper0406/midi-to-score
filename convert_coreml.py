@@ -18,7 +18,7 @@ import json
 import math
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Sequence, Set, Tuple
 
 _SAFE_BUCKET_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -505,17 +505,82 @@ _FP32_SENSITIVE_OPS = frozenset(
 )
 
 
-def make_selective_fp32_op_selector(model_key: str):
-    """Return a `coremltools` `op_selector` keeping precision-sensitive ops in FP32 (Astra H4)."""
+_POSITION_INPUT = "ev_times"
+_MASK_INPUTS = frozenset({"valid_mask", "global_mask", "ev_mask"})
+
+
+def _op_arguments(op: Any) -> Iterator[Any]:
+    for value in op.inputs.values():
+        for var in value if isinstance(value, (list, tuple)) else (value,):
+            if var is not None:
+                yield var
+
+
+def position_op_names(function: Any, input_names: Sequence[str]) -> Set[str]:
+    """Names (first output) of the ops of a MIL function that compute positions.
+
+    These are all ops `sin` and `cos` depend on, and all ops made of `ev_times` until it meets the
+    network's activations. FP16 resolves only 1/16 s at 64-128 s and whole frames up to 2048, so
+    keeping `sin`/`cos` themselves in FP32 does not help once their arguments are rounded.
+    """
+    if len(function.inputs) != len(input_names):
+        raise ValueError(f"expected {len(input_names)} function inputs, got {len(function.inputs)}")
+    # The converted function's inputs are in contract order (they are renamed after conversion).
+    inputs = dict(zip(input_names, function.inputs.values()))
+    ops = list(function.operations)
+    producer = {id(out): op for op in ops for out in op.outputs}
+
+    activations = {id(v) for n, v in inputs.items() if n != _POSITION_INPUT and n not in _MASK_INPUTS}
+    times = {id(v) for n, v in inputs.items() if n == _POSITION_INPUT}
+    names: Set[str] = set()
+    for op in ops:  # in topological order
+        args = {id(v) for v in _op_arguments(op)}
+        if args & activations:
+            activations.update(id(out) for out in op.outputs)
+        elif args & times:
+            names.add(op.outputs[0].name)
+            times.update(id(out) for out in op.outputs)
+
+    # Visited apart from `names`: ops made of `ev_times` are in it, their other arguments are not yet.
+    visited: Set[int] = set()
+    stack = [op for op in ops if op.op_type in ("sin", "cos")]
+    while stack:
+        for var in _op_arguments(stack.pop()):
+            op = producer.get(id(var))
+            if op is None or op.op_type == "const" or id(var) in activations:
+                continue
+            if id(op) not in visited:
+                visited.add(id(op))
+                names.add(op.outputs[0].name)
+                stack.append(op)
+    return names
+
+
+def make_selective_fp32_op_selector(model_key: str, input_names: Sequence[str] = ()):
+    """Return a `coremltools` `op_selector` keeping precision-sensitive ops in FP32 (Astra H4).
+
+    With `input_names` (contract order), the ops computing positions stay FP32 as well.
+    """
     is_long_or_v13 = model_key.startswith(_LONG_PREFIX) or model_key == "model1_beat_tracker"
+    positions: Dict[int, Set[str]] = {}
+
+    def _is_position(op: Any) -> bool:
+        block = op.enclosing_block
+        while block.outer_op is not None:
+            block = block.outer_op.enclosing_block
+        # Computed at the function's first op, before the pass changes the function.
+        if id(block) not in positions:
+            positions[id(block)] = position_op_names(block, input_names)
+        return op.outputs[0].name in positions[id(block)]
 
     def _op_selector(op: Any) -> bool:
         if model_key == "beat_metre_transformer":
             return False
-        op_type = str(getattr(op, "op_type", "")).lower()
-        if is_long_or_v13 and op_type in _FP32_SENSITIVE_OPS:
+        if not is_long_or_v13:
+            return True
+        if input_names and _is_position(op):
             return False
-        return True
+        return str(getattr(op, "op_type", "")).lower() not in _FP32_SENSITIVE_OPS
 
     return _op_selector
 
@@ -556,9 +621,8 @@ def convert_mlir_to_mlpackage(
     elif model_key.startswith(_LONG_PREFIX) or model_key == "model1_beat_tracker":
         pass_pipeline.set_options(
             "common::add_fp16_cast",
-            {"skip_ops_by_type": ",".join(sorted(_FP32_SENSITIVE_OPS))},
+            {"op_selector": make_selective_fp32_op_selector(model_key, input_names)},
         )
-        pass_pipeline.op_selector = make_selective_fp32_op_selector(model_key)
 
     mil_program = convert(hlo_module, minimum_deployment_target=ct.target.iOS18)
     mlmodel = ct.convert(
