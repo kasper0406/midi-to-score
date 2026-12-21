@@ -78,6 +78,64 @@ def test_selective_fp32_op_selector():
     assert sel_bm(types.SimpleNamespace(op_type="linear")) is False
 
 
+class _Op:
+    """A MIL op as far as the position search looks at one."""
+
+    def __init__(self, name, op_type, *args):
+        self.op_type = op_type
+        self.inputs = {f"arg{i}": a for i, a in enumerate(args)}
+        self.outputs = [types.SimpleNamespace(name=name)]
+
+
+def _position_function():
+    names = ["x", "valid_mask", "ev_feats", "ev_times", "ev_mask"]
+    inputs = {f"arg{i}": types.SimpleNamespace(name=f"arg{i}") for i in range(len(names))}
+    x, valid_mask, ev_feats, ev_times, ev_mask = inputs.values()
+    ops = []
+
+    def op(name, op_type, *args):
+        ops.append(_Op(name, op_type, *args))
+        return ops[-1].outputs[0]
+
+    # Rotary angles of the frames: no inputs, only constants.
+    freqs = op("freqs", "const")
+    angles = op("frame_angles", "mul", op("frame_index", "range_1d", op("n", "const")), freqs)
+    cos = op("frame_cos", "cos", op("frame_angles_4d", "reshape", angles))
+    # Event times: a sinusoid and a time-distance bias.
+    anchor = op("anchor", "mul", op("frame_count", "reduce_sum", valid_mask), freqs)
+    times = op("masked_times", "select", ev_mask, op("anchored_times", "add", ev_times, anchor))
+    sin = op("event_sin", "sin", op("event_angles", "mul", times, freqs))
+    bias = op("log_distance", "log", op("distance", "abs", times))
+    # The network.
+    hidden = op("hidden", "linear", op("masked_x", "mul", x, valid_mask))
+    hidden = op("rotated", "mul", hidden, cos)
+    hidden = op("attention", "add", hidden, op("bias_4d", "reshape", bias))
+    op("events", "concat", op("event_hidden", "linear", ev_feats), (sin, hidden))
+    return types.SimpleNamespace(inputs=inputs, operations=ops, outer_op=None), names
+
+
+def test_position_ops_are_those_before_the_activations():
+    function, names = _position_function()
+    found = convert_coreml.position_op_names(function, names)
+    assert {"frame_index", "frame_angles", "frame_angles_4d", "masked_times", "event_angles", "distance", "bias_4d"} <= found
+    assert {"anchor", "frame_count"} <= found, "the other arguments of event times count too"
+    assert not found & {"masked_x", "hidden", "rotated", "attention", "event_hidden", "events", "freqs", "n"}
+    with pytest.raises(ValueError, match="function inputs"):
+        convert_coreml.position_op_names(function, names[:-1])
+
+
+def test_selector_keeps_positions_fp32():
+    function, names = _position_function()
+    ops = {op.outputs[0].name: op for op in function.operations}
+    for op in ops.values():
+        op.enclosing_block = function
+    for key in ("model1_long_beat_tracker:L", "model1_beat_tracker"):
+        select = convert_coreml.make_selective_fp32_op_selector(key, names)
+        assert not any(select(ops[n]) for n in ("frame_angles", "frame_cos", "masked_times", "event_angles", "bias_4d"))
+        assert all(select(ops[n]) for n in ("hidden", "rotated", "attention", "events"))
+    assert convert_coreml.make_selective_fp32_op_selector("model2_pass1", names)(ops["frame_angles"]) is True
+
+
 def test_multifunction_and_no_multifunction_mocked(tmp_path: Path, monkeypatch):
     mlir_dir = _write_stub_v1_dir(tmp_path / "mlir")
     out_multi = tmp_path / "out_multi"
