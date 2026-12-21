@@ -124,6 +124,17 @@ def test_position_ops_are_those_before_the_activations():
         convert_coreml.position_op_names(function, names[:-1])
 
 
+def test_ops_without_outputs_are_passed_over():
+    function, names = _position_function()
+    expected = convert_coreml.position_op_names(function, names)
+    void = _Op("void", "print", function.inputs["arg3"])  # reads ev_times
+    void.outputs = []
+    void.enclosing_block = function
+    function.operations.insert(0, void)
+    assert convert_coreml.position_op_names(function, names) == expected
+    assert convert_coreml.make_selective_fp32_op_selector("model1_beat_tracker", names)(void) is True
+
+
 def test_selector_keeps_positions_fp32():
     function, names = _position_function()
     ops = {op.outputs[0].name: op for op in function.operations}

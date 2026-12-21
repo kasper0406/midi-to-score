@@ -534,6 +534,8 @@ def position_op_names(function: Any, input_names: Sequence[str]) -> Set[str]:
     times = {id(v) for n, v in inputs.items() if n == _POSITION_INPUT}
     names: Set[str] = set()
     for op in ops:  # in topological order
+        if not op.outputs:  # a void op computes nothing (and has no name to go by)
+            continue
         args = {id(v) for v in _op_arguments(op)}
         if args & activations:
             activations.update(id(out) for out in op.outputs)
@@ -565,6 +567,8 @@ def make_selective_fp32_op_selector(model_key: str, input_names: Sequence[str] =
     positions: Dict[int, Set[str]] = {}
 
     def _is_position(op: Any) -> bool:
+        if not op.outputs:
+            return False
         block = op.enclosing_block
         while block.outer_op is not None:
             block = block.outer_op.enclosing_block
