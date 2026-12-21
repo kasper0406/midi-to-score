@@ -127,9 +127,11 @@ final class MidiToScoreTests: XCTestCase {
     func testEngraveRequestEncodesOptionsLikeReEngrave() throws {
         var opts = ReEngraveOptions(simplify: .clean, maxBarVelDiff: 27.0 / 7.0, title: "T")
         opts.repeatConfig = RepeatConfig(minMeanNotesPerBar: 27.0 / 7.0)
-        let plain = try XCTUnwrap(String(data: try JSONEncoder().encode(opts), encoding: .utf8))
+        let sortedEncoder = JSONEncoder()
+        sortedEncoder.outputFormatting = .sortedKeys
+        let plain = try XCTUnwrap(String(data: try sortedEncoder.encode(opts), encoding: .utf8))
         let without = try XCTUnwrap(
-            String(data: try JSONEncoder().encode(EngraveRequest(options: opts, includeNotes: false)), encoding: .utf8)
+            String(data: try sortedEncoder.encode(EngraveRequest(options: opts, includeNotes: false)), encoding: .utf8)
         )
         XCTAssertEqual(without, plain)
         let with = try XCTUnwrap(

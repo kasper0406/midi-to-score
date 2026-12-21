@@ -1266,8 +1266,87 @@ fn parse_re_engrave_options(
             "detect_repeats=false cannot be combined with repeat_config".to_string(),
         ));
     }
-    // Typed parse of the original text: the derived deserializer rejects duplicate keys, which
-    // a `Value` would silently collapse.
+/// Recursively reject duplicate object keys anywhere inside a JSON document.
+fn reject_duplicate_json_keys(raw: &str) -> Result<(), String> {
+    struct NoDupValue;
+    impl<'de> serde::de::Deserialize<'de> for NoDupValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct NoDupVisitor;
+            impl<'de> serde::de::Visitor<'de> for NoDupVisitor {
+                type Value = NoDupValue;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any valid JSON value without duplicate object keys")
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(NoDupValue)
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(NoDupValue)
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(NoDupValue)
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(NoDupValue)
+                }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(NoDupValue)
+                }
+                fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                    Ok(NoDupValue)
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(NoDupValue)
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(NoDupValue)
+                }
+                fn visit_some<D: serde::Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    NoDupValue::deserialize(d)
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<NoDupValue>()?.is_some() {}
+                    Ok(NoDupValue)
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut seen = std::collections::HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate field `{key}`"
+                            )));
+                        }
+                        let _ = map.next_value::<NoDupValue>()?;
+                    }
+                    Ok(NoDupValue)
+                }
+            }
+            deserializer.deserialize_any(NoDupVisitor)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(raw);
+    <NoDupValue as serde::Deserialize>::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+    // Recursively reject duplicate object keys anywhere inside the JSON document, because
+    // nested config objects are deserialized through `serde_json::Value`.
+    reject_duplicate_json_keys(&raw).map_err(|e| {
+        (
+            MTS_Status::InvalidArgument,
+            format!("invalid re-engrave options JSON: {e}"),
+        )
+    })?;
     let parsed: ReEngraveOptionsJson = serde_json::from_str(&raw).map_err(|e| {
         (
             MTS_Status::InvalidArgument,

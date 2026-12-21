@@ -36,6 +36,15 @@
         }                                                                       \
     } while (0)
 
+static char *dup_cstr(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *copy = (char *)malloc(n);
+    if (copy != NULL) {
+        memcpy(copy, s, n);
+    }
+    return copy;
+}
+
 typedef struct OwnedTensor {
     const char *name;
     float *storage;
@@ -297,8 +306,9 @@ static char *run_key_lock_session(MTS_Engine *engine, const MTS_NoteEvent *notes
     ASSERT_EQ_I32(mts_result_musicxml(res, &xml, NULL), MTS_STATUS_OK);
     const char *sj = NULL;
     ASSERT_EQ_I32(mts_result_score_json(res, &sj, NULL), MTS_STATUS_OK);
-    char *xml_copy = strdup(xml);
-    *score_json_out = strdup(sj);
+    char *xml_copy = dup_cstr(xml);
+    *score_json_out = dup_cstr(sj);
+    ASSERT_TRUE(xml_copy != NULL && *score_json_out != NULL);
     /* re-engraving and layout engraving keep the pins, and metre evidence works on the same result */
     char *re_xml = NULL;
     ASSERT_EQ_I32(

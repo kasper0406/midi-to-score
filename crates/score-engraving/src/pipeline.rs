@@ -786,6 +786,7 @@ pub fn engrave_score_to_musicxml_bytes_with(
         effective_repeat_map = Some(unfolded_rm);
     } else if options.custom_repeat_config.is_none()
         && arpeggiate_by_index.is_none()
+        && options.arpeggio_config == RolledChordConfig::default()
         && cached_dyn_compatible
         && cached_clef_compatible
         && existing_rm.is_some_and(|r| r.folded)
