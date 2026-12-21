@@ -59,7 +59,8 @@ typedef enum MTS_ModelKind {
     MTS_MODEL_MODEL1 = 1,
     MTS_MODEL_BEAT_METRE = 2,
     MTS_MODEL_MODEL2_PASS1 = 3,
-    MTS_MODEL_MODEL2_PASS2 = 4
+    MTS_MODEL_MODEL2_PASS2 = 4,
+    MTS_MODEL_MODEL1_LONG = 5
 } MTS_ModelKind;
 
 typedef enum MTS_NextActionKind {

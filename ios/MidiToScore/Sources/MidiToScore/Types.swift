@@ -718,12 +718,14 @@ public struct MetreEvidence: Sendable, Hashable, Codable {
 internal struct RuntimeModelContractMeta: Decodable, Sendable {
     let file: String
     let coremlPackage: String?
+    let computePrecision: String?
     let inputNames: [String]
     let outputNames: [String]
 
     enum CodingKeys: String, CodingKey {
         case file
         case coremlPackage = "coreml_package"
+        case computePrecision = "compute_precision"
         case inputNames = "input_names"
         case outputNames = "output_names"
     }

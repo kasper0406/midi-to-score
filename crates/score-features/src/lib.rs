@@ -73,16 +73,19 @@ impl MatrixF32 {
 }
 
 pub use beat_metre::{
-    bidirectional_lag_cosine, extract_beat_sync_features, fill_m1_summary_features,
-    normalize_timeline_origin_sec, plan_beat_metre_windows, round_decimal_9, softmax_rows_f32,
-    softmax_rows_f64_to_f32, stitch_beat_metre_predictions, wts_denom_buckets,
-    BeatMetrePredictions, BeatMetreWindowBatch, BeatMetreWindowPlan, M1SummaryInput,
+    bidirectional_lag_cosine, extract_beat_sync_features, extract_bm_rich_138,
+    fill_m1_summary_features, normalize_timeline_origin_sec, plan_beat_metre_windows,
+    round_decimal_9, softmax_rows_f32, softmax_rows_f64_to_f32, stitch_beat_metre_predictions,
+    wts_denom_buckets, BeatMetrePredictions, BeatMetreWindowBatch, BeatMetreWindowPlan,
+    M1SummaryInput,
 };
 pub use m1::{
-    build_model1_targets, compute_cluster_index_periodicity, compute_stream_ioi_and_bt,
-    encode_piece_frames, extract_global_context_frames, ibi_sec_to_soft_target,
-    model1_global_slice_bounds, model1_window_slice_bounds, slice_model1_global_window,
-    slice_model1_window, GlobalContextWindow, GlobalSliceBounds, Model1Targets, Model1Window,
+    build_model1_targets, compute_cluster_index_periodicity, compute_slow_comb_6,
+    compute_stream_ioi_and_bt, encode_piece_frames, encode_piece_frames_with_dim,
+    extract_event_clusters_window_v14, extract_global_context_frames,
+    extract_global_context_frames_70, ibi_sec_to_soft_target, model1_global_slice_bounds,
+    model1_window_slice_bounds, slice_model1_global_window, slice_model1_window,
+    EventClusterWindow, GlobalContextWindow, GlobalSliceBounds, Model1Targets, Model1Window,
     WindowSliceBounds,
 };
 pub use m2::{
@@ -94,10 +97,13 @@ pub use m2_pass2_extra::{
     Pass2ExtraAux,
 };
 pub use stitching::{
-    batch_pad_bucket, build_model2_pass1_plan, finalize_stitched_voice_log_probs,
-    plan_model1_starts, plan_model1_windows, plan_model2_pass2_batches, plan_model2_starts,
-    stitch_model1_predictions, stitch_model2_pass1_predictions, stitch_model2_pass2_predictions,
-    Model1StitchedPredictions, Model1WindowBatch, Model1WindowOutputs, Model1WindowPlan,
+    apply_m1_calibration_once, apply_m1_event_bias_once, batch_pad_bucket, blend_m1_emissions_log_domain,
+    build_model2_pass1_plan, finalize_stitched_voice_log_probs, plan_model1_long_windows,
+    plan_model1_starts, plan_model1_windows, plan_model1_windows_v13, plan_model2_pass2_batches,
+    plan_model2_starts, stitch_model1_predictions, stitch_model1_v13_55, stitch_model1_v14_log_55,
+    stitch_model2_pass1_predictions, stitch_model2_pass2_predictions, Model1LongWindowPlan,
+    Model1StitchedPredictions, Model1StitchedPredictions55, Model1WindowBatch,
+    Model1WindowBatchV13, Model1WindowOutputs, Model1WindowPlan, Model1WindowPlanV13,
     Model2Pass1Batch, Model2Pass1Plan, Model2Pass1Stitched, Model2Pass2Batch, Model2Pass2Stitched,
 };
 

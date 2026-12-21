@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import time
 from pathlib import Path
+from typing import Optional
 
 from scorer.asap_loader import parse_performance_midi
 from scorer.m2.beat_metre_nnx import load_beat_metre_checkpoint
 from scorer.m2.eval_m2 import score_piece_m2
+from scorer.m2.model1_long_nnx import load_model1_long_checkpoint
 from scorer.m2.train_model1 import load_model1_checkpoint
 from scorer.m2.train_model2 import load_model2_checkpoint
 from scorer.musicxml import export_musicxml, validate_musicxml
@@ -29,10 +31,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output MusicXML path (default: <input_stem>.musicxml next to input).",
     )
     p.add_argument(
+        "--model1-long-ckpt",
+        type=Path,
+        default=None,
+        help=(
+            "Optional path to Model 1 Long (LongHorizonM1V14v2) checkpoint .pkl "
+            f"(auto-uses {root / 'checkpoints' / 'model1_long_beat_tracker.pkl'} if omitted and present)."
+        ),
+    )
+    p.add_argument(
         "--model1-ckpt",
         type=Path,
         default=root / "checkpoints" / "model1_beat_tracker.pkl",
-        help="Path to Model 1 (SymbolicBeatTrackerNNX) checkpoint .pkl.",
+        help="Path to Model 1 (DualDomainBeatTrackerNNXV13 or SymbolicBeatTrackerNNX) checkpoint .pkl.",
     )
     p.add_argument(
         "--model2-ckpt",
@@ -88,14 +99,15 @@ def main() -> None:
     if not args.model1_ckpt.is_file():
         raise FileNotFoundError(
             f"Model 1 checkpoint not found: {args.model1_ckpt}\n"
-            "Download and unpack MidiToScore_v0.4.0.tgz from GitHub Releases first."
+            "Download and unpack MidiToScore_v1.0.0_checkpoints.tgz from GitHub Releases first."
         )
     if not args.model2_ckpt.is_file():
         raise FileNotFoundError(
             f"Model 2 checkpoint not found: {args.model2_ckpt}\n"
-            "Download and unpack MidiToScore_v0.4.0.tgz from GitHub Releases first."
+            "Download and unpack MidiToScore_v1.0.0_checkpoints.tgz from GitHub Releases first."
         )
 
+    default_m1l_ckpt = Path(__file__).resolve().parent / "checkpoints" / "model1_long_beat_tracker.pkl"
     default_bm_ckpt = Path(__file__).resolve().parent / "checkpoints" / "beat_metre_transformer.pkl"
     if args.beat_metre_ckpt is not None:
         if not args.beat_metre_ckpt.is_file():
@@ -109,6 +121,21 @@ def main() -> None:
 
     notes, pedals = parse_performance_midi(midi_path, use_sustain_extended=args.sustain_extended)
     model1, m1_extra = load_model1_checkpoint(args.model1_ckpt)
+    is_v13 = int(getattr(getattr(model1, "config", None), "input_dim", 0) or 0) == 290
+    if args.model1_long_ckpt is not None:
+        if not args.model1_long_ckpt.is_file():
+            raise FileNotFoundError(f"Model 1 Long checkpoint not found: {args.model1_long_ckpt}")
+        if not is_v13:
+            raise ValueError(
+                f"--model1-long-ckpt requires a 290-channel DualDomainBeatTrackerNNXV13 checkpoint for "
+                f"--model1-ckpt, got input_dim={getattr(getattr(model1, 'config', None), 'input_dim', None)}"
+            )
+        m1l_ckpt_path: Optional[Path] = args.model1_long_ckpt
+    else:
+        m1l_ckpt_path = default_m1l_ckpt if (is_v13 and default_m1l_ckpt.is_file()) else None
+    model1_long, m1l_extra = (
+        load_model1_long_checkpoint(m1l_ckpt_path) if m1l_ckpt_path is not None else (None, None)
+    )
     model2, m2_extra = load_model2_checkpoint(args.model2_ckpt)
     beat_metre_model, bm_extra = (
         load_beat_metre_checkpoint(bm_ckpt_path) if bm_ckpt_path is not None else (None, None)
@@ -120,6 +147,8 @@ def main() -> None:
         pedals,
         model1=model1,
         model1_extra=m1_extra,
+        model1_long=model1_long,
+        model1_long_extra=m1l_extra,
         model2=model2,
         model2_extra=m2_extra,
         beat_metre_model=beat_metre_model,

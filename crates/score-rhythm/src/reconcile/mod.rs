@@ -1,4 +1,5 @@
 pub mod api;
+pub mod auto_slow;
 pub mod config;
 pub mod dp;
 pub mod locks;
@@ -10,6 +11,7 @@ pub use api::{
     reconcile_beats_topk_with_stats, reconcile_beats_topk_with_stats_with_ref,
     reconcile_beats_with_opening_parity, BeatGridHypothesis, DpInvocationStats,
 };
+pub use auto_slow::{compute_ibi_55_tail_prob, ReconciliationContext, VirtualEmissions};
 pub use config::{
     build_missed_beat_prefix, compute_tok_stride, frames_to_coarse_bin, huber, EmissionsView,
     FloatElem, ReconcilerConfig, ReconcilerError, COARSE_BRIDGE_BLOCK, DP_GROUPINGS,

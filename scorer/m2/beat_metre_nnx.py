@@ -48,6 +48,7 @@ from .model1_nnx import (
 )
 from .vocab import (
     BM_FEATURE_DIM,
+    BM_FEATURE_DIM_RICH_138,
     BM_FEATURE_DIM_V4,
     BM_FEATURE_DIM_V7,
     BM_MAX_BEATS,
@@ -473,7 +474,20 @@ def predict_beat_metre(
             np.zeros((0, feat_dim), dtype=np.float32),
             batch_size=batch_size,
         )
-    feats = extract_beat_sync_features(notes, pedals, beats_sec, m1_preds=m1_preds, feature_dim=feat_dim)
+    if feat_dim == BM_FEATURE_DIM_RICH_138:
+        feats = np.asarray(
+            _native.features_extract_bm_rich_138(
+                notes,
+                pedals,
+                list(beats_sec),
+                m1_preds=m1_preds,
+                start_beat_index=0,
+                total_piece_beats=len(beats_sec),
+            ),
+            dtype=np.float32,
+        )
+    else:
+        feats = extract_beat_sync_features(notes, pedals, beats_sec, m1_preds=m1_preds, feature_dim=feat_dim)
     return _predict_beat_metre_from_feats(model, feats, batch_size=batch_size)
 
 
@@ -763,24 +777,327 @@ def save_beat_metre_checkpoint(path: Path, model: BeatMetreTransformerNNX, confi
     tmp.replace(path)
 
 
+@dataclass(frozen=True)
+class BeatMetreV8Config:
+    max_beats: int = BM_MAX_BEATS
+    feature_dim: int = 138
+    d_model: int = 160
+    num_heads: int = 4
+    num_layers: int = 4
+    ffn_mult: int = 3
+    dropout_rate: float = 0.20
+    feat_dropout_rate: float = 0.10
+    conv_layers: int = 2
+    base_rope_theta: float = 10000.0
+    compute_dtype: str = "float32"
+
+
+class MultiScaleBeatConvBlock(nnx.Module):
+    """CoreML-safe parallel dilated depthwise-separable Conv1D block with strict padding mask isolation."""
+
+    def __init__(
+        self,
+        d_model: int,
+        dropout_rate: float = 0.20,
+        compute_dtype: Any = None,
+        *,
+        rngs: nnx.Rngs,
+    ) -> None:
+        norm_dtype = jnp.float32 if compute_dtype == jnp.bfloat16 else None
+        self.norm = nnx.LayerNorm(d_model, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
+        self.conv_d1 = nnx.Conv(
+            d_model, d_model, kernel_size=(3,), feature_group_count=d_model, kernel_dilation=(1,),
+            padding="SAME", dtype=compute_dtype, param_dtype=jnp.float32, rngs=rngs,
+        )
+        self.conv_d2 = nnx.Conv(
+            d_model, d_model, kernel_size=(3,), feature_group_count=d_model, kernel_dilation=(2,),
+            padding="SAME", dtype=compute_dtype, param_dtype=jnp.float32, rngs=rngs,
+        )
+        self.conv_d4 = nnx.Conv(
+            d_model, d_model, kernel_size=(3,), feature_group_count=d_model, kernel_dilation=(4,),
+            padding="SAME", dtype=compute_dtype, param_dtype=jnp.float32, rngs=rngs,
+        )
+        self.proj_mix = nnx.Linear(
+            3 * d_model, d_model, use_bias=True, dtype=compute_dtype, param_dtype=jnp.float32, rngs=rngs
+        )
+        self.drop = nnx.Dropout(dropout_rate, rngs=rngs)
+
+    def __call__(
+        self,
+        x: jax.Array,
+        mask_f: jax.Array,
+        *,
+        deterministic: bool = True,
+        rngs: nnx.Rngs | None = None,
+    ) -> jax.Array:
+        dt = x.dtype
+        m = mask_f[:, :, None]
+        u = self.norm(x).astype(dt) * m
+        cat = jnp.concatenate([self.conv_d1(u), self.conv_d2(u), self.conv_d4(u)], axis=-1) * m
+        delta = jax.nn.gelu(self.proj_mix(cat))
+        delta = self.drop(delta, deterministic=deterministic, rngs=rngs)
+        return x + delta * m
+
+
+class BeatMetreTransformerV8NNX(nnx.Module):
+    """Static-shape CoreML-safe BeatMetre v8 (`conv_blocks` + RoPE Transformer)."""
+
+    def __init__(self, config: BeatMetreV8Config = BeatMetreV8Config(), *, rngs: nnx.Rngs) -> None:
+        self.config = config
+        d = int(config.d_model)
+        cdtype = resolve_jnp_dtype(config.compute_dtype)
+        norm_dtype = jnp.float32 if cdtype == jnp.bfloat16 else None
+        self.compute_dtype = cdtype
+        self.d_model = d
+
+        self.in_proj = nnx.Linear(int(config.feature_dim), d, use_bias=True, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.in_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
+        self.feat_drop = nnx.Dropout(rate=float(config.feat_dropout_rate), broadcast_dims=(1,), rngs=rngs)
+
+        self.conv_blocks = nnx.List(
+            [
+                MultiScaleBeatConvBlock(d_model=d, dropout_rate=float(config.dropout_rate), compute_dtype=cdtype, rngs=rngs)
+                for _ in range(int(config.conv_layers))
+            ]
+        )
+        self.blocks = nnx.List(
+            [
+                CoreMLTransformerBlock(
+                    d_model=d,
+                    num_heads=int(config.num_heads),
+                    ffn_mult=int(config.ffn_mult),
+                    dropout_rate=float(config.dropout_rate),
+                    compute_dtype=cdtype,
+                    rngs=rngs,
+                )
+                for _ in range(int(config.num_layers))
+            ]
+        )
+        self.out_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
+        self.downbeat_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.grouping_head = nnx.Linear(d, NUM_PULSE_GROUPINGS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.written_ts_head = nnx.Linear(d, NUM_WRITTEN_TS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.octave_head = nnx.Linear(d, 3, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+
+        cos, sin = precompute_rope_cos_sin(config.max_beats, d // int(config.num_heads), theta=config.base_rope_theta)
+        self.rope_cos = nnx.Variable(cos)
+        self.rope_sin = nnx.Variable(sin)
+
+    def __call__(
+        self,
+        x_beats: jax.Array,
+        valid_mask: jax.Array,
+        *,
+        deterministic: bool = True,
+        rngs: nnx.Rngs | None = None,
+    ) -> Dict[str, jax.Array]:
+        b, _seq_len, _ = x_beats.shape
+        dt = x_beats.dtype
+        mask_b = valid_mask > 0.5
+        mask_f = mask_b.astype(dt)
+        x = jnp.where(mask_b[:, :, None], x_beats, jnp.zeros_like(x_beats))
+
+        has_any = jnp.any(mask_b, axis=1, keepdims=True)
+        m0_safe = jnp.where(has_any, mask_b[:, :1], jnp.ones((b, 1), dtype=jnp.bool_))
+        mask_safe = jnp.concatenate([m0_safe, mask_b[:, 1:]], axis=1)
+
+        h = jax.nn.gelu(self.in_norm(self.in_proj(x)).astype(dt))
+        h = self.feat_drop(h, deterministic=deterministic, rngs=rngs)
+        h = h * mask_f[:, :, None]
+
+        for cb in self.conv_blocks:
+            h = cb(h, mask_f, deterministic=deterministic, rngs=rngs)
+
+        cos = self.rope_cos[...]
+        sin = self.rope_sin[...]
+        for block in self.blocks:
+            h = block(h, mask_safe, cos, sin, deterministic=deterministic, rngs=rngs)
+
+        h = self.out_norm(h).astype(dt) * mask_f[:, :, None]
+        return {
+            "downbeat_logits": self.downbeat_head(h)[..., 0],
+            "grouping_logits": self.grouping_head(h),
+            "written_ts_logits": self.written_ts_head(h),
+            "octave_logits": self.octave_head(h),
+        }
+
+
+BM_ENSEMBLE_ARCH: str = "BeatMetreEnsembleV9b"
+
+
+@dataclass(frozen=True)
+class BeatMetreEnsembleConfig:
+    max_beats: int = BM_MAX_BEATS
+    feature_dim: int = 138
+    compute_dtype: str = "float32"
+    member_names: Tuple[str, ...] = ("bm_v9b_conv", "bm_v7c_conv", "bm_v7_rich")
+
+
+class BeatMetreEnsembleNNX(nnx.Module):
+    """FP32 fused BeatMetre ensemble matching `p6_9_bm_v9b_conv._blend_equal_n` exactly."""
+
+    def __init__(
+        self,
+        members: Sequence[nnx.Module],
+        config: BeatMetreEnsembleConfig = BeatMetreEnsembleConfig(),
+    ) -> None:
+        self.config = config
+        self.compute_dtype = jnp.float32
+        self.members = nnx.List(list(members))
+
+    def __call__(
+        self,
+        x_beats: jax.Array,
+        valid_mask: jax.Array,
+        *,
+        deterministic: bool = True,
+        rngs: nnx.Rngs | None = None,
+    ) -> Dict[str, jax.Array]:
+        del rngs
+        xb = x_beats.astype(jnp.float32)
+        vm = valid_mask.astype(jnp.float32)
+        n = len(self.members)
+        inv_n = jnp.float32(1.0 / float(n))
+        outs = [m(xb, vm, deterministic=deterministic) for m in self.members]
+
+        # Exact `_blend_equal_n` semantics in FP32:
+        #   - downbeat: average sigmoid(clip(logit, -30, 30)), clip [1e-6, 1-1e-6], log(p/(1-p))
+        #   - octave: average softmax(logit), clip [1e-7, 1.0], renorm by max(1e-12, sum), log(clip(p, 1e-7, 1.0))
+        #   - grouping_logits / written_ts_logits: equal-weight logit average
+        db_p = jnp.zeros_like(outs[0]["downbeat_logits"], dtype=jnp.float32)
+        oct_p = jnp.zeros_like(outs[0]["octave_logits"], dtype=jnp.float32)
+        grp_l = jnp.zeros_like(outs[0]["grouping_logits"], dtype=jnp.float32)
+        wts_l = jnp.zeros_like(outs[0]["written_ts_logits"], dtype=jnp.float32)
+        for o in outs:
+            db_l_i = jnp.clip(o["downbeat_logits"].astype(jnp.float32), -30.0, 30.0)
+            db_p = db_p + inv_n * jax.nn.sigmoid(db_l_i)
+            oct_p = oct_p + inv_n * jax.nn.softmax(o["octave_logits"].astype(jnp.float32), axis=-1)
+            grp_l = grp_l + inv_n * o["grouping_logits"].astype(jnp.float32)
+            wts_l = wts_l + inv_n * o["written_ts_logits"].astype(jnp.float32)
+
+        db_p = jnp.clip(db_p, 1e-6, 1.0 - 1e-6)
+        db_l = jnp.log(db_p / (jnp.float32(1.0) - db_p))
+
+        oct_p = jnp.clip(oct_p, 1e-7, 1.0)
+        oct_p = oct_p / jnp.maximum(jnp.float32(1e-12), jnp.sum(oct_p, axis=-1, keepdims=True))
+        oct_l = jnp.log(jnp.clip(oct_p, 1e-7, 1.0))
+
+        return {
+            "downbeat_logits": db_l,
+            "grouping_logits": grp_l,
+            "written_ts_logits": wts_l,
+            "octave_logits": oct_l,
+        }
+
+
+def save_beat_metre_ensemble_checkpoint(
+    path: Path | str,
+    member_paths: Sequence[Tuple[str, Path | str]],
+    *,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Tuple[BeatMetreEnsembleNNX, dict]:
+    """Build and persist a fused `BeatMetreEnsembleV9b` checkpoint from trained member `.pkl` paths."""
+    members_payload = []
+    members_mod = []
+    names = []
+    max_b = BM_MAX_BEATS
+    feat_d = 138
+    for name, mp in member_paths:
+        pl = pickle.loads(Path(mp).read_bytes())
+        raw_cfg = dict(pl["config"])
+        raw_cfg["compute_dtype"] = "float32"
+        max_b = int(raw_cfg.get("max_beats", max_b))
+        feat_d = int(raw_cfg.get("feature_dim", feat_d))
+        is_v8 = ("conv_layers" in raw_cfg) or ("conv_blocks" in pl.get("params", {}))
+        members_payload.append(
+            {
+                "name": str(name),
+                "arch": "BeatMetreTransformerV8NNX" if is_v8 else "BeatMetreTransformerNNX",
+                "config": raw_cfg,
+                "params": jax.tree.map(lambda a: np.asarray(a, dtype=np.float32), pl["params"]),
+                "extra": dict(pl.get("extra", {}) or {}),
+            }
+        )
+        m_obj, _ = load_beat_metre_checkpoint(Path(mp))
+        members_mod.append(m_obj)
+        names.append(str(name))
+
+    ens_cfg = BeatMetreEnsembleConfig(
+        max_beats=max_b,
+        feature_dim=feat_d,
+        compute_dtype="float32",
+        member_names=tuple(names),
+    )
+    ens = BeatMetreEnsembleNNX(members_mod, ens_cfg)
+    ens_extra = dict(extra or {})
+    ens_extra["member_names"] = list(names)
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "arch": BM_ENSEMBLE_ARCH,
+        "config": asdict(ens_cfg),
+        "members": members_payload,
+        "extra": ens_extra,
+    }
+    tmp = p.with_suffix(".tmp")
+    with tmp.open("wb") as f:
+        pickle.dump(payload, f)
+    tmp.replace(p)
+    return ens, ens_extra
+
+
 _RETIRED_BM_PARAM_KEYS = frozenset(
     {"grouping_change_head", "written_change_head", "transition_mlp_in", "transition_mlp_out"}
 )
 
 
-def load_beat_metre_checkpoint(path: Path) -> Tuple[BeatMetreTransformerNNX, dict]:
+def _instantiate_bm_member(
+    raw_cfg_in: Mapping[str, Any],
+    raw_params_in: Mapping[str, Any],
+    *,
+    force_v8: Optional[bool] = None,
+) -> nnx.Module:
+    is_v8 = (
+        bool(force_v8)
+        if force_v8 is not None
+        else (("conv_layers" in raw_cfg_in) or ("conv_blocks" in raw_params_in))
+    )
+    if is_v8:
+        rc = {k: v for k, v in raw_cfg_in.items() if k in BeatMetreV8Config.__dataclass_fields__}
+        rc["compute_dtype"] = "float32"
+        model: nnx.Module = BeatMetreTransformerV8NNX(BeatMetreV8Config(**rc), rngs=nnx.Rngs(0))
+        rp = dict(raw_params_in)
+    else:
+        rc = {k: v for k, v in raw_cfg_in.items() if k in BeatMetreConfig.__dataclass_fields__}
+        rc["compute_dtype"] = "float32"
+        model = BeatMetreTransformerNNX(BeatMetreConfig(**rc), rngs=nnx.Rngs(0))
+        rp = {k: v for k, v in raw_params_in.items() if k not in _RETIRED_BM_PARAM_KEYS}
+    graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+    loaded = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), rp)
+    nnx.replace_by_pure_dict(params, loaded)
+    return nnx.merge(graphdef, params, rest)
+
+
+def load_beat_metre_checkpoint(path: Path) -> Tuple[nnx.Module, dict]:
     with Path(path).open("rb") as f:
         payload = pickle.load(f)
-    extra = payload.get("extra", {}) or {}
-    raw_cfg = {k: v for k, v in payload["config"].items() if k in BeatMetreConfig.__dataclass_fields__}
-    raw_cfg["compute_dtype"] = "float32"
-    cfg = BeatMetreConfig(**raw_cfg)
-    model = BeatMetreTransformerNNX(cfg, rngs=nnx.Rngs(0))
-    graphdef, params, rest = nnx.split(model, nnx.Param, ...)
-    raw_params = {k: v for k, v in payload["params"].items() if k not in _RETIRED_BM_PARAM_KEYS}
-    loaded = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), raw_params)
-    nnx.replace_by_pure_dict(params, loaded)
-    model = nnx.merge(graphdef, params, rest)
+    extra = dict(payload.get("extra", {}) or {})
+    if payload.get("arch") == BM_ENSEMBLE_ARCH:
+        raw_cfg = {k: v for k, v in payload["config"].items() if k in BeatMetreEnsembleConfig.__dataclass_fields__}
+        if "member_names" in raw_cfg:
+            raw_cfg["member_names"] = tuple(raw_cfg["member_names"])
+        raw_cfg["compute_dtype"] = "float32"
+        ens_cfg = BeatMetreEnsembleConfig(**raw_cfg)
+        members = [
+            _instantiate_bm_member(
+                m["config"],
+                m["params"],
+                force_v8=(m.get("arch") == "BeatMetreTransformerV8NNX"),
+            )
+            for m in payload["members"]
+        ]
+        return BeatMetreEnsembleNNX(members, ens_cfg), extra
+    model = _instantiate_bm_member(payload["config"], payload["params"])
     return model, extra
 
 

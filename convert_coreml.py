@@ -16,8 +16,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
+
+_SAFE_BUCKET_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 SCHEMA_VERSION_REQUIRED: int = 2
 ENGINE_ABI_REQUIRED: int = 1
@@ -33,17 +36,35 @@ _REQUIRED_MODELS: Tuple[str, ...] = (
     "model2_pass1",
     "model2_pass2",
 )
+_LONG_PREFIX: str = "model1_long_beat_tracker:"
 _COREML_PACKAGE_NAMES: Dict[str, str] = {
     "model1_beat_tracker": "MidiToScore_BeatTracker.mlpackage",
+    "model1_long_beat_tracker": "MidiToScore_BeatTrackerLong.mlpackage",
     "beat_metre_transformer": "MidiToScore_BeatMetre.mlpackage",
     "model2_pass1": "MidiToScore_NoteRefinerPass1.mlpackage",
     "model2_pass2": "MidiToScore_NoteRefinerPass2.mlpackage",
 }
 _CANONICAL_MODEL_IO_VARIANTS: Dict[str, Dict[str, Tuple[Tuple[str, ...], ...]]] = {
+    "model1_long_beat_tracker": {
+        "input_names": (("x", "valid_mask", "ev_feats", "ev_times", "ev_mask"),),
+        "output_names": (
+            (
+                "event_logits",
+                "grouping_logits",
+                "ibi_logits",
+                "phase_sc",
+                "subbeat_logits",
+                "subframe",
+                "ts_change_logits",
+                "written_ts_logits",
+            ),
+        ),
+    },
     "model1_beat_tracker": {
         "input_names": (
             ("x", "valid_mask"),
             ("x", "valid_mask", "x_global", "global_mask"),
+            ("x", "valid_mask", "x_global", "global_mask", "ev_feats", "ev_times", "ev_mask"),
         ),
         "output_names": (
             (
@@ -204,18 +225,24 @@ def load_and_validate_runtime_config(mlir_dir: Path) -> Dict[str, Any]:
         raise ValueError(f"{cfg_path}: offset_semantics must be a finite number, got {off_sem!r}")
 
     fs = cfg.get("feature_schema")
-    expected_fs_keys = {
+    base_fs_keys = {
         "model1_input_dim",
         "beat_metre_feature_dim",
         "model2_pass1_dim",
         "model2_pass2_extra_dim",
     }
-    if not isinstance(fs, Mapping) or set(fs.keys()) != expected_fs_keys:
+    v1_opt_fs_keys = {
+        "model1_global_dim",
+        "model1_ibi_bins",
+        "model1_event_dim",
+        "model1_event_tokens",
+    }
+    if not isinstance(fs, Mapping) or not base_fs_keys.issubset(fs.keys()) or not set(fs.keys()).issubset(base_fs_keys | v1_opt_fs_keys):
         raise ValueError(
-            f"{cfg_path}: feature_schema must contain exact keys {sorted(expected_fs_keys)}, got "
+            f"{cfg_path}: feature_schema must contain {sorted(base_fs_keys)} (+ optional {sorted(v1_opt_fs_keys)}), got "
             f"{sorted(fs.keys()) if isinstance(fs, Mapping) else type(fs).__name__}"
         )
-    fs_vals = {k: _require_pos_int(fs[k], f"feature_schema.{k}") for k in expected_fs_keys}
+    fs_vals = {k: _require_pos_int(fs[k], f"feature_schema.{k}") for k in fs.keys()}
 
     for sec in ("model1", "reconciler", "beat_metre_refiner", "rerank", "ottava"):
         if not isinstance(cfg.get(sec), Mapping):
@@ -228,7 +255,15 @@ def load_and_validate_runtime_config(mlir_dir: Path) -> Dict[str, Any]:
     missing_required = [k for k in _REQUIRED_MODELS if k not in models]
     if missing_required:
         raise ValueError(f"{cfg_path}: models missing required entries: {missing_required}")
-    unknown = [k for k in models if k not in _COREML_PACKAGE_NAMES]
+    unknown = [
+        k for k in models
+        if k not in _COREML_PACKAGE_NAMES
+        and not (
+            isinstance(k, str)
+            and k.startswith(_LONG_PREFIX)
+            and _SAFE_BUCKET_RE.fullmatch(k[len(_LONG_PREFIX):]) is not None
+        )
+    ]
     if unknown:
         raise ValueError(f"{cfg_path}: models contains unsupported model key(s): {unknown}")
 
@@ -244,6 +279,8 @@ def load_and_validate_runtime_config(mlir_dir: Path) -> Dict[str, Any]:
     for model_key, meta in models.items():
         if not isinstance(meta, Mapping):
             raise ValueError(f"{cfg_path}: models.{model_key} must be an object")
+        is_long_bucket = model_key.startswith(_LONG_PREFIX)
+        base_key = "model1_long_beat_tracker" if is_long_bucket else model_key
         req_fields = (
             "file",
             "compute_precision",
@@ -267,22 +304,26 @@ def load_and_validate_runtime_config(mlir_dir: Path) -> Dict[str, Any]:
         if not (mlir_dir / mlir_file).is_file():
             raise FileNotFoundError(f"StableHLO graph missing for models.{model_key}: {mlir_dir / mlir_file}")
 
-        pkg_name = _COREML_PACKAGE_NAMES[model_key]
+        pkg_name = _COREML_PACKAGE_NAMES[base_key]
         if "coreml_package" in meta and meta["coreml_package"] is not None:
             pkg_name = _require_safe_rel_filename(
                 meta["coreml_package"], f"models.{model_key}.coreml_package", suffix=".mlpackage"
             )
-        if pkg_name in seen_packages:
+        if not is_long_bucket and pkg_name in seen_packages:
             raise ValueError(
                 f"{cfg_path}: duplicate Core ML package destination {pkg_name!r} for models.{model_key} "
                 f"and models.{seen_packages[pkg_name]}"
             )
         seen_packages[pkg_name] = model_key
-        _parse_compute_precision(meta["compute_precision"], model_key)
+        want_fp16 = _parse_compute_precision(meta["compute_precision"], model_key)
+        if model_key == "beat_metre_transformer" and want_fp16:
+            raise ValueError(
+                f"{cfg_path}: models.beat_metre_transformer must use compute_precision='fp32' (Astra H4)"
+            )
 
         in_names = _validate_name_list(meta["input_names"], f"models.{model_key}.input_names")
         out_names = _validate_name_list(meta["output_names"], f"models.{model_key}.output_names")
-        canonical = _CANONICAL_MODEL_IO_VARIANTS[model_key]
+        canonical = _CANONICAL_MODEL_IO_VARIANTS[base_key]
         if tuple(in_names) not in canonical["input_names"]:
             raise ValueError(
                 f"{cfg_path}: models.{model_key}.input_names={in_names} does not match any canonical "
@@ -439,6 +480,46 @@ def _rename_features_collision_safe(
         ct_module.utils.rename_feature(spec, tmp, new)
 
 
+_FP32_SENSITIVE_OPS = frozenset(
+    {
+        "sin",
+        "cos",
+        "tan",
+        "log",
+        "log1p",
+        "exp",
+        "exp2",
+        "softmax",
+        "reduce_sum",
+        "reduce_max",
+        "reduce_mean",
+        "sub",
+        "real_div",
+        "sqrt",
+        "rsqrt",
+        "pow",
+        "sigmoid",
+        "tanh",
+        "layer_norm",
+    }
+)
+
+
+def make_selective_fp32_op_selector(model_key: str):
+    """Return a `coremltools` `op_selector` keeping precision-sensitive ops in FP32 (Astra H4)."""
+    is_long_or_v13 = model_key.startswith(_LONG_PREFIX) or model_key == "model1_beat_tracker"
+
+    def _op_selector(op: Any) -> bool:
+        if model_key == "beat_metre_transformer":
+            return False
+        op_type = str(getattr(op, "op_type", "")).lower()
+        if is_long_or_v13 and op_type in _FP32_SENSITIVE_OPS:
+            return False
+        return True
+
+    return _op_selector
+
+
 def convert_mlir_to_mlpackage(
     mlir_path: Path,
     output_path: Path,
@@ -449,6 +530,7 @@ def convert_mlir_to_mlpackage(
     output_shapes: Mapping[str, Sequence[int]],
     dtypes: Mapping[str, str],
     fp16: bool = True,
+    model_key: str = "",
 ) -> None:
     validate_mlir_against_contract(
         mlir_path,
@@ -469,8 +551,14 @@ def convert_mlir_to_mlpackage(
     hlo_module = ir.Module.parse(mlir_text, context=context)
 
     pass_pipeline = build_pass_pipeline()
-    if not fp16:
+    if model_key == "beat_metre_transformer" or not fp16:
         pass_pipeline.remove_passes(["common::add_fp16_cast"])
+    elif model_key.startswith(_LONG_PREFIX) or model_key == "model1_beat_tracker":
+        pass_pipeline.set_options(
+            "common::add_fp16_cast",
+            {"skip_ops_by_type": ",".join(sorted(_FP32_SENSITIVE_OPS))},
+        )
+        pass_pipeline.op_selector = make_selective_fp32_op_selector(model_key)
 
     mil_program = convert(hlo_module, minimum_deployment_target=ct.target.iOS18)
     mlmodel = ct.convert(
@@ -500,16 +588,43 @@ def convert_mlir_to_mlpackage(
     print(f"Saved Core ML bundle: {output_path}")
 
 
+def merge_multifunction_mlpackage(
+    bucket_packages: Sequence[Tuple[str, Path]],
+    output_path: Path,
+) -> Path:
+    """Merge per-bucket `Model1Long` `.mlpackage` files into one iOS 18 multifunction `.mlpackage`."""
+    import coremltools as ct
+
+    if not bucket_packages:
+        raise ValueError("merge_multifunction_mlpackage requires at least one bucket package")
+    desc = ct.utils.MultiFunctionDescriptor()
+    first_name = bucket_packages[0][0]
+    for b_name, pkg_path in bucket_packages:
+        desc.add_function(str(pkg_path), src_function_name="main", target_function_name=str(b_name))
+    desc.default_function_name = str(first_name)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ct.utils.save_multifunction(desc, str(output_path))
+    print(f"Saved multifunction Core ML bundle: {output_path} (functions={[b for b, _ in bucket_packages]})")
+    return output_path
+
+
 def resolve_conversion_plan(mlir_dir: Path, *, force_fp32: bool = False) -> List[Dict[str, Any]]:
     """Validate `runtime_config.json` + all StableHLO `.mlir` graphs and return concrete conversion entries."""
     cfg = load_and_validate_runtime_config(mlir_dir)
     models = cfg["models"]
 
+    ordered_keys = list(_MODEL_ORDER)
+    long_keys = sorted(k for k in models if k.startswith(_LONG_PREFIX))
+    ordered_keys = long_keys + ordered_keys
+
     plan: List[Dict[str, Any]] = []
-    for model_key in _MODEL_ORDER:
+    for model_key in ordered_keys:
         if model_key not in models:
             continue
         meta = models[model_key]
+        is_long_bucket = model_key.startswith(_LONG_PREFIX)
+        bucket_name = model_key[len(_LONG_PREFIX):] if is_long_bucket else None
+        base_key = "model1_long_beat_tracker" if is_long_bucket else model_key
         mp = mlir_dir / str(meta["file"])
         in_names = [str(x) for x in meta["input_names"]]
         out_names = [str(x) for x in meta["output_names"]]
@@ -526,12 +641,23 @@ def resolve_conversion_plan(mlir_dir: Path, *, force_fp32: bool = False) -> List
             dtypes=dtypes,
         )
 
-        pkg_name = str(meta.get("coreml_package") or _COREML_PACKAGE_NAMES[model_key])
-        eff_fp16 = False if force_fp32 else _parse_compute_precision(meta["compute_precision"], model_key)
+        pkg_name = str(meta.get("coreml_package") or _COREML_PACKAGE_NAMES[base_key])
+        if is_long_bucket and bucket_name:
+            standalone_pkg_name = _require_safe_rel_filename(
+                f"MidiToScore_BeatTrackerLong_{bucket_name}.mlpackage",
+                f"models.{model_key}.standalone_pkg_name",
+                suffix=".mlpackage",
+            )
+        else:
+            standalone_pkg_name = pkg_name
+        eff_fp16 = False if (force_fp32 or model_key == "beat_metre_transformer") else _parse_compute_precision(meta["compute_precision"], model_key)
         plan.append(
             {
                 "mlir_path": mp,
                 "pkg_name": pkg_name,
+                "standalone_pkg_name": standalone_pkg_name,
+                "bucket_name": bucket_name,
+                "is_long_bucket": is_long_bucket,
                 "model_key": model_key,
                 "input_names": in_names,
                 "output_names": out_names,
@@ -544,26 +670,55 @@ def resolve_conversion_plan(mlir_dir: Path, *, force_fp32: bool = False) -> List
     return plan
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     root = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(description="Convert StableHLO .mlir models to Core ML .mlpackage.")
     p.add_argument("--mlir-dir", type=Path, default=root / "stablehlo")
     p.add_argument("--output-dir", type=Path, default=root / "coreml_models")
     p.add_argument("--fp32", action="store_true", help="Keep FP32 compute instead of FP16.")
-    args = p.parse_args()
+    p.add_argument("--no-multifunction", action="store_true", help="Emit standalone per-bucket Model1Long packages.")
+    p.add_argument("--validate-only", action="store_true", help="Validate runtime_config.json and MLIR signatures only (Linux safe).")
+    args = p.parse_args(argv)
 
     plan = resolve_conversion_plan(args.mlir_dir, force_fp32=bool(args.fp32))
+    if args.validate_only:
+        summary = [
+            {
+                "model_key": item["model_key"],
+                "file": item["mlir_path"].name,
+                "pkg_name": item["standalone_pkg_name"] if args.no_multifunction else item["pkg_name"],
+                "fp16": bool(item["fp16"]),
+                "inputs": item["input_shapes"],
+                "outputs": item["output_shapes"],
+            }
+            for item in plan
+        ]
+        print(json.dumps({"status": "ok", "models": summary}, indent=2))
+        return
+
+    long_pkgs: List[Tuple[str, Path]] = []
+    tmp_long_dir = args.output_dir / ".long_buckets_tmp"
     for item in plan:
+        if item["is_long_bucket"] and not args.no_multifunction:
+            dst = tmp_long_dir / item["standalone_pkg_name"]
+        else:
+            dst = args.output_dir / item["standalone_pkg_name"]
         convert_mlir_to_mlpackage(
             item["mlir_path"],
-            args.output_dir / item["pkg_name"],
+            dst,
             input_names=item["input_names"],
             output_names=item["output_names"],
             input_shapes=item["input_shapes"],
             output_shapes=item["output_shapes"],
             dtypes=item["dtypes"],
             fp16=bool(item["fp16"]),
+            model_key=str(item["model_key"]),
         )
+        if item["is_long_bucket"] and not args.no_multifunction:
+            long_pkgs.append((str(item["bucket_name"]), dst))
+
+    if long_pkgs:
+        merge_multifunction_mlpackage(long_pkgs, args.output_dir / _COREML_PACKAGE_NAMES["model1_long_beat_tracker"])
 
 
 if __name__ == "__main__":

@@ -43,6 +43,13 @@ pub fn default_runtime_config_json() -> ScoreResult<String> {
     serde_json::to_string_pretty(&cfg).map_err(|e| ScoreError::ConfigError(e.to_string()))
 }
 
+/// Serialize the `v1.0.0` (`FINAL_W7`) [`RuntimeConfig`] v2 to pretty JSON.
+pub fn default_runtime_config_v1_json() -> ScoreResult<String> {
+    let cfg = RuntimeConfig::v1_0_0_default();
+    cfg.validate()?;
+    serde_json::to_string_pretty(&cfg).map_err(|e| ScoreError::ConfigError(e.to_string()))
+}
+
 /// Deserialize and validate a [`RuntimeConfig`] JSON string (v2 schema, defaults for missing fields).
 pub fn parse_runtime_config_json(json_str: &str) -> ScoreResult<RuntimeConfig> {
     let cfg: RuntimeConfig =
@@ -331,6 +338,7 @@ mod tests {
                     ottava_logits: Some(vec![0.0_f32; bs * M2_WINDOW_NOTES * NUM_OTTAVA_CLASSES]),
                 }
             }
+            ModelKind::Model1Long => panic!("legacy mock session should not emit Model1Long"),
         }
     }
 
@@ -713,6 +721,7 @@ mod tests {
                     ottava_logits: Some(vec![0.0_f32; bs * M2_WINDOW_NOTES * NUM_OTTAVA_CLASSES]),
                 }
             }
+            ModelKind::Model1Long => panic!("QPB mock session should not emit Model1Long"),
         }
     }
 

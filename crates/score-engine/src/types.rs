@@ -2,6 +2,7 @@
 //! for the resumable production scoring engine.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use score_domain::config::OttavaRuntimeConfig;
 use score_domain::events::{NoteEvent, PedalInterval, TimeSignature};
@@ -28,6 +29,7 @@ pub enum ModelKind {
     BeatMetre,
     Model2Pass1,
     Model2Pass2,
+    Model1Long,
 }
 
 impl ModelKind {
@@ -38,11 +40,13 @@ impl ModelKind {
             Self::BeatMetre => "beat_metre_transformer",
             Self::Model2Pass1 => "model2_pass1",
             Self::Model2Pass2 => "model2_pass2",
+            Self::Model1Long => "model1_long_beat_tracker",
         }
     }
 }
 
 /// Static-shape batched model inputs requested by [`Session::next`].
+/// Large tensor payloads are shared via `Arc<Vec<f32>>` so L-bucket windows are never cloned.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRequest {
     pub request_id: RequestId,
@@ -53,10 +57,15 @@ pub struct ModelRequest {
     pub feature_dim: usize,
     pub global_tokens: Option<usize>,
     pub global_dim: Option<usize>,
-    pub x: Vec<f32>,
-    pub valid_mask: Vec<f32>,
-    pub x_global: Option<Vec<f32>>,
-    pub global_mask: Option<Vec<f32>>,
+    pub event_tokens: Option<usize>,
+    pub event_dim: Option<usize>,
+    pub x: Arc<Vec<f32>>,
+    pub valid_mask: Arc<Vec<f32>>,
+    pub x_global: Option<Arc<Vec<f32>>>,
+    pub global_mask: Option<Arc<Vec<f32>>>,
+    pub ev_feats: Option<Arc<Vec<f32>>>,
+    pub ev_times: Option<Arc<Vec<f32>>>,
+    pub ev_mask: Option<Arc<Vec<f32>>>,
 }
 
 /// Flattened float32 model outputs returned by the caller via [`Session::submit`].
@@ -110,6 +119,7 @@ pub struct M1EmissionsOwned {
     pub event_logits: Vec<f32>,
     pub event_probs: Vec<f32>,
     pub ibi_probs: Vec<f32>,
+    pub ibi_probs_55: Option<Vec<f32>>,
     pub phase_sc: Vec<f32>,
     pub subframe: Vec<f32>,
     pub subbeat_probs: Vec<f32>,
@@ -267,8 +277,10 @@ pub struct SessionConfig {
     pub topk_rerank: usize,
     pub has_beat_metre: bool,
     pub has_model2: bool,
+    pub model1_long_enabled: bool,
     pub model1_batch_size: usize,
     pub model1_global_tokens: usize,
+    pub model1_event_tokens: usize,
     pub beat_metre_batch_size: usize,
     pub model2_batch_size: usize,
     pub model2_shared_encoder: bool,
@@ -331,8 +343,10 @@ impl SessionConfig {
             topk_rerank: 1,
             has_beat_metre: cfg.models.contains_key("beat_metre_transformer"),
             has_model2: true,
+            model1_long_enabled: cfg.model1.model1_long_enabled,
             model1_batch_size: 8,
             model1_global_tokens: g_tok,
+            model1_event_tokens: cfg.feature_schema.model1_event_tokens,
             beat_metre_batch_size: 4,
             model2_batch_size: 16,
             model2_shared_encoder,

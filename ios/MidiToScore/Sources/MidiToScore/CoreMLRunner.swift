@@ -55,6 +55,7 @@ internal enum ModelSlot: UInt32, Hashable, Sendable {
     case beatMetre = 2
     case model2Pass1 = 3
     case model2Pass2 = 4
+    case model1Long = 5
 
     var contractKey: String {
         switch self {
@@ -62,6 +63,7 @@ internal enum ModelSlot: UInt32, Hashable, Sendable {
         case .beatMetre: return "beat_metre_transformer"
         case .model2Pass1: return "model2_pass1"
         case .model2Pass2: return "model2_pass2"
+        case .model1Long: return "model1_long_beat_tracker"
         }
     }
 
@@ -71,6 +73,7 @@ internal enum ModelSlot: UInt32, Hashable, Sendable {
         case .beatMetre: return "MidiToScore_BeatMetre"
         case .model2Pass1: return "MidiToScore_NoteRefinerPass1"
         case .model2Pass2: return "MidiToScore_NoteRefinerPass2"
+        case .model1Long: return "MidiToScore_BeatTrackerLong"
         }
     }
 }
@@ -105,7 +108,7 @@ private struct LoadedCoreMLModel {
 }
 
 internal final class CoreMLRunner: @unchecked Sendable {
-    private let models: [ModelSlot: LoadedCoreMLModel]
+    private let models: [String: LoadedCoreMLModel]
     private let queue = DispatchQueue(label: "com.miditoscore.coreml.runner", qos: .userInitiated)
 
     init(modelBundle: URL, configData: Data, computeUnits: MLComputeUnits) throws {
@@ -119,7 +122,7 @@ internal final class CoreMLRunner: @unchecked Sendable {
         let mlConfig = MLModelConfiguration()
         mlConfig.computeUnits = computeUnits
 
-        var loaded: [ModelSlot: LoadedCoreMLModel] = [:]
+        var loaded: [String: LoadedCoreMLModel] = [:]
         let requiredSlots: [ModelSlot] = [.model1, .model2Pass1, .model2Pass2]
         let allSlots: [ModelSlot] = [.model1, .beatMetre, .model2Pass1, .model2Pass2]
 
@@ -150,9 +153,18 @@ internal final class CoreMLRunner: @unchecked Sendable {
                 }
             }
 
+            // Keep BeatMetre (or any fp32-contract model) off the Neural Engine so ANE cannot silently downcast FP32 weights to FP16.
+            let slotConfig = MLModelConfiguration()
+            let requiresFp32 = slot == .beatMetre
+                || (contract.computePrecision?.lowercased().contains("fp32") == true)
+            if requiresFp32 && (computeUnits == .all || computeUnits == .cpuAndNeuralEngine) {
+                slotConfig.computeUnits = .cpuAndGPU
+            } else {
+                slotConfig.computeUnits = computeUnits
+            }
             let mlModel: MLModel
             do {
-                mlModel = try MLModel(contentsOf: compiledURL, configuration: mlConfig)
+                mlModel = try MLModel(contentsOf: compiledURL, configuration: slotConfig)
             } catch {
                 throw MidiToScoreError.bundleResourceMissing(
                     "failed to load Core ML model '\(compiledURL.lastPathComponent)': \(error)"
@@ -164,7 +176,7 @@ internal final class CoreMLRunner: @unchecked Sendable {
                 ?? mlModel.modelDescription.inputDescriptionsByName.keys.sorted().first
                 ?? fallbackPrimary
 
-            loaded[slot] = LoadedCoreMLModel(
+            loaded[key] = LoadedCoreMLModel(
                 slot: slot,
                 contractKey: key,
                 model: mlModel,
@@ -173,21 +185,76 @@ internal final class CoreMLRunner: @unchecked Sendable {
             )
         }
 
+        // Load Model1Long bucketed graphs (iOS 18 multifunction package compiled once, with
+        // standalone per-bucket .mlpackage/.mlmodelc fallback — Astra H6).
+        let longKeys = meta.models.keys.filter { $0.hasPrefix("model1_long_beat_tracker:") }.sorted()
+        if !longKeys.isEmpty {
+            let multiURL = Self.findExistingPackage(bundleURL: modelBundle, stem: ModelSlot.model1Long.defaultCoreMLPackageStem)
+            var compiledMultiURL: URL? = nil
+            if let multiURL {
+                if multiURL.pathExtension == "mlmodelc" {
+                    compiledMultiURL = multiURL
+                } else {
+                    compiledMultiURL = try? MLModel.compileModel(at: multiURL)
+                }
+            }
+
+            for key in longKeys {
+                guard let contract = meta.models[key] else { continue }
+                let bucket = String(key.split(separator: ":").last ?? "")
+                let mlModel: MLModel
+                if let compiledMultiURL, !bucket.isEmpty, #available(iOS 18.0, macOS 15.0, *) {
+                    let fnConfig = MLModelConfiguration()
+                    fnConfig.computeUnits = computeUnits
+                    fnConfig.functionName = bucket
+                    if let fnModel = try? MLModel(contentsOf: compiledMultiURL, configuration: fnConfig) {
+                        mlModel = fnModel
+                    } else {
+                        mlModel = try Self.compileAndLoadStandaloneBucket(
+                            bundleURL: modelBundle,
+                            contractKey: key,
+                            bucket: bucket,
+                            contract: contract,
+                            mlConfig: mlConfig
+                        )
+                    }
+                } else {
+                    mlModel = try Self.compileAndLoadStandaloneBucket(
+                        bundleURL: modelBundle,
+                        contractKey: key,
+                        bucket: bucket,
+                        contract: contract,
+                        mlConfig: mlConfig
+                    )
+                }
+                let primaryInput = contract.inputNames.first ?? "x"
+                loaded[key] = LoadedCoreMLModel(
+                    slot: .model1Long,
+                    contractKey: key,
+                    model: mlModel,
+                    primaryInputName: primaryInput,
+                    expectedOutputNames: Set(contract.outputNames)
+                )
+            }
+        }
+
         self.models = loaded
     }
 
     var hasBeatMetreModel: Bool {
-        models[.beatMetre] != nil
+        models[ModelSlot.beatMetre.contractKey] != nil
     }
 
     func predict(
         slot: ModelSlot,
+        contractKey: String? = nil,
         batchSize: Int,
         inputs: [LeasedInputSpec]
     ) async throws -> PreparedOutputs {
-        guard let loaded = models[slot] else {
+        let lookupKey = contractKey ?? slot.contractKey
+        guard let loaded = models[lookupKey] else {
             throw MidiToScoreError.bundleResourceMissing(
-                "Core ML model '\(slot.contractKey)' is not loaded in bundle"
+                "Core ML model '\(lookupKey)' is not loaded in bundle"
             )
         }
         try Task.checkCancellation()
@@ -210,6 +277,51 @@ internal final class CoreMLRunner: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    private static func findExistingPackage(bundleURL: URL, stem: String) -> URL? {
+        let fm = FileManager.default
+        for ext in ["mlmodelc", "mlpackage"] {
+            let url = bundleURL.appendingPathComponent("\(stem).\(ext)", isDirectory: true)
+            if fm.fileExists(atPath: url.path) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private static func compileAndLoadStandaloneBucket(
+        bundleURL: URL,
+        contractKey: String,
+        bucket: String,
+        contract: RuntimeModelContractMeta,
+        mlConfig: MLModelConfiguration
+    ) throws -> MLModel {
+        let fm = FileManager.default
+        var stems: [String] = []
+        let multiStem = ModelSlot.model1Long.defaultCoreMLPackageStem
+        let mlirStem = URL(fileURLWithPath: contract.file).deletingPathExtension().lastPathComponent
+        for s in ["MidiToScore_BeatTrackerLong_\(bucket)", "model1_long_\(bucket)", mlirStem] where !s.isEmpty && !stems.contains(s) {
+            stems.append(s)
+        }
+        if let pkg = contract.coremlPackage, !pkg.isEmpty {
+            let pkgStem = URL(fileURLWithPath: pkg).deletingPathExtension().lastPathComponent
+            if !pkgStem.isEmpty && pkgStem != multiStem && !stems.contains(pkgStem) {
+                stems.append(pkgStem)
+            }
+        }
+        for s in stems {
+            for ext in ["mlmodelc", "mlpackage"] {
+                let candidate = bundleURL.appendingPathComponent("\(s).\(ext)", isDirectory: true)
+                if fm.fileExists(atPath: candidate.path) {
+                    let compiledURL = ext == "mlmodelc" ? candidate : try MLModel.compileModel(at: candidate)
+                    return try MLModel(contentsOf: compiledURL, configuration: mlConfig)
+                }
+            }
+        }
+        throw MidiToScoreError.bundleResourceMissing(
+            "could not find multifunction function '\(bucket)' or standalone package for '\(contractKey)' in \(bundleURL.path)"
+        )
     }
 
     private static func resolveModelURL(

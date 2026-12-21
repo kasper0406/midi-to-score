@@ -317,7 +317,7 @@ def test_export_nnx_to_stablehlo_fails_loudly_on_invalid_contracts() -> None:
         Model1Config(window_frames=16, input_dim=M1_INPUT_DIM, d_model=16, num_heads=2, num_layers=1, global_tokens=0),
         rngs=rngs,
     )
-    with pytest.raises(ValueError, match="local-only"):
+    with pytest.raises(ValueError, match="without global inputs"):
         export_nnx_to_stablehlo(
             m1_loc, (1, 16, M1_INPUT_DIM), (1, 16), x_global_shape=(1, 8, M1_GLOBAL_DIM), global_mask_shape=(1, 8)
         )
@@ -706,9 +706,13 @@ def test_convert_coreml_main_converts_all_four_models_ios18_mocked(tmp_path: Pat
     class _FakePassPipeline:
         def __init__(self) -> None:
             self.passes = ["common::add_fp16_cast", "common::dead_code_elimination"]
+            self.options: Dict[str, Dict[str, Any]] = {}
 
         def remove_passes(self, names: List[str]) -> None:
             self.passes = [p for p in self.passes if p not in names]
+
+        def set_options(self, name: str, opts: Dict[str, Any]) -> None:
+            self.options[name] = dict(opts)
 
     class _FakeSpec:
         def __init__(self, inputs: List[str], outputs: List[str]) -> None:

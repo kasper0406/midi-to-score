@@ -9,14 +9,33 @@ pub const M1_TOKENS: usize = M1_WINDOW_FRAMES / M1_STRIDE; // 768
 pub const M1_INPUT_DIM: usize = 272;
 pub const M1_CLUSTER_PERIODICITY_LAGS: usize = 12;
 pub const M1_INPUT_DIM_V7: usize = M1_INPUT_DIM + M1_CLUSTER_PERIODICITY_LAGS; // 284
+pub const M1_SLOW_COMB_LAGS: usize = 6;
+pub const M1_INPUT_DIM_V13: usize = M1_INPUT_DIM_V7 + M1_SLOW_COMB_LAGS; // 290
 pub const M1_GLOBAL_STRIDE: usize = 32;
 pub const M1_GLOBAL_TOKENS: usize = 192;
 pub const M1_GLOBAL_DIM: usize = 64;
+pub const M1_GLOBAL_DIM_V13: usize = M1_GLOBAL_DIM + M1_SLOW_COMB_LAGS; // 70
+pub const M1_EVENT_DIM: usize = 48;
+pub const M1_EVENT_TOKENS_V13: usize = 512;
+pub const M1_EVENT_TOKENS_LONG_BASE: usize = 1024;
+pub const M1_CLUSTER_GAP_SEC: f64 = 0.030;
+pub const M1_MAX_CLUSTER_SPAN_SEC: f64 = 0.075;
+pub const SLOW_COMB_LAGS_50HZ: [usize; M1_SLOW_COMB_LAGS] = [132, 140, 149, 157, 167, 177];
+pub const SLOW_COMB_WIN_HALF: usize = 200;
+
+/// Canonical whole-piece inference buckets `(name, window_frames, max_events)` for `Model1Long`.
+pub const M1_LONG_BUCKETS: [(&str, usize, usize); 4] = [
+    ("XS", 3072, 1024),
+    ("S", 6144, 1536),
+    ("M", 12288, 3072),
+    ("L", 20480, 4096),
+];
 
 pub const BM_MAX_BEATS: usize = 1024;
 pub const BM_FEATURE_DIM: usize = 48;
 pub const BM_FEATURE_DIM_V4: usize = 96;
 pub const BM_FEATURE_DIM_V7: usize = 128;
+pub const BM_FEATURE_DIM_RICH_138: usize = 138;
 
 pub const EVENT_NO_EVENT: usize = 0;
 pub const EVENT_OTHER_BEAT: usize = 1;
@@ -24,6 +43,7 @@ pub const EVENT_DOWNBEAT: usize = 2;
 pub const NUM_EVENT_CLASSES: usize = 3;
 
 pub const NUM_IBI_BINS: usize = 49;
+pub const NUM_IBI_BINS_55: usize = 55;
 pub const IBI_BASE_SEC: f64 = 0.625;
 pub const IBI_BINS_PER_OCTAVE: f64 = 12.0;
 
@@ -157,6 +177,15 @@ pub fn ibi_bin_centers_f32() -> [f32; NUM_IBI_BINS] {
     for k in 0..NUM_IBI_BINS {
         let exp = (k as f64 - 24.0) / IBI_BINS_PER_OCTAVE;
         out[k] = (IBI_BASE_SEC * 2.0_f64.powf(exp)) as f32;
+    }
+    out
+}
+
+pub fn ibi_bin_centers_55_f64() -> [f64; NUM_IBI_BINS_55] {
+    let mut out = [0.0_f64; NUM_IBI_BINS_55];
+    for k in 0..NUM_IBI_BINS_55 {
+        let exp = (k as f64 - 24.0) / IBI_BINS_PER_OCTAVE;
+        out[k] = IBI_BASE_SEC * 2.0_f64.powf(exp);
     }
     out
 }

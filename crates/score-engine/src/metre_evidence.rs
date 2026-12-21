@@ -353,6 +353,7 @@ mod tests {
             event_logits: Vec::new(),
             event_probs: Vec::new(),
             ibi_probs: Vec::new(),
+            ibi_probs_55: None,
             phase_sc: Vec::new(),
             subframe: Vec::new(),
             subbeat_probs: Vec::new(),

@@ -21,7 +21,8 @@ use score_domain::locks::{
 use score_domain::score::Score;
 use score_domain::vocabulary::{
     M1_STRIDE, M2_WINDOW_NOTES, NUM_DURATION_CLASSES, NUM_EVENT_CLASSES, NUM_IBI_BINS,
-    NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS, NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
+    NUM_IBI_BINS_55, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS,
+    NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
 };
 use score_domain::{OttavaRuntimeConfig, RuntimeConfig, ScoreError};
 use score_engine::{
@@ -70,6 +71,7 @@ pub enum MTS_ModelKind {
     BeatMetre = 2,
     Model2Pass1 = 3,
     Model2Pass2 = 4,
+    Model1Long = 5,
 }
 
 #[repr(u32)]
@@ -253,7 +255,7 @@ impl Default for MTS_SessionOptions {
 }
 
 struct BufferInner {
-    data: Vec<f32>,
+    data: Arc<Vec<f32>>,
     dtype: u32,
     rank: u32,
     shape: [u64; 4],
@@ -483,31 +485,33 @@ fn alloc_buffer_from_f32_vec(
     data: Vec<f32>,
     shape: &[usize],
 ) -> Result<*mut MTS_Buffer, (MTS_Status, String)> {
+    alloc_buffer_from_f32_arc(Arc::new(data), shape)
+}
+
+fn alloc_buffer_from_f32_arc(
+    data: Arc<Vec<f32>>,
+    shape: &[usize],
+) -> Result<*mut MTS_Buffer, (MTS_Status, String)> {
     if shape.is_empty() || shape.len() > MTS_MAX_TENSOR_RANK as usize {
         return Err((
             MTS_Status::InvalidArgument,
             format!("invalid tensor rank {}", shape.len()),
         ));
     }
-    let mut total_elems: usize = 1;
     let mut shape_arr = [0u64; 4];
+    let mut total_elems: usize = 1;
     for (i, &d) in shape.iter().enumerate() {
         if d == 0 {
             return Err((
                 MTS_Status::InvalidArgument,
-                format!("shape dimension {i} must be > 0"),
+                format!("shape[{i}] must be > 0"),
             ));
         }
+        shape_arr[i] = d as u64;
         total_elems = total_elems.checked_mul(d).ok_or_else(|| {
             (
                 MTS_Status::InvalidArgument,
                 "tensor element count overflow".to_string(),
-            )
-        })?;
-        shape_arr[i] = u64::try_from(d).map_err(|_| {
-            (
-                MTS_Status::InvalidArgument,
-                "tensor shape dimension overflows u64".to_string(),
             )
         })?;
     }
@@ -568,13 +572,13 @@ fn buffer_view_of(buf: &MTS_Buffer) -> MTS_TensorView {
     }
 }
 
-fn build_input_tensor(
+fn build_input_tensor_arc(
     name: &str,
-    data: Vec<f32>,
+    data: Arc<Vec<f32>>,
     shape: &[usize],
 ) -> Result<(CString, MTS_InputTensor), (MTS_Status, String)> {
     let name_c = sanitize_c_string(name);
-    let buf_ptr = alloc_buffer_from_f32_vec(data, shape)?;
+    let buf_ptr = alloc_buffer_from_f32_arc(data, shape)?;
     let view = buffer_view_of(unsafe { &*buf_ptr });
     let tensor = MTS_InputTensor {
         name: name_c.as_ptr(),
@@ -616,7 +620,7 @@ fn build_next_action_from_req(
         (MTS_Status::InvalidArgument, "feature_dim exceeds u32".to_string())
     })?;
 
-    let mut entries: Vec<(CString, MTS_InputTensor)> = Vec::with_capacity(4);
+    let mut entries: Vec<(CString, MTS_InputTensor)> = Vec::with_capacity(7);
     let cleanup_entries = |items: &mut Vec<(CString, MTS_InputTensor)>| {
         for (_, t) in items.drain(..) {
             if !t.buffer.is_null() {
@@ -635,7 +639,7 @@ fn build_next_action_from_req(
             "x"
         },
     );
-    match build_input_tensor(x_name, req.x, &[bs, sl, fd]) {
+    match build_input_tensor_arc(x_name, req.x, &[bs, sl, fd]) {
         Ok(item) => entries.push(item),
         Err(e) => {
             cleanup_entries(&mut entries);
@@ -644,7 +648,7 @@ fn build_next_action_from_req(
     }
 
     let mask_name = resolve_input_name(config, &req.contract_key, 1, "valid_mask");
-    match build_input_tensor(mask_name, req.valid_mask, &[bs, sl]) {
+    match build_input_tensor_arc(mask_name, req.valid_mask, &[bs, sl]) {
         Ok(item) => entries.push(item),
         Err(e) => {
             cleanup_entries(&mut entries);
@@ -652,19 +656,57 @@ fn build_next_action_from_req(
         }
     }
 
+    let mut next_idx = 2usize;
     if let (Some(xg), Some(gm), Some(gt), Some(gd)) =
         (req.x_global, req.global_mask, req.global_tokens, req.global_dim)
     {
-        let xg_name = resolve_input_name(config, &req.contract_key, 2, "x_global");
-        match build_input_tensor(xg_name, xg, &[bs, gt, gd]) {
+        let xg_name = resolve_input_name(config, &req.contract_key, next_idx, "x_global");
+        match build_input_tensor_arc(xg_name, xg, &[bs, gt, gd]) {
             Ok(item) => entries.push(item),
             Err(e) => {
                 cleanup_entries(&mut entries);
                 return Err(e);
             }
         }
-        let gm_name = resolve_input_name(config, &req.contract_key, 3, "global_mask");
-        match build_input_tensor(gm_name, gm, &[bs, gt]) {
+        next_idx += 1;
+        let gm_name = resolve_input_name(config, &req.contract_key, next_idx, "global_mask");
+        match build_input_tensor_arc(gm_name, gm, &[bs, gt]) {
+            Ok(item) => entries.push(item),
+            Err(e) => {
+                cleanup_entries(&mut entries);
+                return Err(e);
+            }
+        }
+        next_idx += 1;
+    }
+
+    if let (Some(ef), Some(et), Some(em), Some(ev_tok), Some(ev_dim)) = (
+        req.ev_feats,
+        req.ev_times,
+        req.ev_mask,
+        req.event_tokens,
+        req.event_dim,
+    ) {
+        let ef_name = resolve_input_name(config, &req.contract_key, next_idx, "ev_feats");
+        match build_input_tensor_arc(ef_name, ef, &[bs, ev_tok, ev_dim]) {
+            Ok(item) => entries.push(item),
+            Err(e) => {
+                cleanup_entries(&mut entries);
+                return Err(e);
+            }
+        }
+        next_idx += 1;
+        let et_name = resolve_input_name(config, &req.contract_key, next_idx, "ev_times");
+        match build_input_tensor_arc(et_name, et, &[bs, ev_tok]) {
+            Ok(item) => entries.push(item),
+            Err(e) => {
+                cleanup_entries(&mut entries);
+                return Err(e);
+            }
+        }
+        next_idx += 1;
+        let em_name = resolve_input_name(config, &req.contract_key, next_idx, "ev_mask");
+        match build_input_tensor_arc(em_name, em, &[bs, ev_tok]) {
             Ok(item) => entries.push(item),
             Err(e) => {
                 cleanup_entries(&mut entries);
@@ -690,6 +732,7 @@ fn build_next_action_from_req(
         ModelKind::BeatMetre => MTS_ModelKind::BeatMetre as u32,
         ModelKind::Model2Pass1 => MTS_ModelKind::Model2Pass1 as u32,
         ModelKind::Model2Pass2 => MTS_ModelKind::Model2Pass2 as u32,
+        ModelKind::Model1Long => MTS_ModelKind::Model1Long as u32,
     };
 
     let req_c = MTS_ModelRequest {
@@ -989,7 +1032,7 @@ fn build_model_outputs(
     let b = pending.batch_size;
     let s = pending.seq_len;
     match pending.model_kind {
-        ModelKind::Model1 => {
+        ModelKind::Model1 | ModelKind::Model1Long => {
             let tw = s / M1_STRIDE;
             for k in outputs_map.keys() {
                 if !matches!(
@@ -1017,7 +1060,15 @@ fn build_model_outputs(
                 ));
             }
             let ev = require_tensor(&outputs_map, "event_logits", &[&[b, s, NUM_EVENT_CLASSES]])?;
-            let ibi = require_tensor(&outputs_map, "ibi_logits", &[&[b, s, NUM_IBI_BINS]])?;
+            let ibi = if pending.model_kind == ModelKind::Model1Long {
+                require_tensor(&outputs_map, "ibi_logits", &[&[b, s, NUM_IBI_BINS_55]])?
+            } else {
+                require_tensor(
+                    &outputs_map,
+                    "ibi_logits",
+                    &[&[b, s, NUM_IBI_BINS], &[b, s, NUM_IBI_BINS_55]],
+                )?
+            };
             let ph_name = if outputs_map.contains_key("phase_sc") {
                 "phase_sc"
             } else {
@@ -2794,8 +2845,8 @@ pub unsafe extern "C" fn mts_buffer_data_mut(buf: *mut MTS_Buffer) -> *mut c_voi
             return ptr::null_mut();
         }
         let b = unsafe { &mut *buf };
-        match Arc::get_mut(&mut b.inner) {
-            Some(inner) if !inner.data.is_empty() => inner.data.as_mut_ptr() as *mut c_void,
+        match Arc::get_mut(&mut b.inner).and_then(|inner| Arc::get_mut(&mut inner.data)) {
+            Some(vec) if !vec.is_empty() => vec.as_mut_ptr() as *mut c_void,
             _ => ptr::null_mut(),
         }
     })
@@ -3929,6 +3980,142 @@ mod tests {
             let re = re_engrave(res, r#"{"simplify":"easy"}"#);
             assert!(measure_text(&re, (n_down + 1) as i32).contains("<fifths>-3</fifths>"));
             mts_result_destroy(res);
+            mts_engine_destroy(eng);
+        }
+    }
+
+    #[test]
+    fn v1_0_0_session_runs_model1_long_and_55_bin_ibi_via_c_abi() {
+        unsafe {
+            let cfg_json = CString::new(score_engine::default_runtime_config_v1_json().unwrap()).unwrap();
+            let mut eng: *mut MTS_Engine = ptr::null_mut();
+            assert_eq!(mts_engine_create(cfg_json.as_ptr(), &mut eng), MTS_Status::Ok as i32);
+
+            let notes: Vec<MTS_NoteEvent> = (0..16)
+                .map(|i| MTS_NoteEvent {
+                    onset_sec: 0.5 * i as f64,
+                    offset_sec: 0.5 * i as f64 + 0.45,
+                    pitch: 60 + (i % 7),
+                    velocity: 80,
+                    note_id: ptr::null(),
+                })
+                .collect();
+            let mut sess: *mut MTS_Session = ptr::null_mut();
+            assert_eq!(
+                mts_session_from_events(
+                    eng,
+                    notes.as_ptr(),
+                    notes.len() as u32,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    &mut sess
+                ),
+                MTS_Status::Ok as i32
+            );
+
+            let mut saw_m1_long = false;
+            let mut saw_m1_v13 = false;
+            loop {
+                let mut action: MTS_NextAction = std::mem::zeroed();
+                assert_eq!(mts_session_next(sess, &mut action), MTS_Status::Ok as i32);
+                if action.kind == MTS_NextActionKind::Done as u32 {
+                    mts_next_action_release(&mut action);
+                    break;
+                }
+                let model = action.request.model;
+                let bs = action.request.batch_size as usize;
+                let sl = action.request.seq_len as usize;
+                let req_id = action.request.request_id;
+                let in_cnt = action.request.input_count;
+                let ckey = CStr::from_ptr(action.request.contract_key).to_str().unwrap().to_string();
+
+                let mut owned_vecs: Vec<(CString, Vec<f32>, Vec<u64>)> = Vec::new();
+                if model == MTS_ModelKind::Model1Long as u32 {
+                    saw_m1_long = true;
+                    assert_eq!(in_cnt, 5);
+                    assert!(ckey.starts_with("model1_long_beat_tracker:"));
+                } else if model == MTS_ModelKind::Model1 as u32 {
+                    saw_m1_v13 = true;
+                    assert_eq!(in_cnt, 7);
+                }
+
+                if model == MTS_ModelKind::Model1Long as u32 || model == MTS_ModelKind::Model1 as u32 {
+                    let tw = sl / 2;
+                    let mut ev = vec![0.0_f32; bs * sl * 3];
+                    let mut ibi = vec![-6.0_f32; bs * sl * 55];
+                    for b in 0..bs {
+                        for f in (0..sl).step_by(25) {
+                            ev[(b * sl + f) * 3 + if (f / 25) % 4 == 0 { 2 } else { 1 }] = 6.0;
+                        }
+                        for f in 0..sl {
+                            ibi[(b * sl + f) * 55 + 20] = 6.0;
+                        }
+                    }
+                    owned_vecs.push((CString::new("event_logits").unwrap(), ev, vec![bs as u64, sl as u64, 3]));
+                    owned_vecs.push((CString::new("ibi_logits").unwrap(), ibi, vec![bs as u64, sl as u64, 55]));
+                    owned_vecs.push((CString::new("phase_sc").unwrap(), vec![0.0; bs * sl * 2], vec![bs as u64, sl as u64, 2]));
+                    owned_vecs.push((CString::new("subframe").unwrap(), vec![0.0; bs * sl], vec![bs as u64, sl as u64]));
+                    owned_vecs.push((CString::new("subbeat_logits").unwrap(), vec![0.0; bs * sl], vec![bs as u64, sl as u64]));
+                    owned_vecs.push((CString::new("grouping_logits").unwrap(), vec![0.0; bs * tw * 10], vec![bs as u64, tw as u64, 10]));
+                    owned_vecs.push((CString::new("written_ts_logits").unwrap(), vec![0.0; bs * tw * 18], vec![bs as u64, tw as u64, 18]));
+                    owned_vecs.push((CString::new("ts_change_logits").unwrap(), vec![-5.0; bs * tw], vec![bs as u64, tw as u64]));
+                } else if model == MTS_ModelKind::BeatMetre as u32 {
+                    owned_vecs.push((CString::new("downbeat_logits").unwrap(), vec![0.0; bs * sl], vec![bs as u64, sl as u64]));
+                    owned_vecs.push((CString::new("grouping_logits").unwrap(), vec![0.0; bs * sl * 10], vec![bs as u64, sl as u64, 10]));
+                    owned_vecs.push((CString::new("written_ts_logits").unwrap(), vec![0.0; bs * sl * 18], vec![bs as u64, sl as u64, 18]));
+                    owned_vecs.push((CString::new("octave_logits").unwrap(), vec![0.0; bs * sl * 3], vec![bs as u64, sl as u64, 3]));
+                } else if model == MTS_ModelKind::Model2Pass1 as u32 {
+                    owned_vecs.push((CString::new("onset_logits").unwrap(), vec![0.0; bs * sl * 29], vec![bs as u64, sl as u64, 29]));
+                    owned_vecs.push((CString::new("staff_logits").unwrap(), vec![0.0; bs * sl * 2], vec![bs as u64, sl as u64, 2]));
+                    owned_vecs.push((CString::new("scale_logits").unwrap(), vec![0.0; bs * 3], vec![bs as u64, 3]));
+                } else {
+                    owned_vecs.push((CString::new("duration_logits").unwrap(), vec![0.0; bs * sl * 25], vec![bs as u64, sl as u64, 25]));
+                    owned_vecs.push((CString::new("duration_log_q").unwrap(), vec![0.0; bs * sl], vec![bs as u64, sl as u64]));
+                    owned_vecs.push((CString::new("spelling_logits").unwrap(), vec![0.0; bs * sl * 7], vec![bs as u64, sl as u64, 7]));
+                    owned_vecs.push((CString::new("voice_logits").unwrap(), vec![0.0; bs * sl * 514], vec![bs as u64, sl as u64, 514]));
+                    owned_vecs.push((CString::new("ottava_logits").unwrap(), vec![0.0; bs * sl * 3], vec![bs as u64, sl as u64, 3]));
+                }
+
+                let views: Vec<MTS_NamedTensorView> = owned_vecs
+                    .iter()
+                    .map(|(name, data, shape)| {
+                        let mut sh = [0u64; 4];
+                        let mut st = [0u64; 4];
+                        let r = shape.len();
+                        let mut prod = 1u64;
+                        for ax in (0..r).rev() {
+                            sh[ax] = shape[ax];
+                            st[ax] = prod;
+                            prod *= shape[ax];
+                        }
+                        MTS_NamedTensorView {
+                            name: name.as_ptr(),
+                            view: MTS_TensorView {
+                                data: data.as_ptr() as *const c_void,
+                                byte_length: (data.len() * std::mem::size_of::<f32>()) as u64,
+                                dtype: MTS_DTYPE_F32,
+                                rank: r as u32,
+                                shape: sh,
+                                strides: st,
+                            },
+                        }
+                    })
+                    .collect();
+
+                let rc = mts_session_submit(sess, req_id, views.as_ptr(), views.len() as u32);
+                assert_eq!(rc, MTS_Status::Ok as i32);
+                mts_next_action_release(&mut action);
+            }
+
+            assert!(saw_m1_long);
+            assert!(saw_m1_v13);
+            let mut res: *mut MTS_Result = ptr::null_mut();
+            assert_eq!(mts_session_take_result(sess, &mut res), MTS_Status::Ok as i32);
+            mts_result_destroy(res);
+            mts_session_destroy(sess);
             mts_engine_destroy(eng);
         }
     }

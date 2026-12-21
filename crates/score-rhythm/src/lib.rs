@@ -28,16 +28,16 @@ pub use opening::{
 };
 pub use reconcile::{
     align_global_bar_phase, assign_beat_written_ts_locks, build_beat_grid_v2,
-    build_missed_beat_prefix, check_conflicting_overlapping_span_locks, compute_tok_stride,
-    dominant_segment, downbeat_overlap_ratio, frames_to_coarse_bin, huber, is_distinct_grid,
-    parse_user_locks, point_recall, reconcile_beats_semi_markov,
+    build_missed_beat_prefix, check_conflicting_overlapping_span_locks, compute_ibi_55_tail_prob,
+    compute_tok_stride, dominant_segment, downbeat_overlap_ratio, frames_to_coarse_bin, huber,
+    is_distinct_grid, parse_user_locks, point_recall, reconcile_beats_semi_markov,
     reconcile_beats_semi_markov_with_ref, reconcile_beats_topk, reconcile_beats_topk_with_stats,
     reconcile_beats_topk_with_stats_with_ref, reconcile_beats_with_opening_parity,
     reconcile_dp_core, resolve_written_ts_per_segment, respects_user_locks,
     score_beatgrid_under_emissions, subtract_intervals, BeatGridHypothesis, DpInvocationStats,
     EmissionsView, FloatElem, ParsedUserLocks, ReconcileDpOutput, ReconcilerConfig,
-    ReconcilerError, COARSE_BRIDGE_BLOCK, DP_GROUPINGS, MAX_FERMATA_FRAMES, MAX_IBI_FRAMES,
-    MIN_IBI_FRAMES, WRITTEN_TS_DEFAULT_GROUPING_ID,
+    ReconcilerError, ReconciliationContext, VirtualEmissions, COARSE_BRIDGE_BLOCK, DP_GROUPINGS,
+    MAX_FERMATA_FRAMES, MAX_IBI_FRAMES, MIN_IBI_FRAMES, WRITTEN_TS_DEFAULT_GROUPING_ID,
 };
 pub use topk::{
     aggregate_candidate_window_metrics, beat_sequence_key, blake2b_128, build_qpb_scale_candidates,

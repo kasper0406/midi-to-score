@@ -11,9 +11,10 @@ pub mod silence;
 pub mod vocabulary;
 
 pub use config::{
-    BeatMetreRefinerRuntimeConfig, FeatureSchemaConfig, Model1EventCalibration,
-    Model1RuntimeConfig, ModelContract, OttavaRuntimeConfig, ReconcilerRuntimeConfig,
-    RerankRuntimeConfig, RuntimeConfig,
+    default_v1_0_0_buckets, BeatMetreRefinerRuntimeConfig, BeatMetreRuntimeConfig,
+    FeatureSchemaConfig, Model1EventCalibration, Model1RuntimeConfig, ModelBucketContract,
+    ModelContract, OttavaRuntimeConfig, ReconcilerRuntimeConfig, RerankRuntimeConfig,
+    RuntimeConfig,
 };
 pub use error::{ScoreError, ScoreResult};
 pub use events::{NoteEvent, PedalInterval, PedalLine, QuantizedNote, TimeSignature};

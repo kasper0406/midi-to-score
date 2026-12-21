@@ -4,13 +4,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ScoreError, ScoreResult};
 use crate::vocabulary::{
-    BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7, BM_MAX_BEATS, M1_GLOBAL_DIM,
-    M1_GLOBAL_TOKENS, M1_INPUT_DIM,
-    M1_INPUT_DIM_V7, M1_TOKENS, M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_PASS2_DIM, M2_PASS2_DIM_V3,
-    M2_PASS2_DIM_V4, M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4,
-    M2_WINDOW_NOTES, NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES,
-    NUM_PULSE_GROUPINGS, NUM_SPELLING_STEPS, NUM_WRITTEN_TS, NUM_DURATION_CLASSES,
+    BM_FEATURE_DIM, BM_FEATURE_DIM_RICH_138, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7, BM_MAX_BEATS,
+    M1_CLUSTER_GAP_SEC, M1_EVENT_DIM, M1_EVENT_TOKENS_V13, M1_GLOBAL_DIM, M1_GLOBAL_DIM_V13,
+    M1_GLOBAL_TOKENS, M1_INPUT_DIM, M1_INPUT_DIM_V13, M1_INPUT_DIM_V7, M1_LONG_BUCKETS, M1_STRIDE,
+    M1_TOKENS, M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_PASS2_DIM, M2_PASS2_DIM_V3, M2_PASS2_DIM_V4,
+    M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4, M2_WINDOW_NOTES,
+    NUM_DURATION_CLASSES, NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_IBI_BINS_55, NUM_ONSET_CLASSES,
+    NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS, NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
 };
+
+fn default_model1_ibi_bins() -> usize {
+    NUM_IBI_BINS
+}
+
+fn default_cluster_gap_sec() -> f64 {
+    M1_CLUSTER_GAP_SEC
+}
+
+fn default_auto_slow_tail_prob_thresh() -> f64 {
+    0.40
+}
 
 /// Feature tensor dimensions expected across Model 1, BeatMetre, and Model 2 stages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +31,12 @@ use crate::vocabulary::{
 pub struct FeatureSchemaConfig {
     pub model1_input_dim: usize,
     pub model1_global_dim: usize,
+    #[serde(default = "default_model1_ibi_bins")]
+    pub model1_ibi_bins: usize,
+    #[serde(default)]
+    pub model1_event_dim: usize,
+    #[serde(default)]
+    pub model1_event_tokens: usize,
     pub beat_metre_feature_dim: usize,
     pub model2_pass1_dim: usize,
     pub model2_pass2_extra_dim: usize,
@@ -28,9 +47,37 @@ impl Default for FeatureSchemaConfig {
         Self {
             model1_input_dim: M1_INPUT_DIM_V7,
             model1_global_dim: M1_GLOBAL_DIM,
+            model1_ibi_bins: NUM_IBI_BINS,
+            model1_event_dim: 0,
+            model1_event_tokens: 0,
             beat_metre_feature_dim: BM_FEATURE_DIM_V4,
             model2_pass1_dim: M2_PASS1_DIM,
             model2_pass2_extra_dim: M2_PASS2_EXTRA_DIM_V4,
+        }
+    }
+}
+
+/// Whole-piece bucket contract for `Model1Long` (`model1_long_beat_tracker:<name>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelBucketContract {
+    pub name: String,
+    pub window_frames: usize,
+    pub max_events: usize,
+    pub hop_frames: usize,
+    pub contract_key: String,
+}
+
+/// Runtime parameters for BeatMetre (`ENS_v9b_eq` dual-pass `no_m1` blending).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BeatMetreRuntimeConfig {
+    pub nom1_blend_weight: f64,
+}
+
+impl Default for BeatMetreRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            nom1_blend_weight: 0.0,
         }
     }
 }
@@ -83,11 +130,35 @@ impl Default for Model1EventCalibration {
 }
 
 /// Runtime parameters for Model 1 windowing, stitching, and logit calibration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Model1RuntimeConfig {
     pub event_calib: Model1EventCalibration,
     pub prior_logit_offsets: BTreeMap<String, Vec<f64>>,
+    #[serde(default)]
+    pub model1_long_enabled: bool,
+    #[serde(default)]
+    pub long_blend_weight: f64,
+    #[serde(default = "default_auto_slow_tail_prob_thresh")]
+    pub auto_slow_tail_prob_thresh: f64,
+    #[serde(default = "default_cluster_gap_sec")]
+    pub cluster_gap_sec: f64,
+    #[serde(default)]
+    pub model1_long_buckets: Vec<ModelBucketContract>,
+}
+
+impl Default for Model1RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            event_calib: Model1EventCalibration::default(),
+            prior_logit_offsets: BTreeMap::new(),
+            model1_long_enabled: false,
+            long_blend_weight: 0.0,
+            auto_slow_tail_prob_thresh: default_auto_slow_tail_prob_thresh(),
+            cluster_gap_sec: default_cluster_gap_sec(),
+            model1_long_buckets: Vec::new(),
+        }
+    }
 }
 
 /// Semi-Markov reconciler configuration carried in [`RuntimeConfig`].
@@ -470,6 +541,8 @@ pub struct RuntimeConfig {
     pub feature_schema: FeatureSchemaConfig,
     pub models: BTreeMap<String, ModelContract>,
     pub model1: Model1RuntimeConfig,
+    #[serde(default)]
+    pub beat_metre: BeatMetreRuntimeConfig,
     pub reconciler: ReconcilerRuntimeConfig,
     pub beat_metre_refiner: BeatMetreRefinerRuntimeConfig,
     pub rerank: RerankRuntimeConfig,
@@ -488,6 +561,222 @@ impl Default for RuntimeConfig {
             feature_schema,
             models,
             model1: Model1RuntimeConfig::default(),
+            beat_metre: BeatMetreRuntimeConfig::default(),
+            reconciler: ReconcilerRuntimeConfig::default(),
+            beat_metre_refiner: BeatMetreRefinerRuntimeConfig::default(),
+            rerank: RerankRuntimeConfig::default(),
+            ottava: OttavaRuntimeConfig::default(),
+            offset_semantics: 0.0,
+        }
+    }
+}
+
+/// Canonical `v1.0.0` `FINAL_W7` runtime configuration (`W7-3c1` + `0.40 * M1_v13` + `ENS_v9b_eq`).
+pub fn default_v1_0_0_buckets() -> Vec<ModelBucketContract> {
+    M1_LONG_BUCKETS
+        .iter()
+        .map(|&(name, wf, e_max)| ModelBucketContract {
+            name: name.to_string(),
+            window_frames: wf,
+            max_events: e_max,
+            hop_frames: wf / 2,
+            contract_key: format!("model1_long_beat_tracker:{name}"),
+        })
+        .collect()
+}
+
+fn default_models_map_v1_0_0(
+    schema: &FeatureSchemaConfig,
+    buckets: &[ModelBucketContract],
+) -> BTreeMap<String, ModelContract> {
+    let mut models = BTreeMap::new();
+
+    // 4 whole-piece buckets for LongHorizonM1V14v2 (5 inputs, 8 outputs with 55 IBI bins)
+    for b in buckets {
+        let wf = b.window_frames;
+        let tok = wf / M1_STRIDE;
+        let ev = b.max_events;
+        let mut in_shapes = BTreeMap::new();
+        in_shapes.insert("x".to_string(), vec![1, wf, schema.model1_input_dim]);
+        in_shapes.insert("valid_mask".to_string(), vec![1, wf]);
+        in_shapes.insert("ev_feats".to_string(), vec![1, ev, schema.model1_event_dim]);
+        in_shapes.insert("ev_times".to_string(), vec![1, ev]);
+        in_shapes.insert("ev_mask".to_string(), vec![1, ev]);
+
+        let mut out_shapes = BTreeMap::new();
+        out_shapes.insert("event_logits".to_string(), vec![1, wf, NUM_EVENT_CLASSES]);
+        out_shapes.insert("grouping_logits".to_string(), vec![1, tok, NUM_PULSE_GROUPINGS]);
+        out_shapes.insert("ibi_logits".to_string(), vec![1, wf, schema.model1_ibi_bins]);
+        out_shapes.insert("phase_sc".to_string(), vec![1, wf, 2]);
+        out_shapes.insert("subbeat_logits".to_string(), vec![1, wf]);
+        out_shapes.insert("subframe".to_string(), vec![1, wf]);
+        out_shapes.insert("ts_change_logits".to_string(), vec![1, tok]);
+        out_shapes.insert("written_ts_logits".to_string(), vec![1, tok, NUM_WRITTEN_TS]);
+
+        let mut dtypes = BTreeMap::new();
+        for k in in_shapes.keys().chain(out_shapes.keys()) {
+            dtypes.insert(k.clone(), "float32".to_string());
+        }
+        models.insert(
+            b.contract_key.clone(),
+            ModelContract {
+                file: format!("model1_long_{}.mlir", b.name),
+                compute_precision: "fp16".to_string(),
+                input_names: vec![
+                    "x".to_string(),
+                    "valid_mask".to_string(),
+                    "ev_feats".to_string(),
+                    "ev_times".to_string(),
+                    "ev_mask".to_string(),
+                ],
+                output_names: vec![
+                    "event_logits".to_string(),
+                    "grouping_logits".to_string(),
+                    "ibi_logits".to_string(),
+                    "phase_sc".to_string(),
+                    "subbeat_logits".to_string(),
+                    "subframe".to_string(),
+                    "ts_change_logits".to_string(),
+                    "written_ts_logits".to_string(),
+                ],
+                input_shapes: in_shapes,
+                output_shapes: out_shapes,
+                dtypes,
+                full_window_voice_pointer: None,
+            },
+        );
+    }
+
+    // M1_v13 (7 inputs, 8 outputs with 55 IBI bins)
+    let mut m1_in = BTreeMap::new();
+    m1_in.insert("x".to_string(), vec![1, M1_WINDOW_FRAMES, schema.model1_input_dim]);
+    m1_in.insert("valid_mask".to_string(), vec![1, M1_WINDOW_FRAMES]);
+    m1_in.insert(
+        "x_global".to_string(),
+        vec![1, M1_GLOBAL_TOKENS, schema.model1_global_dim],
+    );
+    m1_in.insert("global_mask".to_string(), vec![1, M1_GLOBAL_TOKENS]);
+    m1_in.insert(
+        "ev_feats".to_string(),
+        vec![1, schema.model1_event_tokens, schema.model1_event_dim],
+    );
+    m1_in.insert("ev_times".to_string(), vec![1, schema.model1_event_tokens]);
+    m1_in.insert("ev_mask".to_string(), vec![1, schema.model1_event_tokens]);
+    let mut m1_out = BTreeMap::new();
+    m1_out.insert(
+        "event_logits".to_string(),
+        vec![1, M1_WINDOW_FRAMES, NUM_EVENT_CLASSES],
+    );
+    m1_out.insert(
+        "grouping_logits".to_string(),
+        vec![1, M1_TOKENS, NUM_PULSE_GROUPINGS],
+    );
+    m1_out.insert(
+        "ibi_logits".to_string(),
+        vec![1, M1_WINDOW_FRAMES, schema.model1_ibi_bins],
+    );
+    m1_out.insert("phase_sc".to_string(), vec![1, M1_WINDOW_FRAMES, 2]);
+    m1_out.insert("subbeat_logits".to_string(), vec![1, M1_WINDOW_FRAMES]);
+    m1_out.insert("subframe".to_string(), vec![1, M1_WINDOW_FRAMES]);
+    m1_out.insert("ts_change_logits".to_string(), vec![1, M1_TOKENS]);
+    m1_out.insert(
+        "written_ts_logits".to_string(),
+        vec![1, M1_TOKENS, NUM_WRITTEN_TS],
+    );
+    let mut m1_dt = BTreeMap::new();
+    for k in m1_in.keys().chain(m1_out.keys()) {
+        m1_dt.insert(k.clone(), "float32".to_string());
+    }
+    models.insert(
+        "model1_beat_tracker".to_string(),
+        ModelContract {
+            file: "model1_v13.mlir".to_string(),
+            compute_precision: "fp16".to_string(),
+            input_names: vec![
+                "x".to_string(),
+                "valid_mask".to_string(),
+                "x_global".to_string(),
+                "global_mask".to_string(),
+                "ev_feats".to_string(),
+                "ev_times".to_string(),
+                "ev_mask".to_string(),
+            ],
+            output_names: vec![
+                "event_logits".to_string(),
+                "grouping_logits".to_string(),
+                "ibi_logits".to_string(),
+                "phase_sc".to_string(),
+                "subbeat_logits".to_string(),
+                "subframe".to_string(),
+                "ts_change_logits".to_string(),
+                "written_ts_logits".to_string(),
+            ],
+            input_shapes: m1_in,
+            output_shapes: m1_out,
+            dtypes: m1_dt,
+            full_window_voice_pointer: None,
+        },
+    );
+
+    // BeatMetre ENS_v9b_eq (138-dim, strictly FP32, canonical `x_beats` input name matching export_nnx/convert_coreml/CoreMLRunner)
+    let legacy = default_models_map(schema);
+    if let Some(bm) = legacy.get("beat_metre_transformer") {
+        let mut bm_v1 = bm.clone();
+        bm_v1.file = "beat_metre_transformer.mlir".to_string();
+        bm_v1.compute_precision = "fp32".to_string();
+        bm_v1.input_names = vec!["x_beats".to_string(), "valid_mask".to_string()];
+        if let Some(x_sh) = bm_v1.input_shapes.remove("x") {
+            bm_v1.input_shapes.insert("x_beats".to_string(), x_sh);
+        }
+        if let Some(x_dt) = bm_v1.dtypes.remove("x") {
+            bm_v1.dtypes.insert("x_beats".to_string(), x_dt);
+        }
+        models.insert("beat_metre_transformer".to_string(), bm_v1);
+    }
+    for k in ["model2_pass1", "model2_pass2"] {
+        if let Some(c) = legacy.get(k) {
+            models.insert(k.to_string(), c.clone());
+        }
+    }
+    models
+}
+
+impl RuntimeConfig {
+    /// Construct the default `v1.0.0` (`FINAL_W7`) runtime configuration.
+    pub fn v1_0_0_default() -> Self {
+        let feature_schema = FeatureSchemaConfig {
+            model1_input_dim: M1_INPUT_DIM_V13,
+            model1_global_dim: M1_GLOBAL_DIM_V13,
+            model1_ibi_bins: NUM_IBI_BINS_55,
+            model1_event_dim: M1_EVENT_DIM,
+            model1_event_tokens: M1_EVENT_TOKENS_V13,
+            beat_metre_feature_dim: BM_FEATURE_DIM_RICH_138,
+            model2_pass1_dim: M2_PASS1_DIM,
+            model2_pass2_extra_dim: M2_PASS2_EXTRA_DIM_V4,
+        };
+        let buckets = default_v1_0_0_buckets();
+        let models = default_models_map_v1_0_0(&feature_schema, &buckets);
+        Self {
+            schema_version: 2,
+            engine_abi: 1,
+            model_bundle_id: "v1.0.0".to_string(),
+            feature_schema,
+            models,
+            model1: Model1RuntimeConfig {
+                event_calib: Model1EventCalibration {
+                    event_temp: 1.0,
+                    event_bias: [0.0, 0.4, 0.2],
+                },
+                prior_logit_offsets: BTreeMap::new(),
+                model1_long_enabled: true,
+                long_blend_weight: 0.40,
+                auto_slow_tail_prob_thresh: 0.40,
+                cluster_gap_sec: M1_CLUSTER_GAP_SEC,
+                model1_long_buckets: buckets,
+            },
+            beat_metre: BeatMetreRuntimeConfig {
+                nom1_blend_weight: 0.35,
+            },
             reconciler: ReconcilerRuntimeConfig::default(),
             beat_metre_refiner: BeatMetreRefinerRuntimeConfig::default(),
             rerank: RerankRuntimeConfig::default(),
@@ -538,22 +827,40 @@ impl RuntimeConfig {
 
         if !matches!(
             self.feature_schema.model1_input_dim,
-            M1_INPUT_DIM | M1_INPUT_DIM_V7
+            M1_INPUT_DIM | M1_INPUT_DIM_V7 | M1_INPUT_DIM_V13
         ) {
             return Err(ScoreError::ConfigError(format!(
                 "unsupported feature_schema.model1_input_dim {}",
                 self.feature_schema.model1_input_dim
             )));
         }
-        if self.feature_schema.model1_global_dim != M1_GLOBAL_DIM {
+        if !matches!(
+            self.feature_schema.model1_global_dim,
+            M1_GLOBAL_DIM | M1_GLOBAL_DIM_V13
+        ) {
             return Err(ScoreError::ConfigError(format!(
                 "unsupported feature_schema.model1_global_dim {}",
                 self.feature_schema.model1_global_dim
             )));
         }
         if !matches!(
+            self.feature_schema.model1_ibi_bins,
+            NUM_IBI_BINS | NUM_IBI_BINS_55
+        ) {
+            return Err(ScoreError::ConfigError(format!(
+                "unsupported feature_schema.model1_ibi_bins {}",
+                self.feature_schema.model1_ibi_bins
+            )));
+        }
+        if !matches!(self.feature_schema.model1_event_dim, 0 | M1_EVENT_DIM) {
+            return Err(ScoreError::ConfigError(format!(
+                "unsupported feature_schema.model1_event_dim {}",
+                self.feature_schema.model1_event_dim
+            )));
+        }
+        if !matches!(
             self.feature_schema.beat_metre_feature_dim,
-            BM_FEATURE_DIM | BM_FEATURE_DIM_V4 | BM_FEATURE_DIM_V7
+            BM_FEATURE_DIM | BM_FEATURE_DIM_V4 | BM_FEATURE_DIM_V7 | BM_FEATURE_DIM_RICH_138
         ) {
             return Err(ScoreError::ConfigError(format!(
                 "unsupported feature_schema.beat_metre_feature_dim {}",
@@ -597,6 +904,100 @@ impl RuntimeConfig {
         for (head, vals) in &self.model1.prior_logit_offsets {
             for (idx, &v) in vals.iter().enumerate() {
                 check_finite(&format!("model1.prior_logit_offsets.{head}[{idx}]"), v)?;
+            }
+        }
+        if !self.model1.long_blend_weight.is_finite()
+            || !(0.0..=1.0).contains(&self.model1.long_blend_weight)
+        {
+            return Err(ScoreError::ConfigError(format!(
+                "model1.long_blend_weight must be in [0.0, 1.0] (got {})",
+                self.model1.long_blend_weight
+            )));
+        }
+        if !self.model1.auto_slow_tail_prob_thresh.is_finite()
+            || !(0.0..=1.0).contains(&self.model1.auto_slow_tail_prob_thresh)
+        {
+            return Err(ScoreError::ConfigError(format!(
+                "model1.auto_slow_tail_prob_thresh must be in [0.0, 1.0] (got {})",
+                self.model1.auto_slow_tail_prob_thresh
+            )));
+        }
+        if !self.model1.cluster_gap_sec.is_finite() || self.model1.cluster_gap_sec <= 0.0 {
+            return Err(ScoreError::ConfigError(format!(
+                "model1.cluster_gap_sec must be finite and > 0 (got {})",
+                self.model1.cluster_gap_sec
+            )));
+        }
+        if !self.beat_metre.nom1_blend_weight.is_finite()
+            || !(0.0..=1.0).contains(&self.beat_metre.nom1_blend_weight)
+        {
+            return Err(ScoreError::ConfigError(format!(
+                "beat_metre.nom1_blend_weight must be in [0.0, 1.0] (got {})",
+                self.beat_metre.nom1_blend_weight
+            )));
+        }
+        if self.model1.model1_long_enabled {
+            if self.model1.model1_long_buckets.is_empty() {
+                return Err(ScoreError::ConfigError(
+                    "model1.model1_long_enabled=true requires non-empty model1.model1_long_buckets"
+                        .to_string(),
+                ));
+            }
+            if self.feature_schema.model1_event_dim != M1_EVENT_DIM {
+                return Err(ScoreError::ConfigError(format!(
+                    "model1.model1_long_enabled=true requires feature_schema.model1_event_dim={M1_EVENT_DIM}, got {}",
+                    self.feature_schema.model1_event_dim
+                )));
+            }
+            for b in &self.model1.model1_long_buckets {
+                if b.name.trim().is_empty()
+                    || b.window_frames == 0
+                    || b.window_frames % M1_STRIDE != 0
+                    || b.max_events == 0
+                    || b.hop_frames == 0
+                    || b.hop_frames > b.window_frames
+                    || b.hop_frames % M1_STRIDE != 0
+                    || !b.contract_key.starts_with("model1_long_beat_tracker:")
+                {
+                    return Err(ScoreError::ConfigError(format!(
+                        "invalid model1_long_buckets entry: {b:?}"
+                    )));
+                }
+                let Some(bc) = self.models.get(&b.contract_key) else {
+                    return Err(ScoreError::ConfigError(format!(
+                        "models missing required bucket contract '{}'",
+                        b.contract_key
+                    )));
+                };
+                let n_tok = b.window_frames / M1_STRIDE;
+                let check_shape = |map: &BTreeMap<String, Vec<usize>>,
+                                   k: &str,
+                                   expected_tail: &[usize],
+                                   label: &str|
+                 -> ScoreResult<()> {
+                    let Some(sh) = map.get(k) else {
+                        return Err(ScoreError::ConfigError(format!(
+                            "models.{} missing {label} shape for '{k}'",
+                            b.contract_key
+                        )));
+                    };
+                    if sh.len() != expected_tail.len() + 1 || &sh[1..] != expected_tail {
+                        return Err(ScoreError::ConfigError(format!(
+                            "models.{} {label} shape mismatch for '{k}': got {sh:?}, expected [_, {expected_tail:?}]",
+                            b.contract_key
+                        )));
+                    }
+                    Ok(())
+                };
+                check_shape(&bc.input_shapes, "x", &[b.window_frames, self.feature_schema.model1_input_dim], "input")?;
+                check_shape(&bc.input_shapes, "valid_mask", &[b.window_frames], "input")?;
+                check_shape(&bc.input_shapes, "ev_feats", &[b.max_events, self.feature_schema.model1_event_dim], "input")?;
+                check_shape(&bc.input_shapes, "ev_times", &[b.max_events], "input")?;
+                check_shape(&bc.input_shapes, "ev_mask", &[b.max_events], "input")?;
+                check_shape(&bc.output_shapes, "event_logits", &[b.window_frames, NUM_EVENT_CLASSES], "output")?;
+                check_shape(&bc.output_shapes, "ibi_logits", &[b.window_frames, self.feature_schema.model1_ibi_bins], "output")?;
+                check_shape(&bc.output_shapes, "grouping_logits", &[n_tok, NUM_PULSE_GROUPINGS], "output")?;
+                check_shape(&bc.output_shapes, "written_ts_logits", &[n_tok, NUM_WRITTEN_TS], "output")?;
             }
         }
 
@@ -769,10 +1170,13 @@ impl RuntimeConfig {
                     "models map key must not be empty".to_string(),
                 ));
             }
-            if !matches!(
-                name.as_str(),
-                "model1_beat_tracker" | "beat_metre_transformer" | "model2_pass1" | "model2_pass2"
-            ) {
+            let is_long_bucket = name.starts_with("model1_long_beat_tracker:");
+            if !is_long_bucket
+                && !matches!(
+                    name.as_str(),
+                    "model1_beat_tracker" | "beat_metre_transformer" | "model2_pass1" | "model2_pass2"
+                )
+            {
                 return Err(ScoreError::ConfigError(format!(
                     "models contains unknown model key '{name}'"
                 )));
@@ -806,10 +1210,39 @@ impl RuntimeConfig {
             let in_refs: Vec<&str> = contract.input_names.iter().map(String::as_str).collect();
             let out_refs: Vec<&str> = contract.output_names.iter().map(String::as_str).collect();
             let (valid_in, valid_out) = match name.as_str() {
+                n if n.starts_with("model1_long_beat_tracker:") => (
+                    matches!(
+                        in_refs.as_slice(),
+                        ["x", "valid_mask", "ev_feats", "ev_times", "ev_mask"]
+                    ),
+                    matches!(
+                        out_refs.as_slice(),
+                        [
+                            "event_logits",
+                            "grouping_logits",
+                            "ibi_logits",
+                            "phase_sc",
+                            "subbeat_logits",
+                            "subframe",
+                            "ts_change_logits",
+                            "written_ts_logits"
+                        ]
+                    ),
+                ),
                 "model1_beat_tracker" => (
                     matches!(
                         in_refs.as_slice(),
-                        ["x", "valid_mask"] | ["x", "valid_mask", "x_global", "global_mask"]
+                        ["x", "valid_mask"]
+                            | ["x", "valid_mask", "x_global", "global_mask"]
+                            | [
+                                "x",
+                                "valid_mask",
+                                "x_global",
+                                "global_mask",
+                                "ev_feats",
+                                "ev_times",
+                                "ev_mask"
+                            ]
                     ),
                     matches!(
                         out_refs.as_slice(),
@@ -938,6 +1371,84 @@ impl RuntimeConfig {
                     )));
                 }
             }
+            if let Some(&g_d) = m1.input_shapes.get("x_global").and_then(|s| s.last()) {
+                if g_d != self.feature_schema.model1_global_dim {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.model1_global_dim={} != models.model1_beat_tracker.input_shapes['x_global'][-1]={g_d}",
+                        self.feature_schema.model1_global_dim
+                    )));
+                }
+            }
+            if let Some(ev_shape) = m1.input_shapes.get("ev_feats") {
+                if self.feature_schema.model1_event_dim == 0
+                    || ev_shape.len() != 3
+                    || ev_shape[2] != self.feature_schema.model1_event_dim
+                {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.model1_event_dim={} != models.model1_beat_tracker.input_shapes['ev_feats']={ev_shape:?}",
+                        self.feature_schema.model1_event_dim
+                    )));
+                }
+                if self.feature_schema.model1_event_tokens == 0
+                    || ev_shape[1] != self.feature_schema.model1_event_tokens
+                {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.model1_event_tokens={} must be > 0 and match models.model1_beat_tracker.input_shapes['ev_feats'][1]={}",
+                        self.feature_schema.model1_event_tokens,
+                        ev_shape[1]
+                    )));
+                }
+                for ek in ["ev_times", "ev_mask"] {
+                    let Some(esh) = m1.input_shapes.get(ek) else {
+                        return Err(ScoreError::ConfigError(format!(
+                            "models.model1_beat_tracker missing input shape for '{ek}'"
+                        )));
+                    };
+                    if esh.len() != 2 || esh[1] != self.feature_schema.model1_event_tokens {
+                        return Err(ScoreError::ConfigError(format!(
+                            "models.model1_beat_tracker.input_shapes['{ek}']={esh:?} mismatches model1_event_tokens={}",
+                            self.feature_schema.model1_event_tokens
+                        )));
+                    }
+                }
+            }
+            if let Some(&ibi_d) = m1.output_shapes.get("ibi_logits").and_then(|s| s.last()) {
+                if ibi_d != self.feature_schema.model1_ibi_bins {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.model1_ibi_bins={} != models.model1_beat_tracker.output_shapes['ibi_logits'][-1]={ibi_d}",
+                        self.feature_schema.model1_ibi_bins
+                    )));
+                }
+            }
+        }
+        for (name, c) in &self.models {
+            if !name.starts_with("model1_long_beat_tracker:") {
+                continue;
+            }
+            if let Some(&x_d) = c.input_shapes.get("x").and_then(|s| s.last()) {
+                if x_d != self.feature_schema.model1_input_dim {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.model1_input_dim={} != models.{name}.input_shapes['x'][-1]={x_d}",
+                        self.feature_schema.model1_input_dim
+                    )));
+                }
+            }
+            if let Some(&ev_d) = c.input_shapes.get("ev_feats").and_then(|s| s.last()) {
+                if ev_d != self.feature_schema.model1_event_dim {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.model1_event_dim={} != models.{name}.input_shapes['ev_feats'][-1]={ev_d}",
+                        self.feature_schema.model1_event_dim
+                    )));
+                }
+            }
+            if let Some(&ibi_d) = c.output_shapes.get("ibi_logits").and_then(|s| s.last()) {
+                if ibi_d != self.feature_schema.model1_ibi_bins {
+                    return Err(ScoreError::ConfigError(format!(
+                        "feature_schema.model1_ibi_bins={} != models.{name}.output_shapes['ibi_logits'][-1]={ibi_d}",
+                        self.feature_schema.model1_ibi_bins
+                    )));
+                }
+            }
         }
         if let Some(p1) = self.models.get("model2_pass1") {
             if let Some(&last_d) = p1.input_shapes.get("x").and_then(|s| s.last()) {
@@ -1045,5 +1556,22 @@ mod tests {
             .input_shapes
             .clear();
         assert!(bad_contract.validate().is_err());
+
+        let mut bad_bucket = RuntimeConfig::v1_0_0_default();
+        bad_bucket.model1.model1_long_buckets[0].window_frames = 1536;
+        assert!(bad_bucket.validate().is_err());
+
+        let mut bad_bucket_key = RuntimeConfig::v1_0_0_default();
+        bad_bucket_key.model1.model1_long_buckets[0].contract_key = "model2_pass1".to_string();
+        assert!(bad_bucket_key.validate().is_err());
+
+        let mut bad_bucket_hop = RuntimeConfig::v1_0_0_default();
+        bad_bucket_hop.model1.model1_long_buckets[0].hop_frames =
+            bad_bucket_hop.model1.model1_long_buckets[0].window_frames + M1_STRIDE;
+        assert!(bad_bucket_hop.validate().is_err());
+
+        let mut bad_ev_tok = RuntimeConfig::v1_0_0_default();
+        bad_ev_tok.feature_schema.model1_event_tokens = 0;
+        assert!(bad_ev_tok.validate().is_err());
     }
 }

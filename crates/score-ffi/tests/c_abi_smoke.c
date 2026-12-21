@@ -266,6 +266,7 @@ _Static_assert(MTS_LOCK_KEY_MAJOR == 6, "MTS_LOCK_KEY_MAJOR");
 _Static_assert(MTS_LOCK_KEY_MINOR == 7, "MTS_LOCK_KEY_MINOR");
 _Static_assert(MTS_LOCK_CLEF_TREBLE == 8, "MTS_LOCK_CLEF_TREBLE");
 _Static_assert(MTS_LOCK_CLEF_BASS == 9, "MTS_LOCK_CLEF_BASS");
+_Static_assert(MTS_MODEL_MODEL1_LONG == 5, "MTS_MODEL_MODEL1_LONG");
 
 /* Run a full session with `locks` (notation locks only here) and return its MusicXML (malloc'd). */
 static char *run_key_lock_session(MTS_Engine *engine, const MTS_NoteEvent *notes, uint32_t n,

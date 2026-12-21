@@ -26,15 +26,32 @@ M1_TOKENS: int = M1_WINDOW_FRAMES // M1_STRIDE  # 768
 M1_INPUT_DIM: int = 272
 M1_CLUSTER_PERIODICITY_LAGS: int = 12  # lags 1..12 distinct onset clusters (rubato-invariant)
 M1_INPUT_DIM_V7: int = M1_INPUT_DIM + M1_CLUSTER_PERIODICITY_LAGS  # 284
+M1_SLOW_COMB_LAGS: int = 6  # slow comb lags for extended IBI bins 49..54
+M1_INPUT_DIM_V13: int = M1_INPUT_DIM_V7 + M1_SLOW_COMB_LAGS  # 290
 M1_GLOBAL_STRIDE: int = 32  # 32 frames @ 50 Hz = 0.64 s per coarse global token (~1.56 Hz)
 M1_GLOBAL_TOKENS: int = 192  # 192 * 0.64 s = 122.88 s centered global phrase context
 M1_GLOBAL_DIM: int = 64  # max+mean pooled global phrase summary (preserves impulse events)
+M1_GLOBAL_DIM_V13: int = M1_GLOBAL_DIM + M1_SLOW_COMB_LAGS  # 70
+M1_EVENT_DIM: int = 48
+M1_EVENT_TOKENS_V13: int = 512
+M1_EVENT_TOKENS_LONG_BASE: int = 1024
+M1_CLUSTER_GAP_SEC: float = 0.030
+M1_MAX_CLUSTER_SPAN_SEC: float = 0.075
+SLOW_COMB_LAGS_50HZ: Tuple[int, ...] = (132, 140, 149, 157, 167, 177)
+SLOW_COMB_WIN_HALF: int = 200
+M1_LONG_BUCKETS: Tuple[Tuple[str, int, int], ...] = (
+    ("XS", 3072, 1024),
+    ("S", 6144, 1536),
+    ("M", 12288, 3072),
+    ("L", 20480, 4096),
+)
 
 # Beat-Synchronous Global Metre, Phase & Written-Scale Transformer constants
 BM_MAX_BEATS: int = 1024  # Static Core ML length (~8-15 min piece in one pass)
 BM_FEATURE_DIM: int = 48  # v3 default: per-beat IBI, chroma self-sim (lags 1..8), bass/density/pedal + M1 summaries
 BM_FEATURE_DIM_V4: int = 96  # v4 expanded: + accompaniment/rhythm lags (1..16), V->I, pickups, IOI entropy x IBI, M1 subbeat/IBI
 BM_FEATURE_DIM_V7: int = 128  # v7 transition-aware: + 18-class M1 WTS, M1 ts_change peak/prominence/flag, M1 & symbolic L/R contrasts, opening ramp
+BM_FEATURE_DIM_RICH_138: int = 138  # v1.0.0 rich beat-relative (116 sym + 22 M1)
 
 # 3-way frame event classes: guarantees downbeat subset of beat
 EVENT_NO_EVENT: int = 0
@@ -44,11 +61,16 @@ NUM_EVENT_CLASSES: int = 3
 
 # 49 log-spaced incoming-IBI bins: 0.625 * 2^(k / 12) sec, k in -24..+24 (~24..384 BPM)
 NUM_IBI_BINS: int = 49
+NUM_IBI_BINS_55: int = 55
 IBI_BASE_SEC: float = 0.625
 IBI_BINS_PER_OCTAVE: int = 12
 IBI_BIN_CENTERS_SEC: np.ndarray = np.array(
     [IBI_BASE_SEC * (2.0 ** ((k - 24) / IBI_BINS_PER_OCTAVE)) for k in range(NUM_IBI_BINS)],
     dtype=np.float32,
+)
+IBI_BIN_CENTERS_55_SEC: np.ndarray = np.array(
+    [IBI_BASE_SEC * (2.0 ** ((k - 24) / IBI_BINS_PER_OCTAVE)) for k in range(NUM_IBI_BINS_55)],
+    dtype=np.float64,
 )
 IBI_BIN_LOG2: np.ndarray = np.log2(IBI_BIN_CENTERS_SEC).astype(np.float32)
 

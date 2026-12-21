@@ -5,7 +5,7 @@ import Foundation
 private enum NextStepDecision {
     case done
     case cancelled
-    case run(requestID: UInt64, slot: ModelSlot, batchSize: Int, inputs: [LeasedInputSpec])
+    case run(requestID: UInt64, slot: ModelSlot, contractKey: String, batchSize: Int, inputs: [LeasedInputSpec])
 }
 
 internal actor SessionRunner {
@@ -47,10 +47,15 @@ internal actor SessionRunner {
             case .cancelled:
                 throw MidiToScoreError.cancelled
 
-            case .run(let requestID, let slot, let batchSize, let inputs):
+            case .run(let requestID, let slot, let contractKey, let batchSize, let inputs):
                 let outputs: PreparedOutputs
                 do {
-                    outputs = try await runner.predict(slot: slot, batchSize: batchSize, inputs: inputs)
+                    outputs = try await runner.predict(
+                        slot: slot,
+                        contractKey: contractKey,
+                        batchSize: batchSize,
+                        inputs: inputs
+                    )
                 } catch {
                     for spec in inputs {
                         spec.lease.release()
@@ -94,6 +99,8 @@ internal actor SessionRunner {
             guard let slot = ModelSlot(rawValue: req.model) else {
                 throw MidiToScoreError.invalidState("unknown MTS_ModelKind \(req.model)")
             }
+            // Copy contract_key into an owned Swift String BEFORE defer calls mts_next_action_release (Astra H7).
+            let ownedContractKey = req.contract_key.map { String(cString: $0) } ?? slot.contractKey
             guard let inputsPtr = req.inputs else {
                 throw MidiToScoreError.nullPointer("MTS_ModelRequest.inputs is null")
             }
@@ -151,6 +158,7 @@ internal actor SessionRunner {
             return .run(
                 requestID: req.request_id,
                 slot: slot,
+                contractKey: ownedContractKey,
                 batchSize: Int(req.batch_size),
                 inputs: leasedInputs
             )

@@ -1264,13 +1264,18 @@ def test_convert_coreml_precision_contract(tmp_path: Path) -> None:
     forced_plan = {entry["model_key"]: entry for entry in convert_coreml.resolve_conversion_plan(tmp_path, force_fp32=True)}
     assert all(entry["fp16"] is False for entry in forced_plan.values())
 
-    # Honors models.<key>.compute_precision overrides in validated v2 runtime_config.json
-    rcfg["models"]["beat_metre_transformer"]["compute_precision"] = "fp16"
+    # Rejects fp16 on beat_metre_transformer while honoring fp32 override on model2_pass2
+    rcfg_bad_bm = json.loads(json.dumps(rcfg))
+    rcfg_bad_bm["models"]["beat_metre_transformer"]["compute_precision"] = "fp16"
+    (tmp_path / "runtime_config.json").write_text(json.dumps(rcfg_bad_bm, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="must use compute_precision='fp32'"):
+        convert_coreml.resolve_conversion_plan(tmp_path, force_fp32=False)
+
     rcfg["models"]["model2_pass2"]["compute_precision"] = "fp32"
     (tmp_path / "runtime_config.json").write_text(json.dumps(rcfg, indent=2), encoding="utf-8")
 
     cfg_plan = {entry["model_key"]: entry for entry in convert_coreml.resolve_conversion_plan(tmp_path, force_fp32=False)}
-    assert cfg_plan["beat_metre_transformer"]["fp16"] is True
+    assert cfg_plan["beat_metre_transformer"]["fp16"] is False
     assert cfg_plan["model2_pass2"]["fp16"] is False
 
     cfg_forced = {entry["model_key"]: entry for entry in convert_coreml.resolve_conversion_plan(tmp_path, force_fp32=True)}

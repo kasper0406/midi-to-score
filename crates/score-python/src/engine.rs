@@ -18,13 +18,15 @@ use score_domain::score::Score;
 use score_domain::vocabulary::{
     ts_to_written_id, M1_HOP_FRAMES, M1_INPUT_DIM_V7, M1_STRIDE, M1_WINDOW_FRAMES,
     M2_PASS2_EXTRA_DIM_V4, M2_STRIDE_NOTES, M2_WINDOW_NOTES, NUM_DURATION_CLASSES,
-    NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS,
-    NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
+    NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_IBI_BINS_55, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES,
+    NUM_PULSE_GROUPINGS, NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
 };
 use score_domain::RuntimeConfig;
 
 use score_engine::{
-    default_runtime_config_json as rs_default_runtime_config_json, ottava_config_from_runtime,
+    default_runtime_config_json as rs_default_runtime_config_json,
+    default_runtime_config_v1_json as rs_default_runtime_config_v1_json,
+    ottava_config_from_runtime,
     parse_runtime_config_json as rs_parse_runtime_config_json, restore_score_timestamps_native,
     validate_runtime_config_json as rs_validate_runtime_config_json, Engine, M1EmissionsOwned,
     ModelKind, ModelOutputs, ModelRequest, NextAction, PipelineResult, RequestId, ScoreMetadata,
@@ -39,6 +41,7 @@ use score_engraving::{
     SimplifyConfig, SimplifyGridCallbacks, VisualMeasureTime, REPEAT_MAP_SCHEMA_VERSION,
 };
 use score_features::{
+    blend_m1_emissions_log_domain as rs_blend_m1_emissions_log_domain,
     build_dev_window_pass2_extra as rs_build_dev_window_pass2_extra,
     build_model2_pass1_plan as rs_build_model2_pass1_plan,
     build_pass2_extra_features as rs_build_pass2_extra_features,
@@ -46,9 +49,11 @@ use score_features::{
     plan_model1_windows as rs_plan_model1_windows,
     plan_model2_pass2_batches as rs_plan_model2_pass2_batches,
     stitch_model1_predictions as rs_stitch_model1_predictions,
+    stitch_model1_v13_55 as rs_stitch_model1_v13_55,
+    stitch_model1_v14_log_55 as rs_stitch_model1_v14_log_55,
     stitch_model2_pass1_predictions as rs_stitch_model2_pass1_predictions,
     stitch_model2_pass2_predictions as rs_stitch_model2_pass2_predictions, MatrixF32,
-    Model1WindowOutputs,
+    Model1StitchedPredictions55, Model1WindowOutputs,
 };
 use score_rhythm::CandidateRerankDiagnostic;
 
@@ -1294,6 +1299,188 @@ fn default_runtime_config_json() -> PyResult<String> {
 }
 
 #[pyfunction]
+fn default_runtime_config_v1_json() -> PyResult<String> {
+    rs_default_runtime_config_v1_json().map_err(to_py_err)
+}
+
+fn stitched55_to_py_dict(py: Python<'_>, st: Model1StitchedPredictions55) -> PyResult<Py<PyDict>> {
+    let out = PyDict::new(py);
+    let tf = st.total_frames;
+    let tt = st.total_tokens;
+    out.set_item("event_logits", vec_to_py2_f32(py, st.event_logits.data, tf, NUM_EVENT_CLASSES)?)?;
+    out.set_item("event_probs", vec_to_py2_f32(py, st.event_probs.data, tf, NUM_EVENT_CLASSES)?)?;
+    out.set_item("ibi_probs", vec_to_py2_f32(py, st.ibi_probs.data, tf, NUM_IBI_BINS)?)?;
+    out.set_item("ibi_probs_55", vec_to_py2_f32(py, st.ibi_probs_55.data, tf, NUM_IBI_BINS_55)?)?;
+    out.set_item("phase_sc", vec_to_py2_f32(py, st.phase_sc.data, tf, 2)?)?;
+    out.set_item("subframe", vec_to_py1_f32(py, st.subframe))?;
+    out.set_item("subbeat_probs", vec_to_py1_f32(py, st.subbeat_probs))?;
+    out.set_item("grouping_logits", vec_to_py2_f32(py, st.grouping_logits.data, tt, NUM_PULSE_GROUPINGS)?)?;
+    out.set_item("written_ts_logits", vec_to_py2_f32(py, st.written_ts_logits.data, tt, NUM_WRITTEN_TS)?)?;
+    out.set_item("ts_change_probs", vec_to_py1_f32(py, st.ts_change_probs))?;
+    Ok(out.unbind())
+}
+
+fn py_dict_to_stitched55(py: Python<'_>, d: &Bound<'_, PyMapping>) -> PyResult<Model1StitchedPredictions55> {
+    let (ev_l, ev_sh) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "event_logits"))?)?;
+    let (ev_p, _) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "event_probs"))?)?;
+    let (i49, _) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "ibi_probs"))?)?;
+    let (i55, _) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "ibi_probs_55"))?)?;
+    let (ph, _) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "phase_sc"))?)?;
+    let (sf, _) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "subframe"))?)?;
+    let (sb, _) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "subbeat_probs"))?)?;
+    let (grp, grp_sh) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "grouping_logits"))?)?;
+    let (wts, _) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "written_ts_logits"))?)?;
+    let (chg, _) = extract_f32_flat_and_shape(py, &d.get_item(intern!(py, "ts_change_probs"))?)?;
+    let tf = ev_sh.first().copied().unwrap_or(0);
+    let tt = grp_sh.first().copied().unwrap_or(0);
+    Ok(Model1StitchedPredictions55 {
+        total_frames: tf,
+        total_tokens: tt,
+        event_logits: MatrixF32::from_vec(ev_l, tf, NUM_EVENT_CLASSES).map_err(to_py_err)?,
+        event_probs: MatrixF32::from_vec(ev_p, tf, NUM_EVENT_CLASSES).map_err(to_py_err)?,
+        ibi_probs: MatrixF32::from_vec(i49, tf, NUM_IBI_BINS).map_err(to_py_err)?,
+        ibi_probs_55: MatrixF32::from_vec(i55, tf, NUM_IBI_BINS_55).map_err(to_py_err)?,
+        phase_sc: MatrixF32::from_vec(ph, tf, 2).map_err(to_py_err)?,
+        subframe: sf,
+        subbeat_probs: sb,
+        grouping_logits: MatrixF32::from_vec(grp, tt, NUM_PULSE_GROUPINGS).map_err(to_py_err)?,
+        written_ts_logits: MatrixF32::from_vec(wts, tt, NUM_WRITTEN_TS).map_err(to_py_err)?,
+        ts_change_probs: chg,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (total_frames, window_frames, starts, event_logits, ibi_logits, phase_sc, subframe, subbeat_logits, grouping_logits, written_ts_logits, ts_change_logits, *, event_temp=1.0, event_bias=None))]
+#[allow(clippy::too_many_arguments)]
+fn m1_stitch_v13_55<'py>(
+    py: Python<'py>,
+    total_frames: usize,
+    window_frames: usize,
+    starts: Vec<usize>,
+    event_logits: &Bound<'py, PyAny>,
+    ibi_logits: &Bound<'py, PyAny>,
+    phase_sc: &Bound<'py, PyAny>,
+    subframe: &Bound<'py, PyAny>,
+    subbeat_logits: Option<&Bound<'py, PyAny>>,
+    grouping_logits: &Bound<'py, PyAny>,
+    written_ts_logits: &Bound<'py, PyAny>,
+    ts_change_logits: &Bound<'py, PyAny>,
+    event_temp: f64,
+    event_bias: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let ev_flat = flatten_f32_windows(py, event_logits)?;
+    let ibi_flat = flatten_f32_windows(py, ibi_logits)?;
+    let ph_flat = flatten_f32_windows(py, phase_sc)?;
+    let sf_flat = flatten_f32_windows(py, subframe)?;
+    let sb_flat = match subbeat_logits {
+        Some(obj) if !obj.is_none() => Some(flatten_f32_windows(py, obj)?),
+        _ => None,
+    };
+    let grp_flat = flatten_f32_windows(py, grouping_logits)?;
+    let wts_flat = flatten_f32_windows(py, written_ts_logits)?;
+    let chg_flat = flatten_f32_windows(py, ts_change_logits)?;
+    let bias_arr: Option<[f64; 3]> = match event_bias {
+        Some(obj) if !obj.is_none() => {
+            let (v, _) = extract_f64_flat_and_shape(py, obj)?;
+            if v.is_empty() { None } else if v.len() == 3 { Some([v[0], v[1], v[2]]) }
+            else { return Err(PyValueError::new_err(format!("event_bias must have length 3, got {}", v.len()))); }
+        }
+        _ => None,
+    };
+    let st = rs_stitch_model1_v13_55(
+        total_frames,
+        window_frames,
+        &starts,
+        &Model1WindowOutputs {
+            event_logits: &ev_flat,
+            ibi_logits: &ibi_flat,
+            phase_sc: &ph_flat,
+            subframe: &sf_flat,
+            subbeat_logits: sb_flat.as_deref(),
+            grouping_logits: &grp_flat,
+            written_ts_logits: &wts_flat,
+            ts_change_logits: &chg_flat,
+        },
+        event_temp,
+        bias_arr,
+    )
+    .map_err(to_py_err)?;
+    stitched55_to_py_dict(py, st)
+}
+
+#[pyfunction]
+#[pyo3(signature = (total_frames, window_frames, starts, event_logits, ibi_logits, phase_sc, subframe, subbeat_logits, grouping_logits, written_ts_logits, ts_change_logits, *, event_temp=1.0, event_bias=None))]
+#[allow(clippy::too_many_arguments)]
+fn m1_stitch_v14_log_55<'py>(
+    py: Python<'py>,
+    total_frames: usize,
+    window_frames: usize,
+    starts: Vec<usize>,
+    event_logits: &Bound<'py, PyAny>,
+    ibi_logits: &Bound<'py, PyAny>,
+    phase_sc: &Bound<'py, PyAny>,
+    subframe: &Bound<'py, PyAny>,
+    subbeat_logits: Option<&Bound<'py, PyAny>>,
+    grouping_logits: &Bound<'py, PyAny>,
+    written_ts_logits: &Bound<'py, PyAny>,
+    ts_change_logits: &Bound<'py, PyAny>,
+    event_temp: f64,
+    event_bias: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let ev_flat = flatten_f32_windows(py, event_logits)?;
+    let ibi_flat = flatten_f32_windows(py, ibi_logits)?;
+    let ph_flat = flatten_f32_windows(py, phase_sc)?;
+    let sf_flat = flatten_f32_windows(py, subframe)?;
+    let sb_flat = match subbeat_logits {
+        Some(obj) if !obj.is_none() => Some(flatten_f32_windows(py, obj)?),
+        _ => None,
+    };
+    let grp_flat = flatten_f32_windows(py, grouping_logits)?;
+    let wts_flat = flatten_f32_windows(py, written_ts_logits)?;
+    let chg_flat = flatten_f32_windows(py, ts_change_logits)?;
+    let bias_arr: Option<[f64; 3]> = match event_bias {
+        Some(obj) if !obj.is_none() => {
+            let (v, _) = extract_f64_flat_and_shape(py, obj)?;
+            if v.is_empty() { None } else if v.len() == 3 { Some([v[0], v[1], v[2]]) }
+            else { return Err(PyValueError::new_err(format!("event_bias must have length 3, got {}", v.len()))); }
+        }
+        _ => None,
+    };
+    let st = rs_stitch_model1_v14_log_55(
+        total_frames,
+        window_frames,
+        &starts,
+        &Model1WindowOutputs {
+            event_logits: &ev_flat,
+            ibi_logits: &ibi_flat,
+            phase_sc: &ph_flat,
+            subframe: &sf_flat,
+            subbeat_logits: sb_flat.as_deref(),
+            grouping_logits: &grp_flat,
+            written_ts_logits: &wts_flat,
+            ts_change_logits: &chg_flat,
+        },
+        event_temp,
+        bias_arr,
+    )
+    .map_err(to_py_err)?;
+    stitched55_to_py_dict(py, st)
+}
+
+#[pyfunction]
+fn m1_blend_emissions_log_domain(
+    py: Python<'_>,
+    em_a: &Bound<'_, PyMapping>,
+    em_b: &Bound<'_, PyMapping>,
+    w_b: f64,
+) -> PyResult<Py<PyDict>> {
+    let a = py_dict_to_stitched55(py, em_a)?;
+    let b = py_dict_to_stitched55(py, em_b)?;
+    let blended = rs_blend_m1_emissions_log_domain(&a, &b, w_b).map_err(to_py_err)?;
+    stitched55_to_py_dict(py, blended)
+}
+
+#[pyfunction]
 fn validate_runtime_config_json(json_str: &str) -> PyResult<String> {
     rs_validate_runtime_config_json(json_str).map_err(to_py_err)
 }
@@ -2291,6 +2478,19 @@ fn extract_m1_emissions_py(py: Python<'_>, em: &Bound<'_, PyMapping>) -> PyResul
         })
         .unwrap_or(0.0);
 
+    let ibi_55: Option<Vec<f32>> = match em.get_item(intern!(py, "ibi_probs_55")) {
+        Ok(v) if !v.is_none() => {
+            let (arr, sh) = extract_f32_flat_and_shape(py, &v)?;
+            if sh.len() != 2 || sh[0] != total_frames || sh[1] != NUM_IBI_BINS_55 {
+                return Err(PyValueError::new_err(format!(
+                    "emissions['ibi_probs_55'] must have shape [{total_frames}, {NUM_IBI_BINS_55}], got {sh:?}"
+                )));
+            }
+            Some(arr)
+        }
+        _ => None,
+    };
+
     Ok(M1EmissionsOwned {
         total_frames,
         total_tokens,
@@ -2298,6 +2498,7 @@ fn extract_m1_emissions_py(py: Python<'_>, em: &Bound<'_, PyMapping>) -> PyResul
         event_logits: ev_l,
         event_probs: ev_p,
         ibi_probs: ibi_p,
+        ibi_probs_55: ibi_55,
         phase_sc: ph,
         subframe: sf,
         subbeat_probs: sb,
@@ -2343,6 +2544,9 @@ fn pipeline_result_to_py_dict(py: Python<'_>, res: PipelineResult) -> PyResult<P
         ed.set_item("event_logits", vec_to_py2_f32(py, em.event_logits, tf, NUM_EVENT_CLASSES)?)?;
         ed.set_item("event_probs", vec_to_py2_f32(py, em.event_probs, tf, NUM_EVENT_CLASSES)?)?;
         ed.set_item("ibi_probs", vec_to_py2_f32(py, em.ibi_probs, tf, NUM_IBI_BINS)?)?;
+        if let Some(i55) = em.ibi_probs_55 {
+            ed.set_item("ibi_probs_55", vec_to_py2_f32(py, i55, tf, NUM_IBI_BINS_55)?)?;
+        }
         ed.set_item("phase_sc", vec_to_py2_f32(py, em.phase_sc, tf, 2)?)?;
         ed.set_item("subframe", vec_to_py1_f32(py, em.subframe))?;
         ed.set_item("subbeat_probs", vec_to_py1_f32(py, em.subbeat_probs))?;
@@ -2523,7 +2727,7 @@ impl NativeSession {
         let pad_b = pending.batch_size;
         let seq_len = pending.seq_len;
         let parsed = match pending.model_kind {
-            ModelKind::Model1 => {
+            ModelKind::Model1 | ModelKind::Model1Long => {
                 let tw = seq_len / M1_STRIDE;
                 let (ev, ev_sh) = extract_f32_flat_and_shape(
                     py,
@@ -2538,7 +2742,11 @@ impl NativeSession {
                         .get_item(intern!(py, "ibi_logits"))?
                         .ok_or_else(|| PyValueError::new_err("Model1 output missing 'ibi_logits'"))?,
                 )?;
-                expect_shape_3d("ibi_logits", &ibi_sh, pad_b, seq_len, NUM_IBI_BINS)?;
+                if pending.model_kind == ModelKind::Model1Long {
+                    expect_shape_3d("ibi_logits", &ibi_sh, pad_b, seq_len, NUM_IBI_BINS_55)?;
+                } else if expect_shape_3d("ibi_logits", &ibi_sh, pad_b, seq_len, NUM_IBI_BINS).is_err() {
+                    expect_shape_3d("ibi_logits", &ibi_sh, pad_b, seq_len, NUM_IBI_BINS_55)?;
+                }
                 let ph_obj = outputs
                     .get_item(intern!(py, "phase_sc"))?
                     .or(outputs.get_item(intern!(py, "phase_logits"))?)
@@ -2756,6 +2964,10 @@ impl NativeSession {
     }
 }
 
+fn arc_to_vec_f32(arc: std::sync::Arc<Vec<f32>>) -> Vec<f32> {
+    std::sync::Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())
+}
+
 fn request_to_py_dict<'py>(py: Python<'py>, req: ModelRequest) -> PyResult<Py<PyDict>> {
     let d = PyDict::new(py);
     d.set_item("request_id", req.request_id.0)?;
@@ -2764,6 +2976,7 @@ fn request_to_py_dict<'py>(py: Python<'py>, req: ModelRequest) -> PyResult<Py<Py
         ModelKind::BeatMetre => "beat_metre",
         ModelKind::Model2Pass1 => "model2_pass1",
         ModelKind::Model2Pass2 => "model2_pass2",
+        ModelKind::Model1Long => "model1_long",
     };
     d.set_item("model_kind", mk)?;
     d.set_item("contract_key", req.contract_key)?;
@@ -2772,20 +2985,61 @@ fn request_to_py_dict<'py>(py: Python<'py>, req: ModelRequest) -> PyResult<Py<Py
     d.set_item("feature_dim", req.feature_dim)?;
     d.set_item(
         "x",
-        vec_to_py3_f32(py, req.x, req.batch_size, req.seq_len, req.feature_dim)?,
+        vec_to_py3_f32(
+            py,
+            arc_to_vec_f32(req.x),
+            req.batch_size,
+            req.seq_len,
+            req.feature_dim,
+        )?,
     )?;
     d.set_item(
         "valid_mask",
-        vec_to_py2_f32(py, req.valid_mask, req.batch_size, req.seq_len)?,
+        vec_to_py2_f32(
+            py,
+            arc_to_vec_f32(req.valid_mask),
+            req.batch_size,
+            req.seq_len,
+        )?,
     )?;
     if let (Some(xg), Some(gm), Some(gt), Some(gd)) =
         (req.x_global, req.global_mask, req.global_tokens, req.global_dim)
     {
-        d.set_item("x_global", vec_to_py3_f32(py, xg, req.batch_size, gt, gd)?)?;
-        d.set_item("global_mask", vec_to_py2_f32(py, gm, req.batch_size, gt)?)?;
+        d.set_item(
+            "x_global",
+            vec_to_py3_f32(py, arc_to_vec_f32(xg), req.batch_size, gt, gd)?,
+        )?;
+        d.set_item(
+            "global_mask",
+            vec_to_py2_f32(py, arc_to_vec_f32(gm), req.batch_size, gt)?,
+        )?;
     } else {
         d.set_item("x_global", py.None())?;
         d.set_item("global_mask", py.None())?;
+    }
+    if let (Some(ef), Some(et), Some(em), Some(ev_tok), Some(ev_dim)) = (
+        req.ev_feats,
+        req.ev_times,
+        req.ev_mask,
+        req.event_tokens,
+        req.event_dim,
+    ) {
+        d.set_item(
+            "ev_feats",
+            vec_to_py3_f32(py, arc_to_vec_f32(ef), req.batch_size, ev_tok, ev_dim)?,
+        )?;
+        d.set_item(
+            "ev_times",
+            vec_to_py2_f32(py, arc_to_vec_f32(et), req.batch_size, ev_tok)?,
+        )?;
+        d.set_item(
+            "ev_mask",
+            vec_to_py2_f32(py, arc_to_vec_f32(em), req.batch_size, ev_tok)?,
+        )?;
+    } else {
+        d.set_item("ev_feats", py.None())?;
+        d.set_item("ev_times", py.None())?;
+        d.set_item("ev_mask", py.None())?;
     }
     Ok(d.unbind())
 }
@@ -3106,9 +3360,13 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeEngine>()?;
     m.add_class::<NativeSession>()?;
     m.add_function(wrap_pyfunction!(default_runtime_config_json, m)?)?;
+    m.add_function(wrap_pyfunction!(default_runtime_config_v1_json, m)?)?;
     m.add_function(wrap_pyfunction!(validate_runtime_config_json, m)?)?;
     m.add_function(wrap_pyfunction!(m1_plan_windows, m)?)?;
     m.add_function(wrap_pyfunction!(m1_stitch_predictions, m)?)?;
+    m.add_function(wrap_pyfunction!(m1_stitch_v13_55, m)?)?;
+    m.add_function(wrap_pyfunction!(m1_stitch_v14_log_55, m)?)?;
+    m.add_function(wrap_pyfunction!(m1_blend_emissions_log_domain, m)?)?;
     m.add_function(wrap_pyfunction!(m2_build_pass1_plan, m)?)?;
     m.add_function(wrap_pyfunction!(m2_stitch_pass1_predictions, m)?)?;
     m.add_function(wrap_pyfunction!(m2_plan_pass2_batches, m)?)?;

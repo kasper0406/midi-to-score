@@ -320,4 +320,11 @@ final class MidiToScoreTests: XCTestCase {
         let clefs = try XCTUnwrap(withLocks.clefLocks)
         XCTAssertEqual(clefs["2"], [ClefLockRange(startBar: 2, endBar: 7, clef: "treble")])
     }
+
+    func testModel1LongSlotAndBucketContractRouting() {
+        XCTAssertEqual(ModelSlot.model1Long.rawValue, UInt32(MTS_MODEL_MODEL1_LONG.rawValue))
+        XCTAssertEqual(ModelSlot.model1Long.rawValue, 5)
+        XCTAssertEqual(ModelSlot.model1Long.contractKey, "model1_long_beat_tracker")
+        XCTAssertEqual(ModelSlot.model1Long.defaultCoreMLPackageStem, "MidiToScore_BeatTrackerLong")
+    }
 }

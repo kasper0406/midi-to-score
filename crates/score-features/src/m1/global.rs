@@ -1,6 +1,9 @@
 //! Coarse 0.64 s (1.56 Hz) global phrase context pooling and window slicing for Model 1.
 
-use score_domain::vocabulary::{M1_GLOBAL_DIM, M1_STRIDE, NUM_IBI_BINS};
+use score_domain::vocabulary::{
+    M1_GLOBAL_DIM, M1_GLOBAL_DIM_V13, M1_INPUT_DIM_V13, M1_INPUT_DIM_V7, M1_SLOW_COMB_LAGS,
+    M1_STRIDE, NUM_IBI_BINS,
+};
 use score_domain::{ScoreError, ScoreResult};
 
 use crate::MatrixF32;
@@ -247,6 +250,53 @@ pub fn extract_global_context_frames(x_full: &MatrixF32, stride: usize) -> Score
 
     g.normalize_neg_zero();
     Ok(g)
+}
+
+/// Pool `[T, 290]` frames into `[T_g, 70]` by appending stride-pooled `slow_comb_6` (cols `284..290`).
+/// Matches `p7_s4_w6_2_m1_v13.pool_slow_comb_global_70`.
+pub fn extract_global_context_frames_70(
+    x_full_290: &MatrixF32,
+    stride: usize,
+) -> ScoreResult<MatrixF32> {
+    if stride == 0 {
+        return Err(ScoreError::InvalidArgument(
+            "extract_global_context_frames_70 stride must be >= 1".to_string(),
+        ));
+    }
+    let n_f = x_full_290.rows;
+    if n_f == 0 {
+        return Ok(MatrixF32::zeros(0, M1_GLOBAL_DIM_V13));
+    }
+    if x_full_290.cols != M1_INPUT_DIM_V13 {
+        return Err(ScoreError::InvalidArgument(format!(
+            "extract_global_context_frames_70 requires x_full.cols == {M1_INPUT_DIM_V13}, got {}",
+            x_full_290.cols
+        )));
+    }
+    let g64 = extract_global_context_frames(x_full_290, stride)?;
+    let n_g = g64.rows;
+    let mut g70 = MatrixF32::zeros(n_g, M1_GLOBAL_DIM_V13);
+    for gi in 0..n_g {
+        let f_lo = gi * stride;
+        let f_hi = ((gi + 1) * stride).min(n_f);
+        let dst = g70.row_mut(gi);
+        dst[..M1_GLOBAL_DIM].copy_from_slice(g64.row(gi));
+        if f_hi > f_lo {
+            let cnt = (f_hi - f_lo) as f32;
+            let mut sums = [0.0_f32; M1_SLOW_COMB_LAGS];
+            for f in f_lo..f_hi {
+                let row = x_full_290.row(f);
+                for k in 0..M1_SLOW_COMB_LAGS {
+                    sums[k] += row[M1_INPUT_DIM_V7 + k];
+                }
+            }
+            for k in 0..M1_SLOW_COMB_LAGS {
+                dst[M1_GLOBAL_DIM + k] = sums[k] / cnt;
+            }
+        }
+    }
+    g70.normalize_neg_zero();
+    Ok(g70)
 }
 
 /// Slice a fixed-shape `[global_tokens, d_g]` global context window centered on `local_start_frame`.

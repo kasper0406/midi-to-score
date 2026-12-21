@@ -12,10 +12,12 @@ use score_domain::vocabulary::{
 };
 use score_domain::TimeSignature;
 use score_features::{
-    build_model1_targets, compute_cluster_index_periodicity, compute_stream_ioi_and_bt,
-    encode_note_window_features, encode_note_window_features_for_grid, encode_piece_frames,
-    extract_global_context_frames, extract_note_grid_inputs, model1_global_slice_bounds,
-    model1_window_slice_bounds, MatrixF32, Model1Targets,
+    build_model1_targets, compute_cluster_index_periodicity, compute_slow_comb_6,
+    compute_stream_ioi_and_bt, encode_note_window_features, encode_note_window_features_for_grid,
+    encode_piece_frames, encode_piece_frames_with_dim, extract_bm_rich_138,
+    extract_event_clusters_window_v14, extract_global_context_frames,
+    extract_global_context_frames_70, extract_note_grid_inputs, model1_global_slice_bounds,
+    model1_window_slice_bounds, M1SummaryInput, MatrixF32, Model1Targets,
 };
 
 use crate::{extract_f64_1d, extract_notes, extract_pedals, to_py_err, NativeBeatGrid};
@@ -828,14 +830,204 @@ fn features_extract_note_grid_inputs<'py>(
     ))
 }
 
+#[pyfunction]
+#[pyo3(signature = (notes, pedals, feature_dim, *, offset_semantics=0.0, has_pedal_channel=true, total_duration_sec=None))]
+fn features_encode_piece_frames_with_dim<'py>(
+    py: Python<'py>,
+    notes: &Bound<'py, PyAny>,
+    pedals: Option<&Bound<'py, PyAny>>,
+    feature_dim: usize,
+    offset_semantics: f64,
+    has_pedal_channel: bool,
+    total_duration_sec: Option<f64>,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let n_vec = extract_notes(py, notes)?;
+    let p_vec = extract_pedals(py, pedals)?;
+    let mat = py
+        .allow_threads(|| {
+            encode_piece_frames_with_dim(
+                &n_vec,
+                &p_vec,
+                offset_semantics,
+                has_pedal_channel,
+                total_duration_sec,
+                feature_dim,
+            )
+        })
+        .map_err(to_py_err)?;
+    mat_to_pyarray2(py, mat)
+}
+
+#[pyfunction]
+fn features_compute_slow_comb_6<'py>(
+    py: Python<'py>,
+    x_frames: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let x = extract_matrix_f32(x_frames, "x_frames")?;
+    let mat = py
+        .allow_threads(|| compute_slow_comb_6(&x))
+        .map_err(to_py_err)?;
+    mat_to_pyarray2(py, mat)
+}
+
+#[pyfunction]
+#[pyo3(signature = (x_full_290, *, stride=M1_GLOBAL_STRIDE))]
+fn features_extract_global_context_frames_70<'py>(
+    py: Python<'py>,
+    x_full_290: &Bound<'py, PyAny>,
+    stride: usize,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let x = extract_matrix_f32(x_full_290, "x_full_290")?;
+    let mat = py
+        .allow_threads(|| extract_global_context_frames_70(&x, stride))
+        .map_err(to_py_err)?;
+    mat_to_pyarray2(py, mat)
+}
+
+#[pyfunction]
+#[pyo3(signature = (notes, pedals, *, local_start_sec, valid_frames, max_events, gap_sec=0.030))]
+fn features_extract_event_clusters_window_v14<'py>(
+    py: Python<'py>,
+    notes: &Bound<'py, PyAny>,
+    pedals: Option<&Bound<'py, PyAny>>,
+    local_start_sec: f64,
+    valid_frames: usize,
+    max_events: usize,
+    gap_sec: f64,
+) -> PyResult<(
+    Bound<'py, PyArray2<f32>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<f32>>,
+    usize,
+    usize,
+    bool,
+)> {
+    let n_vec = extract_notes(py, notes)?;
+    let p_vec = extract_pedals(py, pedals)?;
+    let out = py
+        .allow_threads(|| {
+            extract_event_clusters_window_v14(
+                &n_vec,
+                &p_vec,
+                local_start_sec,
+                valid_frames,
+                max_events,
+                gap_sec,
+            )
+        })
+        .map_err(to_py_err)?;
+    Ok((
+        mat_to_pyarray2(py, out.ev_feats)?,
+        PyArray1::from_vec(py, out.ev_times),
+        PyArray1::from_vec(py, out.ev_mask),
+        out.raw_count,
+        out.kept_count,
+        out.overflow,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (notes, pedals, beats_sec, *, m1_preds=None, start_beat_index=0, total_piece_beats=None))]
+fn features_extract_bm_rich_138<'py>(
+    py: Python<'py>,
+    notes: &Bound<'py, PyAny>,
+    pedals: Option<&Bound<'py, PyAny>>,
+    beats_sec: &Bound<'py, PyAny>,
+    m1_preds: Option<&Bound<'py, PyAny>>,
+    start_beat_index: usize,
+    total_piece_beats: Option<usize>,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let n_vec = extract_notes(py, notes)?;
+    let p_vec = extract_pedals(py, pedals)?;
+    let b_vec = extract_f64_1d(beats_sec, "beats_sec")?;
+
+    // Optional M1 summary dict (same schema as features_extract_beat_sync_features).
+    let mut ev_p_opt: Option<(Vec<f32>, usize, usize)> = None;
+    let mut grp_opt: Option<(Vec<f32>, usize, usize)> = None;
+    let mut wts_opt: Option<(Vec<f32>, usize, usize)> = None;
+    let mut sb_opt: Option<Vec<f32>> = None;
+    let mut ibi_opt: Option<(Vec<f32>, usize, usize)> = None;
+    let mut chg_opt: Option<Vec<f32>> = None;
+    let mut origin = 0.0_f64;
+    let has_m1 = match m1_preds {
+        Some(obj) if !obj.is_none() => {
+            let d = obj.downcast::<PyDict>()?;
+            if let Some(v) = d.get_item(intern!(py, "event_probs"))? {
+                let m = extract_matrix_f32(&v, "event_probs")?;
+                ev_p_opt = Some((m.data, m.rows, m.cols));
+            }
+            if let Some(v) = d.get_item(intern!(py, "grouping_logits"))? {
+                let m = extract_matrix_f32(&v, "grouping_logits")?;
+                grp_opt = Some((m.data, m.rows, m.cols));
+            }
+            if let Some(v) = d.get_item(intern!(py, "written_ts_logits"))? {
+                let m = extract_matrix_f32(&v, "written_ts_logits")?;
+                wts_opt = Some((m.data, m.rows, m.cols));
+            }
+            if let Some(v) = d.get_item(intern!(py, "subbeat_probs"))? {
+                sb_opt = Some(extract_f32_1d(&v, "subbeat_probs")?);
+            }
+            if let Some(v) = d.get_item(intern!(py, "ibi_probs"))? {
+                let m = extract_matrix_f32(&v, "ibi_probs")?;
+                ibi_opt = Some((m.data, m.rows, m.cols));
+            }
+            if let Some(v) = d.get_item(intern!(py, "ts_change_probs"))? {
+                chg_opt = Some(extract_f32_1d(&v, "ts_change_probs")?);
+            }
+            if let Some(v) = d.get_item(intern!(py, "timeline_origin_sec"))? {
+                if let Ok(arr) = v.extract::<PyReadonlyArray1<'_, f64>>() {
+                    origin = *arr.as_array().first().unwrap_or(&0.0);
+                } else {
+                    origin = v.extract::<f64>().unwrap_or(0.0);
+                }
+            }
+            true
+        }
+        _ => false,
+    };
+
+    let m1_view = if has_m1 {
+        Some(M1SummaryInput {
+            event_probs: ev_p_opt.as_ref().map(|(d, r, c)| (d.as_slice(), *r, *c)),
+            grouping_logits: grp_opt.as_ref().map(|(d, r, c)| (d.as_slice(), *r, *c)),
+            written_ts_logits: wts_opt.as_ref().map(|(d, r, c)| (d.as_slice(), *r, *c)),
+            subbeat_probs: sb_opt.as_deref(),
+            ibi_probs: ibi_opt.as_ref().map(|(d, r, c)| (d.as_slice(), *r, *c)),
+            ts_change_probs: chg_opt.as_deref(),
+            timeline_origin_sec: origin,
+        })
+    } else {
+        None
+    };
+
+    let mat = py
+        .allow_threads(|| {
+            extract_bm_rich_138(
+                &n_vec,
+                &p_vec,
+                &b_vec,
+                m1_view.as_ref(),
+                start_beat_index,
+                total_piece_beats,
+            )
+        })
+        .map_err(to_py_err)?;
+    mat_to_pyarray2(py, mat)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(features_compute_stream_ioi_and_bt, m)?)?;
     m.add_function(wrap_pyfunction!(features_compute_cluster_index_periodicity, m)?)?;
     m.add_function(wrap_pyfunction!(features_encode_piece_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(features_encode_piece_frames_with_dim, m)?)?;
+    m.add_function(wrap_pyfunction!(features_compute_slow_comb_6, m)?)?;
     m.add_function(wrap_pyfunction!(features_build_model1_targets, m)?)?;
     m.add_function(wrap_pyfunction!(features_slice_model1_window, m)?)?;
     m.add_function(wrap_pyfunction!(features_extract_global_context_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(features_extract_global_context_frames_70, m)?)?;
     m.add_function(wrap_pyfunction!(features_slice_model1_global_window, m)?)?;
+    m.add_function(wrap_pyfunction!(features_extract_event_clusters_window_v14, m)?)?;
+    m.add_function(wrap_pyfunction!(features_extract_bm_rich_138, m)?)?;
     m.add_function(wrap_pyfunction!(features_encode_note_window_features, m)?)?;
     m.add_function(wrap_pyfunction!(
         features_encode_note_window_features_for_grid,

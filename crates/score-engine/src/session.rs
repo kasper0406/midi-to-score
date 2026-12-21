@@ -2,6 +2,7 @@
 //! Top-K Model 2 reranking, Final Two-Pass Model 2 decoding, confidence, measure maps, and engraving.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use score_decode::{
     decode_durations_and_voices_coupled, decode_onsets_structured, decode_staves_viterbi,
@@ -24,10 +25,10 @@ use score_domain::silence::{
     DEFAULT_FALLBACK_NOTE_DUR_SEC,
 };
 use score_domain::vocabulary::{
-    nearest_onset_class, FRAME_HOP_SEC, M1_HOP_FRAMES, M1_INPUT_DIM_V7, M1_STRIDE,
-    M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_STRIDE_NOTES, M2_WINDOW_NOTES, NUM_DURATION_CLASSES,
-    NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS,
-    NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
+    nearest_onset_class, BM_FEATURE_DIM_RICH_138, FRAME_HOP_SEC, M1_HOP_FRAMES, M1_INPUT_DIM_V13,
+    M1_INPUT_DIM_V7, M1_STRIDE, M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_STRIDE_NOTES, M2_WINDOW_NOTES,
+    NUM_DURATION_CLASSES, NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_IBI_BINS_55, NUM_ONSET_CLASSES,
+    NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS, NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
 };
 use score_domain::config::OttavaRuntimeConfig;
 use score_domain::{RuntimeConfig, ScoreError, ScoreResult};
@@ -42,12 +43,16 @@ use score_engraving::{
     DIVISIONS_PER_QUARTER, GridInput, LayoutMetadata,
 };
 use score_features::{
-    build_model2_pass1_plan, build_pass2_extra_features, encode_note_window_features,
-    encode_piece_frames, extract_beat_sync_features, extract_note_grid_inputs,
-    plan_beat_metre_windows, plan_model1_windows, plan_model2_pass2_batches,
-    stitch_beat_metre_predictions, stitch_model1_predictions, stitch_model2_pass1_predictions,
-    stitch_model2_pass2_predictions, BeatMetreWindowPlan, M1SummaryInput, MatrixF32,
-    Model1WindowPlan, Model2Pass1Plan, Model2Pass1Stitched, Model2Pass2Batch, Model2Pass2Stitched,
+    apply_m1_calibration_once, blend_m1_emissions_log_domain, build_model2_pass1_plan,
+    build_pass2_extra_features, encode_note_window_features, encode_piece_frames_with_dim,
+    extract_beat_sync_features, extract_bm_rich_138, extract_note_grid_inputs,
+    plan_beat_metre_windows, plan_model1_long_windows, plan_model1_windows,
+    plan_model1_windows_v13, plan_model2_pass2_batches, stitch_beat_metre_predictions,
+    stitch_model1_predictions, stitch_model1_v13_55, stitch_model1_v14_log_55,
+    stitch_model2_pass1_predictions, stitch_model2_pass2_predictions, BeatMetreWindowPlan,
+    M1SummaryInput, MatrixF32, Model1LongWindowPlan, Model1StitchedPredictions55, Model1WindowPlan,
+    Model1WindowPlanV13, Model2Pass1Plan, Model2Pass1Stitched, Model2Pass2Batch,
+    Model2Pass2Stitched,
 };
 use score_rhythm::{
     aggregate_candidate_window_metrics, beat_sequence_key, build_beat_level_confidence,
@@ -56,12 +61,12 @@ use score_rhythm::{
     prepend_opening_beats_for_notes, reconcile_beats_semi_markov,
     reconcile_beats_semi_markov_with_ref, reconcile_beats_topk_with_stats_with_ref,
     refine_grid_with_beat_metre, rerank_beatgrids_with_model2, resolve_downbeat_log_probs,
-    respects_user_locks,
-    score_beatgrid_under_emissions, score_candidate_grid_with_beat_metre,
+    respects_user_locks, score_beatgrid_under_emissions, score_candidate_grid_with_beat_metre,
     select_disputed_note_windows, select_qpb_scale_candidate, select_representative_note_windows,
     BeatMetrePredsView, BeatMetreRefinerConfig, CandidateRerankDiagnostic, EmissionsView,
     M1PriorInputs, M1RefinerInputs, MeasureSpanRow, QpbScaleCandidate, QpbScaleDirection,
-    QpbScaleRepairConfig, ReconcilerConfig, ReconcilerError, RerankCandidate, RerankConfig,
+    QpbScaleRepairConfig, ReconcilerConfig, ReconcilerError, ReconciliationContext,
+    RerankCandidate, RerankConfig,
 };
 
 use crate::timeline::{restore_score_timestamps_native, shift_events_by_origin};
@@ -99,6 +104,9 @@ struct BmCandidateRun {
     wts_windows: Vec<Vec<f64>>,
     oct_windows: Vec<Vec<f64>>,
     target_key: [u8; 16],
+    beats_sec: Vec<f64>,
+    is_nom1_pass: bool,
+    saved_full: Option<BeatMetreOutputsOwned>,
 }
 
 struct RerankBatchState {
@@ -157,6 +165,18 @@ struct QpbScaleRepairState {
 }
 
 enum EngineState {
+    RunModel1Long {
+        plan: Model1LongWindowPlan,
+        batch_idx: usize,
+        collect: M1Collector,
+        x_full: MatrixF32,
+    },
+    RunModel1V13 {
+        plan: Model1WindowPlanV13,
+        batch_idx: usize,
+        collect: M1Collector,
+        long_emissions: Option<Model1StitchedPredictions55>,
+    },
     RunModel1 {
         plan: Model1WindowPlan,
         batch_idx: usize,
@@ -342,6 +362,96 @@ fn bm_outputs_from_stitched(s: &score_features::BeatMetrePredictions) -> BeatMet
     }
 }
 
+/// Exact Rust port of `p7_s4_w7_0_dp_and_taxonomy._blend_bm_weighted`.
+fn blend_bm_weighted(
+    full: &BeatMetreOutputsOwned,
+    nom1: &BeatMetreOutputsOwned,
+    w_nom1: f64,
+) -> BeatMetreOutputsOwned {
+    let w_n = w_nom1.clamp(0.0, 1.0);
+    let w_f = 1.0 - w_n;
+    let n_b = full.n_beats.min(nom1.n_beats);
+
+    let mut db_p = vec![0.0_f32; n_b];
+    let mut db_l = vec![0.0_f32; n_b];
+    for i in 0..n_b {
+        let p = (w_f * (full.downbeat_probs[i] as f64) + w_n * (nom1.downbeat_probs[i] as f64))
+            .clamp(1e-6, 1.0 - 1e-6);
+        db_p[i] = p as f32;
+        db_l[i] = (p / (1.0 - p)).ln() as f32;
+    }
+
+    let mut oct_p = vec![0.0_f32; n_b * 3];
+    let mut oct_l = vec![0.0_f32; n_b * 3];
+    for i in 0..n_b {
+        let b = i * 3;
+        let mut row = [0.0_f64; 3];
+        for c in 0..3 {
+            row[c] = (w_f * (full.octave_probs[b + c] as f64)
+                + w_n * (nom1.octave_probs[b + c] as f64))
+                .clamp(1e-7, 1.0);
+        }
+        let s = (row[0] + row[1] + row[2]).max(1e-12);
+        for c in 0..3 {
+            let p = row[c] / s;
+            oct_p[b + c] = p as f32;
+            oct_l[b + c] = p.clamp(1e-7, 1.0).ln() as f32;
+        }
+    }
+
+    let blend_logit_softmax = |a: &[f32], b: &[f32], cols: usize| -> (Vec<f32>, Vec<f32>) {
+        let mut lg = vec![0.0_f32; n_b * cols];
+        let mut pr = vec![0.0_f32; n_b * cols];
+        let mut tmp = vec![0.0_f64; cols];
+        for i in 0..n_b {
+            let base = i * cols;
+            let mut mx = f64::NEG_INFINITY;
+            for c in 0..cols {
+                let v = w_f * (a[base + c] as f64) + w_n * (b[base + c] as f64);
+                lg[base + c] = v as f32;
+                tmp[c] = v;
+                if v > mx {
+                    mx = v;
+                }
+            }
+            let mut s = 0.0_f64;
+            for c in 0..cols {
+                let e = (tmp[c] - mx).exp();
+                tmp[c] = e;
+                s += e;
+            }
+            let inv = 1.0 / s.max(1e-300);
+            for c in 0..cols {
+                pr[base + c] = (tmp[c] * inv) as f32;
+            }
+        }
+        (lg, pr)
+    };
+
+    let (grp_l, grp_p) = blend_logit_softmax(
+        &full.grouping_logits,
+        &nom1.grouping_logits,
+        NUM_PULSE_GROUPINGS,
+    );
+    let (wts_l, wts_p) = blend_logit_softmax(
+        &full.written_ts_logits,
+        &nom1.written_ts_logits,
+        NUM_WRITTEN_TS,
+    );
+
+    BeatMetreOutputsOwned {
+        n_beats: n_b,
+        downbeat_logits: db_l,
+        downbeat_probs: db_p,
+        grouping_logits: grp_l,
+        grouping_probs: grp_p,
+        written_ts_logits: wts_l,
+        written_ts_probs: wts_p,
+        octave_logits: oct_l,
+        octave_probs: oct_p,
+    }
+}
+
 fn make_collision_free_note_ids(ordered: &[NoteEvent]) -> Vec<String> {
     let mut seen: HashMap<String, usize> = HashMap::with_capacity(ordered.len());
     let mut out = Vec::with_capacity(ordered.len());
@@ -428,6 +538,7 @@ pub struct Session {
     work_locks: Vec<UserOverrideLock>,
     trim_offset_sec: f64,
     m1_emissions: Option<M1EmissionsOwned>,
+    reconcile_ctx: Option<ReconciliationContext>,
     tempo_ref_grid: Option<BeatGridV2>,
     req_tempo_ev: bool,
     cand_grids: Vec<BeatGridV2>,
@@ -465,6 +576,7 @@ impl Session {
             work_locks: Vec::new(),
             trim_offset_sec,
             m1_emissions: None,
+            reconcile_ctx: None,
             tempo_ref_grid: None,
             req_tempo_ev: false,
             cand_grids: Vec::new(),
@@ -545,36 +657,89 @@ impl Session {
             return Ok(sess);
         }
 
-        let include_cluster_per = config.feature_schema.model1_input_dim >= M1_INPUT_DIM_V7;
-        let x_full = encode_piece_frames(
+        let m1_dim = config.feature_schema.model1_input_dim;
+        let x_full = encode_piece_frames_with_dim(
             &sess.work_notes,
             &sess.work_pedals,
             config.offset_semantics,
             true,
             None,
-            include_cluster_per,
-        );
-        let plan = plan_model1_windows(
-            &x_full,
-            M1_WINDOW_FRAMES,
-            M1_HOP_FRAMES,
-            session_config.model1_batch_size,
-            config.feature_schema.model1_input_dim,
-            session_config.model1_global_tokens,
+            m1_dim,
         )?;
-        let total_frames = plan.total_frames;
-        let window_frames = plan.window_frames;
-        let starts = plan.starts.clone();
-        sess.state = EngineState::RunModel1 {
-            plan,
-            batch_idx: 0,
-            collect: M1Collector {
-                total_frames,
-                window_frames,
-                starts,
-                ..M1Collector::default()
-            },
-        };
+        if config.model1.model1_long_enabled {
+            let plan = plan_model1_long_windows(
+                &x_full,
+                &sess.work_notes,
+                &sess.work_pedals,
+                &config.model1.model1_long_buckets,
+                config.model1.cluster_gap_sec,
+            )?;
+            let total_frames = plan.total_frames;
+            let window_frames = plan.window_frames;
+            let starts = plan.starts.clone();
+            sess.state = EngineState::RunModel1Long {
+                plan,
+                batch_idx: 0,
+                collect: M1Collector {
+                    total_frames,
+                    window_frames,
+                    starts,
+                    ..M1Collector::default()
+                },
+                x_full,
+            };
+        } else if m1_dim == M1_INPUT_DIM_V13 && config.feature_schema.model1_event_dim > 0 {
+            let plan = plan_model1_windows_v13(
+                &x_full,
+                &sess.work_notes,
+                &sess.work_pedals,
+                M1_WINDOW_FRAMES,
+                M1_HOP_FRAMES,
+                session_config.model1_batch_size,
+                m1_dim,
+                session_config.model1_global_tokens,
+                config.feature_schema.model1_global_dim,
+                session_config.model1_event_tokens,
+                config.model1.cluster_gap_sec,
+            )?;
+            let total_frames = plan.total_frames;
+            let window_frames = plan.window_frames;
+            let starts = plan.starts.clone();
+            sess.state = EngineState::RunModel1V13 {
+                plan,
+                batch_idx: 0,
+                collect: M1Collector {
+                    total_frames,
+                    window_frames,
+                    starts,
+                    ..M1Collector::default()
+                },
+                long_emissions: None,
+            };
+        } else {
+            let _ = M1_INPUT_DIM_V7;
+            let plan = plan_model1_windows(
+                &x_full,
+                M1_WINDOW_FRAMES,
+                M1_HOP_FRAMES,
+                session_config.model1_batch_size,
+                m1_dim,
+                session_config.model1_global_tokens,
+            )?;
+            let total_frames = plan.total_frames;
+            let window_frames = plan.window_frames;
+            let starts = plan.starts.clone();
+            sess.state = EngineState::RunModel1 {
+                plan,
+                batch_idx: 0,
+                collect: M1Collector {
+                    total_frames,
+                    window_frames,
+                    starts,
+                    ..M1Collector::default()
+                },
+            };
+        }
         sess.prepare_next_request()?;
         Ok(sess)
     }
@@ -710,6 +875,212 @@ impl Session {
 
         match (&mut self.state, expected_kind, outputs) {
             (
+                EngineState::RunModel1Long {
+                    plan,
+                    batch_idx,
+                    collect,
+                    x_full,
+                },
+                ModelKind::Model1Long,
+                ModelOutputs::Model1 {
+                    event_logits,
+                    ibi_logits,
+                    phase_sc,
+                    subframe,
+                    subbeat_logits,
+                    grouping_logits,
+                    written_ts_logits,
+                    ts_change_logits,
+                },
+            ) => {
+                let batch = &plan.batches[*batch_idx];
+                let real_n = batch.real_n;
+                let wf = plan.window_frames;
+                let tw = wf / M1_STRIDE;
+
+                check_exact_len("event_logits", event_logits.len(), pad_b * wf * NUM_EVENT_CLASSES)?;
+                check_exact_len("ibi_logits", ibi_logits.len(), pad_b * wf * NUM_IBI_BINS_55)?;
+                check_exact_len("phase_sc", phase_sc.len(), pad_b * wf * 2)?;
+                check_exact_len("subframe", subframe.len(), pad_b * wf)?;
+                if let Some(ref sb) = subbeat_logits {
+                    check_exact_len("subbeat_logits", sb.len(), pad_b * wf)?;
+                }
+                check_exact_len("grouping_logits", grouping_logits.len(), pad_b * tw * NUM_PULSE_GROUPINGS)?;
+                check_exact_len("written_ts_logits", written_ts_logits.len(), pad_b * tw * NUM_WRITTEN_TS)?;
+                check_exact_len("ts_change_logits", ts_change_logits.len(), pad_b * tw)?;
+
+                self.pending_request = None;
+                collect.event_logits.extend_from_slice(&event_logits[..real_n * wf * NUM_EVENT_CLASSES]);
+                collect.ibi_logits.extend_from_slice(&ibi_logits[..real_n * wf * NUM_IBI_BINS_55]);
+                collect.phase_sc.extend_from_slice(&phase_sc[..real_n * wf * 2]);
+                collect.subframe.extend_from_slice(&subframe[..real_n * wf]);
+                if let Some(sb) = subbeat_logits {
+                    collect.subbeat_logits.get_or_insert_with(Vec::new).extend_from_slice(&sb[..real_n * wf]);
+                }
+                collect.grouping_logits.extend_from_slice(&grouping_logits[..real_n * tw * NUM_PULSE_GROUPINGS]);
+                collect.written_ts_logits.extend_from_slice(&written_ts_logits[..real_n * tw * NUM_WRITTEN_TS]);
+                collect.ts_change_logits.extend_from_slice(&ts_change_logits[..real_n * tw]);
+
+                *batch_idx += 1;
+                if *batch_idx >= plan.batches.len() {
+                    // Exact Astra H1 order: stitch W7-3c1 with temp=1.0, bias=[0,0,0] before blending!
+                    let em_long = stitch_model1_v14_log_55(
+                        collect.total_frames,
+                        collect.window_frames,
+                        &collect.starts,
+                        &score_features::Model1WindowOutputs {
+                            event_logits: &collect.event_logits,
+                            ibi_logits: &collect.ibi_logits,
+                            phase_sc: &collect.phase_sc,
+                            subframe: &collect.subframe,
+                            subbeat_logits: collect.subbeat_logits.as_deref(),
+                            grouping_logits: &collect.grouping_logits,
+                            written_ts_logits: &collect.written_ts_logits,
+                            ts_change_logits: &collect.ts_change_logits,
+                        },
+                        1.0,
+                        None,
+                    )?;
+                    let v13_plan = plan_model1_windows_v13(
+                        x_full,
+                        &self.work_notes,
+                        &self.work_pedals,
+                        M1_WINDOW_FRAMES,
+                        M1_HOP_FRAMES,
+                        self.session_config.model1_batch_size,
+                        self.runtime_config.feature_schema.model1_input_dim,
+                        self.session_config.model1_global_tokens,
+                        self.runtime_config.feature_schema.model1_global_dim,
+                        self.session_config.model1_event_tokens,
+                        self.runtime_config.model1.cluster_gap_sec,
+                    )?;
+                    let tf = v13_plan.total_frames;
+                    let wf_v = v13_plan.window_frames;
+                    let st_v = v13_plan.starts.clone();
+                    self.state = EngineState::RunModel1V13 {
+                        plan: v13_plan,
+                        batch_idx: 0,
+                        collect: M1Collector {
+                            total_frames: tf,
+                            window_frames: wf_v,
+                            starts: st_v,
+                            ..M1Collector::default()
+                        },
+                        long_emissions: Some(em_long),
+                    };
+                }
+                self.prepare_next_request()?;
+            }
+            (
+                EngineState::RunModel1V13 {
+                    plan,
+                    batch_idx,
+                    collect,
+                    long_emissions,
+                },
+                ModelKind::Model1,
+                ModelOutputs::Model1 {
+                    event_logits,
+                    ibi_logits,
+                    phase_sc,
+                    subframe,
+                    subbeat_logits,
+                    grouping_logits,
+                    written_ts_logits,
+                    ts_change_logits,
+                },
+            ) => {
+                let batch = &plan.batches[*batch_idx];
+                let real_n = batch.real_n;
+                let wf = plan.window_frames;
+                let tw = wf / M1_STRIDE;
+
+                check_exact_len("event_logits", event_logits.len(), pad_b * wf * NUM_EVENT_CLASSES)?;
+                check_exact_len("ibi_logits", ibi_logits.len(), pad_b * wf * NUM_IBI_BINS_55)?;
+                check_exact_len("phase_sc", phase_sc.len(), pad_b * wf * 2)?;
+                check_exact_len("subframe", subframe.len(), pad_b * wf)?;
+                if let Some(ref sb) = subbeat_logits {
+                    check_exact_len("subbeat_logits", sb.len(), pad_b * wf)?;
+                }
+                check_exact_len("grouping_logits", grouping_logits.len(), pad_b * tw * NUM_PULSE_GROUPINGS)?;
+                check_exact_len("written_ts_logits", written_ts_logits.len(), pad_b * tw * NUM_WRITTEN_TS)?;
+                check_exact_len("ts_change_logits", ts_change_logits.len(), pad_b * tw)?;
+
+                self.pending_request = None;
+                collect.event_logits.extend_from_slice(&event_logits[..real_n * wf * NUM_EVENT_CLASSES]);
+                collect.ibi_logits.extend_from_slice(&ibi_logits[..real_n * wf * NUM_IBI_BINS_55]);
+                collect.phase_sc.extend_from_slice(&phase_sc[..real_n * wf * 2]);
+                collect.subframe.extend_from_slice(&subframe[..real_n * wf]);
+                if let Some(sb) = subbeat_logits {
+                    collect.subbeat_logits.get_or_insert_with(Vec::new).extend_from_slice(&sb[..real_n * wf]);
+                }
+                collect.grouping_logits.extend_from_slice(&grouping_logits[..real_n * tw * NUM_PULSE_GROUPINGS]);
+                collect.written_ts_logits.extend_from_slice(&written_ts_logits[..real_n * tw * NUM_WRITTEN_TS]);
+                collect.ts_change_logits.extend_from_slice(&ts_change_logits[..real_n * tw]);
+
+                *batch_idx += 1;
+                if *batch_idx >= plan.batches.len() {
+                    let mut em_v13 = stitch_model1_v13_55(
+                        collect.total_frames,
+                        collect.window_frames,
+                        &collect.starts,
+                        &score_features::Model1WindowOutputs {
+                            event_logits: &collect.event_logits,
+                            ibi_logits: &collect.ibi_logits,
+                            phase_sc: &collect.phase_sc,
+                            subframe: &collect.subframe,
+                            subbeat_logits: collect.subbeat_logits.as_deref(),
+                            grouping_logits: &collect.grouping_logits,
+                            written_ts_logits: &collect.written_ts_logits,
+                            ts_change_logits: &collect.ts_change_logits,
+                        },
+                        1.0,
+                        None,
+                    )?;
+                    let final_em = if let Some(em_long) = long_emissions.take() {
+                        let mut blended = blend_m1_emissions_log_domain(
+                            &em_long,
+                            &em_v13,
+                            self.runtime_config.model1.long_blend_weight,
+                        )?;
+                        apply_m1_calibration_once(
+                            &mut blended,
+                            self.runtime_config.model1.event_calib.event_temp,
+                            self.runtime_config.model1.event_calib.event_bias,
+                            Some(&self.runtime_config.model1.prior_logit_offsets),
+                        )?;
+                        blended
+                    } else {
+                        apply_m1_calibration_once(
+                            &mut em_v13,
+                            self.runtime_config.model1.event_calib.event_temp,
+                            self.runtime_config.model1.event_calib.event_bias,
+                            Some(&self.runtime_config.model1.prior_logit_offsets),
+                        )?;
+                        em_v13
+                    };
+                    self.m1_emissions = Some(M1EmissionsOwned {
+                        total_frames: final_em.total_frames,
+                        total_tokens: final_em.total_tokens,
+                        num_written_ts_classes: NUM_WRITTEN_TS,
+                        event_logits: final_em.event_logits.data,
+                        event_probs: final_em.event_probs.data,
+                        ibi_probs: final_em.ibi_probs.data,
+                        ibi_probs_55: Some(final_em.ibi_probs_55.data),
+                        phase_sc: final_em.phase_sc.data,
+                        subframe: final_em.subframe,
+                        subbeat_probs: final_em.subbeat_probs,
+                        grouping_logits: final_em.grouping_logits.data,
+                        written_ts_logits: final_em.written_ts_logits.data,
+                        ts_change_probs: final_em.ts_change_probs,
+                        timeline_origin_sec: 0.0,
+                    });
+                    self.enter_after_model1()?;
+                } else {
+                    self.prepare_next_request()?;
+                }
+            }
+            (
                 EngineState::RunModel1 {
                     plan,
                     batch_idx,
@@ -805,6 +1176,7 @@ impl Session {
                         event_logits: stitched.event_logits.data,
                         event_probs: stitched.event_probs.data,
                         ibi_probs: stitched.ibi_probs.data,
+                        ibi_probs_55: None,
                         phase_sc: stitched.phase_sc.data,
                         subframe: stitched.subframe,
                         subbeat_probs: stitched.subbeat_probs,
@@ -846,14 +1218,54 @@ impl Session {
                 )?;
                 self.pending_request = None;
                 if run.batch_idx >= run.plan.batches.len() {
-                    let completed = active.take().unwrap();
-                    let bm_out = Self::finalize_bm_run(&completed)?;
-                    self.bm_cache.insert(completed.target_key, bm_out);
-                    let next_idx = *cand_idx + 1;
-                    *cand_idx = next_idx;
-                    let pre = std::mem::take(pre_sigs);
-                    let sc = bm_scores.take();
-                    self.advance_bm_candidate_loop(next_idx, pre, sc)?;
+                    let completed_pass = Self::finalize_bm_run(run)?;
+                    let w_nom1 = self.runtime_config.beat_metre.nom1_blend_weight;
+                    if !run.is_nom1_pass && w_nom1 > 0.0 {
+                        let beats = run.beats_sec.clone();
+                        let tkey = run.target_key;
+                        let next_idx_cur = *cand_idx;
+                        let pre = std::mem::take(pre_sigs);
+                        let sc = bm_scores.take();
+                        let mut next_run = self.plan_bm_run(&beats, false)?;
+                        next_run.target_key = tkey;
+                        next_run.is_nom1_pass = true;
+                        next_run.saved_full = Some(completed_pass);
+                        if next_run.plan.batches.is_empty() {
+                            let nom1_out = Self::finalize_bm_run(&next_run)?;
+                            let blended = blend_bm_weighted(
+                                next_run.saved_full.as_ref().unwrap(),
+                                &nom1_out,
+                                w_nom1,
+                            );
+                            self.bm_cache.insert(tkey, blended);
+                            self.advance_bm_candidate_loop(next_idx_cur + 1, pre, sc)?;
+                        } else {
+                            self.state = EngineState::RunBeatMetreForCandidates {
+                                cand_idx: next_idx_cur,
+                                pre_sigs: pre,
+                                bm_scores: sc,
+                                active: Some(next_run),
+                            };
+                            self.prepare_next_request()?;
+                        }
+                    } else {
+                        let completed = active.take().unwrap();
+                        let final_bm_out = if completed.is_nom1_pass {
+                            blend_bm_weighted(
+                                completed.saved_full.as_ref().unwrap(),
+                                &completed_pass,
+                                w_nom1,
+                            )
+                        } else {
+                            completed_pass
+                        };
+                        self.bm_cache.insert(completed.target_key, final_bm_out);
+                        let next_idx = *cand_idx + 1;
+                        *cand_idx = next_idx;
+                        let pre = std::mem::take(pre_sigs);
+                        let sc = bm_scores.take();
+                        self.advance_bm_candidate_loop(next_idx, pre, sc)?;
+                    }
                 } else {
                     self.prepare_next_request()?;
                 }
@@ -1151,10 +1563,47 @@ impl Session {
                 )?;
                 self.pending_request = None;
                 if active.batch_idx >= active.plan.batches.len() {
-                    let bm_out = Self::finalize_bm_run(active)?;
-                    self.bm_cache.insert(active.target_key, bm_out.clone());
-                    let sw = score_wip.take();
-                    self.finalize_grid_and_post(Some(bm_out), sw)?;
+                    let completed_pass = Self::finalize_bm_run(active)?;
+                    let w_nom1 = self.runtime_config.beat_metre.nom1_blend_weight;
+                    if !active.is_nom1_pass && w_nom1 > 0.0 {
+                        let beats = active.beats_sec.clone();
+                        let tkey = active.target_key;
+                        let sw = score_wip.take();
+                        let mut next_run = self.plan_bm_run(&beats, false)?;
+                        next_run.target_key = tkey;
+                        next_run.is_nom1_pass = true;
+                        next_run.saved_full = Some(completed_pass);
+                        if next_run.plan.batches.is_empty() {
+                            let nom1_out = Self::finalize_bm_run(&next_run)?;
+                            let blended = blend_bm_weighted(
+                                next_run.saved_full.as_ref().unwrap(),
+                                &nom1_out,
+                                w_nom1,
+                            );
+                            self.bm_cache.insert(tkey, blended.clone());
+                            self.finalize_grid_and_post(Some(blended), sw)?;
+                        } else {
+                            self.state = EngineState::RunFinalBeatMetre {
+                                active: next_run,
+                                score_wip: sw,
+                            };
+                            self.prepare_next_request()?;
+                        }
+                    } else {
+                        let final_bm_out = if active.is_nom1_pass {
+                            blend_bm_weighted(
+                                active.saved_full.as_ref().unwrap(),
+                                &completed_pass,
+                                w_nom1,
+                            )
+                        } else {
+                            completed_pass
+                        };
+                        self.bm_cache
+                            .insert(active.target_key, final_bm_out.clone());
+                        let sw = score_wip.take();
+                        self.finalize_grid_and_post(Some(final_bm_out), sw)?;
+                    }
                 } else {
                     self.prepare_next_request()?;
                 }
@@ -1205,6 +1654,51 @@ impl Session {
     fn prepare_next_request(&mut self) -> ScoreResult<()> {
         let req_id = self.alloc_req_id();
         let req = match &self.state {
+            EngineState::RunModel1Long { plan, batch_idx, .. } => {
+                let b = &plan.batches[*batch_idx];
+                ModelRequest {
+                    request_id: req_id,
+                    model_kind: ModelKind::Model1Long,
+                    contract_key: plan.contract_key.clone(),
+                    batch_size: b.pad_b,
+                    seq_len: plan.window_frames,
+                    feature_dim: plan.feature_dim,
+                    global_tokens: None,
+                    global_dim: None,
+                    event_tokens: Some(plan.max_events),
+                    event_dim: Some(self.runtime_config.feature_schema.model1_event_dim),
+                    x: Arc::clone(&b.x),
+                    valid_mask: Arc::clone(&b.valid_mask),
+                    x_global: None,
+                    global_mask: None,
+                    ev_feats: b.ev_feats.clone(),
+                    ev_times: b.ev_times.clone(),
+                    ev_mask: b.ev_mask.clone(),
+                }
+            }
+            EngineState::RunModel1V13 { plan, batch_idx, .. } => {
+                let b = &plan.batches[*batch_idx];
+                ModelRequest {
+                    request_id: req_id,
+                    model_kind: ModelKind::Model1,
+                    contract_key: ModelKind::Model1.contract_key().to_string(),
+                    batch_size: b.pad_b,
+                    seq_len: plan.window_frames,
+                    feature_dim: plan.feature_dim,
+                    global_tokens: (plan.global_tokens > 0).then_some(plan.global_tokens),
+                    global_dim: (plan.global_tokens > 0).then_some(plan.global_dim),
+                    event_tokens: (plan.event_tokens > 0).then_some(plan.event_tokens),
+                    event_dim: (plan.event_tokens > 0)
+                        .then_some(self.runtime_config.feature_schema.model1_event_dim),
+                    x: Arc::clone(&b.x),
+                    valid_mask: Arc::clone(&b.valid_mask),
+                    x_global: b.x_global.clone(),
+                    global_mask: b.global_mask.clone(),
+                    ev_feats: b.ev_feats.clone(),
+                    ev_times: b.ev_times.clone(),
+                    ev_mask: b.ev_mask.clone(),
+                }
+            }
             EngineState::RunModel1 { plan, batch_idx, .. } => {
                 let b = &plan.batches[*batch_idx];
                 ModelRequest {
@@ -1224,10 +1718,15 @@ impl Session {
                     } else {
                         None
                     },
-                    x: b.x.clone(),
-                    valid_mask: b.valid_mask.clone(),
-                    x_global: b.x_global.clone(),
-                    global_mask: b.global_mask.clone(),
+                    event_tokens: None,
+                    event_dim: None,
+                    x: Arc::new(b.x.clone()),
+                    valid_mask: Arc::new(b.valid_mask.clone()),
+                    x_global: b.x_global.clone().map(Arc::new),
+                    global_mask: b.global_mask.clone().map(Arc::new),
+                    ev_feats: None,
+                    ev_times: None,
+                    ev_mask: None,
                 }
             }
             EngineState::RunBeatMetreForCandidates {
@@ -1244,10 +1743,15 @@ impl Session {
                     feature_dim: b.feat_dim,
                     global_tokens: None,
                     global_dim: None,
-                    x: b.x_batch.clone(),
-                    valid_mask: b.mask_batch.clone(),
+                    event_tokens: None,
+                    event_dim: None,
+                    x: Arc::new(b.x_batch.clone()),
+                    valid_mask: Arc::new(b.mask_batch.clone()),
                     x_global: None,
                     global_mask: None,
+                    ev_feats: None,
+                    ev_times: None,
+                    ev_mask: None,
                 }
             }
             EngineState::RunRerankPass1 { state, .. } => {
@@ -1262,10 +1766,15 @@ impl Session {
                     feature_dim: M2_PASS1_DIM,
                     global_tokens: None,
                     global_dim: None,
-                    x: x_batch,
-                    valid_mask: m_batch,
+                    event_tokens: None,
+                    event_dim: None,
+                    x: Arc::new(x_batch),
+                    valid_mask: Arc::new(m_batch),
                     x_global: None,
                     global_mask: None,
+                    ev_feats: None,
+                    ev_times: None,
+                    ev_mask: None,
                 }
             }
             EngineState::RunFinalPass1 { collect } => {
@@ -1279,10 +1788,15 @@ impl Session {
                     feature_dim: M2_PASS1_DIM,
                     global_tokens: None,
                     global_dim: None,
-                    x: b.x.clone(),
-                    valid_mask: b.valid_mask.clone(),
+                    event_tokens: None,
+                    event_dim: None,
+                    x: Arc::new(b.x.clone()),
+                    valid_mask: Arc::new(b.valid_mask.clone()),
                     x_global: None,
                     global_mask: None,
+                    ev_feats: None,
+                    ev_times: None,
+                    ev_mask: None,
                 }
             }
             EngineState::RunQpbScaleRepairPass1 { state, .. } => ModelRequest {
@@ -1294,10 +1808,15 @@ impl Session {
                 feature_dim: M2_PASS1_DIM,
                 global_tokens: None,
                 global_dim: None,
-                x: state.x_batch.clone(),
-                valid_mask: state.m_batch.clone(),
+                event_tokens: None,
+                event_dim: None,
+                x: Arc::new(state.x_batch.clone()),
+                valid_mask: Arc::new(state.m_batch.clone()),
                 x_global: None,
                 global_mask: None,
+                ev_feats: None,
+                ev_times: None,
+                ev_mask: None,
             },
             EngineState::RunFinalPass2 { state } => {
                 let b = &state.batches[state.batch_idx];
@@ -1310,10 +1829,15 @@ impl Session {
                     feature_dim: b.pass2_dim,
                     global_tokens: None,
                     global_dim: None,
-                    x: b.x.clone(),
-                    valid_mask: b.valid_mask.clone(),
+                    event_tokens: None,
+                    event_dim: None,
+                    x: Arc::new(b.x.clone()),
+                    valid_mask: Arc::new(b.valid_mask.clone()),
                     x_global: None,
                     global_mask: None,
+                    ev_feats: None,
+                    ev_times: None,
+                    ev_mask: None,
                 }
             }
             _ => return Ok(()),
@@ -1722,68 +2246,132 @@ impl Session {
             .any(|lk| lk.kind == LockKind::TempoScale);
         let ev_len = em.total_frames;
         let reconciler_cfg = to_reconciler_config(&self.runtime_config.reconciler);
-        let view = emissions_view(em);
 
-        if has_tempo_scale && ev_len >= 20 {
-            self.tempo_ref_grid = Some(
-                reconcile_beats_semi_markov(&view, &[], &reconciler_cfg, None)
-                    .map_err(map_rhythm_err)?,
-            );
-            self.req_tempo_ev = true;
-        } else {
-            self.tempo_ref_grid = None;
-            self.req_tempo_ev = false;
-        }
-
-        let use_topk = self.session_config.topk_rerank > 1
-            && (self.session_config.has_model2 || self.session_config.has_beat_metre);
-        let (raw_grids, raw_kinds): (Vec<BeatGridV2>, Vec<String>) = if use_topk {
-            let (hyps, _stats) = reconcile_beats_topk_with_stats_with_ref(
-                &view,
-                if self.work_notes.is_empty() {
-                    None
-                } else {
-                    Some(&self.work_notes)
-                },
-                self.session_config.topk_rerank,
+        // Build ReconciliationContext ONCE per piece from post-blend 55-bin IBI (Astra C2).
+        let mut ctx = if let Some(ref ibi55) = em.ibi_probs_55 {
+            ReconciliationContext::from_emissions_55(
+                &em.event_probs,
+                ibi55,
+                &em.phase_sc,
+                &em.subframe,
+                &em.subbeat_probs,
+                &em.grouping_logits,
+                &em.written_ts_logits,
+                &em.ts_change_probs,
+                em.total_frames,
+                em.total_tokens,
+                0.0,
+                &self.work_notes,
                 &self.work_locks,
-                &reconciler_cfg,
-                None,
-                true,
-                self.tempo_ref_grid.as_ref(),
+                reconciler_cfg,
+                self.runtime_config.model1.auto_slow_tail_prob_thresh,
             )
-            .map_err(map_rhythm_err)?;
-            hyps.into_iter().map(|h| (h.grid, h.kind)).unzip()
         } else {
-            let g = reconcile_beats_semi_markov_with_ref(
-                &view,
-                &self.work_locks,
-                &reconciler_cfg,
-                None,
-                self.tempo_ref_grid.as_ref(),
-            )
-            .map_err(map_rhythm_err)?;
-            (vec![g], vec!["primary".to_string()])
+            ReconciliationContext::identity(0.0, reconciler_cfg, 0.0)
         };
 
-        let pre_sigs: Vec<PostBmGridSig> = raw_grids.iter().map(post_bm_grid_sig).collect();
-        self.cand_grids = raw_grids
-            .into_iter()
-            .map(|g| {
-                prepend_opening_beats_for_notes(
-                    &g,
-                    &self.work_notes,
-                    &self.work_locks,
-                    0.25,
-                    0.15,
-                    0.08,
-                    8,
-                    self.tempo_ref_grid.as_ref(),
-                    self.req_tempo_ev,
+        let run_reconcile = |c: &ReconciliationContext| -> ScoreResult<(
+            Option<BeatGridV2>,
+            bool,
+            Vec<BeatGridV2>,
+            Vec<BeatGridV2>,
+            Vec<String>,
+        )> {
+            let view_phys = emissions_view(em);
+            let view = match &c.virtual_emissions {
+                Some(ve) => ve.as_view(),
+                None => view_phys,
+            };
+            let eff_notes = c.effective_notes(&self.work_notes);
+            let eff_locks = c.effective_locks(&self.work_locks);
+
+            let (t_ref, req_te) = if has_tempo_scale && view.n_frames >= 20 {
+                (
+                    Some(
+                        reconcile_beats_semi_markov(&view, &[], &c.config, None)
+                            .map_err(map_rhythm_err)?,
+                    ),
+                    true,
                 )
-            })
+            } else {
+                (None, false)
+            };
+
+            let use_topk = self.session_config.topk_rerank > 1
+                && (self.session_config.has_model2 || self.session_config.has_beat_metre);
+            let (raw_grids, raw_kinds): (Vec<BeatGridV2>, Vec<String>) = if use_topk {
+                let (hyps, _stats) = reconcile_beats_topk_with_stats_with_ref(
+                    &view,
+                    if eff_notes.is_empty() {
+                        None
+                    } else {
+                        Some(eff_notes)
+                    },
+                    self.session_config.topk_rerank,
+                    eff_locks,
+                    &c.config,
+                    None,
+                    true,
+                    t_ref.as_ref(),
+                )
+                .map_err(map_rhythm_err)?;
+                hyps.into_iter().map(|h| (h.grid, h.kind)).unzip()
+            } else {
+                let g = reconcile_beats_semi_markov_with_ref(
+                    &view,
+                    eff_locks,
+                    &c.config,
+                    None,
+                    t_ref.as_ref(),
+                )
+                .map_err(map_rhythm_err)?;
+                (vec![g], vec!["primary".to_string()])
+            };
+            let prepped: Vec<BeatGridV2> = raw_grids
+                .iter()
+                .map(|g| {
+                    prepend_opening_beats_for_notes(
+                        g,
+                        eff_notes,
+                        eff_locks,
+                        0.25,
+                        0.15,
+                        0.08,
+                        8,
+                        t_ref.as_ref(),
+                        req_te,
+                    )
+                })
+                .collect();
+            Ok((t_ref, req_te, raw_grids, prepped, raw_kinds))
+        };
+
+        let (t_ref_opt, req_te, raw_grids_virt, prepped_grids, raw_kinds) = if ctx.triggered {
+            match run_reconcile(&ctx) {
+                Ok(res) if res.3.first().is_some_and(|g| g.beats_sec.len() >= 4) => res,
+                _ => {
+                    ctx = ReconciliationContext::identity(0.0, reconciler_cfg, ctx.tail_prob_47_55);
+                    run_reconcile(&ctx)?
+                }
+            }
+        } else {
+            run_reconcile(&ctx)?
+        };
+        let _ = ev_len;
+
+        self.tempo_ref_grid = t_ref_opt.map(|rg| ctx.to_physical_grid(&rg, &[]));
+        self.req_tempo_ev = req_te;
+        let pre_sigs: Vec<PostBmGridSig> = raw_grids_virt
+            .iter()
+            .map(|g| post_bm_grid_sig(&ctx.to_physical_grid(g, &self.work_locks)))
             .collect();
+        let phys_grids: Vec<BeatGridV2> = prepped_grids
+            .into_iter()
+            .map(|g| ctx.to_physical_grid(&g, &self.work_locks))
+            .collect();
+        self.cand_grids = phys_grids;
         self.cand_kinds = raw_kinds;
+        self.reconcile_ctx = Some(ctx);
 
         if self.session_config.has_beat_metre {
             let collect_bm_scores = self.cand_grids.len() > 1;
@@ -1799,8 +2387,12 @@ impl Session {
         Ok(())
     }
 
-    fn plan_bm_run(&self, beats_sec: &[f64]) -> ScoreResult<BmCandidateRun> {
-        let em = self.m1_emissions.as_ref();
+    fn plan_bm_run(&self, beats_sec: &[f64], use_m1: bool) -> ScoreResult<BmCandidateRun> {
+        let em = if use_m1 {
+            self.m1_emissions.as_ref()
+        } else {
+            None
+        };
         let m1_sum = em.map(|e| M1SummaryInput {
             event_probs: Some((&e.event_probs, e.total_frames, NUM_EVENT_CLASSES)),
             grouping_logits: Some((&e.grouping_logits, e.total_tokens, NUM_PULSE_GROUPINGS)),
@@ -1815,14 +2407,25 @@ impl Session {
             timeline_origin_sec: e.timeline_origin_sec,
         });
         let feat_dim = self.runtime_config.feature_schema.beat_metre_feature_dim;
-        let feats = extract_beat_sync_features(
-            &self.work_notes,
-            &self.work_pedals,
-            beats_sec,
-            m1_sum.as_ref(),
-            feat_dim,
-            0,
-        )?;
+        let feats = if feat_dim == BM_FEATURE_DIM_RICH_138 {
+            extract_bm_rich_138(
+                &self.work_notes,
+                &self.work_pedals,
+                beats_sec,
+                m1_sum.as_ref(),
+                0,
+                Some(beats_sec.len()),
+            )?
+        } else {
+            extract_beat_sync_features(
+                &self.work_notes,
+                &self.work_pedals,
+                beats_sec,
+                m1_sum.as_ref(),
+                feat_dim,
+                0,
+            )?
+        };
         let max_beats = self
             .runtime_config
             .models
@@ -1849,6 +2452,9 @@ impl Session {
             wts_windows: Vec::new(),
             oct_windows: Vec::new(),
             target_key: beat_sequence_key(beats_sec),
+            beats_sec: beats_sec.to_vec(),
+            is_nom1_pass: !use_m1,
+            saved_full: None,
         })
     }
 
@@ -1950,7 +2556,7 @@ impl Session {
                 cand_idx += 1;
                 continue;
             }
-            let run = self.plan_bm_run(beats)?;
+            let run = self.plan_bm_run(beats, true)?;
             if run.plan.batches.is_empty() {
                 let empty_bm = Self::finalize_bm_run(&run)?;
                 self.bm_cache.insert(bkey, empty_bm);
@@ -2047,14 +2653,21 @@ impl Session {
         if self.cand_grids.len() > 1 {
             let reconciler_cfg = to_reconciler_config(&self.runtime_config.reconciler);
             let em = self.m1_emissions.as_ref().unwrap();
-            let view = emissions_view(em);
+            let view_phys = emissions_view(em);
+            let ctx = self.reconcile_ctx.as_ref();
             for (ci, g_cand) in self.cand_grids.iter_mut().enumerate() {
                 if post_bm_grid_sig(g_cand) != pre_sigs[ci]
                     || !g_cand.debug.contains_key("comparable_dp_score")
                 {
-                    let (comp_tot, comp_pb) =
-                        score_beatgrid_under_emissions(g_cand, &view, &reconciler_cfg, None)
-                            .map_err(map_rhythm_err)?;
+                    let (comp_tot, comp_pb) = if let Some(c) = ctx.filter(|c| c.triggered) {
+                        let g_v = c.to_virtual_grid(g_cand);
+                        let ve = c.virtual_emissions.as_ref().unwrap().as_view();
+                        score_beatgrid_under_emissions(&g_v, &ve, &c.config, None)
+                            .map_err(map_rhythm_err)?
+                    } else {
+                        score_beatgrid_under_emissions(g_cand, &view_phys, &reconciler_cfg, None)
+                            .map_err(map_rhythm_err)?
+                    };
                     g_cand.debug.insert("comparable_dp_score".to_string(), comp_tot);
                     g_cand
                         .debug
@@ -2933,7 +3546,7 @@ impl Session {
             if let Some(cached) = self.bm_cache.get(&bkey).cloned() {
                 return self.finalize_grid_and_post(Some(cached), score_wip);
             }
-            let run = self.plan_bm_run(&work_grid.beats_sec)?;
+            let run = self.plan_bm_run(&work_grid.beats_sec, true)?;
             if !run.plan.batches.is_empty() {
                 self.state = EngineState::RunFinalBeatMetre {
                     active: run,

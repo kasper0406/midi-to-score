@@ -6,7 +6,8 @@ use score_domain::numeric::{
 };
 use score_domain::vocabulary::{
     ibi_bin_centers_f32, FRAME_HOP_SEC, FRAME_RATE_HZ, M1_CLUSTER_PERIODICITY_LAGS, M1_INPUT_DIM,
-    M1_INPUT_DIM_V7, NUM_IBI_BINS,
+    M1_INPUT_DIM_V13, M1_INPUT_DIM_V7, M1_SLOW_COMB_LAGS, NUM_IBI_BINS, SLOW_COMB_LAGS_50HZ,
+    SLOW_COMB_WIN_HALF,
 };
 use score_domain::{NoteEvent, PedalInterval, ScoreError, ScoreResult};
 
@@ -1151,4 +1152,155 @@ pub fn encode_piece_frames(
 
     x.normalize_neg_zero();
     x
+}
+
+/// Exact port of `p7_s4_w6_2_m1_v13.compute_slow_comb_6` for slow IBI bins `49..54` (`w_comb=200`).
+pub fn compute_slow_comb_6(x_frames: &MatrixF32) -> ScoreResult<MatrixF32> {
+    let n_f = x_frames.rows;
+    if n_f > 0 && x_frames.cols < 88 {
+        return Err(ScoreError::InvalidArgument(format!(
+            "compute_slow_comb_6 requires >= 88 channels, got {}",
+            x_frames.cols
+        )));
+    }
+    let mut out = MatrixF32::zeros(n_f, M1_SLOW_COMB_LAGS);
+    if n_f == 0 {
+        return Ok(out);
+    }
+
+    let mut raw_env = Vec::with_capacity(n_f);
+    for f in 0..n_f {
+        let row = x_frames.row(f);
+        let mut s88 = 0.0_f64;
+        for &v in &row[..88] {
+            s88 += v as f64;
+        }
+        let mut s34 = 0.0_f64;
+        for &v in &row[..34] {
+            s34 += v as f64;
+        }
+        raw_env.push((s88 + 0.8 * s34).max(0.0).ln_1p());
+    }
+    let mut env = raw_env.clone();
+    if n_f >= 3 {
+        for f in 1..(n_f - 1) {
+            env[f] = 0.25 * raw_env[f - 1] + 0.50 * raw_env[f] + 0.25 * raw_env[f + 1];
+        }
+    }
+
+    let wc = SLOW_COMB_WIN_HALF.max(1);
+    let mut lo_c = Vec::with_capacity(n_f);
+    let mut hi_c = Vec::with_capacity(n_f);
+    let mut win_len = Vec::with_capacity(n_f);
+    let mut cs_e = vec![0.0_f64; n_f + 1];
+    for f in 0..n_f {
+        let lo = f.saturating_sub(wc);
+        let hi = (f + wc + 1).min(n_f);
+        lo_c.push(lo);
+        hi_c.push(hi);
+        win_len.push((hi - lo) as f64);
+        cs_e[f + 1] = cs_e[f] + env[f];
+    }
+
+    let mut env_c = Vec::with_capacity(n_f);
+    let mut cs_e2 = vec![0.0_f64; n_f + 1];
+    for f in 0..n_f {
+        let ec = env[f] - (cs_e[hi_c[f]] - cs_e[lo_c[f]]) / win_len[f];
+        env_c.push(ec);
+        cs_e2[f + 1] = cs_e2[f] + ec * ec;
+    }
+
+    let mut inv_norm = Vec::with_capacity(n_f);
+    for f in 0..n_f {
+        let e2_sum = (cs_e2[hi_c[f]] - cs_e2[lo_c[f]]).max(0.0);
+        inv_norm.push(if e2_sum > 1e-4 {
+            1.0 / (1.5 * e2_sum).max(1e-4)
+        } else {
+            0.0
+        });
+    }
+
+    let mut comb = vec![0.0_f64; n_f];
+    let mut cs_tmp = vec![0.0_f64; n_f + 1];
+    for (k, &lag) in SLOW_COMB_LAGS_50HZ.iter().enumerate() {
+        let lag2 = 2 * lag;
+        comb.fill(0.0);
+        if lag > 0 && lag < n_f {
+            for f in lag..n_f {
+                comb[f] += 0.5 * env_c[f - lag];
+            }
+            for f in 0..(n_f - lag) {
+                comb[f] += 0.5 * env_c[f + lag];
+            }
+        }
+        if lag2 > 0 && lag2 < n_f {
+            for f in lag2..n_f {
+                comb[f] += 0.25 * env_c[f - lag2];
+            }
+            for f in 0..(n_f - lag2) {
+                comb[f] += 0.25 * env_c[f + lag2];
+            }
+        }
+        for f in 0..n_f {
+            cs_tmp[f + 1] = cs_tmp[f] + env_c[f] * comb[f];
+        }
+        for f in 0..n_f {
+            let val = ((cs_tmp[hi_c[f]] - cs_tmp[lo_c[f]]) * inv_norm[f]).clamp(-1.0, 1.0);
+            out.set(f, k, normalize_zero_f32(val as f32));
+        }
+    }
+
+    Ok(out)
+}
+
+/// Encode a full piece of notes and pedals into `[T, 272]`, `[T, 284]`, or `[T, 290]`.
+pub fn encode_piece_frames_with_dim(
+    notes: &[NoteEvent],
+    pedals: &[PedalInterval],
+    offset_semantics: f64,
+    has_pedal_channel: bool,
+    total_duration_sec: Option<f64>,
+    feature_dim: usize,
+) -> ScoreResult<MatrixF32> {
+    match feature_dim {
+        M1_INPUT_DIM => Ok(encode_piece_frames(
+            notes,
+            pedals,
+            offset_semantics,
+            has_pedal_channel,
+            total_duration_sec,
+            false,
+        )),
+        M1_INPUT_DIM_V7 => Ok(encode_piece_frames(
+            notes,
+            pedals,
+            offset_semantics,
+            has_pedal_channel,
+            total_duration_sec,
+            true,
+        )),
+        M1_INPUT_DIM_V13 => {
+            let x284 = encode_piece_frames(
+                notes,
+                pedals,
+                offset_semantics,
+                has_pedal_channel,
+                total_duration_sec,
+                true,
+            );
+            let c6 = compute_slow_comb_6(&x284)?;
+            let n_f = x284.rows;
+            let mut x290 = MatrixF32::zeros(n_f, M1_INPUT_DIM_V13);
+            for f in 0..n_f {
+                let dst = x290.row_mut(f);
+                dst[..M1_INPUT_DIM_V7].copy_from_slice(x284.row(f));
+                dst[M1_INPUT_DIM_V7..M1_INPUT_DIM_V13].copy_from_slice(c6.row(f));
+            }
+            x290.normalize_neg_zero();
+            Ok(x290)
+        }
+        other => Err(ScoreError::InvalidArgument(format!(
+            "unsupported Model 1 feature_dim {other} (expected 272, 284, or 290)"
+        ))),
+    }
 }

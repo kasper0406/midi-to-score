@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -25,8 +26,15 @@ from ..ottava import (
     DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA,
     DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB,
 )
-from .beat_metre_nnx import BeatMetreConfig, BeatMetreTransformerNNX
+from .beat_metre_nnx import (
+    BeatMetreConfig,
+    BeatMetreEnsembleNNX,
+    BeatMetreTransformerNNX,
+    BeatMetreTransformerV8NNX,
+)
+from .model1_long_nnx import LongHorizonM1V14v2
 from .model1_nnx import Model1Config, SymbolicBeatTrackerNNX, count_parameters
+from .model1_v13_nnx import DualDomainBeatTrackerNNXV13
 from .model2_nnx import (
     NUM_SCALE_CLASSES,
     Model2Config,
@@ -36,15 +44,21 @@ from .model2_nnx import (
 )
 from .vocab import (
     BM_FEATURE_DIM,
+    BM_FEATURE_DIM_RICH_138,
     BM_FEATURE_DIM_V4,
     BM_FEATURE_DIM_V7,
     BM_MAX_BEATS,
     FRAME_HOP_SEC,
     FRAME_RATE_HZ,
+    M1_EVENT_DIM,
+    M1_EVENT_TOKENS_V13,
     M1_GLOBAL_DIM,
+    M1_GLOBAL_DIM_V13,
     M1_GLOBAL_TOKENS,
     M1_INPUT_DIM,
     M1_INPUT_DIM_V7,
+    M1_INPUT_DIM_V13,
+    M1_LONG_BUCKETS,
     M1_STRIDE,
     M1_WINDOW_FRAMES,
     M2_PASS1_DIM,
@@ -56,6 +70,7 @@ from .vocab import (
     NUM_DURATION_CLASSES,
     NUM_EVENT_CLASSES,
     NUM_IBI_BINS,
+    NUM_IBI_BINS_55,
     NUM_ONSET_CLASSES,
     NUM_OTTAVA_CLASSES,
     NUM_PULSE_GROUPINGS,
@@ -69,6 +84,16 @@ def _rust_default_runtime_config() -> Dict[str, Any]:
     return json.loads(_native.default_runtime_config_json())
 
 
+def _rust_default_runtime_config_v1() -> Dict[str, Any]:
+    """Load the authoritative `v1.0.0` (`FINAL_W7`) RuntimeConfig defaults from Rust."""
+    return json.loads(_native.default_runtime_config_v1_json())
+
+
+_M1_LONG_BUCKET_MAP: Dict[str, Tuple[int, int]] = {
+    name: (wf, emax) for name, wf, emax in M1_LONG_BUCKETS
+}
+
+
 _RUST_RUNTIME_DEFAULTS: Dict[str, Any] = _rust_default_runtime_config()
 RUNTIME_CONFIG_SCHEMA_VERSION: int = int(_RUST_RUNTIME_DEFAULTS["schema_version"])
 RUNTIME_CONFIG_ENGINE_ABI: int = int(_RUST_RUNTIME_DEFAULTS["engine_abi"])
@@ -80,18 +105,39 @@ _SUPPORTED_COMPUTE_PRECISIONS = frozenset(
 _SUPPORTED_CONTRACT_DTYPES = frozenset({"float32", "float16", "bfloat16", "int32", "int64", "bool"})
 
 MODEL_IO_CONTRACTS: Dict[str, Dict[str, Any]] = {
+    "model1_long_beat_tracker": {
+        "file_template": "model1_long_{bucket}.mlir",
+        "coreml_package": "MidiToScore_BeatTrackerLong.mlpackage",
+        "compute_precision": "fp16",
+        "required": False,
+        "supported_input_dims": (M1_INPUT_DIM_V13,),
+        "input_names": ("x", "valid_mask", "ev_feats", "ev_times", "ev_mask"),
+        "output_names": (
+            "event_logits",
+            "grouping_logits",
+            "ibi_logits",
+            "phase_sc",
+            "subbeat_logits",
+            "subframe",
+            "ts_change_logits",
+            "written_ts_logits",
+        ),
+    },
     "model1_beat_tracker": {
         "file": "model1_beat_tracker.mlir",
         "coreml_package": "MidiToScore_BeatTracker.mlpackage",
         "compute_precision": "fp16",
         "required": True,
-        "supported_input_dims": (M1_INPUT_DIM, M1_INPUT_DIM_V7),
+        "supported_input_dims": (M1_INPUT_DIM, M1_INPUT_DIM_V7, M1_INPUT_DIM_V13),
         "variants": {
             "local_only": {
                 "input_names": ("x", "valid_mask"),
             },
             "global_context": {
                 "input_names": ("x", "valid_mask", "x_global", "global_mask"),
+            },
+            "v13_dual_domain": {
+                "input_names": ("x", "valid_mask", "x_global", "global_mask", "ev_feats", "ev_times", "ev_mask"),
             },
         },
         "output_names": (
@@ -110,7 +156,7 @@ MODEL_IO_CONTRACTS: Dict[str, Dict[str, Any]] = {
         "coreml_package": "MidiToScore_BeatMetre.mlpackage",
         "compute_precision": "fp32",
         "required": False,
-        "supported_feature_dims": (BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7),
+        "supported_feature_dims": (BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7, BM_FEATURE_DIM_RICH_138),
         "input_names": ("x_beats", "valid_mask"),
         "output_names": (
             "downbeat_logits",
@@ -275,6 +321,7 @@ def resolve_model_io_contract(
     *,
     batch_size: int = 1,
     dtype: Any = jnp.float32,
+    bucket_name: Optional[str] = None,
 ) -> ModelIOContract:
     """Resolve the canonical `MODEL_IO_CONTRACTS` entry and exact tensor shapes/dtypes for an NNX graph."""
     b = _require_pos_int(batch_size, "batch_size")
@@ -287,7 +334,85 @@ def resolve_model_io_contract(
             f"incompatible with requested export dtype={dt_str!r}; instantiate with compute_dtype='float32'."
         )
 
-    if isinstance(model, SymbolicBeatTrackerNNX):
+    if isinstance(model, LongHorizonM1V14v2):
+        spec = MODEL_IO_CONTRACTS["model1_long_beat_tracker"]
+        cfg = model.config
+        if bucket_name is None or bucket_name not in _M1_LONG_BUCKET_MAP:
+            raise ValueError(
+                f"LongHorizonM1V14v2 requires bucket_name in {sorted(_M1_LONG_BUCKET_MAP)}, got {bucket_name!r}"
+            )
+        win, e_tok = _M1_LONG_BUCKET_MAP[bucket_name]
+        n_tok = win // M1_STRIDE
+        d_in = _require_pos_int(cfg.input_dim, "model1_long.input_dim")
+        e_dim = _require_pos_int(cfg.event_dim, "model1_long.event_dim")
+        n_ibi = _require_pos_int(cfg.num_ibi_bins, "model1_long.num_ibi_bins")
+        in_names = tuple(spec["input_names"])
+        in_shapes: Dict[str, Tuple[int, ...]] = {
+            "x": (b, win, d_in),
+            "valid_mask": (b, win),
+            "ev_feats": (b, e_tok, e_dim),
+            "ev_times": (b, e_tok),
+            "ev_mask": (b, e_tok),
+        }
+        out_names = tuple(spec["output_names"])
+        out_shapes: Dict[str, Tuple[int, ...]] = {
+            "event_logits": (b, win, NUM_EVENT_CLASSES),
+            "grouping_logits": (b, n_tok, NUM_PULSE_GROUPINGS),
+            "ibi_logits": (b, win, n_ibi),
+            "phase_sc": (b, win, 2),
+            "subbeat_logits": (b, win),
+            "subframe": (b, win),
+            "ts_change_logits": (b, n_tok),
+            "written_ts_logits": (b, n_tok, NUM_WRITTEN_TS),
+        }
+        dtypes = {name: dt_str for name in (*in_names, *out_names)}
+        return ModelIOContract(
+            model_key=f"model1_long_beat_tracker:{bucket_name}",
+            file=f"model1_long_{bucket_name}.mlir",
+            coreml_package=str(spec["coreml_package"]),
+            compute_precision=str(spec["compute_precision"]),
+            input_names=in_names,
+            output_names=out_names,
+            input_shapes=in_shapes,
+            output_shapes=out_shapes,
+            dtypes=dtypes,
+        )
+
+    elif isinstance(model, DualDomainBeatTrackerNNXV13):
+        spec = MODEL_IO_CONTRACTS["model1_beat_tracker"]
+        cfg = model.config
+        win = _require_pos_int(cfg.window_frames, "model1_v13.window_frames")
+        n_tok = win // M1_STRIDE
+        d_in = _require_pos_int(cfg.input_dim, "model1_v13.input_dim")
+        g_tok = _require_pos_int(cfg.global_tokens, "model1_v13.global_tokens")
+        g_dim = _require_pos_int(cfg.global_dim, "model1_v13.global_dim")
+        e_tok = _require_pos_int(cfg.event_tokens, "model1_v13.event_tokens")
+        e_dim = _require_pos_int(cfg.event_dim, "model1_v13.event_dim")
+        n_ibi = _require_pos_int(cfg.num_ibi_bins, "model1_v13.num_ibi_bins")
+        in_names = tuple(spec["variants"]["v13_dual_domain"]["input_names"])
+        in_shapes = {
+            "x": (b, win, d_in),
+            "valid_mask": (b, win),
+            "x_global": (b, g_tok, g_dim),
+            "global_mask": (b, g_tok),
+            "ev_feats": (b, e_tok, e_dim),
+            "ev_times": (b, e_tok),
+            "ev_mask": (b, e_tok),
+        }
+        out_names = tuple(spec["output_names"])
+        out_shapes = {
+            "event_logits": (b, win, NUM_EVENT_CLASSES),
+            "grouping_logits": (b, n_tok, NUM_PULSE_GROUPINGS),
+            "ibi_logits": (b, win, n_ibi),
+            "phase_sc": (b, win, 2),
+            "subbeat_logits": (b, win),
+            "subframe": (b, win),
+            "ts_change_logits": (b, n_tok),
+            "written_ts_logits": (b, n_tok, NUM_WRITTEN_TS),
+        }
+        model_key = "model1_beat_tracker"
+
+    elif isinstance(model, SymbolicBeatTrackerNNX):
         spec = MODEL_IO_CONTRACTS["model1_beat_tracker"]
         cfg = model.config
         win = _require_pos_int(cfg.window_frames, "model1.window_frames")
@@ -330,7 +455,7 @@ def resolve_model_io_contract(
         }
         model_key = "model1_beat_tracker"
 
-    elif isinstance(model, BeatMetreTransformerNNX):
+    elif isinstance(model, (BeatMetreTransformerNNX, BeatMetreTransformerV8NNX, BeatMetreEnsembleNNX)):
         spec = MODEL_IO_CONTRACTS["beat_metre_transformer"]
         cfg = model.config
         max_b = _require_pos_int(cfg.max_beats, "beat_metre.max_beats")
@@ -419,7 +544,9 @@ def resolve_model_io_contract(
     else:
         raise TypeError(
             f"Unsupported NNX model type {type(model).__name__}; expected one of "
-            "SymbolicBeatTrackerNNX, BeatMetreTransformerNNX, NoteRefinerPass1NNX, NoteRefinerPass2NNX."
+            "LongHorizonM1V14v2, DualDomainBeatTrackerNNXV13, SymbolicBeatTrackerNNX, "
+            "BeatMetreTransformerNNX, BeatMetreTransformerV8NNX, BeatMetreEnsembleNNX, "
+            "NoteRefinerPass1NNX, NoteRefinerPass2NNX."
         )
 
     dtypes = {name: dt_str for name in (*in_names, *out_names)}
@@ -507,18 +634,24 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
         )
 
     fs = cfg.get("feature_schema")
-    expected_fs_keys = {
+    base_fs_keys = {
         "model1_input_dim",
         "beat_metre_feature_dim",
         "model2_pass1_dim",
         "model2_pass2_extra_dim",
     }
-    if not isinstance(fs, Mapping) or set(fs.keys()) != expected_fs_keys:
+    v1_opt_fs_keys = {
+        "model1_global_dim",
+        "model1_ibi_bins",
+        "model1_event_dim",
+        "model1_event_tokens",
+    }
+    if not isinstance(fs, Mapping) or not base_fs_keys.issubset(fs.keys()) or not set(fs.keys()).issubset(base_fs_keys | v1_opt_fs_keys):
         raise ValueError(
-            f"feature_schema must contain exact keys {sorted(expected_fs_keys)}, got "
+            f"feature_schema must contain {sorted(base_fs_keys)} (+ optional {sorted(v1_opt_fs_keys)}), got "
             f"{sorted(fs.keys()) if isinstance(fs, Mapping) else type(fs).__name__}"
         )
-    fs_vals = {k: _require_pos_int(fs[k], f"feature_schema.{k}") for k in expected_fs_keys}
+    fs_vals = {k: _require_pos_int(fs[k], f"feature_schema.{k}") for k in fs.keys()}
 
     if "offset_semantics" not in cfg:
         raise ValueError("runtime_config missing required 'offset_semantics'")
@@ -852,19 +985,26 @@ def export_nnx_to_stablehlo(
     *,
     x_global_shape: Tuple[int, ...] | None = None,
     global_mask_shape: Tuple[int, ...] | None = None,
+    ev_feats_shape: Tuple[int, ...] | None = None,
+    ev_times_shape: Tuple[int, ...] | None = None,
+    ev_mask_shape: Tuple[int, ...] | None = None,
+    bucket_name: Optional[str] = None,
     dtype=jnp.float32,
     platform: str = "cpu",
 ) -> Tuple[jax.export.Exported, str]:
     """Trace an eval-mode Flax NNX model to portable StableHLO MLIR with explicit ordered-tuple outputs."""
     if (x_global_shape is None) != (global_mask_shape is None):
         raise ValueError("x_global_shape and global_mask_shape must both be provided or both be None")
+    ev_flags = (ev_feats_shape is None, ev_times_shape is None, ev_mask_shape is None)
+    if len(set(ev_flags)) != 1:
+        raise ValueError("ev_feats_shape, ev_times_shape, and ev_mask_shape must all be provided or all be None")
     if not isinstance(x_shape, (tuple, list)) or len(x_shape) != 3:
         raise ValueError(f"x_shape must be rank-3 (B, T, D), got {x_shape!r}")
     if not isinstance(mask_shape, (tuple, list)) or len(mask_shape) != 2:
         raise ValueError(f"mask_shape must be rank-2 (B, T), got {mask_shape!r}")
 
     batch_size = _require_pos_int(x_shape[0], "x_shape[0]")
-    contract = resolve_model_io_contract(model, batch_size=batch_size, dtype=dtype)
+    contract = resolve_model_io_contract(model, batch_size=batch_size, dtype=dtype, bucket_name=bucket_name)
 
     x_name, mask_name = contract.input_names[0], contract.input_names[1]
     x_shape_t = tuple(_require_pos_int(d, f"x_shape[{i}]") for i, d in enumerate(x_shape))
@@ -878,7 +1018,9 @@ def export_nnx_to_stablehlo(
             f"{contract.model_key}: mask_shape={mask_shape_t} mismatches contract {contract.input_shapes[mask_name]}"
         )
 
-    has_global = len(contract.input_names) == 4
+    has_global = "x_global" in contract.input_names
+    has_events = "ev_feats" in contract.input_names
+    x_global_shape_t = global_mask_shape_t = None
     if has_global:
         expected_xg = contract.input_shapes["x_global"]
         expected_gm = contract.input_shapes["global_mask"]
@@ -892,12 +1034,24 @@ def export_nnx_to_stablehlo(
             )
             if x_global_shape_t != expected_xg or global_mask_shape_t != expected_gm:
                 raise ValueError(
-                    f"Incompatible global context shapes for two-scale model: got "
-                    f"x_global_shape={x_global_shape_t}, global_mask_shape={global_mask_shape_t}, "
-                    f"expected {expected_xg} and {expected_gm}"
+                    f"Incompatible global context shapes: got {x_global_shape_t}, {global_mask_shape_t}, "
+                    f"expected {expected_xg}, {expected_gm}"
                 )
     elif x_global_shape is not None:
-        raise ValueError("Global context shapes were provided for a local-only model (global_tokens == 0)")
+        raise ValueError("Global context shapes were provided for a model without global inputs")
+
+    ev_f_t = ev_t_t = ev_m_t = None
+    if has_events:
+        ev_f_t = contract.input_shapes["ev_feats"] if ev_feats_shape is None else tuple(_require_pos_int(d, "ev_feats_shape") for d in ev_feats_shape)
+        ev_t_t = contract.input_shapes["ev_times"] if ev_times_shape is None else tuple(_require_pos_int(d, "ev_times_shape") for d in ev_times_shape)
+        ev_m_t = contract.input_shapes["ev_mask"] if ev_mask_shape is None else tuple(_require_pos_int(d, "ev_mask_shape") for d in ev_mask_shape)
+        if ev_f_t != contract.input_shapes["ev_feats"] or ev_t_t != contract.input_shapes["ev_times"] or ev_m_t != contract.input_shapes["ev_mask"]:
+            raise ValueError(
+                f"Incompatible event shapes: got {ev_f_t}, {ev_t_t}, {ev_m_t}, expected "
+                f"{contract.input_shapes['ev_feats']}, {contract.input_shapes['ev_times']}, {contract.input_shapes['ev_mask']}"
+            )
+    elif ev_feats_shape is not None:
+        raise ValueError("Event shapes were provided for a model without event inputs")
 
     graphdef, state = nnx.split(model)
     cast_state = _cast_floating_state(state, dtype)
@@ -919,7 +1073,53 @@ def export_nnx_to_stablehlo(
 
     x_spec = jax.ShapeDtypeStruct(x_shape_t, dtype)
     m_spec = jax.ShapeDtypeStruct(mask_shape_t, dtype)
-    if has_global:
+    if has_global and has_events:
+        @jax.jit
+        def forward_fn_ge(
+            x: jax.Array,
+            valid_mask: jax.Array,
+            x_global: jax.Array,
+            global_mask: jax.Array,
+            ev_feats: jax.Array,
+            ev_times: jax.Array,
+            ev_mask: jax.Array,
+        ):
+            m = nnx.merge(graphdef, cast_state)
+            return _pack_ordered_outputs(
+                m(x, valid_mask, x_global, global_mask, ev_feats, ev_times, ev_mask, deterministic=True, export_mode=True)
+            )
+
+        exported = jax.export.export(forward_fn_ge, platforms=(platform,))(
+            x_spec,
+            m_spec,
+            jax.ShapeDtypeStruct(x_global_shape_t, dtype),
+            jax.ShapeDtypeStruct(global_mask_shape_t, dtype),
+            jax.ShapeDtypeStruct(ev_f_t, dtype),
+            jax.ShapeDtypeStruct(ev_t_t, jnp.float32),
+            jax.ShapeDtypeStruct(ev_m_t, dtype),
+        )
+    elif has_events:
+        @jax.jit
+        def forward_fn_e(
+            x: jax.Array,
+            valid_mask: jax.Array,
+            ev_feats: jax.Array,
+            ev_times: jax.Array,
+            ev_mask: jax.Array,
+        ):
+            m = nnx.merge(graphdef, cast_state)
+            return _pack_ordered_outputs(
+                m(x, valid_mask, ev_feats, ev_times, ev_mask, deterministic=True, export_mode=True)
+            )
+
+        exported = jax.export.export(forward_fn_e, platforms=(platform,))(
+            x_spec,
+            m_spec,
+            jax.ShapeDtypeStruct(ev_f_t, dtype),
+            jax.ShapeDtypeStruct(ev_t_t, jnp.float32),
+            jax.ShapeDtypeStruct(ev_m_t, dtype),
+        )
+    elif has_global:
         @jax.jit
         def forward_fn_g(x: jax.Array, valid_mask: jax.Array, x_global: jax.Array, global_mask: jax.Array):
             m = nnx.merge(graphdef, cast_state)
@@ -1192,14 +1392,449 @@ def run_phase20_smoke_check(
     }
 
 
+def _assert_clean_op_audit(label: str, audit: Mapping[str, int]) -> None:
+    bad = {
+        k: int(audit.get(k, 0))
+        for k in ("while_ops", "dynamic_gather_ops", "scatter_ops", "custom_call_ops")
+        if int(audit.get(k, 0)) != 0
+    }
+    if bad:
+        raise RuntimeError(f"StableHLO op audit failed for {label}: forbidden ops present: {bad}")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _check_fp16_parity_v1_model1(
+    model: nnx.Module,
+    x_np: np.ndarray,
+    mask_np: np.ndarray,
+    *,
+    ev_feats_np: np.ndarray,
+    ev_times_np: np.ndarray,
+    ev_mask_np: np.ndarray,
+    x_global_np: np.ndarray | None = None,
+    global_mask_np: np.ndarray | None = None,
+    rope_extrap: str | None = None,
+) -> Dict[str, float]:
+    """Compare FP32 vs FP16 outputs for `LongHorizonM1V14v2` or `DualDomainBeatTrackerNNXV13`."""
+    graphdef, state = nnx.split(model)
+    state_fp32 = _cast_floating_state(state, jnp.float32)
+    state_fp16 = _cast_floating_state(state, jnp.float16)
+
+    def _run(st, dt):
+        m = nnx.merge(graphdef, st)
+        if x_global_np is not None and global_mask_np is not None:
+            return m(
+                jnp.asarray(x_np, dtype=dt),
+                jnp.asarray(mask_np, dtype=dt),
+                jnp.asarray(x_global_np, dtype=dt),
+                jnp.asarray(global_mask_np, dtype=dt),
+                jnp.asarray(ev_feats_np, dtype=dt),
+                jnp.asarray(ev_times_np, dtype=dt),
+                jnp.asarray(ev_mask_np, dtype=dt),
+                deterministic=True,
+                export_mode=True,
+            )
+        return m(
+            jnp.asarray(x_np, dtype=dt),
+            jnp.asarray(mask_np, dtype=dt),
+            jnp.asarray(ev_feats_np, dtype=dt),
+            jnp.asarray(ev_times_np, dtype=dt),
+            jnp.asarray(ev_mask_np, dtype=dt),
+            deterministic=True,
+            rope_extrap=rope_extrap or "yarn",
+            export_mode=True,
+        )
+
+    out_fp32 = _run(state_fp32, jnp.float32)
+    out_fp16 = _run(state_fp16, jnp.float16)
+    errs: Dict[str, float] = {}
+    for k in out_fp32:
+        a = np.asarray(out_fp32[k], dtype=np.float32)
+        b = np.asarray(out_fp16[k], dtype=np.float32)
+        assert np.all(np.isfinite(b)), f"Non-finite FP16 output in head {k}!"
+        errs[k] = float(np.max(np.abs(a - b)))
+    return errs
+
+
+def build_v1_runtime_config(
+    m1_long: Optional[LongHorizonM1V14v2],
+    m1_long_extra: Optional[Mapping[str, Any]],
+    m1_v13: DualDomainBeatTrackerNNXV13,
+    m1_v13_extra: Optional[Mapping[str, Any]],
+    bm: Optional[nnx.Module],
+    bm_extra: Optional[Mapping[str, Any]],
+    m2: TwoPassNoteRefinerNNX,
+    m2_extra: Optional[Mapping[str, Any]],
+    *,
+    bundle_id: str = "v1.0.0",
+) -> Dict[str, Any]:
+    """Build validated `v1.0.0` (`FINAL_W7`) or standalone v13 `runtime_config.json` from Rust defaults."""
+    cfg = _rust_default_runtime_config_v1()
+    cfg["model_bundle_id"] = str(bundle_id)
+    cfg["model_version"] = str(bundle_id)
+    m2_ext = m2_extra if isinstance(m2_extra, Mapping) else {}
+    m1l_ext = m1_long_extra if isinstance(m1_long_extra, Mapping) else {}
+    m13_ext = m1_v13_extra if isinstance(m1_v13_extra, Mapping) else {}
+    bm_ext = bm_extra if isinstance(bm_extra, Mapping) else {}
+
+    # Update contracts cleanly from live NNX modules
+    models = dict(cfg["models"])
+    if m1_long is not None:
+        for b_name, _wf, _emax in M1_LONG_BUCKETS:
+            c = resolve_model_io_contract(m1_long, batch_size=1, dtype=jnp.float32, bucket_name=b_name)
+            entry = c.to_runtime_dict()
+            entry["rope_extrap"] = str(getattr(m1_long, "rope_extrap", "yarn"))
+            entry["checkpoint_step"] = _to_jsonable(m1l_ext.get("step"))
+            models[c.model_key] = entry
+    else:
+        cfg["model1"]["model1_long_enabled"] = False
+        cfg["model1"]["model1_long_buckets"] = []
+        models = {k: v for k, v in models.items() if not k.startswith("model1_long_beat_tracker:")}
+
+    c_v13 = resolve_model_io_contract(m1_v13, batch_size=1, dtype=jnp.float32)
+    v13_entry = c_v13.to_runtime_dict()
+    v13_entry.update(
+        {
+            "frame_rate_hz": float(FRAME_RATE_HZ),
+            "frame_hop_sec": float(FRAME_HOP_SEC),
+            "stride": int(M1_STRIDE),
+            "checkpoint_step": _to_jsonable(m13_ext.get("step")),
+        }
+    )
+    models["model1_beat_tracker"] = v13_entry
+
+    if bm is not None:
+        c_bm = resolve_model_io_contract(bm, batch_size=1, dtype=jnp.float32)
+        bm_entry = c_bm.to_runtime_dict()
+        bm_entry["compute_precision"] = "fp32"
+        bm_entry["member_names"] = list(getattr(getattr(bm, "config", None), "member_names", ()))
+        bm_entry["checkpoint_step"] = _to_jsonable(bm_ext.get("step"))
+        models["beat_metre_transformer"] = bm_entry
+    else:
+        models.pop("beat_metre_transformer", None)
+
+    c_p1 = resolve_model_io_contract(m2.pass1, batch_size=1, dtype=jnp.float32)
+    p1_entry = c_p1.to_runtime_dict()
+    p1_entry["returns_hidden"] = bool(m2.pass1.config.return_hidden)
+    models["model2_pass1"] = p1_entry
+
+    c_p2 = resolve_model_io_contract(m2.pass2, batch_size=1, dtype=jnp.float32)
+    p2_entry = c_p2.to_runtime_dict()
+    p2_entry.update(
+        {
+            "shared_encoder": bool(getattr(m2.config, "shared_encoder", False)),
+            "full_window_voice_pointer": bool(m2.pass2.config.full_window_voice_pointer),
+            "enable_ottava_head": bool(m2.pass2.config.enable_ottava_head),
+            "pass2_extra_dim": int(m2.pass2.config.pass2_extra_dim),
+            "use_voice_rel_bias": bool(m2.pass2.config.use_voice_rel_bias),
+            "ottava_logits_dim": int(NUM_OTTAVA_CLASSES) if bool(m2.pass2.config.enable_ottava_head) else 0,
+            "voice_logits_dim": int(c_p2.output_shapes["voice_logits"][-1]),
+            "checkpoint_step": _to_jsonable(m2_ext.get("step")),
+        }
+    )
+    models["model2_pass2"] = p2_entry
+    cfg["models"] = models
+
+    # Update feature_schema from live models
+    cfg["feature_schema"] = {
+        "model1_input_dim": int(m1_v13.config.input_dim),
+        "model1_global_dim": int(m1_v13.config.global_dim),
+        "model1_ibi_bins": int(m1_v13.config.num_ibi_bins),
+        "model1_event_dim": int(m1_v13.config.event_dim),
+        "model1_event_tokens": int(m1_v13.config.event_tokens),
+        "beat_metre_feature_dim": int(bm.config.feature_dim) if bm is not None else int(cfg["feature_schema"]["beat_metre_feature_dim"]),
+        "model2_pass1_dim": int(m2.pass1.config.input_dim),
+        "model2_pass2_extra_dim": int(m2.pass2.config.pass2_extra_dim),
+    }
+    # Overlay checkpoint calibration / refiner / rerank overrides consistently with eval_m2._build_runtime_config_v2
+    cal = m13_ext.get("calibration") if isinstance(m13_ext.get("calibration"), Mapping) else {}
+    raw_ev_cal = m13_ext.get("event_calib")
+    if not isinstance(raw_ev_cal, Mapping):
+        raw_ev_cal = cal.get("event_calib") if isinstance(cal.get("event_calib"), Mapping) else {}
+    ev_temp = raw_ev_cal.get("event_temp", cal.get("event_temp", m13_ext.get("event_temp")))
+    if ev_temp is not None:
+        cfg["model1"]["event_calib"]["event_temp"] = _coerce_finite_float(ev_temp, "model1.event_calib.event_temp")
+    ev_bias = raw_ev_cal.get("event_bias", cal.get("event_bias", m13_ext.get("event_bias")))
+    if ev_bias is not None and len(ev_bias) == NUM_EVENT_CLASSES:
+        cfg["model1"]["event_calib"]["event_bias"] = [_coerce_finite_float(x, "event_bias") for x in ev_bias]
+    raw_priors = m13_ext.get("prior_logit_offsets")
+    if not isinstance(raw_priors, Mapping):
+        raw_priors = cal.get("prior_logit_offsets")
+    if isinstance(raw_priors, Mapping):
+        cfg["model1"]["prior_logit_offsets"] = {
+            str(k): [_coerce_finite_float(x, f"prior_logit_offsets.{k}") for x in v]
+            for k, v in raw_priors.items()
+        }
+    raw_rec = m13_ext.get("reconciler_config")
+    if not isinstance(raw_rec, Mapping):
+        raw_rec = cal.get("reconciler_config")
+    if isinstance(raw_rec, Mapping):
+        cfg["reconciler"] = _coerce_typed_section_overlay(cfg["reconciler"], raw_rec, section_name="reconciler")
+    raw_rerank = m2_ext.get("rerank_config") if isinstance(m2_ext.get("rerank_config"), Mapping) else m2_ext.get("rerank")
+    if isinstance(raw_rerank, Mapping):
+        cfg["rerank"] = _coerce_typed_section_overlay(cfg["rerank"], raw_rerank, section_name="rerank")
+    raw_bm_ref = bm_ext.get("refiner_config") if isinstance(bm_ext.get("refiner_config"), Mapping) else bm_ext.get("beat_metre_refiner")
+    if isinstance(raw_bm_ref, Mapping):
+        cfg["beat_metre_refiner"] = _coerce_typed_section_overlay(
+            cfg["beat_metre_refiner"], raw_bm_ref, section_name="beat_metre_refiner"
+        )
+
+    rust_ottava = cfg["ottava"]
+    ottava_cfg: Dict[str, float] = {
+        "neural_weight": float(
+            DEFAULT_OTTAVA_NEURAL_WEIGHT if rust_ottava.get("neural_weight") is None else rust_ottava["neural_weight"]
+        ),
+        "neural_weight_8va": float(
+            DEFAULT_OTTAVA_NEURAL_WEIGHT_8VA
+            if rust_ottava.get("neural_weight_8va") is None
+            else rust_ottava["neural_weight_8va"]
+        ),
+        "neural_weight_8vb": float(
+            DEFAULT_OTTAVA_NEURAL_WEIGHT_8VB
+            if rust_ottava.get("neural_weight_8vb") is None
+            else rust_ottava["neural_weight_8vb"]
+        ),
+        "cost_8va": float(rust_ottava["cost_8va"]),
+        "cost_8vb": float(rust_ottava["cost_8vb"]),
+        "bias_8va": float(rust_ottava["bias_8va"]),
+        "bias_8vb": float(rust_ottava["bias_8vb"]),
+    }
+    raw_ottava = m2_ext.get("ottava") if isinstance(m2_ext.get("ottava"), Mapping) else m2_ext.get("ottava_config")
+    if isinstance(raw_ottava, Mapping):
+        for k, v in raw_ottava.items():
+            if k in ottava_cfg:
+                ottava_cfg[k] = _coerce_finite_float(v, f"ottava.{k}")
+    cfg["ottava"] = ottava_cfg
+
+    return validate_runtime_config(cfg)
+
+
+def export_v1_bundle_checkpoints(
+    model1_long_ckpt: Optional[Path],
+    model1_ckpt: Path,
+    model2_ckpt: Path,
+    save_mlir_dir: Path,
+    *,
+    beat_metre_ckpt: Optional[Path] = None,
+    bundle_id: str = "v1.0.0",
+) -> dict:
+    """Export all `v1.0.0` (or standalone v13) StableHLO graphs, enforce 0 forbidden ops, and write `runtime_config.json` + `MANIFEST.json`."""
+    from .beat_metre_nnx import load_beat_metre_checkpoint
+    from .model1_long_nnx import load_model1_long_checkpoint
+    from .model1_v13_nnx import load_model1_v13_checkpoint
+    from .train_model2 import load_model2_checkpoint
+
+    save_mlir_dir = Path(save_mlir_dir)
+    save_mlir_dir.mkdir(parents=True, exist_ok=True)
+
+    m1_long, m1l_extra = (
+        load_model1_long_checkpoint(model1_long_ckpt, export_mode=True, export_q_chunk=512)
+        if model1_long_ckpt is not None
+        else (None, None)
+    )
+    m1_v13, m13_extra = load_model1_v13_checkpoint(model1_ckpt, export_mode=True)
+    m2, m2_extra = load_model2_checkpoint(model2_ckpt)
+    bm, bm_extra = load_beat_metre_checkpoint(beat_metre_ckpt) if beat_metre_ckpt is not None else (None, None)
+
+    audits: Dict[str, Dict[str, int]] = {}
+    mlirs: Dict[str, str] = {}
+    params_map: Dict[str, int] = {}
+
+    if m1_long is not None:
+        for b_name, wf, emax in M1_LONG_BUCKETS:
+            fname = f"model1_long_{b_name}.mlir"
+            _, mlir_txt = export_nnx_to_stablehlo(
+                m1_long,
+                (1, wf, int(m1_long.config.input_dim)),
+                (1, wf),
+                ev_feats_shape=(1, emax, int(m1_long.config.event_dim)),
+                ev_times_shape=(1, emax),
+                ev_mask_shape=(1, emax),
+                bucket_name=b_name,
+                dtype=jnp.float32,
+                platform="cpu",
+            )
+            aud = audit_stablehlo_mlir(mlir_txt)
+            _assert_clean_op_audit(fname, aud)
+            (save_mlir_dir / fname).write_text(mlir_txt, encoding="utf-8")
+            mlirs[fname] = mlir_txt
+            audits[fname] = aud
+            params_map[fname] = int(count_parameters(m1_long))
+
+    _, mlir_v13 = export_nnx_to_stablehlo(
+        m1_v13,
+        (1, int(m1_v13.config.window_frames), int(m1_v13.config.input_dim)),
+        (1, int(m1_v13.config.window_frames)),
+        x_global_shape=(1, int(m1_v13.config.global_tokens), int(m1_v13.config.global_dim)),
+        global_mask_shape=(1, int(m1_v13.config.global_tokens)),
+        ev_feats_shape=(1, int(m1_v13.config.event_tokens), int(m1_v13.config.event_dim)),
+        ev_times_shape=(1, int(m1_v13.config.event_tokens)),
+        ev_mask_shape=(1, int(m1_v13.config.event_tokens)),
+        dtype=jnp.float32,
+        platform="cpu",
+    )
+    aud_v13 = audit_stablehlo_mlir(mlir_v13)
+    _assert_clean_op_audit("model1_beat_tracker.mlir", aud_v13)
+    (save_mlir_dir / "model1_beat_tracker.mlir").write_text(mlir_v13, encoding="utf-8")
+    audits["model1_beat_tracker.mlir"] = aud_v13
+    params_map["model1_beat_tracker.mlir"] = int(count_parameters(m1_v13))
+
+    if bm is not None:
+        bm_max_b = int(bm.config.max_beats)
+        bm_dim = int(bm.config.feature_dim)
+        _, mlir_bm = export_nnx_to_stablehlo(
+            bm, (1, bm_max_b, bm_dim), (1, bm_max_b), dtype=jnp.float32, platform="cpu"
+        )
+        aud_bm = audit_stablehlo_mlir(mlir_bm)
+        _assert_clean_op_audit("beat_metre_transformer.mlir", aud_bm)
+        (save_mlir_dir / "beat_metre_transformer.mlir").write_text(mlir_bm, encoding="utf-8")
+        audits["beat_metre_transformer.mlir"] = aud_bm
+        params_map["beat_metre_transformer.mlir"] = int(count_parameters(bm))
+    else:
+        (save_mlir_dir / "beat_metre_transformer.mlir").unlink(missing_ok=True)
+
+    p1_win, p1_dim = int(m2.pass1.config.window_notes), int(m2.pass1.config.input_dim)
+    p2_win, p2_dim = int(m2.pass2.config.window_notes), int(m2.pass2.config.input_dim)
+    _, mlir_p1 = export_nnx_to_stablehlo(m2.pass1, (1, p1_win, p1_dim), (1, p1_win), dtype=jnp.float32, platform="cpu")
+    aud_p1 = audit_stablehlo_mlir(mlir_p1)
+    _assert_clean_op_audit("model2_pass1.mlir", aud_p1)
+    (save_mlir_dir / "model2_pass1.mlir").write_text(mlir_p1, encoding="utf-8")
+    audits["model2_pass1.mlir"] = aud_p1
+    params_map["model2_pass1.mlir"] = int(count_parameters(m2.pass1))
+
+    _, mlir_p2 = export_nnx_to_stablehlo(m2.pass2, (1, p2_win, p2_dim), (1, p2_win), dtype=jnp.float32, platform="cpu")
+    aud_p2 = audit_stablehlo_mlir(mlir_p2)
+    _assert_clean_op_audit("model2_pass2.mlir", aud_p2)
+    (save_mlir_dir / "model2_pass2.mlir").write_text(mlir_p2, encoding="utf-8")
+    audits["model2_pass2.mlir"] = aud_p2
+    params_map["model2_pass2.mlir"] = int(count_parameters(m2.pass2))
+
+    # FP16 parity spot check on XS bucket (if present), M1_v13, and M2 Pass 1/2 (BM stays strictly FP32).
+    rng = np.random.default_rng(42)
+    parity: Dict[str, Dict[str, float]] = {}
+    if m1_long is not None:
+        xs_name, xs_wf, xs_emax = M1_LONG_BUCKETS[0]
+        x_xs = rng.uniform(0.0, 1.0, size=(1, xs_wf, int(m1_long.config.input_dim))).astype(np.float32)
+        m_xs = np.zeros((1, xs_wf), dtype=np.float32)
+        m_xs[:, : min(640, xs_wf)] = 1.0
+        ef_xs = rng.uniform(-0.5, 0.5, size=(1, xs_emax, int(m1_long.config.event_dim))).astype(np.float32)
+        et_xs = np.sort(rng.uniform(0.0, 12.0, size=(1, xs_emax)).astype(np.float32), axis=1)
+        em_xs = np.zeros((1, xs_emax), dtype=np.float32)
+        em_xs[:, : min(96, xs_emax)] = 1.0
+        parity[f"model1_long_{xs_name}_fp16_max_abs_err"] = _check_fp16_parity_v1_model1(
+            m1_long,
+            x_xs,
+            m_xs,
+            ev_feats_np=ef_xs,
+            ev_times_np=et_xs,
+            ev_mask_np=em_xs,
+            rope_extrap=str(getattr(m1_long, "rope_extrap", "yarn")),
+        )
+
+    v13_wf = int(m1_v13.config.window_frames)
+    v13_gt = int(m1_v13.config.global_tokens)
+    v13_et = int(m1_v13.config.event_tokens)
+    x_v13 = rng.uniform(0.0, 1.0, size=(1, v13_wf, int(m1_v13.config.input_dim))).astype(np.float32)
+    m_v13 = np.zeros((1, v13_wf), dtype=np.float32)
+    m_v13[:, : min(320, v13_wf)] = 1.0
+    xg_v13 = rng.uniform(0.0, 1.0, size=(1, v13_gt, int(m1_v13.config.global_dim))).astype(np.float32)
+    gm_v13 = np.zeros((1, v13_gt), dtype=np.float32)
+    gm_v13[:, v13_gt // 4 : (3 * v13_gt) // 4] = 1.0
+    ef_v13 = rng.uniform(-0.5, 0.5, size=(1, v13_et, int(m1_v13.config.event_dim))).astype(np.float32)
+    et_v13 = np.sort(rng.uniform(0.0, 6.0, size=(1, v13_et)).astype(np.float32), axis=1)
+    em_v13 = np.zeros((1, v13_et), dtype=np.float32)
+    em_v13[:, : min(64, v13_et)] = 1.0
+    parity["model1_v13_fp16_max_abs_err"] = _check_fp16_parity_v1_model1(
+        m1_v13,
+        x_v13,
+        m_v13,
+        x_global_np=xg_v13,
+        global_mask_np=gm_v13,
+        ev_feats_np=ef_v13,
+        ev_times_np=et_v13,
+        ev_mask_np=em_v13,
+    )
+
+    x2_p1 = rng.uniform(-1.0, 1.0, size=(1, p1_win, p1_dim)).astype(np.float32)
+    x2_p2 = _make_sample_pass2_inputs(m2, rng)
+    mask2 = np.zeros((1, p1_win), dtype=np.float32)
+    mask2[:, : min(97, p1_win)] = 1.0
+    parity["model2_pass1_fp16_max_abs_err"] = check_fp16_parity(m2.pass1, x2_p1, mask2)
+    parity["model2_pass2_fp16_max_abs_err"] = check_fp16_parity(m2.pass2, x2_p2, mask2)
+
+    runtime_cfg = build_v1_runtime_config(
+        m1_long, m1l_extra, m1_v13, m13_extra, bm, bm_extra, m2, m2_extra, bundle_id=bundle_id
+    )
+    runtime_cfg_path = save_mlir_dir / "runtime_config.json"
+    runtime_cfg_path.write_text(json.dumps(runtime_cfg, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+    files_meta = {}
+    for fname in sorted(list(audits.keys()) + ["runtime_config.json"]):
+        fp = save_mlir_dir / fname
+        files_meta[fname] = {
+            "sha256": _sha256_file(fp),
+            "bytes": int(fp.stat().st_size),
+            "params": params_map.get(fname),
+            "audit": audits.get(fname),
+        }
+
+    manifest = {
+        "schema_version": 2,
+        "bundle_id": str(bundle_id),
+        "architecture": "FINAL_W7",
+        "files": files_meta,
+        "parity": parity,
+    }
+    manifest_path = save_mlir_dir / "MANIFEST.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return {
+        "bundle_id": str(bundle_id),
+        "mlir_dir": str(save_mlir_dir),
+        "runtime_config_path": str(runtime_cfg_path),
+        "manifest_path": str(manifest_path),
+        "n_mlir_files": len(audits),
+        "audits": audits,
+        "params": params_map,
+        "parity": parity,
+    }
+
+
 def export_trained_checkpoints(
     model1_ckpt: Path,
     model2_ckpt: Path,
     save_mlir_dir: Path,
     *,
     beat_metre_ckpt: Optional[Path] = None,
+    model1_long_ckpt: Optional[Path] = None,
 ) -> dict:
     """Export trained checkpoints to StableHLO CPU MLIR, write `runtime_config.json`, & verify FP16 parity."""
+    if model1_long_ckpt is not None:
+        return export_v1_bundle_checkpoints(
+            model1_long_ckpt,
+            model1_ckpt,
+            model2_ckpt,
+            save_mlir_dir,
+            beat_metre_ckpt=beat_metre_ckpt,
+        )
+    import pickle
+
+    with Path(model1_ckpt).open("rb") as f:
+        _peek = pickle.load(f)
+    if isinstance(_peek, Mapping) and _peek.get("arch") == "DualDomainM1V13":
+        return export_v1_bundle_checkpoints(
+            None,
+            model1_ckpt,
+            model2_ckpt,
+            save_mlir_dir,
+            beat_metre_ckpt=beat_metre_ckpt,
+        )
     from .beat_metre_nnx import load_beat_metre_checkpoint
     from .train_model1 import load_model1_checkpoint
     from .train_model2 import load_model2_checkpoint
@@ -1319,6 +1954,7 @@ if __name__ == "__main__":
     import json
 
     p = argparse.ArgumentParser(description="Export v0.1.0 Flax NNX models to StableHLO MLIR and verify FP16 parity.")
+    p.add_argument("--model1-long-ckpt", type=Path, default=None)
     p.add_argument("--model1-ckpt", type=Path, default=None)
     p.add_argument("--model2-ckpt", type=Path, default=None)
     p.add_argument("--beat-metre-ckpt", type=Path, default=None)
@@ -1327,7 +1963,11 @@ if __name__ == "__main__":
 
     if args.model1_ckpt and args.model2_ckpt:
         res = export_trained_checkpoints(
-            args.model1_ckpt, args.model2_ckpt, args.output_dir, beat_metre_ckpt=args.beat_metre_ckpt
+            args.model1_ckpt,
+            args.model2_ckpt,
+            args.output_dir,
+            beat_metre_ckpt=args.beat_metre_ckpt,
+            model1_long_ckpt=args.model1_long_ckpt,
         )
     elif args.model1_ckpt or args.model2_ckpt:
         raise ValueError("Pass both --model1-ckpt and --model2-ckpt, or neither for the smoke check.")

@@ -14,6 +14,7 @@ Evaluates:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import time
@@ -108,11 +109,16 @@ from .train_model2 import (
 )
 from .vocab import (
     BM_FEATURE_DIM,
+    BM_FEATURE_DIM_RICH_138,
     BM_FEATURE_DIM_V4,
     BM_FEATURE_DIM_V7,
     FRAME_HOP_SEC,
+    M1_EVENT_TOKENS_V13,
+    M1_GLOBAL_DIM,
+    M1_GLOBAL_DIM_V13,
     M1_INPUT_DIM,
     M1_INPUT_DIM_V7,
+    M1_INPUT_DIM_V13,
     M2_PASS1_DIM,
     M2_PASS2_EXTRA_DIM,
     M2_PASS2_EXTRA_DIM_V3,
@@ -237,24 +243,48 @@ def _resolve_model2_pass2_extra_dim(model2) -> int:
     return M2_PASS2_EXTRA_DIM_V4
 
 
+def _is_v1_model1_stack(
+    model1=None,
+    model1_long=None,
+    precomputed_emissions: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    if model1_long is not None:
+        return True
+    if model1 is not None:
+        cfg1 = getattr(model1, "config", None)
+        if int(getattr(cfg1, "input_dim", 0) or 0) == M1_INPUT_DIM_V13:
+            return True
+    if isinstance(precomputed_emissions, Mapping) and precomputed_emissions.get("ibi_probs_55") is not None:
+        return True
+    return False
+
+
 def _is_standard_model_dims(
     *,
     precomputed_emissions: Optional[Mapping[str, Any]],
     model1=None,
+    model1_long=None,
     beat_metre_model=None,
     model2=None,
 ) -> bool:
     """Return True when active models satisfy authoritative `RuntimeConfig` tensor contracts."""
+    if precomputed_emissions is None and model1_long is not None:
+        cfg_l = getattr(model1_long, "config", None)
+        if int(getattr(cfg_l, "input_dim", 0) or 0) != M1_INPUT_DIM_V13:
+            return False
     if precomputed_emissions is None and model1 is not None:
         cfg1 = getattr(model1, "config", None)
         in1 = int(getattr(cfg1, "input_dim", M1_INPUT_DIM_V7) or M1_INPUT_DIM_V7)
-        g1 = int(getattr(cfg1, "global_dim", 64) or 64)
-        if in1 not in (M1_INPUT_DIM, M1_INPUT_DIM_V7) or g1 != 64:
+        g1 = int(getattr(cfg1, "global_dim", M1_GLOBAL_DIM) or M1_GLOBAL_DIM)
+        if in1 == M1_INPUT_DIM_V13:
+            if g1 != M1_GLOBAL_DIM_V13:
+                return False
+        elif in1 not in (M1_INPUT_DIM, M1_INPUT_DIM_V7) or g1 != M1_GLOBAL_DIM:
             return False
     if beat_metre_model is not None:
         cfg_bm = getattr(beat_metre_model, "config", None)
         bm_dim = int(getattr(cfg_bm, "feature_dim", 96) or 96)
-        if bm_dim not in (BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7):
+        if bm_dim not in (BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7, BM_FEATURE_DIM_RICH_138):
             return False
     if model2 is not None:
         p1_cfg = getattr(getattr(model2, "pass1", None), "config", None)
@@ -285,6 +315,8 @@ def _build_runtime_config_v2(
     *,
     model1=None,
     model1_extra: Optional[Mapping[str, Any]] = None,
+    model1_long=None,
+    model1_long_extra: Optional[Mapping[str, Any]] = None,
     model2=None,
     model2_extra: Optional[Mapping[str, Any]] = None,
     beat_metre_model=None,
@@ -292,10 +324,25 @@ def _build_runtime_config_v2(
     reconciler_cfg: ReconcilerConfig,
     rerank_cfg: RerankConfig,
     offset_semantics: float = 0.0,
+    precomputed_emissions: Optional[Mapping[str, Any]] = None,
+    explicit_reconciler_override: bool = True,
 ) -> str:
     """Build and validate a `RuntimeConfig` v2 JSON payload matching checkpoints and CLI flags."""
-    cfg = json.loads(_native.default_runtime_config_json())
+    use_v1 = _is_v1_model1_stack(
+        model1=model1,
+        model1_long=model1_long,
+        precomputed_emissions=precomputed_emissions,
+    )
+    cfg = json.loads(
+        _native.default_runtime_config_v1_json() if use_v1 else _native.default_runtime_config_json()
+    )
     cfg["offset_semantics"] = float(offset_semantics)
+    if use_v1 and model1_long is None:
+        cfg["model1"]["model1_long_enabled"] = False
+        cfg["models"] = {
+            k: v for k, v in cfg.get("models", {}).items() if not k.startswith("model1_long_beat_tracker:")
+        }
+    _ = model1_long_extra
 
     fs = cfg["feature_schema"]
     models_map = cfg.get("models", {})
@@ -375,9 +422,13 @@ def _build_runtime_config_v2(
     raw_ev_cal = m1_ex.get("event_calib")
     if not isinstance(raw_ev_cal, Mapping):
         raw_ev_cal = cal.get("event_calib") if isinstance(cal.get("event_calib"), Mapping) else {}
-    ev_temp = raw_ev_cal.get("event_temp", cal.get("event_temp", m1_ex.get("event_temp", 1.0)))
+    default_ev_temp = float(cfg["model1"]["event_calib"]["event_temp"])
+    ev_temp = raw_ev_cal.get("event_temp", cal.get("event_temp", m1_ex.get("event_temp")))
+    if ev_temp is not None:
+        cfg["model1"]["event_calib"]["event_temp"] = float(ev_temp)
+    else:
+        cfg["model1"]["event_calib"]["event_temp"] = default_ev_temp
     ev_bias = raw_ev_cal.get("event_bias", cal.get("event_bias", m1_ex.get("event_bias")))
-    cfg["model1"]["event_calib"]["event_temp"] = float(1.0 if ev_temp is None else ev_temp)
     if ev_bias is not None and len(ev_bias) == 3:
         cfg["model1"]["event_calib"]["event_bias"] = [float(x) for x in ev_bias]
 
@@ -389,7 +440,8 @@ def _build_runtime_config_v2(
             str(k): [float(x) for x in v] for k, v in raw_priors.items()
         }
 
-    _overlay_mapping_fields(cfg["reconciler"], asdict(reconciler_cfg))
+    if not use_v1 or explicit_reconciler_override:
+        _overlay_mapping_fields(cfg["reconciler"], asdict(reconciler_cfg))
     _overlay_mapping_fields(cfg["rerank"], asdict(rerank_cfg))
 
     if isinstance(beat_metre_extra, Mapping):
@@ -461,15 +513,68 @@ def _session_model_kwargs(
     return kwargs
 
 
+_CANONICAL_M1_KEYS = (
+    "event_logits",
+    "grouping_logits",
+    "ibi_logits",
+    "phase_sc",
+    "subbeat_logits",
+    "subframe",
+    "ts_change_logits",
+    "written_ts_logits",
+)
+
+
+@functools.partial(jax.jit, static_argnums=(0, 7, 8))
+def _pure_predict_batch_model1_long(gdef, state, x, vm, ef, et, em, rope_extrap: str, export_mode: bool):
+    ml = nnx.merge(gdef, state)
+    out_raw = ml(
+        x,
+        vm,
+        ef,
+        et,
+        em,
+        deterministic=True,
+        rope_extrap=rope_extrap,
+        export_mode=export_mode,
+    )
+    return {k: out_raw[k] for k in _CANONICAL_M1_KEYS if k in out_raw}
+
+
+@functools.partial(jax.jit, static_argnums=(0, 9))
+def _pure_predict_batch_model1_v13(gdef, state, x, vm, xg, gm, ef, et, em, export_mode: bool):
+    m13 = nnx.merge(gdef, state)
+    out_raw = m13(
+        x,
+        vm,
+        xg,
+        gm,
+        ef,
+        et,
+        em,
+        deterministic=True,
+        export_mode=export_mode,
+    )
+    return {k: out_raw[k] for k in _CANONICAL_M1_KEYS if k in out_raw}
+
+
 def _run_native_session_with_jax(
     sess: "_native.NativeSession",
     *,
     model1=None,
+    model1_long=None,
+    model1_long_extra: Optional[Mapping[str, Any]] = None,
     beat_metre_model=None,
     model2=None,
 ) -> Dict[str, Any]:
     """Drive a resumable `NativeSession` through JAX/NNX batch forward passes."""
     m1_split = nnx.split(model1) if isinstance(model1, nnx.Module) else None
+    m1l_split = nnx.split(model1_long) if isinstance(model1_long, nnx.Module) else None
+    m1l_rope = str(
+        (model1_long_extra or {}).get("rope_extrap", getattr(model1_long, "rope_extrap", "yarn"))
+    )
+    m1l_export_mode = bool(getattr(model1_long, "export_mode", False))
+    m1_export_mode = bool(getattr(model1, "export_mode", False))
     bm_split = nnx.split(beat_metre_model) if isinstance(beat_metre_model, nnx.Module) else None
     p1_split = (
         nnx.split(model2.pass1)
@@ -494,12 +599,77 @@ def _run_native_session_with_jax(
         x_j = jnp.asarray(req["x"], dtype=jnp.float32)
         m_j = jnp.asarray(req["valid_mask"], dtype=jnp.float32)
 
-        if kind == "model1":
+        if kind == "model1_long":
+            if model1_long is None:
+                raise ValueError("model1_long is required for Model1Long stage.")
+            ef_j = jnp.asarray(req["ev_feats"], dtype=jnp.float32)
+            et_j = jnp.asarray(req["ev_times"], dtype=jnp.float32)
+            em_j = jnp.asarray(req["ev_mask"], dtype=jnp.float32)
+            if m1l_split is not None:
+                out = _pure_predict_batch_model1_long(
+                    m1l_split[0],
+                    m1l_split[1],
+                    x_j,
+                    m_j,
+                    ef_j,
+                    et_j,
+                    em_j,
+                    m1l_rope,
+                    m1l_export_mode,
+                )
+            else:
+                out_raw = model1_long(
+                    x_j,
+                    m_j,
+                    ef_j,
+                    et_j,
+                    em_j,
+                    deterministic=True,
+                    rope_extrap=m1l_rope,
+                    export_mode=m1l_export_mode,
+                )
+                out = {k: out_raw[k] for k in _CANONICAL_M1_KEYS if k in out_raw}
+        elif kind == "model1":
             if model1 is None:
                 raise ValueError("model1 is required when precomputed_emissions is None.")
             xg_raw = req.get("x_global")
             gm_raw = req.get("global_mask")
-            if xg_raw is not None and gm_raw is not None:
+            ef_raw = req.get("ev_feats")
+            et_raw = req.get("ev_times")
+            em_raw = req.get("ev_mask")
+            if ef_raw is not None and et_raw is not None and em_raw is not None:
+                xg_j = jnp.asarray(xg_raw, dtype=jnp.float32)
+                gm_j = jnp.asarray(gm_raw, dtype=jnp.float32)
+                ef_j = jnp.asarray(ef_raw, dtype=jnp.float32)
+                et_j = jnp.asarray(et_raw, dtype=jnp.float32)
+                em_j = jnp.asarray(em_raw, dtype=jnp.float32)
+                if m1_split is not None:
+                    out = _pure_predict_batch_model1_v13(
+                        m1_split[0],
+                        m1_split[1],
+                        x_j,
+                        m_j,
+                        xg_j,
+                        gm_j,
+                        ef_j,
+                        et_j,
+                        em_j,
+                        m1_export_mode,
+                    )
+                else:
+                    out_raw = model1(
+                        x_j,
+                        m_j,
+                        xg_j,
+                        gm_j,
+                        ef_j,
+                        et_j,
+                        em_j,
+                        deterministic=True,
+                        export_mode=m1_export_mode,
+                    )
+                    out = {k: out_raw[k] for k in _CANONICAL_M1_KEYS if k in out_raw}
+            elif xg_raw is not None and gm_raw is not None:
                 xg_j = jnp.asarray(xg_raw, dtype=jnp.float32)
                 gm_j = jnp.asarray(gm_raw, dtype=jnp.float32)
                 if (
@@ -684,6 +854,8 @@ def _run_production_pipeline(
     *,
     model1=None,
     model1_extra: Optional[dict] = None,
+    model1_long=None,
+    model1_long_extra: Optional[Mapping[str, Any]] = None,
     model2=None,
     model2_extra: Optional[Mapping[str, Any]] = None,
     beat_metre_model=None,
@@ -696,6 +868,7 @@ def _run_production_pipeline(
     lead_margin_sec: float = DEFAULT_LEAD_MARGIN_SEC,
     tail_margin_sec: float = DEFAULT_TAIL_MARGIN_SEC,
     use_rust: bool = True,
+    require_native_session: bool = False,
     precomputed_emissions: Optional[Dict[str, np.ndarray]] = None,
     trim_silence: bool = True,
     title: str = "",
@@ -712,15 +885,41 @@ def _run_production_pipeline(
         and _is_standard_model_dims(
             precomputed_emissions=precomputed_emissions,
             model1=model1,
+            model1_long=model1_long,
             beat_metre_model=beat_metre_model,
             model2=model2,
         )
         and (precomputed_emissions is not None or _upstream_hooks_unpatched())
     )
+    if require_native_session and not can_native:
+        raise RuntimeError(
+            "require_native_session=True, but NativeSession fast path was disabled "
+            "(check model dims, use_rust=True, and unpatched hooks)."
+        )
+    if not can_native and _is_v1_model1_stack(
+        model1=model1,
+        model1_long=model1_long,
+        precomputed_emissions=precomputed_emissions,
+    ):
+        raise RuntimeError(
+            "v1.0.0 Model 1 stack requires NativeSession (use_rust=True with unpatched hooks)."
+        )
     if can_native:
+        explicit_reconciler_override = reconciler_cfg is not None or (
+            isinstance(model1_extra, Mapping)
+            and (
+                isinstance(model1_extra.get("reconciler_config"), Mapping)
+                or (
+                    isinstance(model1_extra.get("calibration"), Mapping)
+                    and isinstance(model1_extra["calibration"].get("reconciler_config"), Mapping)
+                )
+            )
+        )
         cfg_json = _build_runtime_config_v2(
             model1=model1,
             model1_extra=model1_extra,
+            model1_long=model1_long,
+            model1_long_extra=model1_long_extra,
             model2=model2,
             model2_extra=model2_extra,
             beat_metre_model=beat_metre_model,
@@ -728,6 +927,8 @@ def _run_production_pipeline(
             reconciler_cfg=resolved_reconciler_cfg,
             rerank_cfg=resolved_rerank_cfg,
             offset_semantics=offset_semantics,
+            precomputed_emissions=precomputed_emissions,
+            explicit_reconciler_override=explicit_reconciler_override,
         )
         engine = _native.NativeEngine(cfg_json)
         if precomputed_emissions is None:
@@ -768,6 +969,8 @@ def _run_production_pipeline(
         raw = _run_native_session_with_jax(
             sess,
             model1=model1,
+            model1_long=model1_long,
+            model1_long_extra=model1_long_extra,
             beat_metre_model=beat_metre_model,
             model2=model2,
         )
@@ -1181,6 +1384,8 @@ def infer_production_beatgrid(
     *,
     model1=None,
     model1_extra: Optional[dict] = None,
+    model1_long=None,
+    model1_long_extra: Optional[Mapping[str, Any]] = None,
     model2=None,
     model2_extra: Optional[Mapping[str, Any]] = None,
     beat_metre_model=None,
@@ -1193,6 +1398,7 @@ def infer_production_beatgrid(
     lead_margin_sec: float = DEFAULT_LEAD_MARGIN_SEC,
     tail_margin_sec: float = DEFAULT_TAIL_MARGIN_SEC,
     use_rust: bool = True,
+    require_native_session: bool = False,
     precomputed_emissions: Optional[Dict[str, np.ndarray]] = None,
     trim_silence: bool = True,
     return_aux: bool = False,
@@ -1203,6 +1409,8 @@ def infer_production_beatgrid(
         pedals,
         model1=model1,
         model1_extra=model1_extra,
+        model1_long=model1_long,
+        model1_long_extra=model1_long_extra,
         model2=model2,
         model2_extra=model2_extra,
         beat_metre_model=beat_metre_model,
@@ -1215,6 +1423,7 @@ def infer_production_beatgrid(
         lead_margin_sec=lead_margin_sec,
         tail_margin_sec=tail_margin_sec,
         use_rust=use_rust,
+        require_native_session=require_native_session,
         precomputed_emissions=precomputed_emissions,
         trim_silence=trim_silence,
         full_score=False,
@@ -1228,6 +1437,8 @@ def score_piece_m2(
     *,
     model1,
     model1_extra: dict,
+    model1_long=None,
+    model1_long_extra: Optional[Mapping[str, Any]] = None,
     model2=None,
     model2_extra: Optional[Mapping[str, Any]] = None,
     beat_metre_model=None,
@@ -1242,6 +1453,7 @@ def score_piece_m2(
     lead_margin_sec: float = DEFAULT_LEAD_MARGIN_SEC,
     tail_margin_sec: float = DEFAULT_TAIL_MARGIN_SEC,
     use_rust: bool = True,
+    require_native_session: bool = False,
     precomputed_emissions: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[ScoreResult, BeatGridV2]:
     """Run the full neural + semi-Markov reconciler (+ BeatMetre + Top-K rerank + Model 2) pipeline."""
@@ -1250,6 +1462,8 @@ def score_piece_m2(
         pedals,
         model1=model1,
         model1_extra=model1_extra,
+        model1_long=model1_long,
+        model1_long_extra=model1_long_extra,
         model2=model2,
         model2_extra=model2_extra,
         beat_metre_model=beat_metre_model,
@@ -1262,6 +1476,7 @@ def score_piece_m2(
         lead_margin_sec=lead_margin_sec,
         tail_margin_sec=tail_margin_sec,
         use_rust=use_rust,
+        require_native_session=require_native_session,
         precomputed_emissions=precomputed_emissions,
         title=title,
         composer=composer,

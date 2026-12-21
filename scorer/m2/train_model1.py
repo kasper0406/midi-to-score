@@ -2254,9 +2254,13 @@ def save_nnx_checkpoint(path: Path, model: nnx.Module, config: Model1Config, ext
     tmp.replace(path)
 
 
-def load_model1_checkpoint(path: Path) -> Tuple[SymbolicBeatTrackerNNX, dict]:
+def load_model1_checkpoint(path: Path):
     with Path(path).open("rb") as f:
         payload = pickle.load(f)
+    if payload.get("arch") == "DualDomainM1V13":
+        from .model1_v13_nnx import load_model1_v13_checkpoint
+
+        return load_model1_v13_checkpoint(path)
     raw_cfg = {k: v for k, v in payload["config"].items() if k in Model1Config.__dataclass_fields__}
     raw_cfg["compute_dtype"] = "float32"
     cfg = Model1Config(**raw_cfg)
