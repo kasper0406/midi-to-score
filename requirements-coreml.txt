@@ -1,0 +1,11 @@
+# Optional macOS Core ML export and parity-verification dependencies.
+# Install alongside JAX and the core runtime dependencies on macOS:
+#   pip install jax -r requirements.txt -r requirements-coreml.txt
+#
+# Used by:
+#   python convert_coreml.py --mlir-dir ./stablehlo --output-dir ./coreml_models
+#   python scripts/verify_ios_coreml_parity.py --coreml-dir ./coreml_models
+#
+# Note: `convert_coreml.py --validate-only` runs on Linux or macOS without these packages.
+coremltools>=8.0  # Required for ct.target.iOS18 and multifunction .mlpackage export
+stablehlo-coreml
