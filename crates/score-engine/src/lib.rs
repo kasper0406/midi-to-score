@@ -1344,11 +1344,13 @@ mod tests {
             assert!(!measure_xml(&xml, m).contains("<key>"), "key re-declared in m{m}");
         }
         // a lock that starts at a trailing measure resolves (it used to be "no_bars")
-        let lock = clef_lock(2, ClefKind::Treble, start(n_down + 1) - 0.3, None);
+        // Staff 2 is already in treble clef on black_key_notes() with decay_tau=1.0, so lock Bass
+        // to force an explicit clef change in measure n_down + 1.
+        let lock = clef_lock(2, ClefKind::Bass, start(n_down + 1) - 0.3, None);
         let res = run_long_tail_session(vec![lock]);
         assert_eq!(res.metadata.notation_locks[0].bars, Some((n_down, n_print)));
         let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
-        assert_eq!(clef_sign(measure_xml(&xml, n_down + 1), 2), Some("G"));
+        assert_eq!(clef_sign(measure_xml(&xml, n_down + 1), 2), Some("F"));
 
         // open-ended key lock beginning in the trailing measures; bounded lock ending before them
         let res = run_long_tail_session(vec![key_lock(2, KeyMode::Major, start(n_down + 1) - 0.3, None)]);
@@ -1621,14 +1623,14 @@ mod tests {
         assert_eq!(res_gate.work_grid_v2.debug.get("dn_selector_ran").copied(), Some(0.0));
         assert_eq!(res_gate.work_grid_v2.debug.get("dn_selector_mlp_ran").copied(), Some(0.0));
 
-        // Case 3: Deterministic non-dedup dual-tempo signal with default blend (0.35) -> EXACTLY 4 BM calls!
+        // Case 3: Deterministic non-dedup dual-tempo signal with default blend (0.35) -> EXACTLY 3 BM calls (lazy nom1)!
         let (res_sel, m1_s, bm_s, m2_s) = run_case(1, 0.0, 0.35, false);
         assert_eq!(m1_s, 0);
         assert!(m2_s <= 1, "dn_level_selector must NOT invoke Model2 rerank (saw {m2_s})");
         assert_eq!(res_sel.work_grid_v2.debug.get("dn_selector_ran").copied(), Some(1.0));
         assert_eq!(res_sel.work_grid_v2.debug.get("dn_selector_dedup_skip").copied(), Some(0.0), "dual-tempo fixture must exercise non-dedup path");
         assert_eq!(res_sel.work_grid_v2.debug.get("dn_selector_mlp_ran").copied(), Some(1.0));
-        assert_eq!(bm_s, 4, "non-dedup runs 2 candidates x (full + nom1) = 4 BM calls");
+        assert_eq!(bm_s, 3, "lazy nom1 non-dedup runs 2 full + 1 winner nom1 = 3 BM calls");
         assert_eq!(res_sel.rerank_method, "none", "selector preserves OOF topk=1 contract");
         assert!(!res_sel.rerank_executed);
         assert_eq!(res_sel.effective_topk_rerank, 1);
@@ -1637,12 +1639,91 @@ mod tests {
         let expected_win = if diff_s >= 0.0 { 1.0 } else { 0.0 };
         assert_eq!(res_sel.work_grid_v2.debug.get("dn_selector_winner").copied(), Some(expected_win));
 
-        // Case 4: No-blend non-dedup (`nom1_blend_weight = 0.0`) -> EXACTLY 2 BM calls & identical selector winner!
+        // Case 4: No-blend non-dedup (`nom1_blend_weight = 0.0`) -> EXACTLY 2 BM calls & exact output parity with dummy-identical eager nom1!
         let (res_nb, m1_nb, bm_nb, _m2_nb) = run_case(1, 0.0, 0.0, false);
         assert_eq!(m1_nb, 0);
         assert_eq!(bm_nb, 2, "unblended non-dedup runs 2 candidates x 1 BM call = 2 BM calls");
         assert_eq!(res_nb.work_grid_v2.debug.get("dn_selector_score_diff").copied(), Some(diff_s));
         assert_eq!(res_nb.work_grid_v2.debug.get("dn_selector_winner").copied(), Some(expected_win));
+        assert_eq!(res_sel.work_grid_v2.beats_sec, res_nb.work_grid_v2.beats_sec);
+        assert_eq!(res_sel.work_grid_v2.downbeat_indices, res_nb.work_grid_v2.downbeat_indices);
+        assert_eq!(res_sel.work_grid_v2.metre_segments, res_nb.work_grid_v2.metre_segments);
+
+        // Case 4b: Verify lazy nom1 executes ONLY on winner seq_len & matches exact eager-blend output!
+        {
+            let mut cfg = RuntimeConfig::v1_2_0_default();
+            cfg.reconciler.dn_selector_ambig_thresh = 0.0;
+            cfg.beat_metre.nom1_blend_weight = 0.35;
+            let ns: Vec<NoteEvent> = (0..48)
+                .map(|i| NoteEvent {
+                    onset_sec: 0.16 * i as f64,
+                    offset_sec: 0.16 * i as f64 + 0.14,
+                    pitch: if i % 4 == 0 { 48 } else { 60 + (i % 5) },
+                    velocity: if i % 2 == 0 { 95 } else { 70 },
+                    note_id: format!("p_{i}"),
+                })
+                .collect();
+            let run_parity = |w_nom1: f64, preblend: bool| -> (PipelineResult, Vec<(bool, f32)>) {
+                let mut c = cfg.clone();
+                c.beat_metre.nom1_blend_weight = w_nom1;
+                let eng = Engine::try_new(c.clone()).unwrap();
+                let mut sc = SessionConfig::from_runtime_config(&c);
+                sc.mode = SessionMode::GridOnly;
+                sc.has_model2 = true;
+                let mut sess = eng
+                    .session_infer_grid(sc, ns.clone(), Vec::new(), Vec::new())
+                    .unwrap();
+                let mut bm_log: Vec<(bool, f32)> = Vec::new();
+                loop {
+                    match sess.next().unwrap() {
+                        NextAction::Done => break,
+                        NextAction::Cancelled => panic!("cancelled"),
+                        NextAction::RunModel(req) => {
+                            let out = match req.model_kind {
+                                ModelKind::Model1Long => make_m1_long_out(&req, 1),
+                                ModelKind::BeatMetre => {
+                                    // Detect nom1 pass: in rich_138 features, M1-flag sits at channel 116 (xbm[32]).
+                                    let d = req.feature_dim;
+                                    let is_nom1 = req.x[116] == 0.0;
+                                    let sig = req.x.iter().take(d).copied().sum::<f32>();
+                                    bm_log.push((is_nom1, sig));
+                                    let bs = req.batch_size;
+                                    let sl = req.seq_len;
+                                    // Distinct full vs nom1 downbeat logits to verify exact 0.65/0.35 probability blend
+                                    let sig = |x: f64| 1.0 / (1.0 + (-x).exp());
+                                    let p_blend = (0.65 * sig(1.2) + 0.35 * sig(-0.8)).clamp(1e-6, 1.0 - 1e-6);
+                                    let full_v = if preblend { (p_blend / (1.0 - p_blend)).ln() as f32 } else { 1.2_f32 };
+                                    let db_val = if is_nom1 { -0.8_f32 } else { full_v };
+                                    ModelOutputs::BeatMetre {
+                                        downbeat_logits: vec![db_val; bs * sl],
+                                        grouping_logits: vec![0.0_f32; bs * sl * NUM_PULSE_GROUPINGS],
+                                        written_ts_logits: vec![0.0_f32; bs * sl * NUM_WRITTEN_TS],
+                                        octave_logits: vec![0.0_f32; bs * sl * 3],
+                                    }
+                                }
+                                _ => make_dummy_output(&req),
+                            };
+                            sess.submit(req.request_id, out).unwrap();
+                        }
+                    }
+                }
+                (sess.take_result().unwrap(), bm_log)
+            };
+            let (res_lazy, log_lazy) = run_parity(0.35, false);
+            assert_eq!(log_lazy.len(), 3);
+            assert!(!log_lazy[0].0 && !log_lazy[1].0 && log_lazy[2].0, "expected [full0, full1, nom1_winner], got {log_lazy:?}");
+            // Note selector saw unblended full (1.2); refine saw 0.65*1.2 + 0.35*(-0.8) = 0.50.
+            // Compare refine score against w_nom1=0.0 fed the exact preblended 0.50 logit (same winner).
+            let (res_eager_ref, log_ref) = run_parity(0.0, true);
+            assert_eq!(log_ref.len(), 2);
+            assert_eq!(res_lazy.work_grid_v2.debug.get("dn_selector_winner"), res_eager_ref.work_grid_v2.debug.get("dn_selector_winner"));
+            assert_eq!(res_lazy.work_grid_v2.beats_sec, res_eager_ref.work_grid_v2.beats_sec);
+            assert_eq!(res_lazy.work_grid_v2.downbeat_indices, res_eager_ref.work_grid_v2.downbeat_indices);
+            assert_eq!(res_lazy.work_grid_v2.metre_segments, res_eager_ref.work_grid_v2.metre_segments);
+            let sc_lazy = res_lazy.work_grid_v2.debug["bm_const_score"];
+            let sc_ref = res_eager_ref.work_grid_v2.debug["bm_const_score"];
+            assert!((sc_lazy - sc_ref).abs() < 1e-6, "lazy={sc_lazy} vs eager_ref={sc_ref}");
+        }
 
         // Case 5: NaN BeatMetre output must NOT crash session; abstains to primary with dn_selector_error=1.0!
         let (res_nan, _, _, _) = run_case(1, 0.0, 0.35, true);
@@ -1656,5 +1737,152 @@ mod tests {
         assert_eq!(res_slow.work_grid_v2.debug.get("dn_selector_ran").copied(), Some(1.0));
         assert!(res_slow.work_grid_v2.beats_sec.iter().all(|b| b.is_finite()));
         assert!(res_slow.work_grid_v2.beats_sec.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn v1_2_0_dn_selector_win1_fallback_runs_lazy_nom1_on_both_and_sets_error() {
+        use score_domain::vocabulary::NUM_IBI_BINS_55;
+
+        let mut cfg = RuntimeConfig::v1_2_0_default();
+        cfg.reconciler.dn_selector_ambig_thresh = 0.0;
+        cfg.beat_metre.nom1_blend_weight = 0.35;
+        let engine = Engine::try_new(cfg.clone()).unwrap();
+        let mut scfg = SessionConfig::from_runtime_config(&cfg);
+        scfg.mode = SessionMode::GridOnly;
+        scfg.has_model2 = true;
+        let notes: Vec<NoteEvent> = (0..48)
+            .map(|i| NoteEvent {
+                onset_sec: 0.16 * i as f64,
+                offset_sec: 0.16 * i as f64 + 0.14,
+                pitch: if i % 4 == 0 { 48 } else { 60 + (i % 5) },
+                velocity: if i % 2 == 0 { 95 } else { 70 },
+                note_id: format!("fb_{i}"),
+            })
+            .collect();
+        let mut sess = engine
+            .session_infer_grid(scfg, notes, Vec::new(), Vec::new())
+            .unwrap();
+
+        let mut bm_log: Vec<(bool, usize)> = Vec::new();
+        let mut injected: Option<(f64, usize, usize)> = None;
+        loop {
+            match sess.next().unwrap() {
+                NextAction::Done => break,
+                NextAction::Cancelled => panic!("cancelled"),
+                NextAction::RunModel(req) => {
+                    let out = match req.model_kind {
+                        ModelKind::Model1Long => {
+                            let bs = req.batch_size;
+                            let sl = req.seq_len;
+                            let tw = sl / 2;
+                            let mut ev = vec![0.0_f32; bs * sl * NUM_EVENT_CLASSES];
+                            let mut ibi = vec![-6.0_f32; bs * sl * NUM_IBI_BINS_55];
+                            for b in 0..bs {
+                                for f in (0..sl).step_by(8) {
+                                    let idx = (b * sl + f) * NUM_EVENT_CLASSES;
+                                    let step = f / 8;
+                                    ev[idx + if step % 4 == 0 { 2 } else { 1 }] =
+                                        if step % 2 == 0 { 6.0 } else { 4.2 };
+                                }
+                                for f in 0..sl {
+                                    ibi[(b * sl + f) * NUM_IBI_BINS_55 + 2] = 4.2;
+                                    ibi[(b * sl + f) * NUM_IBI_BINS_55 + 14] = 4.5;
+                                }
+                            }
+                            let mut grp = vec![-4.0_f32; bs * tw * NUM_PULSE_GROUPINGS];
+                            for b in 0..bs {
+                                for t in 0..tw {
+                                    grp[(b * tw + t) * NUM_PULSE_GROUPINGS + 2] = 4.0;
+                                }
+                            }
+                            let mut wts = vec![-4.0_f32; bs * tw * NUM_WRITTEN_TS];
+                            for b in 0..bs {
+                                for t in 0..tw {
+                                    wts[(b * tw + t) * NUM_WRITTEN_TS] = 4.0;
+                                }
+                            }
+                            ModelOutputs::Model1 {
+                                event_logits: ev,
+                                ibi_logits: ibi,
+                                phase_sc: vec![0.0_f32; bs * sl * 2],
+                                subframe: vec![0.0_f32; bs * sl],
+                                subbeat_logits: Some(vec![0.0_f32; bs * sl]),
+                                grouping_logits: grp,
+                                written_ts_logits: wts,
+                                ts_change_logits: vec![-5.0_f32; bs * tw],
+                            }
+                        }
+                        ModelKind::BeatMetre => {
+                            let is_nom1 = req.x[116] == 0.0;
+                            let n_valid = req.valid_mask.iter().filter(|&&m| m > 0.5).count();
+                            bm_log.push((is_nom1, n_valid));
+                            if !is_nom1 && sess.test_pending_bm_cand_idx() == Some(1) {
+                                // Inject a Downbeat lock matching candidate 0 only (>55ms from all
+                                // candidate 1 beats) right before full1 completes, so `finish_dn_selector`
+                                // runs lazy nom1 on winner 1, fails refinement on 1, then falls back to
+                                // lazy nom1 + refinement on candidate 0.
+                                injected = sess.test_inject_dn_fallback_downbeat_lock();
+                                assert!(
+                                    injected.is_some(),
+                                    "expected distinct beats between candidate 0 and 1"
+                                );
+                            }
+                            make_dummy_output(&req)
+                        }
+                        _ => make_dummy_output(&req),
+                    };
+                    sess.submit(req.request_id, out).unwrap();
+                }
+            }
+        }
+
+        let (_lock_t, n0, n1) = injected.expect("fallback lock should have been injected");
+        let res = sess.take_result().unwrap();
+        let diff = res.work_grid_v2.debug["dn_selector_score_diff"];
+        assert!(
+            diff >= 0.0,
+            "fixture must initially pick win_idx == 1, got diff={diff}"
+        );
+        assert_eq!(
+            bm_log,
+            vec![(false, n0), (false, n1), (true, n1), (true, n0)],
+            "expected [full0, full1, nom1_for_1, nom1_for_0], got {bm_log:?}"
+        );
+        assert_eq!(res.work_grid_v2.debug.get("dn_selector_ran").copied(), Some(1.0));
+        assert_eq!(res.work_grid_v2.debug.get("dn_selector_mlp_ran").copied(), Some(1.0));
+        assert_eq!(res.work_grid_v2.debug.get("dn_selector_dedup_skip").copied(), Some(0.0));
+        assert_eq!(res.work_grid_v2.debug.get("dn_selector_winner").copied(), Some(0.0));
+        assert_eq!(res.work_grid_v2.debug.get("dn_selector_error").copied(), Some(1.0));
+        assert_eq!(res.work_grid_v2.beats_sec.len(), n0);
+    }
+
+    #[test]
+    fn legacy_runtime_config_json_omitting_bm_calibration_defaults_to_identity() {
+        let mut legacy_val: serde_json::Value =
+            serde_json::to_value(RuntimeConfig::v1_2_0_default()).unwrap();
+        let bm_obj = legacy_val
+            .get_mut("beat_metre")
+            .and_then(|v| v.as_object_mut())
+            .unwrap();
+        bm_obj.remove("downbeat_logit_bias");
+        bm_obj.remove("downbeat_logit_temp");
+        let parsed: RuntimeConfig = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(parsed.beat_metre.downbeat_logit_bias, 0.0);
+        assert_eq!(parsed.beat_metre.downbeat_logit_temp, 1.0);
+        parsed
+            .validate()
+            .expect("legacy JSON without calibration should validate");
+
+        // Also deserialize legacy config omitting entire beat_metre section
+        let mut no_bm_val: serde_json::Value =
+            serde_json::to_value(RuntimeConfig::v1_1_0_default()).unwrap();
+        no_bm_val.as_object_mut().unwrap().remove("beat_metre");
+        let parsed_no_bm: RuntimeConfig = serde_json::from_value(no_bm_val).unwrap();
+        assert_eq!(parsed_no_bm.beat_metre.nom1_blend_weight, 0.0);
+        assert_eq!(parsed_no_bm.beat_metre.downbeat_logit_bias, 0.0);
+        assert_eq!(parsed_no_bm.beat_metre.downbeat_logit_temp, 1.0);
+        parsed_no_bm
+            .validate()
+            .expect("legacy JSON without beat_metre section should validate");
     }
 }

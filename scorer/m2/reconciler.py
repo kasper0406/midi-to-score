@@ -65,7 +65,7 @@ class ReconcilerConfig:
     written_ts_change_cost: float = 18.0
     event_logodds_scale: float = 1.0
     downbeat_bonus: float = 0.0
-    phase_weight: float = 1.0
+    phase_weight: float = 0.80
     phase_resync_cost: float = 9.0
     tempo_band_min_bin: int = 0
     tempo_band_max_bin: int = NUM_IBI_BINS - 1
@@ -74,10 +74,12 @@ class ReconcilerConfig:
     rubato_extra_cost: float = 1.0
     subbeat_weight: float = 0.35
     duration_normalize: bool = False
-    missed_beat_weight: float = 0.0
-    anchor_tempo: bool = False
+    missed_beat_weight: float = 0.50
+    anchor_tempo: bool = True
     anchor_max_drift_bins: int = 1
     anchor_barline_drift_bins: int = 2
+    enable_dn_level_selector: bool = False
+    dn_selector_ambig_thresh: float = 0.0
 
 
 def _grid_from_native(raw: tuple) -> BeatGridV2:

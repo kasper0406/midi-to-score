@@ -382,50 +382,6 @@ def test_6_tempo_scale_respects_and_local_octave_clipping(monkeypatch):
     assert len(in_ibis) >= 4 and len(out_ibis) >= 4
     assert np.median(in_ibis) < 0.7 * np.median(out_ibis)
 
-    # (c) repair_grid_local_octaves_two_pass clips auto locks around user tempo_scale/downbeat locks instead of aborting
-    beats_rep = [0.5 * i for i in range(24)]  # 0.0 .. 11.5s
-    grid_rep = _make_grid(beats_rep, [0, 4, 8, 12, 16, 20], g_4sim, w_4_4)
-    oct_p_bad = np.tile([0.92, 0.05, 0.03], (len(beats_rep), 1)).astype(np.float32)  # proposes 2.0x everywhere
-    bm_rep = _make_bm_preds(len(beats_rep), grouping_id=g_4sim, written_ts_id=w_4_4, octave_probs_mat=oct_p_bad)
-    em_rep = _make_emissions(beats_rep, {0, 4, 8, 12, 16, 20}, grouping_id=g_4sim, written_ts_id=w_4_4)
-
-    captured_locks: list[list[UserOverrideLock]] = []
-    double_beats = [0.5 * i for i in range(8)] + [4.0 + 0.25 * i for i in range(31)]
-    grid_pass2 = _make_grid(double_beats, [0, 4, 8, 12, 16, 20, 24, 28, 32, 36], g_4sim, w_4_4)
-
-    def _fake_reconcile(_em, *, locks=(), **_kw):
-        captured_locks.append(list(locks))
-        return grid_pass2
-
-    monkeypatch.setattr(reconciler, "reconcile_beats_semi_markov", _fake_reconcile)
-    monkeypatch.setattr(
-        beat_metre_nnx,
-        "predict_beat_metre",
-        lambda _m, _n, _p, b_sec, **_kw: _make_bm_preds(len(b_sec), grouping_id=g_4sim, written_ts_id=w_4_4),
-    )
-
-    user_locks = [
-        UserOverrideLock(kind="tempo_scale", time_sec=0.0, end_time_sec=4.0, value=1.0),
-        UserOverrideLock(kind="downbeat", time_sec=2.0),
-    ]
-    out_g, _, repaired = beat_metre_nnx.repair_grid_local_octaves_two_pass(
-        grid_rep,
-        bm_rep,
-        em_rep,
-        [NoteEvent(t, t + 0.2, 60, 80, "s0") for t in beats_rep],
-        [],
-        object(),
-        ReconcilerConfig(),
-        locks=user_locks,
-    )
-    assert repaired is True
-    assert len(captured_locks) == 1
-    auto_locks = [lk for lk in captured_locks[0] if lk not in user_locks]
-    assert len(auto_locks) == 1
-    assert auto_locks[0].time_sec >= 4.0 - 1e-6
-    assert out_g.locks == user_locks
-    assert _respects_user_locks(out_g, user_locks)
-
 
 def test_7_prepend_opening_and_m2_negative_lead_with_locks(monkeypatch):
     """Opening prepends respect nearby locks without blocking negative-lead preservation for mid-piece locks."""

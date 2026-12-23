@@ -4156,7 +4156,6 @@ mod tests {
             );
 
             let mut saw_m1_long = false;
-            let mut saw_m1_v13 = false;
             loop {
                 let mut action: MTS_NextAction = std::mem::zeroed();
                 assert_eq!(mts_session_next(sess, &mut action), MTS_Status::Ok as i32);
@@ -4201,7 +4200,6 @@ mod tests {
                     owned_vecs.push((CString::new("written_ts_logits").unwrap(), vec![0.0; bs * tw * 18], vec![bs as u64, tw as u64, 18]));
                     owned_vecs.push((CString::new("ts_change_logits").unwrap(), vec![-5.0; bs * tw], vec![bs as u64, tw as u64]));
                 } else if model == MTS_ModelKind::Model1 as u32 {
-                    saw_m1_v13 = true;
                     panic!("standalone v1.1.0 must never request Model1");
                 } else if model == MTS_ModelKind::BeatMetre as u32 {
                     owned_vecs.push((CString::new("downbeat_logits").unwrap(), vec![0.0; bs * sl], vec![bs as u64, sl as u64]));
@@ -4254,7 +4252,6 @@ mod tests {
             }
 
             assert!(saw_m1_long);
-            assert!(!saw_m1_v13);
             let mut res: *mut MTS_Result = ptr::null_mut();
             assert_eq!(mts_session_take_result(sess, &mut res), MTS_Status::Ok as i32);
             mts_result_destroy(res);

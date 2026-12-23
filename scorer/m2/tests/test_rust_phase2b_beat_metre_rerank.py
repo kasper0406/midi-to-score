@@ -24,10 +24,8 @@ from scorer.m2.beat_metre_nnx import (
     _predict_beat_metre_from_feats,
     _refine_metre_boundaries_locally,
     _softmax_np,
-    decode_octave_viterbi_and_locks,
     extract_beat_sync_features,
     refine_grid_with_beat_metre,
-    repair_grid_local_octaves_two_pass,
     score_candidate_grid_with_beat_metre,
 )
 from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment, UserOverrideLock
@@ -282,7 +280,7 @@ def test_beat_metre_features_m1_summary_and_hann_window_stitching() -> None:
     assert np.all(out["octave_probs"][:, 1] > 0.95)
 
 
-def test_softmax_bidirectional_cosine_and_octave_viterbi_edge_cases() -> None:
+def test_softmax_bidirectional_cosine_and_bar_runs_edge_cases() -> None:
     lg3d = np.array([[[1.0, 2.0, 3.0]], [[-1.0, 0.0, 1.0]]], dtype=np.float16)
     sm = _softmax_np(lg3d)
     assert sm.dtype == np.float32
@@ -295,88 +293,11 @@ def test_softmax_bidirectional_cosine_and_octave_viterbi_edge_cases() -> None:
     assert sim[0, 0] == pytest.approx(1.0)
     assert sim[3, 2] == 0.0
 
-    # Octave Viterbi clamping & short-sequence fallback
-    assert decode_octave_viterbi_and_locks([0.0, 0.5], np.zeros((2, 3)), min_dwell_beats=4) == ([1, 1], [])
-    beats = [i * 0.5 for i in range(10)]
-    lg = np.array([[4.0, -3.0, -3.0]] * 5 + [[-3.0, -3.0, 4.0]] * 5, dtype=np.float64)
-    path, locks = decode_octave_viterbi_and_locks(beats, lg, min_dwell_beats=4, span_pad_sec=0.15)
-    assert path == [0] * 5 + [2] * 5
-    assert len(locks) == 2
-    assert locks[0].end_time_sec <= locks[1].time_sec + 1e-9
-
     assert _contiguous_bar_runs([]) == []
     assert _contiguous_bar_runs([2, 2, 1, 1, 1, 2]) == [(0, 2, 2), (2, 5, 1), (5, 6, 2)]
 
 
-def test_repair_local_octaves_mocked_and_refiner_lock_validation() -> None:
-    import scorer.m2.beat_metre_nnx as bm_mod
-    import scorer.m2.reconciler as rec_mod
-
-    beats = [i * 0.5 for i in range(12)]
-    g1 = BeatGridV2(
-        beats_sec=beats,
-        downbeat_indices=[0, 4, 8],
-        metre_segments=[MetreSegment(0, 3, 2, WRITTEN_TS_TO_ID["4/4"], 1.0)],
-        pickup_beats=0,
-        tempo_bpm_median=120.0,
-        beat_confidences=[0.9] * 12,
-        locks=[],
-        debug={"hypothesis_kind": "primary"},
-    )
-    bm1 = {
-        "octave_logits": np.tile(np.array([[4.0, -4.0, -4.0]]), (12, 1)),
-        "octave_probs": np.tile(np.array([[0.99, 0.005, 0.005]]), (12, 1)),
-        "downbeat_logits": np.zeros(12),
-        "downbeat_probs": np.full(12, 0.5),
-        "grouping_logits": np.zeros((12, NUM_PULSE_GROUPINGS)),
-        "written_ts_logits": np.zeros((12, NUM_WRITTEN_TS)),
-    }
-    beats2 = [i * 0.25 for i in range(24)]
-    g2 = BeatGridV2(
-        beats_sec=beats2,
-        downbeat_indices=[0, 4, 8, 12, 16, 20],
-        metre_segments=[MetreSegment(0, 6, 2, WRITTEN_TS_TO_ID["4/4"], 1.0)],
-        pickup_beats=0,
-        tempo_bpm_median=240.0,
-        beat_confidences=[0.9] * 24,
-        locks=[],
-        debug={},
-    )
-    bm2 = {"octave_probs": np.tile(np.array([[0.01, 0.98, 0.01]]), (24, 1))}
-
-    seen_cfgs: List[Tuple[int, int, List[UserOverrideLock]]] = []
-    orig_rec = rec_mod.reconcile_beats_semi_markov
-    orig_pred = bm_mod.predict_beat_metre
-
-    def _mock_rec(em, *, locks=(), config=None):
-        seen_cfgs.append((config.tempo_band_min_bin, config.tempo_band_max_bin, list(locks)))
-        return g2
-
-    def _mock_pred(_m, _n, _p, b_seq, m1_preds=None):
-        return bm2
-
-    rec_mod.reconcile_beats_semi_markov = _mock_rec
-    bm_mod.predict_beat_metre = _mock_pred
-    try:
-        out_g, out_bm, ok = repair_grid_local_octaves_two_pass(
-            g1,
-            bm1,
-            {"ibi_probs": np.zeros((120, NUM_IBI_BINS), dtype=np.float32)},
-            [],
-            [],
-            object(),  # type: ignore[arg-type]
-            ReconcilerConfig(),
-        )
-    finally:
-        rec_mod.reconcile_beats_semi_markov = orig_rec
-        bm_mod.predict_beat_metre = orig_pred
-
-    assert ok is True
-    assert out_g.debug["local_octave_repaired"] == 1.0
-    assert out_bm is bm2
-    assert len(seen_cfgs) == 1
-    assert seen_cfgs[0][1] < NUM_IBI_BINS - 1  # Narrowed upper IBI bound when doubling density
-
+def test_refiner_lock_validation() -> None:
     # Short grid must still validate incompatible locks (fail closed)
     short_grid = BeatGridV2(
         beats_sec=[0.5],
@@ -561,3 +482,38 @@ def test_astra_review_regressions() -> None:
     w_nan, d_nan = rerank_beatgrids_with_model2(notes, [], [g24, g_alt], _nan_scorer)
     assert w_nan is g24
     assert math.isfinite(d_nan[0].total_score) and math.isnan(d_nan[1].total_score)
+
+
+def test_resolve_comparable_dp_norms_unequal_lengths() -> None:
+    def _mk(n_b: int, dbg: Dict[str, float]) -> BeatGridV2:
+        return BeatGridV2(
+            beats_sec=[0.5 * i for i in range(n_b)],
+            downbeat_indices=list(range(0, n_b, 4)),
+            metre_segments=[MetreSegment(0, n_b // 4, PULSE_GROUPING_TO_ID["4-sim"], WRITTEN_TS_TO_ID["4/4"], 1.0)],
+            pickup_beats=0,
+            tempo_bpm_median=120.0,
+            beat_confidences=[0.9] * n_b,
+            locks=[],
+            debug=dbg,
+        )
+
+    g16 = _mk(16, {})
+    g32 = _mk(32, {})
+    assert _resolve_comparable_dp_norms([g16, g32], [-16.0, -64.0], normalize_dp_scores=True) == pytest.approx(
+        [-1.0, -2.0]
+    )
+    assert _resolve_comparable_dp_norms([g16, g32], [-16.0, -64.0], normalize_dp_scores=False) == pytest.approx(
+        [-16.0, -64.0]
+    )
+
+    gc16 = _mk(16, {"comparable_dp_score": -32.0})
+    gc32 = _mk(32, {"comparable_dp_score": -32.0})
+    assert _resolve_comparable_dp_norms([gc16, gc32], None, normalize_dp_scores=True) == pytest.approx(
+        [-2.0, -1.0]
+    )
+
+    gf16 = _mk(16, {"comparable_dp_score_per_beat": -1.5})
+    gf32 = _mk(32, {"dp_score": -96.0})
+    assert _resolve_comparable_dp_norms([gf16, gf32], None, normalize_dp_scores=True) == pytest.approx(
+        [-1.5, -3.0]
+    )

@@ -700,6 +700,23 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
                     sec_map[opt_k] = rust_defaults["reconciler"][opt_k]
         _coerce_typed_section_overlay(rust_defaults[sec_name], eff_sec_map, section_name=sec_name)
 
+    # Optional `beat_metre` section (`downbeat_logit_bias`/`downbeat_logit_temp` default to 0.0/1.0 for legacy configs).
+    if "beat_metre" in cfg:
+        bm_sec = cfg["beat_metre"]
+        if not isinstance(bm_sec, Mapping):
+            raise ValueError(f"runtime_config.beat_metre must be a mapping, got {type(bm_sec).__name__}")
+        eff_bm_sec = dict(bm_sec)
+        for opt_k in ("downbeat_logit_bias", "downbeat_logit_temp"):
+            if opt_k not in eff_bm_sec:
+                eff_bm_sec[opt_k] = rust_defaults["beat_metre"][opt_k]
+        coerced_bm = _coerce_typed_section_overlay(
+            rust_defaults["beat_metre"], eff_bm_sec, section_name="beat_metre"
+        )
+        if coerced_bm["downbeat_logit_temp"] <= 0.0:
+            raise ValueError(
+                f"beat_metre.downbeat_logit_temp must be > 0, got {coerced_bm['downbeat_logit_temp']!r}"
+            )
+
     ottava_keys = {
         "neural_weight",
         "neural_weight_8va",

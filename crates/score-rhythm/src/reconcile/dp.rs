@@ -2443,7 +2443,13 @@ mod tests {
         }
         let chg = vec![0.01_f32; n_tok];
 
-        let cfg5 = ReconcilerConfig::default();
+        // Legacy isolation test for max_ibi_delta_bins (5 vs 3) without anchor_tempo clamping.
+        let cfg5 = ReconcilerConfig {
+            anchor_tempo: false,
+            missed_beat_weight: 0.0,
+            phase_weight: 1.0,
+            ..Default::default()
+        };
         let res5 = reconcile_dp_core(
             &ev,
             &ibi,
@@ -2467,6 +2473,9 @@ mod tests {
 
         let cfg3 = ReconcilerConfig {
             max_ibi_delta_bins: 3,
+            anchor_tempo: false,
+            missed_beat_weight: 0.0,
+            phase_weight: 1.0,
             ..Default::default()
         };
         let res3 = reconcile_dp_core(
@@ -3128,11 +3137,12 @@ mod tests {
 
     #[test]
     fn test_subbeat_shape_guard_and_anchor_tempo_modes() {
-        // Absorbed from scorer/rust_reconciler/src/ffi.rs::test_ffi_roundtrip_null_guard_subbeat_and_tail_stop
+        // Unified reconciler defaults match shipped v1.2.0 config.
         let cfg = ReconcilerConfig::default();
-        assert!(!cfg.anchor_tempo);
+        assert!(cfg.anchor_tempo);
         assert!(!cfg.duration_normalize);
-        assert!((cfg.missed_beat_weight - 0.0).abs() < 1e-12);
+        assert!((cfg.phase_weight - 0.80).abs() < 1e-12);
+        assert!((cfg.missed_beat_weight - 0.50).abs() < 1e-12);
         assert_eq!(cfg.anchor_max_drift_bins, 1);
         assert_eq!(cfg.anchor_barline_drift_bins, 2);
         assert_eq!(cfg.beam_width, 32);
@@ -3140,6 +3150,17 @@ mod tests {
         assert!(cfg.global_phase_align);
         assert_eq!(cfg.max_ibi_delta_bins, 5);
         assert!((cfg.subbeat_weight - 0.35).abs() < 1e-12);
+
+        // Preserve explicit legacy isolation overrides (anchor_tempo=false, missed_beat_weight=0.0, phase_weight=1.0).
+        let legacy_cfg = ReconcilerConfig {
+            anchor_tempo: false,
+            missed_beat_weight: 0.0,
+            phase_weight: 1.0,
+            ..Default::default()
+        };
+        assert!(!legacy_cfg.anchor_tempo);
+        assert!((legacy_cfg.missed_beat_weight - 0.0).abs() < 1e-12);
+        assert!((legacy_cfg.phase_weight - 1.0).abs() < 1e-12);
 
         let err = reconcile_dp_core(
             &[0.0_f32; 3],
@@ -3217,7 +3238,7 @@ mod tests {
             &[],
             &[],
             None,
-            &cfg,
+            &legacy_cfg,
         )
         .unwrap();
         let out_with_sb = reconcile_dp_core(
@@ -3237,7 +3258,7 @@ mod tests {
             &[],
             &[],
             None,
-            &cfg,
+            &legacy_cfg,
         )
         .unwrap();
 
@@ -3246,12 +3267,16 @@ mod tests {
         assert!(out_with_sb.downbeat_indices.len() >= 5);
         assert!(out_with_sb.dp_score > out_null_sb.dp_score);
 
-        let cfg_anchor = ReconcilerConfig {
+        // Shipped v1.2.0 config (bs=2, cap=8000, phase=0.80, miss=0.50, anchor=true)
+        let cfg_v12 = ReconcilerConfig {
+            candidate_block_size: 2,
+            max_candidates_per_5min: 8000,
+            phase_weight: 0.80,
+            missed_beat_weight: 0.50,
             anchor_tempo: true,
-            missed_beat_weight: 0.5,
             ..Default::default()
         };
-        let out_anchor = reconcile_dp_core(
+        let out_v12 = reconcile_dp_core(
             &ev,
             &ibi,
             &sub,
@@ -3268,10 +3293,11 @@ mod tests {
             &[],
             &[],
             None,
-            &cfg_anchor,
+            &cfg_v12,
         )
         .unwrap();
-        assert!(out_anchor.beats_sec.len() >= 20);
-        assert!(out_anchor.downbeat_indices.len() >= 5);
+        assert!(out_v12.beats_sec.len() >= 20);
+        assert!(out_v12.downbeat_indices.len() >= 5);
+        assert!(out_v12.dp_score.is_finite());
     }
 }

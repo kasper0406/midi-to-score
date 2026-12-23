@@ -16,8 +16,8 @@ use super::grouping::{
     parse_and_validate_refiner_locks, run_dp_with_pickup_guard, score_gp_sequence,
 };
 use super::predictions::{
-    extract_beat_ts_change_peaks, log_softmax_rows_f64, resolve_downbeat_probs, resolve_probs_2d,
-    BeatMetrePredsView, M1RefinerInputs, OCTAVE_DOUBLE, OCTAVE_HALF, OCTAVE_ONE,
+    extract_beat_ts_change_peaks, log_softmax_rows_f64, resolve_downbeat_probs_calibrated,
+    resolve_probs_2d, BeatMetrePredsView, M1RefinerInputs, OCTAVE_DOUBLE, OCTAVE_HALF, OCTAVE_ONE,
 };
 use super::written_scale::{compute_fused_beat_wts_log_probs, solve_written_ts_for_bars};
 
@@ -39,6 +39,8 @@ pub struct BeatMetreRefinerConfig {
     pub local_boundary_max_shift_bars: usize,
     pub bar_phase_resync_cost: f64,
     pub bar_phase_resync_min_dwell_bars: usize,
+    pub downbeat_logit_bias: f64,
+    pub downbeat_logit_temp: f64,
 }
 
 impl Default for BeatMetreRefinerConfig {
@@ -59,6 +61,8 @@ impl Default for BeatMetreRefinerConfig {
             local_boundary_max_shift_bars: 2,
             bar_phase_resync_cost: 28.0,
             bar_phase_resync_min_dwell_bars: 6,
+            downbeat_logit_bias: 0.0,
+            downbeat_logit_temp: 1.0,
         }
     }
 }
@@ -97,9 +101,25 @@ pub fn refine_grid_with_beat_metre(
         ));
     }
 
-    let (raw_db_p, db_len) = resolve_downbeat_probs(bm_preds).ok_or_else(|| {
-        ReconcilerError::InvalidShape("Missing BeatMetre downbeat predictions".to_string())
-    })?;
+    let (raw_db_p, db_len) = {
+        if !cfg.downbeat_logit_bias.is_finite()
+            || !cfg.downbeat_logit_temp.is_finite()
+            || cfg.downbeat_logit_temp <= 0.0
+        {
+            return Err(ReconcilerError::InvalidArgument(format!(
+                "Invalid downbeat logit calibration: bias={}, temp={}",
+                cfg.downbeat_logit_bias, cfg.downbeat_logit_temp
+            )));
+        }
+        resolve_downbeat_probs_calibrated(
+            bm_preds,
+            cfg.downbeat_logit_bias,
+            cfg.downbeat_logit_temp,
+        )
+        .ok_or_else(|| {
+            ReconcilerError::InvalidShape("Missing BeatMetre downbeat predictions".to_string())
+        })?
+    };
     if db_len != n_b {
         return Err(ReconcilerError::InvalidShape(format!(
             "downbeat_probs length {db_len} != n_beats {n_b}"
@@ -386,19 +406,11 @@ pub fn refine_grid_with_beat_metre(
     let p_half = sum_half * inv_nb;
     let p_one = sum_one * inv_nb;
     let p_dbl = sum_dbl * inv_nb;
-    let rec_scale = if p_half > 0.65 && p_half > p_one + 0.25 {
-        2.0
-    } else if p_dbl > 0.65 && p_dbl > p_one + 0.25 {
-        0.5
-    } else {
-        1.0
-    };
 
     let mut new_debug = grid.debug.clone();
     new_debug.insert("bm_octave_p_half".to_string(), p_half);
     new_debug.insert("bm_octave_p_1x".to_string(), p_one);
     new_debug.insert("bm_octave_p_double".to_string(), p_dbl);
-    new_debug.insert("bm_recommended_octave_scale".to_string(), rec_scale);
     new_debug.insert("bm_const_score".to_string(), const_sc);
     new_debug.insert(
         "bm_incoming_score".to_string(),

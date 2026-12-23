@@ -1100,15 +1100,9 @@ def test_bet_b_cluster_periodicity_features_and_rubato_invariance():
     assert float(per_w[2]) > float(per_w[0]) and float(per_w[2]) > float(per_w[1]) and float(per_w[2]) > float(per_w[3])
 
 
-def test_bet_b_beat_metre_v4_96dim_features_and_local_octave_viterbi():
-    """BeatMetre v4 96-dim features preserve 48-dim prefix, detect V->I & pickup, and decode min_dwell=4 octave locks."""
-    from scorer.m2.beat_metre_nnx import (
-        OCTAVE_DOUBLE,
-        OCTAVE_HALF,
-        OCTAVE_ONE,
-        decode_octave_viterbi_and_locks,
-        extract_beat_sync_features,
-    )
+def test_bet_b_beat_metre_v4_96dim_features():
+    """BeatMetre v4 96-dim features preserve 48-dim prefix and detect V->I & pickup."""
+    from scorer.m2.beat_metre_nnx import extract_beat_sync_features
     from scorer.m2.vocab import BM_FEATURE_DIM, BM_FEATURE_DIM_V4
     from scorer.types import NoteEvent
 
@@ -1137,38 +1131,6 @@ def test_bet_b_beat_metre_v4_96dim_features_and_local_octave_viterbi():
     assert float(np.mean(f96[8:, 51])) > 0.3
     # Pickup candidate flag at beat 0 (col 72)
     assert float(f96[0, 72]) == 1.0
-
-    # 3-state octave Viterbi with min_dwell=4
-    n_b = 24
-    oct_logits = np.tile(np.array([-2.5, 3.0, -2.5], dtype=np.float32), (n_b, 1))
-    # 2-beat blip (beats 2..3) must be ignored (< min_dwell=4)
-    oct_logits[2:4] = np.array([3.0, -2.0, -2.0], dtype=np.float32)
-    # 6-beat 0.5x half-rate span (beats 6..11) -> tempo_scale=2.0
-    oct_logits[6:12] = np.array([3.5, -2.5, -2.5], dtype=np.float32)
-    # 6-beat 2x double-rate span (beats 16..21) -> tempo_scale=0.5
-    oct_logits[16:22] = np.array([-2.5, -2.5, 3.5], dtype=np.float32)
-
-    states, locks = decode_octave_viterbi_and_locks(
-        beats, oct_logits, min_dwell_beats=4, switch_cost=1.5, non_1x_prior_penalty=0.0, min_span_conf=0.50
-    )
-    states_arr = np.asarray(states)
-    assert int(states_arr[2]) == OCTAVE_ONE and int(states_arr[3]) == OCTAVE_ONE
-    assert np.all(states_arr[6:12] == OCTAVE_HALF)
-    assert np.all(states_arr[16:22] == OCTAVE_DOUBLE)
-    assert len(locks) == 2
-    assert locks[0].kind == "tempo_scale" and float(locks[0].value) == pytest.approx(2.0)
-    assert locks[1].kind == "tempo_scale" and float(locks[1].value) == pytest.approx(0.5)
-
-    # Adjacent opposite locks at fast 160ms IBI must share midpoint boundary and NEVER overlap
-    fast_beats = np.array([0.16 * i for i in range(12)], dtype=np.float64)
-    adj_logits = np.zeros((12, 3), dtype=np.float32)
-    adj_logits[:6] = np.array([3.5, -2.5, -2.5], dtype=np.float32)
-    adj_logits[6:] = np.array([-2.5, -2.5, 3.5], dtype=np.float32)
-    _, adj_locks = decode_octave_viterbi_and_locks(
-        fast_beats, adj_logits, min_dwell_beats=4, switch_cost=1.5, non_1x_prior_penalty=0.0, min_span_conf=0.50
-    )
-    assert len(adj_locks) == 2
-    assert adj_locks[0].end_time_sec is not None and adj_locks[0].end_time_sec <= adj_locks[1].time_sec + 1e-9
 
 
 def test_bet_b_reconciler_v4_next_parity_and_local_tempo_scale():

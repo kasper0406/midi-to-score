@@ -8,11 +8,12 @@ use pyo3::types::PyDict;
 
 use score_domain::vocabulary::{
     M1_CLUSTER_PERIODICITY_LAGS, M1_GLOBAL_STRIDE, M1_GLOBAL_TOKENS, M1_WINDOW_FRAMES,
-    M2_WINDOW_NOTES, NUM_IBI_BINS,
+    M2_WINDOW_NOTES, NUM_IBI_BINS, NUM_IBI_BINS_55,
 };
 use score_domain::TimeSignature;
+use score_features::m1::targets::build_model1_targets_with_bins;
 use score_features::{
-    build_model1_targets, compute_cluster_index_periodicity, compute_slow_comb_6,
+    compute_cluster_index_periodicity, compute_slow_comb_6,
     compute_stream_ioi_and_bt, encode_note_window_features, encode_note_window_features_for_grid,
     encode_piece_frames, encode_piece_frames_with_dim, extract_bm_rich_138,
     extract_event_clusters_window_v14, extract_global_context_frames,
@@ -454,7 +455,7 @@ fn features_encode_piece_frames<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (num_frames, beats_sec, downbeats_sec, beat_types, time_signatures, compute_ibi_soft=true))]
+#[pyo3(signature = (num_frames, beats_sec, downbeats_sec, beat_types, time_signatures, compute_ibi_soft=true, num_ibi_bins=NUM_IBI_BINS))]
 fn features_build_model1_targets<'py>(
     py: Python<'py>,
     num_frames: usize,
@@ -463,20 +464,29 @@ fn features_build_model1_targets<'py>(
     beat_types: Vec<String>,
     time_signatures: &Bound<'py, PyAny>,
     compute_ibi_soft: bool,
+    num_ibi_bins: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if !matches!(num_ibi_bins, NUM_IBI_BINS | NUM_IBI_BINS_55) {
+        return Err(PyValueError::new_err(format!(
+            "num_ibi_bins must be {NUM_IBI_BINS} or {NUM_IBI_BINS_55}, got {num_ibi_bins}"
+        )));
+    }
     let b_vec = extract_f64_1d(beats_sec, "beats_sec")?;
     let db_vec = extract_f64_1d(downbeats_sec, "downbeats_sec")?;
     let ts_vec = extract_time_signatures(py, time_signatures)?;
-    let tgts = py.allow_threads(|| {
-        build_model1_targets(
-            num_frames,
-            &b_vec,
-            &db_vec,
-            &beat_types,
-            &ts_vec,
-            compute_ibi_soft,
-        )
-    });
+    let tgts = py
+        .allow_threads(|| {
+            build_model1_targets_with_bins(
+                num_frames,
+                &b_vec,
+                &db_vec,
+                &beat_types,
+                &ts_vec,
+                compute_ibi_soft,
+                num_ibi_bins,
+            )
+        })
+        .map_err(to_py_err)?;
     targets_to_pydict(py, tgts)
 }
 
@@ -591,20 +601,19 @@ fn features_slice_model1_window<'py>(
             out.set_item("phase_mask", PyArray1::from_vec(py, copy_f32("phase_mask")?))?;
 
             if let Some(v) = d.get_item("ibi_soft")? {
-                let soft_data = copy_2d_f32_window(
+                let (soft_data, soft_cols) = copy_2d_f32_window(
                     &v,
                     "targets_full['ibi_soft']",
                     total_f,
-                    Some(NUM_IBI_BINS),
+                    None,
                     b.src_lo,
                     b.dst_lo,
                     b.copy_len,
                     window_frames,
-                )?
-                .0;
+                )?;
                 out.set_item(
                     "ibi_soft",
-                    vec_to_pyarray2(py, soft_data, window_frames, NUM_IBI_BINS)?,
+                    vec_to_pyarray2(py, soft_data, window_frames, soft_cols)?,
                 )?;
             }
 

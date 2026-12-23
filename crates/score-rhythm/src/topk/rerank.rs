@@ -23,6 +23,11 @@ use super::metrics::{
 /// Calibrated weights and windowing settings for closed-loop Model 2 hypothesis reranking.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RerankConfig {
+    /// Weight on `dp_score_norm`.
+    ///
+    /// NOTE: `dp_score_norm` is now strictly per-candidate per-beat (`total / cand_n_beats`)
+    /// rather than divided by `cand[0].n_beats`, so `dp_weight` must be re-tuned on dev before
+    /// enabling `topk_rerank > 1`.
     pub dp_weight: f64,
     pub beat_metre_weight: f64,
     pub onset_nll_weight: f64,
@@ -69,6 +74,8 @@ pub struct CandidateRerankDiagnostic {
     pub tempo_bpm_median: f64,
     pub num_beats: usize,
     pub num_bars: usize,
+    /// Strictly per-candidate per-beat DP score (`total / cand_n_beats`) when
+    /// `normalize_dp_scores` is enabled (no longer divided by `cand[0].n_beats`).
     pub dp_score_norm: f64,
     pub beat_metre_score: f64,
     pub mean_onset_nll: f64,

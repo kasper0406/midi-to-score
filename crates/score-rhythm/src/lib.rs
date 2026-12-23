@@ -9,13 +9,12 @@ pub mod reconcile;
 pub mod topk;
 
 pub use beat_metre::{
-    contiguous_bar_runs, decode_octave_viterbi_and_locks, evaluate_octave_repair_acceptance,
-    extract_beat_ts_change_peaks, extract_local_beat_onset_stats, log_softmax_rows_f64,
-    prepare_octave_repair_pass2, refine_grid_with_beat_metre, refine_metre_boundaries_locally,
-    repair_grid_local_octaves_two_pass, resolve_downbeat_log_probs, resolve_downbeat_probs,
+    contiguous_bar_runs, extract_beat_ts_change_peaks, extract_local_beat_onset_stats,
+    log_softmax_rows_f64, refine_grid_with_beat_metre, refine_metre_boundaries_locally,
+    resolve_downbeat_log_probs, resolve_downbeat_probs, resolve_downbeat_probs_calibrated,
     resolve_probs_2d, score_candidate_grid_with_beat_metre, softmax_rows_f64, BeatMetrePredsView,
-    BeatMetreRefinerConfig, LocalBeatOnsetStats, M1RefinerInputs, OctaveRepairPlan,
-    BM_DP_GROUPINGS, OCTAVE_DOUBLE, OCTAVE_HALF, OCTAVE_ONE,
+    BeatMetreRefinerConfig, LocalBeatOnsetStats, M1RefinerInputs, BM_DP_GROUPINGS, OCTAVE_DOUBLE,
+    OCTAVE_HALF, OCTAVE_ONE,
 };
 pub use confidence::{
     build_beat_level_confidence, BarConfidence, BeatLevelConfidence, MeasureSpanRow,
@@ -364,27 +363,7 @@ mod tests {
         assert_eq!(k_neg0, k_pos0);
         assert_ne!(k_pos0, k_diff);
 
-        // 2. Octave Viterbi decoding -> TempoScale locks and non-overlapping midpoint clamping
-        let n_oct_b = 12usize;
-        let beats_oct: Vec<f64> = (0..n_oct_b).map(|i| i as f64 * 0.5).collect();
-        let mut oct_lg = Vec::with_capacity(n_oct_b * 3);
-        for i in 0..n_oct_b {
-            if i < 6 {
-                oct_lg.extend_from_slice(&[5.0, -4.0, -4.0]); // 0.5x -> scale 2.0
-            } else {
-                oct_lg.extend_from_slice(&[-4.0, -4.0, 5.0]); // 2x -> scale 0.5
-            }
-        }
-        let (oct_path, oct_locks) =
-            decode_octave_viterbi_and_locks(&beats_oct, &oct_lg, 3, 4, 1.5, 0.0, 0.5, 0.10);
-        assert_eq!(oct_path[..6], [OCTAVE_HALF; 6]);
-        assert_eq!(oct_path[6..], [OCTAVE_DOUBLE; 6]);
-        assert_eq!(oct_locks.len(), 2);
-        assert_eq!(oct_locks[0].value, LockValue::Float(2.0));
-        assert_eq!(oct_locks[1].value, LockValue::Float(0.5));
-        assert!(oct_locks[0].end_time_sec.unwrap() <= oct_locks[1].time_sec + 1e-9);
-
-        // 3. refine_grid_with_beat_metre (6/8 -> 4/4 boundary + local boundary refinement + written TS)
+        // 2. refine_grid_with_beat_metre (6/8 -> 4/4 boundary + local boundary refinement + written TS)
         let mut b_seq = Vec::new();
         let mut t = 0.0;
         for _ in 0..16 {
@@ -1828,5 +1807,171 @@ mod tests {
         assert!(!cands_64[0].preserves_bar_quarters);
         assert_eq!(cands_64[1].tag, "6/4->12/8");
         assert!(cands_64[1].preserves_bar_quarters);
+    }
+
+    #[test]
+    fn resolve_comparable_dp_norms_unequal_lengths_all_branches() {
+        let mk_grid = |n_beats: usize, dbg: BTreeMap<String, f64>| -> BeatGridV2 {
+            BeatGridV2::new(
+                (0..n_beats).map(|i| i as f64 * 0.5).collect(),
+                (0..n_beats).step_by(4).collect(),
+                vec![MetreSegment {
+                    start_bar: 0,
+                    end_bar: (n_beats / 4) as i32,
+                    pulse_grouping_id: 2,
+                    written_ts_id: 0,
+                    quarters_per_beat: 1.0,
+                    runner_up_ts_id: None,
+                    ts_margin: 1.0,
+                }],
+                0,
+                120.0,
+                vec![0.9; n_beats],
+                Vec::new(),
+                dbg,
+            )
+        };
+
+        // Branch 1: explicit dp_scores normalized by each candidate's own beat count
+        let g16 = mk_grid(16, BTreeMap::new());
+        let g32 = mk_grid(32, BTreeMap::new());
+        let norms_explicit = resolve_comparable_dp_norms(&[&g16, &g32], Some(&[-16.0, -64.0]), true);
+        assert!((norms_explicit[0] - (-1.0)).abs() < 1e-12);
+        assert!((norms_explicit[1] - (-2.0)).abs() < 1e-12);
+        let raw_explicit = resolve_comparable_dp_norms(&[&g16, &g32], Some(&[-16.0, -64.0]), false);
+        assert_eq!(raw_explicit, vec![-16.0, -64.0]);
+
+        // Branch 2: all_have_comp_tot
+        let mut d16 = BTreeMap::new();
+        d16.insert("comparable_dp_score".to_string(), -32.0);
+        let mut d32 = BTreeMap::new();
+        d32.insert("comparable_dp_score".to_string(), -32.0);
+        let gc16 = mk_grid(16, d16);
+        let gc32 = mk_grid(32, d32);
+        let norms_comp = resolve_comparable_dp_norms(&[&gc16, &gc32], None, true);
+        assert!((norms_comp[0] - (-2.0)).abs() < 1e-12);
+        assert!((norms_comp[1] - (-1.0)).abs() < 1e-12);
+
+        // Branch 3: fallback (comparable_dp_score_per_beat preferred; else dp_score / own n_b)
+        let mut f16 = BTreeMap::new();
+        f16.insert("comparable_dp_score_per_beat".to_string(), -1.5);
+        let mut f32 = BTreeMap::new();
+        f32.insert("dp_score".to_string(), -96.0);
+        let gf16 = mk_grid(16, f16);
+        let gf32 = mk_grid(32, f32);
+        let norms_fb = resolve_comparable_dp_norms(&[&gf16, &gf32], None, true);
+        assert!((norms_fb[0] - (-1.5)).abs() < 1e-12);
+        assert!((norms_fb[1] - (-3.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn downbeat_logit_bias_shifts_refine_probs_and_validates_calibration() {
+        let n_b = 16usize;
+        let beats: Vec<f64> = (0..n_b).map(|i| i as f64 * 0.5).collect();
+        let db_lg = vec![0.0_f64; n_b];
+        let grp_lg = vec![0.0_f64; n_b * NUM_PULSE_GROUPINGS];
+        let wts_lg = vec![0.0_f64; n_b * NUM_WRITTEN_TS];
+        let oct_p: Vec<f64> = (0..n_b).flat_map(|_| [0.05, 0.90, 0.05]).collect();
+        let preds = BeatMetrePredsView {
+            n_beats: n_b,
+            downbeat_logits: Some(&db_lg),
+            downbeat_probs: None,
+            grouping_logits: Some((&grp_lg, NUM_PULSE_GROUPINGS)),
+            grouping_probs: None,
+            written_ts_logits: Some((&wts_lg, NUM_WRITTEN_TS)),
+            written_ts_probs: None,
+            octave_logits: None,
+            octave_probs: Some((&oct_p, 3)),
+        };
+
+        let (p_uncal, _) = resolve_downbeat_probs_calibrated(&preds, 0.0, 1.0).unwrap();
+        let (p_bias, _) =
+            resolve_downbeat_probs_calibrated(&preds, -std::f64::consts::LN_2, 1.0).unwrap();
+        assert!((p_uncal[0] - 0.5).abs() < 1e-12);
+        // sigmoid(-ln(2)) = 1 / (1 + 2) = 1/3
+        assert!((p_bias[0] - (1.0 / 3.0)).abs() < 1e-12);
+
+        // Verify refine_grid_with_beat_metre shifts bm_const_score under downbeat_logit_bias = -LN_2
+        let init_grid = BeatGridV2::new(
+            beats,
+            vec![0, 4, 8, 12],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 4,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 1.0,
+            }],
+            0,
+            120.0,
+            vec![0.9; n_b],
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let cfg_uncal = BeatMetreRefinerConfig::default();
+        let cfg_bias = BeatMetreRefinerConfig {
+            downbeat_logit_bias: -std::f64::consts::LN_2,
+            downbeat_logit_temp: 1.0,
+            ..BeatMetreRefinerConfig::default()
+        };
+        let g_uncal = refine_grid_with_beat_metre(
+            &init_grid,
+            &preds,
+            &M1RefinerInputs::default(),
+            &[],
+            &cfg_uncal,
+            None,
+            None,
+        )
+        .unwrap();
+        let g_bias = refine_grid_with_beat_metre(
+            &init_grid,
+            &preds,
+            &M1RefinerInputs::default(),
+            &[],
+            &cfg_bias,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(g_bias.debug["bm_const_score"] > g_uncal.debug["bm_const_score"]);
+        // Input preds remain unmutated (logits still 0.0)
+        assert_eq!(preds.downbeat_logits.unwrap()[0], 0.0);
+        // Legacy debug key bm_recommended_octave_scale is removed
+        assert!(!g_uncal.debug.contains_key("bm_recommended_octave_scale"));
+
+        // Invalid calibration rejected in refine_grid_with_beat_metre
+        for bad_temp in [0.0, -1.0, f64::NAN] {
+            let bad_cfg = BeatMetreRefinerConfig {
+                downbeat_logit_temp: bad_temp,
+                ..BeatMetreRefinerConfig::default()
+            };
+            assert!(refine_grid_with_beat_metre(
+                &init_grid,
+                &preds,
+                &M1RefinerInputs::default(),
+                &[],
+                &bad_cfg,
+                None,
+                None,
+            )
+            .is_err());
+        }
+        let bad_bias_cfg = BeatMetreRefinerConfig {
+            downbeat_logit_bias: f64::INFINITY,
+            ..BeatMetreRefinerConfig::default()
+        };
+        assert!(refine_grid_with_beat_metre(
+            &init_grid,
+            &preds,
+            &M1RefinerInputs::default(),
+            &[],
+            &bad_bias_cfg,
+            None,
+            None,
+        )
+        .is_err());
     }
 }

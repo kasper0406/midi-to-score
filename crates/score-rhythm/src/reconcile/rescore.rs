@@ -905,5 +905,21 @@ mod tests {
             ..em
         };
         assert!(decompose_beatgrid_under_emissions(&grid, &em_nan, &cfg, None).is_err());
+
+        // Shipped v1.2.0 config (bs=2, cap=8000, phase=0.80, miss=0.50, anchor=true)
+        let cfg_v12 = ReconcilerConfig {
+            candidate_block_size: 2,
+            max_candidates_per_5min: 8000,
+            phase_weight: 0.80,
+            missed_beat_weight: 0.50,
+            anchor_tempo: true,
+            max_ibi_delta_bins: 1,
+            ..ReconcilerConfig::default()
+        };
+        let terms_v12 = decompose_beatgrid_under_emissions(&grid, &em, &cfg_v12, None).unwrap();
+        let (tot_v12, pb_v12) = score_beatgrid_under_emissions(&grid, &em, &cfg_v12, None).unwrap();
+        assert!((terms_v12.total - tot_v12).abs() < 1e-12);
+        assert!((terms_v12.per_beat - pb_v12).abs() < 1e-12);
+        assert!(terms_v12.total.is_finite());
     }
 }

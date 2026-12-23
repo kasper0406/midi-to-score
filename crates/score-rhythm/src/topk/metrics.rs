@@ -490,28 +490,33 @@ pub fn compute_beat_metre_candidate_score(
 }
 
 /// Compute length-normalized comparable DP scores across all candidates.
+///
+/// When `normalize_dp_scores` is true, each candidate's `dp_score_norm` is strictly per-candidate
+/// per-beat (`total / cand_n_beats`) rather than divided by `cand[0].n_beats`. Because this
+/// changes the relative scale across candidates with unequal beat counts, `RerankConfig::dp_weight`
+/// must be re-tuned on dev before enabling `topk_rerank > 1`.
 pub fn resolve_comparable_dp_norms(
     candidate_grids: &[&BeatGridV2],
     dp_scores: Option<&[f64]>,
     normalize_dp_scores: bool,
 ) -> Vec<f64> {
     let n_cands = candidate_grids.len();
-    let max_b = candidate_grids
-        .iter()
-        .map(|g| g.beats_sec.len())
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let ref_beats = if !candidate_grids.is_empty() && !candidate_grids[0].beats_sec.is_empty() {
-        candidate_grids[0].beats_sec.len() as f64
-    } else {
-        max_b as f64
-    };
 
     if let Some(scores) = dp_scores {
         return scores
             .iter()
-            .map(|&s| if normalize_dp_scores { s / ref_beats } else { s })
+            .enumerate()
+            .map(|(i, &s)| {
+                if normalize_dp_scores {
+                    let n_b = candidate_grids
+                        .get(i)
+                        .map(|g| g.beats_sec.len().max(1) as f64)
+                        .unwrap_or(1.0);
+                    s / n_b
+                } else {
+                    s
+                }
+            })
             .collect();
     }
 
@@ -525,7 +530,7 @@ pub fn resolve_comparable_dp_norms(
             .map(|g| {
                 let tot = g.debug["comparable_dp_score"];
                 if normalize_dp_scores {
-                    tot / ref_beats
+                    tot / (g.beats_sec.len().max(1) as f64)
                 } else {
                     tot
                 }

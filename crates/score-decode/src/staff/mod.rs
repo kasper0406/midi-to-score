@@ -8,6 +8,9 @@ use score_domain::numeric::{argmax_first_f64, cmp_f64_numpy, round_ties_even};
 
 use crate::math::log_softmax_rows;
 
+const STAFF_DECAY_TAU_SEC: f64 = 1.0;
+const STAFF_DECAY_MIN_CUTOFF: f64 = 1e-4;
+
 /// Soft physical hand-span penalty for spans exceeding an octave (12 semitones).
 #[inline]
 pub fn hand_span_penalty(span: i32) -> f64 {
@@ -179,7 +182,9 @@ pub fn decode_staves_viterbi(
             0.0
         };
 
-        if dt > 0.30 && mono_switch_pen == 0.0 {
+        let chk_08 = dt <= 0.08;
+        let d_w = (-dt / STAFF_DECAY_TAU_SEC).exp();
+        if !chk_08 && mono_switch_pen == 0.0 && d_w < STAFF_DECAY_MIN_CUTOFF {
             let best_pi = argmax_first_f64(prev_dp).unwrap_or(0);
             let best_p = prev_dp[best_pi];
             let cur_dp: Vec<f64> = cur_cands.iter().map(|c| best_p + c.em).collect();
@@ -193,9 +198,8 @@ pub fn decode_staves_viterbi(
         order_p.extend(0..prev_cands.len());
         order_p.sort_by(|&a, &b| cmp_f64_numpy(prev_dp[b], prev_dp[a]).then_with(|| a.cmp(&b)));
 
-        let chk_08 = dt <= 0.08;
-        let chk_25 = dt <= 0.25;
-        let chk_20 = dt <= 0.20;
+        let jump_coeff = 0.12 * d_w;
+        let cross_pen_step = 0.25 * d_w;
         let mut cur_dp = Vec::with_capacity(cur_cands.len());
         let mut cur_bp = Vec::with_capacity(cur_cands.len());
 
@@ -215,48 +219,44 @@ pub fn decode_staves_viterbi(
                 if mono_switch_pen > 0.0 && (has_rh_c != prev.rh_min.is_some()) {
                     trans -= mono_switch_pen;
                 }
-                if chk_25 {
-                    if chk_08 {
-                        if let (Some(rc_lo), Some(rc_hi), Some(rp_lo), Some(rp_hi)) =
-                            (cur.rh_min, cur.rh_max, prev.rh_min, prev.rh_max)
-                        {
-                            let comb = rc_hi.max(rp_hi) - rc_lo.min(rp_lo);
-                            if comb > 13 {
-                                trans -= 0.40 * ((comb - 13) as f64);
-                            }
-                        }
-                        if let (Some(lc_lo), Some(lc_hi), Some(lp_lo), Some(lp_hi)) =
-                            (cur.lh_min, cur.lh_max, prev.lh_min, prev.lh_max)
-                        {
-                            let comb = lc_hi.max(lp_hi) - lc_lo.min(lp_lo);
-                            if comb > 13 {
-                                trans -= 0.40 * ((comb - 13) as f64);
-                            }
+                if chk_08 {
+                    if let (Some(rc_lo), Some(rc_hi), Some(rp_lo), Some(rp_hi)) =
+                        (cur.rh_min, cur.rh_max, prev.rh_min, prev.rh_max)
+                    {
+                        let comb = rc_hi.max(rp_hi) - rc_lo.min(rp_lo);
+                        if comb > 13 {
+                            trans -= 0.40 * ((comb - 13) as f64);
                         }
                     }
-                    if has_rh_c && prev.rh_min.is_some() {
-                        let jump = (cur.rh_mid - prev.rh_mid).abs();
-                        if jump > 14.0 {
-                            trans -= 0.12 * (jump - 14.0);
+                    if let (Some(lc_lo), Some(lc_hi), Some(lp_lo), Some(lp_hi)) =
+                        (cur.lh_min, cur.lh_max, prev.lh_min, prev.lh_max)
+                    {
+                        let comb = lc_hi.max(lp_hi) - lc_lo.min(lp_lo);
+                        if comb > 13 {
+                            trans -= 0.40 * ((comb - 13) as f64);
                         }
                     }
-                    if has_lh_c && prev.lh_min.is_some() {
-                        let jump = (cur.lh_mid - prev.lh_mid).abs();
-                        if jump > 14.0 {
-                            trans -= 0.12 * (jump - 14.0);
-                        }
+                }
+                if has_rh_c && prev.rh_min.is_some() {
+                    let jump = (cur.rh_mid - prev.rh_mid).abs();
+                    if jump > 14.0 {
+                        trans -= jump_coeff * (jump - 14.0);
                     }
-                    if chk_20 {
-                        if let (Some(rc_lo), Some(lp_hi)) = (cur.rh_min, prev.lh_max) {
-                            if rc_lo < lp_hi {
-                                trans -= 0.25;
-                            }
-                        }
-                        if let (Some(lc_hi), Some(rp_lo)) = (cur.lh_max, prev.rh_min) {
-                            if lc_hi > rp_lo {
-                                trans -= 0.25;
-                            }
-                        }
+                }
+                if has_lh_c && prev.lh_min.is_some() {
+                    let jump = (cur.lh_mid - prev.lh_mid).abs();
+                    if jump > 14.0 {
+                        trans -= jump_coeff * (jump - 14.0);
+                    }
+                }
+                if let (Some(rc_lo), Some(lp_hi)) = (cur.rh_min, prev.lh_max) {
+                    if rc_lo < lp_hi {
+                        trans -= cross_pen_step;
+                    }
+                }
+                if let (Some(lc_hi), Some(rp_lo)) = (cur.lh_max, prev.rh_min) {
+                    if lc_hi > rp_lo {
+                        trans -= cross_pen_step;
                     }
                 }
 
@@ -289,4 +289,67 @@ pub fn decode_staves_viterbi(
         }
     }
     Ok(staff_ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_note(onset: f64, pitch: i32, id: &str) -> NoteEvent {
+        NoteEvent {
+            onset_sec: onset,
+            offset_sec: onset + 0.2,
+            pitch,
+            velocity: 80,
+            note_id: id.to_string(),
+        }
+    }
+
+    #[test]
+    fn decay_tau_preserves_slow_passage_continuity_at_06s() {
+        // Slice 0 (t=0.0): RH={72,76} (definite RH: strong RH logit).
+        // Slice 1 (t=0.6): chord {50,54} (mid=52), so jump from RH=74 to 52 is 22 semitones (>14),
+        // making mono_switch_pen == 0.0.
+        // At dt=0.6s, d_w = exp(-0.6/1.0) = 0.5488 -> jump pen = 0.12*0.5488*(22-14) = 0.5269.
+        // With slice 1 slightly favoring RH by +0.2 log-odds (logit=[0.1, -0.1]),
+        // old dt>0.30 cutoff chose RH; smooth decay_tau=1.0 prefers LH to avoid the large RH jump!
+        let notes = vec![
+            mk_note(0.0, 72, "a"),
+            mk_note(0.0, 76, "b"),
+            mk_note(0.6, 50, "c"),
+            mk_note(0.6, 54, "d"),
+        ];
+        let onset_beats = [0.0, 0.0, 1.0, 1.0];
+        let staff_logits = [
+            4.0, -4.0, // RH
+            4.0, -4.0, // RH
+            0.05, -0.05, // slightly favors RH individually (2 notes -> +0.2 RH emission advantage)
+            0.05, -0.05,
+        ];
+        let out = decode_staves_viterbi(&notes, &onset_beats, &staff_logits).unwrap();
+        assert_eq!(&out[..2], &[0, 0]);
+        assert_eq!(&out[2..], &[1, 1], "decay_tau=1.0 must penalize 22-st RH jump at dt=0.6s");
+    }
+
+    #[test]
+    fn chk_08_rolled_chord_span_penalty_invariant_beyond_008s() {
+        // Two single-note slices at pitches 74 -> 60 (combined span = 14 > 13, jump = 14.0 so jump pen = 0.0).
+        // Descending 74 (RH) -> 60 (LH) incurs zero crossing penalty and mono_switch_pen = 0.0 (step_dist = 14 > 7).
+        // Give slice 1 a tiny RH advantage (+0.20):
+        //   - At dt=0.08s: chk_08 triggers -> RH-RH pays 0.40*(14-13) = 0.40 > 0.20 -> splits to LH(1).
+        //   - At dt=0.10s: chk_08 does NOT trigger (and jump=14.0 pays 0.0, crossing doesn't trigger) -> stays RH(0).
+        let make_logits = || {
+            [
+                4.0, -4.0, // slice 0 forced RH
+                0.10, -0.10, // slice 1 favors RH by 0.20 log-odds
+            ]
+        };
+        let notes_08 = vec![mk_note(0.0, 74, "n0"), mk_note(0.08, 60, "n1")];
+        let out_08 = decode_staves_viterbi(&notes_08, &[0.0, 0.25], &make_logits()).unwrap();
+        assert_eq!(out_08, vec![0, 1], "chk_08 must penalize combined span=14 at dt=0.08s");
+
+        let notes_10 = vec![mk_note(0.0, 74, "n0"), mk_note(0.10, 60, "n1")];
+        let out_10 = decode_staves_viterbi(&notes_10, &[0.0, 0.25], &make_logits()).unwrap();
+        assert_eq!(out_10, vec![0, 0], "chk_08 must NOT trigger at dt=0.10s");
+    }
 }

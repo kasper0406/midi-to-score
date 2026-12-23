@@ -6,7 +6,7 @@ use score_domain::numeric::{cmp_f64_numpy, median_f64, round_ties_even, searchso
 use score_domain::vocabulary::{
     ts_to_pulse_grouping_id, ts_to_written_id, EVENT_DOWNBEAT, EVENT_NO_EVENT, EVENT_OTHER_BEAT,
     FRAME_HOP_SEC, FRAME_RATE_HZ, IBI_BASE_SEC, IBI_BINS_PER_OCTAVE, M1_STRIDE, NUM_IBI_BINS,
-    PULSE_GROUPING_IS_COMPOUND,
+    NUM_IBI_BINS_55, PULSE_GROUPING_IS_COMPOUND,
 };
 use score_domain::{ScoreError, ScoreResult, TimeSignature};
 
@@ -95,12 +95,29 @@ pub fn model1_window_slice_bounds(
     }
 }
 
-/// Return a lightly smoothed 49-bin probability target centered on `ibi_sec`.
-pub fn ibi_sec_to_soft_target(ibi_sec: f64, sigma_bins: f64) -> [f32; NUM_IBI_BINS] {
+fn validate_num_ibi_bins(num_ibi_bins: usize) -> ScoreResult<()> {
+    if matches!(num_ibi_bins, NUM_IBI_BINS | NUM_IBI_BINS_55) {
+        Ok(())
+    } else {
+        Err(ScoreError::InvalidArgument(format!(
+            "num_ibi_bins must be {NUM_IBI_BINS} or {NUM_IBI_BINS_55}, got {num_ibi_bins}"
+        )))
+    }
+}
+
+/// Return a lightly smoothed `num_ibi_bins`-bin probability target centered on `ibi_sec`.
+///
+/// Only `49` (`NUM_IBI_BINS`) and `55` (`NUM_IBI_BINS_55`) are supported.
+pub fn ibi_sec_to_soft_target_with_bins(
+    ibi_sec: f64,
+    sigma_bins: f64,
+    num_ibi_bins: usize,
+) -> ScoreResult<Vec<f32>> {
+    validate_num_ibi_bins(num_ibi_bins)?;
     let pos = (24.0 + IBI_BINS_PER_OCTAVE * (ibi_sec.max(1e-4) / IBI_BASE_SEC).log2())
-        .clamp(0.0, (NUM_IBI_BINS - 1) as f64) as f32;
+        .clamp(0.0, (num_ibi_bins - 1) as f64) as f32;
     let sig = (sigma_bins as f32).max(1e-6);
-    let mut logits = [0.0_f32; NUM_IBI_BINS];
+    let mut logits = vec![0.0_f32; num_ibi_bins];
     let mut max_l = f32::NEG_INFINITY;
     for (k, slot) in logits.iter_mut().enumerate() {
         let d = (k as f32 - pos) / sig;
@@ -110,7 +127,7 @@ pub fn ibi_sec_to_soft_target(ibi_sec: f64, sigma_bins: f64) -> [f32; NUM_IBI_BI
             max_l = v;
         }
     }
-    let mut probs = [0.0_f32; NUM_IBI_BINS];
+    let mut probs = vec![0.0_f32; num_ibi_bins];
     let mut sum = 0.0_f32;
     for (k, &l) in logits.iter().enumerate() {
         let p = (l - max_l).exp();
@@ -122,18 +139,30 @@ pub fn ibi_sec_to_soft_target(ibi_sec: f64, sigma_bins: f64) -> [f32; NUM_IBI_BI
             *p /= sum;
         }
     }
+    Ok(probs)
+}
+
+/// Return a lightly smoothed 49-bin probability target centered on `ibi_sec`.
+pub fn ibi_sec_to_soft_target(ibi_sec: f64, sigma_bins: f64) -> [f32; NUM_IBI_BINS] {
+    let vec = ibi_sec_to_soft_target_with_bins(ibi_sec, sigma_bins, NUM_IBI_BINS)
+        .expect("NUM_IBI_BINS is a valid IBI bin count");
+    let mut probs = [0.0_f32; NUM_IBI_BINS];
+    probs.copy_from_slice(&vec);
     probs
 }
 
-/// Build frame-level (50 Hz) and token-level (25 Hz) supervision targets for Model 1.
-pub fn build_model1_targets<S: AsRef<str>>(
+/// Build frame-level (50 Hz) and token-level (25 Hz) supervision targets for Model 1
+/// with a configurable IBI bin count (`49` legacy or `55` long-horizon).
+pub fn build_model1_targets_with_bins<S: AsRef<str>>(
     num_frames: usize,
     beats_sec: &[f64],
     downbeats_sec: &[f64],
     beat_types: &[S],
     time_signatures: &[(f64, TimeSignature, Option<i32>)],
     compute_ibi_soft: bool,
-) -> Model1Targets {
+    num_ibi_bins: usize,
+) -> ScoreResult<Model1Targets> {
+    validate_num_ibi_bins(num_ibi_bins)?;
     let t_tok = num_frames.div_ceil(M1_STRIDE);
     let mut event = vec![EVENT_NO_EVENT as i32; num_frames];
     let mut event_mask = vec![1.0_f32; num_frames];
@@ -142,7 +171,7 @@ pub fn build_model1_targets<S: AsRef<str>>(
     let mut subframe = vec![0.0_f32; num_frames];
     let mut subframe_mask = vec![0.0_f32; num_frames];
     let mut ibi_soft = if compute_ibi_soft {
-        Some(MatrixF32::zeros(num_frames, NUM_IBI_BINS))
+        Some(MatrixF32::zeros(num_frames, num_ibi_bins))
     } else {
         None
     };
@@ -159,7 +188,7 @@ pub fn build_model1_targets<S: AsRef<str>>(
 
     let n_b = beats_sec.len();
     if n_b < 2 {
-        return Model1Targets {
+        return Ok(Model1Targets {
             num_frames,
             num_tokens: t_tok,
             event,
@@ -178,7 +207,7 @@ pub fn build_model1_targets<S: AsRef<str>>(
             written_ts,
             metre_mask,
             ts_change,
-        };
+        });
     }
 
     let mut db_times = downbeats_sec.to_vec();
@@ -309,9 +338,17 @@ pub fn build_model1_targets<S: AsRef<str>>(
             let prev_type = beat_type_at(i - 1);
             let b_prev = beats_sec[i - 1];
             let dt = b_sec - b_prev;
-            if prev_type != "bR" && (0.12..=3.5).contains(&dt) {
+            let min_ibi = 0.12_f64;
+            let max_bin_sec =
+                IBI_BASE_SEC * 2.0_f64.powf(((num_ibi_bins - 1) as f64 - 24.0) / IBI_BINS_PER_OCTAVE);
+            let max_ibi = if num_ibi_bins == NUM_IBI_BINS {
+                3.5_f64
+            } else {
+                max_bin_sec
+            };
+            if prev_type != "bR" && (min_ibi..=max_ibi).contains(&dt) {
                 let pos = (24.0 + IBI_BINS_PER_OCTAVE * (dt.log2() - log2_base))
-                    .clamp(0.0, (NUM_IBI_BINS - 1) as f64);
+                    .clamp(0.0, (num_ibi_bins - 1) as f64);
                 let bin_t = round_ties_even(pos) as i32;
                 let pos_f32 = pos as f32;
                 ibi_pos[fu] = pos_f32;
@@ -319,7 +356,7 @@ pub fn build_model1_targets<S: AsRef<str>>(
                 ibi_mask[fu] = 1.0;
 
                 let soft_t = if ibi_soft.is_some() {
-                    Some(ibi_sec_to_soft_target(dt, 0.6))
+                    Some(ibi_sec_to_soft_target_with_bins(dt, 0.6, num_ibi_bins)?)
                 } else {
                     None
                 };
@@ -418,7 +455,7 @@ pub fn build_model1_targets<S: AsRef<str>>(
         }
     }
 
-    Model1Targets {
+    Ok(Model1Targets {
         num_frames,
         num_tokens: t_tok,
         event,
@@ -437,7 +474,28 @@ pub fn build_model1_targets<S: AsRef<str>>(
         written_ts,
         metre_mask,
         ts_change,
-    }
+    })
+}
+
+/// Build frame-level (50 Hz) and token-level (25 Hz) supervision targets for Model 1 (49 IBI bins).
+pub fn build_model1_targets<S: AsRef<str>>(
+    num_frames: usize,
+    beats_sec: &[f64],
+    downbeats_sec: &[f64],
+    beat_types: &[S],
+    time_signatures: &[(f64, TimeSignature, Option<i32>)],
+    compute_ibi_soft: bool,
+) -> Model1Targets {
+    build_model1_targets_with_bins(
+        num_frames,
+        beats_sec,
+        downbeats_sec,
+        beat_types,
+        time_signatures,
+        compute_ibi_soft,
+        NUM_IBI_BINS,
+    )
+    .expect("NUM_IBI_BINS is a valid IBI bin count")
 }
 
 /// Slice a fixed-shape `[window_frames, D]` window + `valid_mask[window_frames]` + aligned targets.
@@ -493,7 +551,7 @@ pub fn slice_model1_window(
     let mut ibi_soft = tf
         .ibi_soft
         .as_ref()
-        .map(|_| MatrixF32::zeros(window_frames, NUM_IBI_BINS));
+        .map(|src| MatrixF32::zeros(window_frames, src.cols));
 
     let mut grouping = vec![0_i32; b.tok_win];
     let mut written_ts = vec![0_i32; b.tok_win];
@@ -563,4 +621,102 @@ pub fn slice_model1_window(
             ts_change,
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_55_bins_map_slow_ibis_and_mask_out_of_range() {
+        // Beats with dt = 2.65s, 3.0s, 3.5s, 4.0s, 0.10s
+        let beats = [0.5, 3.15, 6.15, 9.65, 13.65, 13.75];
+        let dbs = [0.5];
+        let btypes = ["db", "b", "b", "b", "b", "b"];
+        let tss = [(0.0, TimeSignature { numerator: 4, denominator: 4 }, Some(4))];
+        let num_frames = ((15.0_f64) * FRAME_RATE_HZ).ceil() as usize;
+
+        let tgts55 = build_model1_targets_with_bins(
+            num_frames,
+            &beats,
+            &dbs,
+            &btypes,
+            &tss,
+            true,
+            NUM_IBI_BINS_55,
+        )
+        .unwrap();
+        let soft = tgts55.ibi_soft.as_ref().unwrap();
+        assert_eq!(soft.cols, NUM_IBI_BINS_55);
+
+        // dt = 2.65s -> bin ~49 (not clamped to 48)
+        let f_265 = round_ties_even(beats[1] * FRAME_RATE_HZ) as usize;
+        assert_eq!(tgts55.ibi_mask[f_265], 1.0);
+        assert!(tgts55.ibi_bin[f_265] >= 49 && tgts55.ibi_bin[f_265] <= 54);
+
+        // dt = 3.0s -> pos = 24 + 12*log2(3.0/0.625) = 51.156 -> bin 51 (near 51-52)
+        let f_300 = round_ties_even(beats[2] * FRAME_RATE_HZ) as usize;
+        assert_eq!(tgts55.ibi_mask[f_300], 1.0);
+        assert!((tgts55.ibi_pos[f_300] - 51.1564).abs() < 0.01);
+        assert!(tgts55.ibi_bin[f_300] == 51 || tgts55.ibi_bin[f_300] == 52);
+        let s300: f32 = soft.row(f_300).iter().sum();
+        assert!((s300 - 1.0).abs() < 1e-5);
+        assert!(soft.row(f_300)[51] + soft.row(f_300)[52] > 0.70);
+
+        // dt = 3.5s -> below bin 54 center (~3.5355s), maps into bin 54
+        let f_350 = round_ties_even(beats[3] * FRAME_RATE_HZ) as usize;
+        assert_eq!(tgts55.ibi_mask[f_350], 1.0);
+        assert_eq!(tgts55.ibi_bin[f_350], 54);
+
+        // dt = 4.0s -> exceeds max_bin_sec (~3.5355s): MUST be masked, not clamped!
+        let f_400 = round_ties_even(beats[4] * FRAME_RATE_HZ) as usize;
+        assert_eq!(tgts55.ibi_mask[f_400], 0.0);
+        assert!(soft.row(f_400).iter().all(|&v| v == 0.0));
+
+        // dt = 0.10s -> below min_ibi (0.12s): MUST be masked, not clamped!
+        let f_010 = round_ties_even(beats[5] * FRAME_RATE_HZ) as usize;
+        assert_eq!(tgts55.ibi_mask[f_010], 0.0);
+        assert!(soft.row(f_010).iter().all(|&v| v == 0.0));
+
+        // Window slicing preserves 55-bin soft target width
+        let x_full = MatrixF32::zeros(num_frames, 4);
+        let win = slice_model1_window(&x_full, Some(&tgts55), 0, 1024).unwrap();
+        assert_eq!(win.targets.unwrap().ibi_soft.unwrap().cols, NUM_IBI_BINS_55);
+    }
+
+    #[test]
+    fn soft_target_default_49_matches_with_bins() {
+        let p49 = ibi_sec_to_soft_target(0.75, 0.6);
+        let p49_w = ibi_sec_to_soft_target_with_bins(0.75, 0.6, NUM_IBI_BINS).unwrap();
+        assert_eq!(p49.len(), NUM_IBI_BINS);
+        assert_eq!(&p49[..], &p49_w[..]);
+        let s55 = ibi_sec_to_soft_target_with_bins(3.0, 0.6, NUM_IBI_BINS_55).unwrap();
+        assert_eq!(s55.len(), NUM_IBI_BINS_55);
+        let argmax = s55
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert!(argmax == 51 || argmax == 52);
+    }
+
+    #[test]
+    fn rejects_unsupported_num_ibi_bins() {
+        let beats = [0.5, 1.0];
+        let dbs = [0.5];
+        let btypes = ["db", "b"];
+        let tss = [(0.0, TimeSignature { numerator: 4, denominator: 4 }, Some(4))];
+        for bad_bins in [0, 10, 48, 50, 1_000_000] {
+            assert!(
+                ibi_sec_to_soft_target_with_bins(0.5, 0.6, bad_bins).is_err(),
+                "expected soft target to reject num_ibi_bins={bad_bins}"
+            );
+            assert!(
+                build_model1_targets_with_bins(100, &beats, &dbs, &btypes, &tss, true, bad_bins)
+                    .is_err(),
+                "expected target builder to reject num_ibi_bins={bad_bins}"
+            );
+        }
+    }
 }

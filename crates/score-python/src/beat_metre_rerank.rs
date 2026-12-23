@@ -15,9 +15,7 @@ use score_domain::grid::BeatGridV2;
 use score_domain::locks::UserOverrideLock;
 use score_domain::metre::MetreSegment;
 use score_domain::numeric::cmp_f64_numpy;
-use score_domain::vocabulary::{
-    BM_FEATURE_DIM, M1_STRIDE, M2_WINDOW_NOTES, NUM_IBI_BINS, NUM_WRITTEN_TS,
-};
+use score_domain::vocabulary::{BM_FEATURE_DIM, M1_STRIDE, M2_WINDOW_NOTES, NUM_WRITTEN_TS};
 use score_features::{
     bidirectional_lag_cosine, extract_beat_sync_features, fill_m1_summary_features,
     normalize_timeline_origin_sec, plan_beat_metre_windows, softmax_rows_f64_to_f32,
@@ -26,18 +24,18 @@ use score_features::{
 use score_rhythm::{
     aggregate_candidate_window_metrics, beat_sequence_key, build_qpb_scale_candidates,
     compute_beat_metre_candidate_score, compute_model2_grid_metrics_from_logits,
-    contiguous_bar_runs, decode_octave_viterbi_and_locks, detect_disputed_time_span,
+    contiguous_bar_runs, detect_disputed_time_span,
     detect_qpb_scale_direction, extract_beat_ts_change_peaks, extract_local_beat_onset_stats,
     extract_mean_written_ts_log_probs, grid_written_ts_log_prior, has_finite_scale_evidence,
     parse_scale_probs, refine_grid_with_beat_metre, refine_metre_boundaries_locally,
-    repair_grid_local_octaves_two_pass, rerank_beatgrids_with_model2,
+    rerank_beatgrids_with_model2,
     resolve_comparable_dp_norms, resolve_downbeat_log_probs,
     score_candidate_grid_with_beat_metre,
     select_best_written_scale_sibling, select_disputed_note_windows, select_qpb_scale_candidate,
     select_representative_note_windows, BeatMetrePredsView, BeatMetreRefinerConfig,
     DisputedGridRef, LocalBeatOnsetStats, M1PriorInputs, M1RefinerInputs, Model1WrittenTsSummary,
     Model2GridMetrics, NotePedalWindow, QpbScaleCandidate, QpbScaleDirection,
-    QpbScaleRepairConfig, ReconcilerConfig, ReconcilerError, RerankCandidate, RerankConfig,
+    QpbScaleRepairConfig, ReconcilerError, RerankCandidate, RerankConfig,
 };
 
 fn domain_err(err: score_domain::ScoreError) -> PyErr {
@@ -504,61 +502,6 @@ fn extract_py_grid(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<(BeatGrid
         }
     }
     Ok((inner, hyp_kind))
-}
-
-fn extract_reconciler_config(c_opt: Option<&Bound<'_, PyAny>>) -> PyResult<ReconcilerConfig> {
-    let mut cfg = ReconcilerConfig::default();
-    let Some(c) = c_opt.filter(|v| !v.is_none()) else {
-        return Ok(cfg);
-    };
-    let get_usize = |name: &str, lo: isize, hi: Option<isize>| -> PyResult<usize> {
-        let raw: isize = c.getattr(name)?.extract()?;
-        let clamped = match hi {
-            Some(hi_v) => raw.clamp(lo, hi_v),
-            None => raw.max(lo),
-        };
-        Ok(clamped as usize)
-    };
-    let get_f64 = |name: &str| -> PyResult<f64> { c.getattr(name)?.extract() };
-    let get_bool = |name: &str| -> PyResult<bool> { c.getattr(name)?.extract() };
-
-    cfg.max_candidates_per_5min = get_usize("max_candidates_per_5min", 1, None)?;
-    cfg.candidate_block_size = get_usize("candidate_block_size", 1, None)?;
-    cfg.beam_width = get_usize("beam_width", 1, None)?;
-    cfg.ibi_weight = get_f64("ibi_weight")?;
-    cfg.grouping_weight = get_f64("grouping_weight")?;
-    cfg.huber_weight = get_f64("huber_weight")?;
-    cfg.huber_delta_bins = get_f64("huber_delta_bins")?;
-    cfg.fermata_cost = get_f64("fermata_cost")?;
-    cfg.metre_change_cost = get_f64("metre_change_cost")?;
-    if c.hasattr("written_ts_change_cost")? {
-        cfg.written_ts_change_cost = get_f64("written_ts_change_cost")?;
-    }
-    cfg.event_logodds_scale = get_f64("event_logodds_scale")?;
-    cfg.downbeat_bonus = get_f64("downbeat_bonus")?;
-    cfg.phase_weight = get_f64("phase_weight")?;
-    cfg.phase_resync_cost = get_f64("phase_resync_cost")?;
-    let tb_min: isize = c.getattr("tempo_band_min_bin")?.extract()?;
-    let tb_max: isize = c.getattr("tempo_band_max_bin")?.extract()?;
-    let tb_min_c = tb_min.clamp(0, (NUM_IBI_BINS - 1) as isize) as usize;
-    let tb_max_c = tb_max.clamp(0, (NUM_IBI_BINS - 1) as isize) as usize;
-    if tb_min_c > tb_max_c {
-        return Err(PyValueError::new_err(
-            "tempo_band_min_bin must be <= tempo_band_max_bin",
-        ));
-    }
-    cfg.tempo_band_min_bin = tb_min_c;
-    cfg.tempo_band_max_bin = tb_max_c;
-    cfg.global_phase_align = get_bool("global_phase_align")?;
-    cfg.max_ibi_delta_bins = get_usize("max_ibi_delta_bins", 1, Some((NUM_IBI_BINS - 1) as isize))?;
-    cfg.rubato_extra_cost = get_f64("rubato_extra_cost")?;
-    cfg.subbeat_weight = get_f64("subbeat_weight")?;
-    cfg.duration_normalize = get_bool("duration_normalize")?;
-    cfg.missed_beat_weight = get_f64("missed_beat_weight")?;
-    cfg.anchor_tempo = get_bool("anchor_tempo")?;
-    cfg.anchor_max_drift_bins = get_usize("anchor_max_drift_bins", 0, None)?;
-    cfg.anchor_barline_drift_bins = get_usize("anchor_barline_drift_bins", 0, None)?;
-    Ok(cfg)
 }
 
 fn locks_to_tuples<'py>(
@@ -1062,169 +1005,6 @@ fn bm_extract_beat_ts_change_peaks<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (beats_sec, octave_logits, min_dwell_beats=4, switch_cost=1.5, non_1x_prior_penalty=0.0, min_span_conf=0.50, span_pad_sec=0.10))]
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-fn bm_decode_octave_viterbi_and_locks(
-    py: Python<'_>,
-    beats_sec: &Bound<'_, PyAny>,
-    octave_logits: &Bound<'_, PyAny>,
-    min_dwell_beats: usize,
-    switch_cost: f64,
-    non_1x_prior_penalty: f64,
-    min_span_conf: f64,
-    span_pad_sec: f64,
-) -> PyResult<(Vec<usize>, Vec<(String, f64, Option<f64>, PyObject)>)> {
-    let b_vec = extract_f64_1d_any(py, beats_sec, "beats_sec")?;
-    if octave_logits.is_none() {
-        let n_b = b_vec.len();
-        return Ok((vec![1usize; n_b], Vec::new()));
-    }
-    let (lg_buf, rows, cols) = match extract_f64_2d_any(py, octave_logits, "octave_logits") {
-        Ok(v) => v,
-        Err(_) => {
-            let n_b = b_vec.len();
-            return Ok((vec![1usize; n_b], Vec::new()));
-        }
-    };
-    if rows != b_vec.len() {
-        let n_b = b_vec.len();
-        return Ok((vec![1usize; n_b], Vec::new()));
-    }
-    let (path, locks) = py.allow_threads(|| {
-        decode_octave_viterbi_and_locks(
-            &b_vec,
-            &lg_buf,
-            cols,
-            min_dwell_beats,
-            switch_cost,
-            non_1x_prior_penalty,
-            min_span_conf,
-            span_pad_sec,
-        )
-    });
-    let locks_py = locks_to_tuples(py, &locks)?;
-    Ok((path, locks_py))
-}
-
-#[pyfunction]
-#[pyo3(signature = (
-    grid,
-    bm_preds,
-    emissions,
-    work_notes,
-    reconciler_cfg,
-    reconcile_cb,
-    predict_bm_cb,
-    locks=None,
-    min_dwell_beats=4,
-    switch_cost=1.5,
-    non_1x_prior_penalty=0.0,
-    min_span_conf=0.50,
-    min_p1x_gain=0.005,
-))]
-#[allow(clippy::too_many_arguments)]
-fn bm_repair_grid_local_octaves_two_pass(
-    py: Python<'_>,
-    grid: &Bound<'_, PyAny>,
-    bm_preds: &Bound<'_, PyAny>,
-    emissions: &Bound<'_, PyAny>,
-    work_notes: &Bound<'_, PyAny>,
-    reconciler_cfg: &Bound<'_, PyAny>,
-    reconcile_cb: &Bound<'_, PyAny>,
-    predict_bm_cb: &Bound<'_, PyAny>,
-    locks: Option<&Bound<'_, PyAny>>,
-    min_dwell_beats: usize,
-    switch_cost: f64,
-    non_1x_prior_penalty: f64,
-    min_span_conf: f64,
-    min_p1x_gain: f64,
-) -> PyResult<(bool, Option<PyObject>, Option<PyObject>)> {
-    let (inner_grid, _) = extract_py_grid(py, grid)?;
-    if inner_grid.beats_sec.is_empty() {
-        return Ok((false, None, None));
-    }
-    let preds1 = OwnedBmPreds::from_py(py, bm_preds)?;
-    let (Some((oct_lg1, oct_cols1)), Some((oct_p1, oct_p_cols1))) =
-        (&preds1.octave_logits, &preds1.octave_probs)
-    else {
-        return Ok((false, None, None));
-    };
-    if *oct_cols1 != *oct_p_cols1 {
-        return Ok((false, None, None));
-    }
-
-    let (ibi_flat, n_ibi_frames): (Option<Vec<f64>>, usize) = match mapping_get(emissions, "ibi_probs")? {
-        Some(v) => {
-            if let Ok((buf, r, c)) = extract_f64_2d_any(py, &v, "ibi_probs") {
-                if c == NUM_IBI_BINS {
-                    (Some(buf), r)
-                } else {
-                    (None, 0)
-                }
-            } else {
-                (None, 0)
-            }
-        }
-        None => (None, 0),
-    };
-
-    let notes_vec = crate::extract_notes(py, work_notes)?;
-    let cfg = extract_reconciler_config(Some(reconciler_cfg))?;
-    let parsed_locks = match locks {
-        Some(lk_obj) if !lk_obj.is_none() => crate::parse_locks(py, lk_obj)?,
-        _ => Vec::new(),
-    };
-
-    let mut captured_bm2: Option<PyObject> = None;
-    let res = repair_grid_local_octaves_two_pass(
-        &inner_grid,
-        oct_lg1,
-        oct_p1,
-        *oct_cols1,
-        ibi_flat.as_deref(),
-        n_ibi_frames,
-        &notes_vec,
-        &cfg,
-        &parsed_locks,
-        min_dwell_beats,
-        switch_cost,
-        non_1x_prior_penalty,
-        min_span_conf,
-        min_p1x_gain,
-        |combined_locks, pass2_cfg| -> PyResult<Result<BeatGridV2, ReconcilerError>> {
-            let locks_py = locks_to_tuples(py, combined_locks)?;
-            let out_opt = reconcile_cb.call1((
-                locks_py,
-                pass2_cfg.tempo_band_min_bin,
-                pass2_cfg.tempo_band_max_bin,
-            ))?;
-            if out_opt.is_none() {
-                return Ok(Err(ReconcilerError::InfeasibleLocks(
-                    "reconcile_beats_semi_markov failed".to_string(),
-                )));
-            }
-            let (g2, _) = extract_py_grid(py, &out_opt)?;
-            Ok(Ok(g2))
-        },
-        |beats2| -> PyResult<(Vec<f64>, usize)> {
-            let b_list = beats2.to_vec();
-            let bm2_obj = predict_bm_cb.call1((b_list,))?;
-            let Some(oct2_obj) = mapping_get(&bm2_obj, "octave_probs")? else {
-                return Ok((Vec::new(), 0));
-            };
-            let (oct2_buf, _r, c2) = extract_f64_2d_any(py, &oct2_obj, "octave_probs")?;
-            captured_bm2 = Some(bm2_obj.unbind());
-            Ok((oct2_buf, c2))
-        },
-    )?;
-
-    match res {
-        Some((accepted, _cnt)) => Ok((true, Some(grid_to_py_raw(py, &accepted)?), captured_bm2)),
-        None => Ok((false, None, None)),
-    }
-}
-
-#[pyfunction]
 fn bm_contiguous_bar_runs(bar_groupings: Vec<usize>) -> Vec<(usize, usize, usize)> {
     contiguous_bar_runs(&bar_groupings)
 }
@@ -1413,6 +1193,8 @@ fn bm_refine_metre_boundaries_locally(
     local_onset_stats=None,
     bar_phase_resync_cost=28.0,
     bar_phase_resync_min_dwell_bars=6,
+    downbeat_logit_bias=0.0,
+    downbeat_logit_temp=1.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn bm_refine_grid_with_beat_metre(
@@ -1438,6 +1220,8 @@ fn bm_refine_grid_with_beat_metre(
     local_onset_stats: Option<&Bound<'_, PyAny>>,
     bar_phase_resync_cost: f64,
     bar_phase_resync_min_dwell_bars: usize,
+    downbeat_logit_bias: f64,
+    downbeat_logit_temp: f64,
 ) -> PyResult<PyObject> {
     let (inner_grid, _) = extract_py_grid(py, grid)?;
     let preds_owned = OwnedBmPreds::from_py(py, bm_preds)?;
@@ -1485,6 +1269,8 @@ fn bm_refine_grid_with_beat_metre(
         local_boundary_max_shift_bars,
         bar_phase_resync_cost,
         bar_phase_resync_min_dwell_bars,
+        downbeat_logit_bias,
+        downbeat_logit_temp,
     };
 
     let out_grid = py
@@ -2139,8 +1925,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(bm_score_candidate_grid_with_beat_metre, m)?)?;
     m.add_function(wrap_pyfunction!(bm_extract_beat_ts_change_peaks, m)?)?;
-    m.add_function(wrap_pyfunction!(bm_decode_octave_viterbi_and_locks, m)?)?;
-    m.add_function(wrap_pyfunction!(bm_repair_grid_local_octaves_two_pass, m)?)?;
     m.add_function(wrap_pyfunction!(bm_contiguous_bar_runs, m)?)?;
     m.add_function(wrap_pyfunction!(bm_extract_local_beat_onset_stats, m)?)?;
     m.add_function(wrap_pyfunction!(bm_refine_metre_boundaries_locally, m)?)?;

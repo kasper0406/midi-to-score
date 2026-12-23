@@ -25,6 +25,10 @@ fn default_auto_slow_tail_prob_thresh() -> f64 {
     0.40
 }
 
+fn default_one_f64() -> f64 {
+    1.0
+}
+
 /// Feature tensor dimensions expected across Model 1, BeatMetre, and Model 2 stages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -67,17 +71,23 @@ pub struct ModelBucketContract {
     pub contract_key: String,
 }
 
-/// Runtime parameters for BeatMetre (`ENS_v9b_eq` dual-pass `no_m1` blending).
+/// Runtime parameters for BeatMetre (`ENS_v9b_eq` dual-pass `no_m1` blending and logit calibration).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BeatMetreRuntimeConfig {
     pub nom1_blend_weight: f64,
+    #[serde(default)]
+    pub downbeat_logit_bias: f64,
+    #[serde(default = "default_one_f64")]
+    pub downbeat_logit_temp: f64,
 }
 
 impl Default for BeatMetreRuntimeConfig {
     fn default() -> Self {
         Self {
             nom1_blend_weight: 0.0,
+            downbeat_logit_bias: 0.0,
+            downbeat_logit_temp: 1.0,
         }
     }
 }
@@ -782,6 +792,8 @@ impl RuntimeConfig {
             },
             beat_metre: BeatMetreRuntimeConfig {
                 nom1_blend_weight: 0.35,
+                downbeat_logit_bias: 0.0,
+                downbeat_logit_temp: 1.0,
             },
             reconciler: ReconcilerRuntimeConfig::default(),
             beat_metre_refiner: BeatMetreRefinerRuntimeConfig::default(),
@@ -806,6 +818,8 @@ impl RuntimeConfig {
     pub fn v1_2_0_default() -> Self {
         let mut cfg = Self::v1_1_0_default();
         cfg.model_bundle_id = "v1.2.0".to_string();
+        cfg.beat_metre.downbeat_logit_bias = -std::f64::consts::LN_2;
+        cfg.beat_metre.downbeat_logit_temp = 1.0;
         cfg.reconciler.enable_dn_level_selector = true;
         cfg.reconciler.dn_selector_ambig_thresh = 0.0;
         cfg
@@ -960,6 +974,18 @@ impl RuntimeConfig {
             return Err(ScoreError::ConfigError(format!(
                 "beat_metre.nom1_blend_weight must be in [0.0, 1.0] (got {})",
                 self.beat_metre.nom1_blend_weight
+            )));
+        }
+        check_finite(
+            "beat_metre.downbeat_logit_bias",
+            self.beat_metre.downbeat_logit_bias,
+        )?;
+        if !self.beat_metre.downbeat_logit_temp.is_finite()
+            || self.beat_metre.downbeat_logit_temp <= 0.0
+        {
+            return Err(ScoreError::ConfigError(format!(
+                "beat_metre.downbeat_logit_temp must be finite and > 0 (got {})",
+                self.beat_metre.downbeat_logit_temp
             )));
         }
         if self.model1.model1_long_enabled {
@@ -1683,5 +1709,28 @@ mod tests {
         let mut v10_long_off_leftover = RuntimeConfig::v1_0_0_default();
         v10_long_off_leftover.model1.model1_long_enabled = false;
         assert!(v10_long_off_leftover.validate().is_err());
+    }
+
+    #[test]
+    fn beat_metre_downbeat_logit_calibration_defaults_and_validation() {
+        assert_eq!(RuntimeConfig::v1_0_0_default().beat_metre.downbeat_logit_bias, 0.0);
+        assert_eq!(RuntimeConfig::v1_0_0_default().beat_metre.downbeat_logit_temp, 1.0);
+        assert_eq!(RuntimeConfig::v1_1_0_default().beat_metre.downbeat_logit_bias, 0.0);
+        assert_eq!(RuntimeConfig::v1_1_0_default().beat_metre.downbeat_logit_temp, 1.0);
+        let v12 = RuntimeConfig::v1_2_0_default();
+        assert!((v12.beat_metre.downbeat_logit_bias - (-std::f64::consts::LN_2)).abs() < 1e-15);
+        assert_eq!(v12.beat_metre.downbeat_logit_temp, 1.0);
+        v12.validate().expect("v1.2.0 calibration should validate");
+
+        for bad_bias in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = RuntimeConfig::v1_2_0_default();
+            c.beat_metre.downbeat_logit_bias = bad_bias;
+            assert!(c.validate().is_err(), "expected invalid bias {bad_bias}");
+        }
+        for bad_temp in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = RuntimeConfig::v1_2_0_default();
+            c.beat_metre.downbeat_logit_temp = bad_temp;
+            assert!(c.validate().is_err(), "expected invalid temp {bad_temp}");
+        }
     }
 }

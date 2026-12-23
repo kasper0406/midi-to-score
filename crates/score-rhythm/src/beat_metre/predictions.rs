@@ -111,6 +111,43 @@ pub fn resolve_downbeat_probs(preds: &BeatMetrePredsView<'_>) -> Option<(Vec<f64
     None
 }
 
+/// Resolve `[n_beats]` downbeat probabilities applying `sigmoid((logit / temp) + bias)`.
+///
+/// When `downbeat_logit_bias == 0.0 && downbeat_logit_temp == 1.0`, delegates directly to
+/// [`resolve_downbeat_probs`] so uncalibrated paths stay bit-exact.
+pub fn resolve_downbeat_probs_calibrated(
+    preds: &BeatMetrePredsView<'_>,
+    downbeat_logit_bias: f64,
+    downbeat_logit_temp: f64,
+) -> Option<(Vec<f64>, usize)> {
+    if downbeat_logit_bias == 0.0 && downbeat_logit_temp == 1.0 {
+        return resolve_downbeat_probs(preds);
+    }
+    if let Some(lg) = preds.downbeat_logits {
+        let probs = lg
+            .iter()
+            .map(|&v| {
+                let c = ((v / downbeat_logit_temp) + downbeat_logit_bias).clamp(-30.0, 30.0);
+                1.0 / (1.0 + (-c).exp())
+            })
+            .collect();
+        return Some((probs, lg.len()));
+    }
+    if let Some(p) = preds.downbeat_probs {
+        let probs = p
+            .iter()
+            .map(|&raw| {
+                let pc = raw.clamp(1e-5, 1.0 - 1e-5);
+                let lg = (pc / (1.0 - pc)).ln();
+                let c = ((lg / downbeat_logit_temp) + downbeat_logit_bias).clamp(-30.0, 30.0);
+                1.0 / (1.0 + (-c).exp())
+            })
+            .collect();
+        return Some((probs, p.len()));
+    }
+    None
+}
+
 /// Resolve `[rows, cols]` probability matrix from `probs` or softmax of `logits`.
 pub fn resolve_probs_2d(
     probs: Option<(&[f64], usize)>,

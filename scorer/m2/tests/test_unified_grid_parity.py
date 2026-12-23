@@ -1249,9 +1249,12 @@ def test_oof_artifact_kind_and_split_policy_provenance(tmp_path: Path) -> None:
     # Emissions-only item (notes omitted) still reconciles cleanly via build_oof_production_grid_cache
     n_f = int(round((b_list[-1] + 1.0) * FRAME_RATE_HZ))
     n_t = (n_f + M1_STRIDE - 1) // M1_STRIDE
+    ibi_p = np.full((n_f, NUM_IBI_BINS), 0.005, dtype=np.float32)
+    ibi_p[:, 20] = 0.76  # 0.625 * 2^((20-24)/12) ~= 0.496 s matching b_list spacing (0.5 s)
+    ibi_p /= ibi_p.sum(axis=-1, keepdims=True)
     em_only = {
         "event_probs": np.full((n_f, 3), [0.85, 0.10, 0.05], dtype=np.float32),
-        "ibi_probs": np.full((n_f, NUM_IBI_BINS), 1.0 / NUM_IBI_BINS, dtype=np.float32),
+        "ibi_probs": ibi_p,
         "subframe": np.zeros((n_f,), dtype=np.float32),
         "grouping_logits": np.zeros((n_t, NUM_PULSE_GROUPINGS), dtype=np.float32),
         "written_ts_logits": np.zeros((n_t, NUM_WRITTEN_TS), dtype=np.float32),
