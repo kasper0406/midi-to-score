@@ -555,7 +555,7 @@ def test_campaign_transition_metrics_parity():
     summary = summarize_campaign_rows([row_multi, row_const])
     assert summary["const_false_trans"] == 1
     assert summary["const_false_pieces"] == 1
-    assert summary["multi_non_scriabin"]["wt_f1"] == pytest.approx(1.0, abs=1e-6)
+    assert summary["multi_ts"]["wt_f1"] == pytest.approx(1.0, abs=1e-6)
 
 
 def test_train_beat_metre_v7a_e2e_step0_dual_dev_and_frozen_last_ckpt(tmp_path: Path, monkeypatch):
@@ -666,6 +666,7 @@ def test_train_beat_metre_v7a_e2e_step0_dual_dev_and_frozen_last_ckpt(tmp_path: 
         feature_dim=BM_FEATURE_DIM_V7,
         train_stage="v7a",
         init_from_ckpt=v5_ckpt,
+        allow_no_split_policy=True,
         seed=7,
     )
     assert best_ckpt.is_file()
@@ -676,7 +677,7 @@ def test_train_beat_metre_v7a_e2e_step0_dual_dev_and_frozen_last_ckpt(tmp_path: 
     assert [r["step"] for r in hist] == [0, 2]
     for rec in hist:
         assert "audio_wm_db_f1" in rec and "clean_wm_db_f1" in rec
-        assert "audio_non_scr_wt_f1" in rec and "clean_const_false" in rec
+        assert "audio_multi_ts_wt_f1" in rec and "clean_const_false" in rec
 
     # Global trunk parameters in last_ckpt must remain bit-identical to v5_ckpt!
     v5_raw = pickle.loads(v5_ckpt.read_bytes())["params"]
@@ -706,6 +707,16 @@ def test_v7_astra_review_guards_and_warmstart_validation(tmp_path: Path, monkeyp
             maestro_dir=tmp_path,
             output_dir=tmp_path / "bad_v7a_dim",
             train_stage="v7a",
+            feature_dim=48,
+        )
+    # 1b. Fail-closed split policy: omitting split_policy_path raises ValueError unless opted out
+    with _pytest.raises(ValueError, match="split_policy_path"):
+        _bm.train_beat_metre(
+            manifest_path=tmp_path / "missing_manifest.json",
+            asap_dir=tmp_path,
+            maestro_dir=tmp_path,
+            output_dir=tmp_path / "no_policy",
+            train_stage="scratch",
             feature_dim=48,
         )
     m_global = _bm.BeatMetreTransformerNNX(
@@ -833,6 +844,7 @@ def test_v7_astra_review_guards_and_warmstart_validation(tmp_path: Path, monkeyp
         filter_pdmx_multi_ts=True,
         train_stage="scratch",
         feature_dim=48,
+        allow_no_split_policy=True,
         seed=9,
     )
     vm = _json.loads((out_scratch / "val_metrics.json").read_text(encoding="utf-8"))

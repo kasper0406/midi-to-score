@@ -834,14 +834,12 @@ def evaluate_campaign_grid_item(
                     post_tot += 1
                     post_ok += int(is_ok)
 
-    is_scriabin = "scriabin" in str(work_id).lower()
     is_multi = len(ref_trs) > 0
     return {
         "piece_id": str(piece_id),
         "work_id": str(work_id),
         "input_source": str(input_source),
         "is_multi_ts": is_multi,
-        "is_scriabin": is_scriabin,
         "n_ref_beats": int(len(rbeats)),
         "n_ref_bars": int(len(ref_db)),
         "ts_exact": ts_exact,
@@ -936,8 +934,9 @@ def summarize_campaign_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]
             "post_wts_acc": sum(int(r["post_ok"]) for r in sub) / post_tot if post_tot > 0 else 0.0,
         }
 
-    multi_ns = [r for r in rows if r["is_multi_ts"] and not r["is_scriabin"]]
-    multi_sc = [r for r in rows if r["is_multi_ts"] and r["is_scriabin"]]
+    multi_rows = [r for r in rows if r["is_multi_ts"]]
+    multi_summary = _sub_summary(multi_rows)
+    const_summary = _sub_summary(const_rows)
     return {
         "n": n,
         "ts_ex_frac": ts_ex_frac,
@@ -963,8 +962,8 @@ def summarize_campaign_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]
         "const_false_trans": const_false_trans,
         "const_false_pieces": const_false_pieces,
         "const_n": len(const_rows),
-        "const": _sub_summary(const_rows),
-        "multi_all": _sub_summary([r for r in rows if r["is_multi_ts"]]),
-        "multi_non_scriabin": _sub_summary(multi_ns),
-        "multi_scriabin": _sub_summary(multi_sc),
+        "const": const_summary,
+        "single_ts": const_summary,
+        "multi_ts": multi_summary,
+        "multi_all": multi_summary,
     }

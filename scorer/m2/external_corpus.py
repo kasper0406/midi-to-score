@@ -265,7 +265,6 @@ class LeakageAudit:
     rejected_layer2_minhash: int = 0
     rejected_insufficient_evidence: int = 0
     rejected_perf_content: int = 0
-    rejected_asap_duplicate: int = 0
     rejected_examples: List[Dict[str, str]] = field(default_factory=list)
 
     def record_rejection(self, layer: str, work_id: str, detail: str) -> None:
@@ -279,8 +278,6 @@ class LeakageAudit:
             self.rejected_insufficient_evidence += 1
         elif layer == "perf_content":
             self.rejected_perf_content += 1
-        elif layer == "asap_duplicate":
-            self.rejected_asap_duplicate += 1
         if len(self.rejected_examples) < 50:
             self.rejected_examples.append({"layer": layer, "work_id": work_id, "detail": detail})
 
@@ -345,7 +342,12 @@ class ExternalAntiLeakageGate:
         manifest_path = Path(manifest_path)
         asap_dir = Path(asap_dir)
         protected_fp = compute_protected_works_fingerprint(manifest_path, splits=splits)
-        base_gate = AntiLeakageGate.from_asap_manifest(manifest_path, asap_dir, splits=splits)
+        base_gate = AntiLeakageGate.from_asap_manifest(
+            manifest_path,
+            asap_dir,
+            splits=splits,
+            require_full_coverage=require_full_coverage,
+        )
 
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         target_splits = set(splits)
@@ -929,37 +931,67 @@ def _finalize_beats_with_confidence_mask(
     sel_dq: List[float] = []
 
     q_min, q_max = float(uniq_q[0]), float(uniq_q[-1])
+    dq_u = np.diff(uniq_q)
+    dt_u = np.diff(med_t)
+    good_u = (dq_u > 1e-4) & (dt_u > 1e-4)
+    med_spq = float(np.median(dt_u[good_u] / dq_u[good_u])) if np.any(good_u) else 0.5
+    med_spq = max(0.05, min(3.5, med_spq))
+
+    sel_qs: List[float] = []
+    sel_db: List[bool] = []
+    sel_midx: List[int] = []
+    sel_ts: List[Tuple[int, int, int]] = []
+    sel_dq: List[float] = []
+    sel_raw_t: List[float] = []
+    sel_force_br: List[bool] = []
+
+    expected_n = max(len(beat_qs), int(total_expected_beats or len(beat_qs)))
     for bq, db, midx, ts_t in zip(beat_qs, beat_is_db, beat_m_idx, beat_ts):
         num, den, bpb = ts_t
         qpb = TimeSignature(num, den).quarters_per_beat
-        if bq < q_min - qpb * 0.75 or bq > q_max + qpb * 0.5:
-            continue
+        out_of_range = bq < q_min - qpb * 0.75 or bq > q_max + qpb * 0.5
         idx = int(np.searchsorted(uniq_q, bq))
         dq_r = abs(float(uniq_q[idx]) - bq) if idx < len(uniq_q) else 999.0
         dq_l = abs(float(uniq_q[idx - 1]) - bq) if idx > 0 else 999.0
         dq = min(dq_r, dq_l)
-        if dq <= bpb * qpb * 2.0:
-            sel_qs.append(float(bq))
-            sel_db.append(bool(db))
-            sel_midx.append(int(midx))
-            sel_ts.append(ts_t)
-            sel_dq.append(dq)
+        large_gap = dq > bpb * qpb * 2.0
+
+        if bq < q_min:
+            t_est = float(med_t[0]) - (q_min - float(bq)) * med_spq
+            if t_est < 0.0:
+                # Never clamp leading extrapolations onto stacked t=0 timestamps; keep counted in denom_beats.
+                continue
+        elif bq > q_max:
+            t_est = float(med_t[-1]) + (float(bq) - q_max) * med_spq
+        else:
+            t_est = float(np.interp(float(bq), uniq_q, med_t))
+
+        # Keep interior anchor-gap beats that naturally interpolate monotonically as `"bR"`.
+        sel_qs.append(float(bq))
+        sel_db.append(bool(db))
+        sel_midx.append(int(midx))
+        sel_ts.append(ts_t)
+        sel_dq.append(dq)
+        sel_raw_t.append(t_est)
+        sel_force_br.append(bool(out_of_range or large_gap))
 
     if len(sel_qs) < 8:
         return [], [], [], [], AlignmentQuality(0.0, 0.0, 0.0, 0, 0, 0, 0, 0.0, 1.0)
 
-    raw_beats_t = np.interp(np.asarray(sel_qs, dtype=np.float64), uniq_q, med_t)
-
-    # Filter strictly increasing timestamps (collapse duplicate/inverted points at jump seams)
+    # Emit only strictly monotonic non-stacked timestamps; colliding/backward repeat seams are
+    # dropped from `beats_sec` (marking the seam boundary `"bR"`) while staying in `denom_beats`.
     beats_sec: List[float] = []
     is_db_f: List[bool] = []
     midx_f: List[int] = []
     ts_f: List[Tuple[int, int, int]] = []
     dq_f: List[float] = []
     seam_flags: List[bool] = []
+    force_br_f: List[bool] = []
 
-    for i in range(len(raw_beats_t)):
-        t_val = float(raw_beats_t[i])
+    for i in range(len(sel_raw_t)):
+        t_val = float(sel_raw_t[i])
+        is_seam = bool(jump_boundary_midxs and sel_midx[i] in jump_boundary_midxs)
+        is_fbr = sel_force_br[i]
         if beats_sec and t_val <= beats_sec[-1] + 0.02:
             seam_flags[-1] = True
             continue
@@ -968,7 +1000,8 @@ def _finalize_beats_with_confidence_mask(
         midx_f.append(sel_midx[i])
         ts_f.append(sel_ts[i])
         dq_f.append(sel_dq[i])
-        seam_flags.append(bool(jump_boundary_midxs and sel_midx[i] in jump_boundary_midxs))
+        seam_flags.append(is_seam)
+        force_br_f.append(is_fbr)
 
     n_b = len(beats_sec)
     if n_b < 8:
@@ -983,7 +1016,7 @@ def _finalize_beats_with_confidence_mask(
         m_cov = measure_coverage.get(midx, 0.0)
         reliable = True
 
-        if seam_flags[i]:
+        if seam_flags[i] or force_br_f[i]:
             reliable = False
         if m_cov < min_measure_cov:
             reliable = False
@@ -1019,7 +1052,7 @@ def _finalize_beats_with_confidence_mask(
 
     n_br = sum(1 for bt in beat_types if bt == "bR")
     n_rel = n_b - n_br
-    denom_beats = max(n_b, int(total_expected_beats or n_b))
+    denom_beats = max(n_b, expected_n)
     med_res = float(np.median(residuals)) if residuals else 0.0
     qual = AlignmentQuality(
         anchor_coverage=float(np.mean(list(measure_coverage.values()))) if measure_coverage else 0.0,
@@ -1298,6 +1331,7 @@ def extract_periscope_piece(
         sq_full[good],
         rt_full[good],
         measure_cov,
+        total_expected_beats=len(shifted_beat_qs),
     )
     if len(beats_sec) < 16 or qual.reliable_beat_frac < min_reliable_frac:
         return None, qual, f"low_reliable_beats:{qual.reliable_beat_frac:.3f}_n={len(beats_sec)}"
@@ -2010,6 +2044,7 @@ def align_score_to_performance_jump_hmm(
         seg_measure_cov,
         min_measure_cov=0.35,
         jump_boundary_midxs=jump_boundary_midxs,
+        total_expected_beats=len(all_beat_qs),
     )
     if len(beats_sec) < 16 or qual.reliable_beat_frac < min_reliable_frac:
         return None, qual, f"low_reliable_beats:{qual.reliable_beat_frac:.3f}"
@@ -3069,7 +3104,6 @@ def compile_external_corpus(
                 "rejected_layer2_minhash": audit.rejected_layer2_minhash,
                 "rejected_insufficient_evidence": audit.rejected_insufficient_evidence,
                 "rejected_perf_content": audit.rejected_perf_content,
-                "rejected_asap_duplicate": audit.rejected_asap_duplicate,
                 "dedup_periscope_atepp_overlap": dedup_periscope_atepp,
                 "total_rejected_leakage": (
                     audit.rejected_layer1_metadata
@@ -3077,7 +3111,6 @@ def compile_external_corpus(
                     + audit.rejected_layer2_minhash
                     + audit.rejected_insufficient_evidence
                     + audit.rejected_perf_content
-                    + audit.rejected_asap_duplicate
                 ),
                 "rejected_examples": audit.rejected_examples[:25],
             },

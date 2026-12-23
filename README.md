@@ -18,25 +18,25 @@ flowchart LR
 ```
 
 - **Factored compact stack (`11,573,797` params across 7 static graphs):** Whole-piece `LongHorizonM1V14v2` (`small`, `5.62M`, `d_model=192`, YaRN RoPE across `XS/S/M/L` buckets, `55`-bin IBI head), a 3-member `138`-ch multigenre `BeatMetreEnsembleV9b` (`4.73M`, strictly FP32), and a two-pass `TwoPassNoteRefinerNNX` (`0.52M + 0.70M = 1.22M`) predicting quantized onsets, durations, LH/RH staff, written scale, causal voice pointers, spelling, and `8va/8vb` ottava logits.
-- **Mixed precision tuned for stability:** Per-channel symmetric **INT8 weight-only quantization** on Model 1 (`5.766 MiB` selective-blocks INT8) and Model 2, keeping positional math and **`BeatMetre` strictly FP32** (running off-ANE via `.cpuAndGPU`).
-- **Pure-Rust 2-candidate Level Selector (`9.5 KiB`):** Evaluates the primary beat grid against a forced `duration_normalize=true` alternative via an embedded MLP over DP, symbolic, and BeatMetre features (`enable_dn_level_selector=true`) to resolve `2×`/`0.5×` metrical ambiguity with zero extra neural graph overhead.
+- **Mixed precision tuned for stability:** Per-channel symmetric **INT8 weight-only quantization** on Model 1 (`5.766 MiB` selective-blocks INT8) and Model 2, keeping positional math and **`BeatMetre` strictly FP32** (running off-ANE via `.cpuAndGPU`). Downbeat logits are analytically debiased (`-ln 2`) inside BeatMetre refinement (leaving the level selector invariant).
+- **Pure-Rust 2-candidate Level Selector (`9.5 KiB`):** Evaluates the primary beat grid against a forced `duration_normalize=true` alternative via an embedded MLP over DP, symbolic, and BeatMetre features (`enable_dn_level_selector=true`) to resolve `2×`/`0.5×` metrical ambiguity with zero extra neural graph overhead; lazy `nom1` execution skips the losing candidate's second BeatMetre pass.
 - **Deterministic engraving & interactive editing:** Mid-piece key-signature, tempo, per-staff clef (`G2 ↔ F4`), and `8va/8vb` ottava segmentation, audio-sync-preserving silence trimming, pickup measures, and zero-model re-engraving through `score-ffi`.
 - **Unified runtime (`crates/` + `ios/MidiToScore/`):** Python-free C ABI v1 (`crates/score-ffi/include/midi_to_score.h`, `MTS_ABI_VERSION == 1`) and Swift 6 / iOS 18+ SwiftPM wrapper driving the same Rust engine used by Python evaluation and CLI scoring.
 
 ---
 
-## Benchmarks (`v1.2.0`)
+## Benchmarks — Clean Dev Set (model-selected; sealed holdouts untouched)
 
-Evaluated end-to-end via the live Rust `NativeSession` pipeline (`enable_dn_level_selector=true`, `bs2_cap8000`, `w_nom1=0.35`, `topk_rerank=1`, strict FP32 `BeatMetre`, selective-blocks INT8 `Model 1` at **`5.766 MiB`**) across **1,473** leak-cleaned dev items (`0` errors, `0` NaN/Inf). FP32 matches INT8 within `0.00–0.22 pp`; sealed holdouts remain untouched.
+Evaluated end-to-end via the live Rust `NativeSession` pipeline (`enable_dn_level_selector=true`, `bs2_cap8000`, `w_nom1=0.35` with lazy `nom1`, `downbeat_logit_bias=-ln 2`, `topk_rerank=1`, strict FP32 `BeatMetre`, selective-blocks INT8 `Model 1` at **`5.766 MiB`**) across **1,473** leak-cleaned dev items (`0` errors, `0` NaN/Inf). All rows report **group-macro means** with **95% group bootstrap CIs** (`B=5,000`; item-mean in parentheses). FP32 matches INT8 within `0.00–0.22 pp` on `CMLt`.
 
-| Clean Dev Set | Aggregation | Beat CMLt | Beat AMLt | Beat F1 | DB F1 | Primary TS | BPB Exact |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **`carve80`** (`909` items / `80` grp) | work-macro (80g) | **61.87%** *(FP32 61.65%; 104w 60.57%)* | **71.92%** | **79.47%** | **65.82%** | **74.86%** | **77.11%** |
-| **`POP909 dev`** (`90` items / `33` artists) | artist-macro | **80.26%** *(item 77.95%)* | **91.64%** *(item 94.25%)* | **90.75%** | **70.18%** | — *(meta is `bpb,qpb`)* | **94.39%** *(item 95.56%)* |
-| **`JTD dev_strict`** (`84` items / `3` pianists) | item-mean | **79.07%** *(pianist 79.32%)* | **80.21%** | **86.55%** | **39.14%** *(auto; manual-27 35.20%)* | **95.24%** | **96.43%** |
-| **`GQP val`** (`390` items / `336` groups) | item-mean | **78.86%** *(group 77.61%)* | **89.63%** | **89.56%** | **85.13%** | **84.10%** | **85.38%** |
+| Clean Dev Set (Group Key) | Beat CMLt | Beat AMLt | Beat F1 | DB F1 | Primary TS | BPB Exact | Segs/Piece |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`carve80`** (`909` / `80` grp) | **61.85%** `[54.7, 69.0]` *(item 57.09%)* | **71.90%** `[66.1, 77.2]` | **79.45%** `[75.8, 83.0]` | **65.58%** `[59.9, 71.1]` | **75.51%** `[67.2, 83.3]` | **77.76%** `[70.1, 85.0]` | **1.03** *(item 1.06)* |
+| **`POP909 dev`** (`90` / `33` artists) | **80.26%** `[69.4, 89.9]` *(item 77.95%)* | **91.64%** `[84.2, 96.9]` | **90.75%** `[86.1, 94.6]` | **70.18%** `[62.1, 78.0]` | — *(meta is `bpb,qpb`)* | **94.39%** `[87.1, 99.7]` | **1.00** |
+| **`JTD dev_strict`** (`84` / `3` pianists) | **79.33%** `[73.9, 86.4]` *(item 79.07%)* | **80.36%** `[73.9, 89.5]` | **87.05%** `[81.9, 92.7]` | **36.51%** *(manual-27; 84-auto 44.58%)* | **97.56%** `[92.7, 100.0]` | **98.37%** `[95.1, 100.0]` | **1.00** |
+| **`GQP val`** (`390` / `336` groups) | **77.61%** `[73.8, 81.3]` *(item 78.86%)* | **89.30%** `[87.3, 91.2]` | **89.04%** `[87.3, 90.7]` | **84.90%** `[82.5, 87.2]` | **82.99%** `[78.9, 87.0]` | **84.47%** `[80.5, 88.2]` | **1.01** |
 
-> The embedded level selector skips duplicate second `BeatMetre` passes on **75.5%** of items (`1,112 / 1,473` INT8; `75.6%` FP32), flipping `5.7%` of pieces to the `duration_normalize` candidate. All 3-genre `score_midi.py --validate` MusicXML 3.1 DTD smoke tests pass (`valid=True` on classical, pop, and jazz).
+> *Notes:* All 27 human-annotated JTD downbeat tracks belong to 1 pianist (`junior mance`), so `manual-27` DB F1 (`36.51%` INT8; `34.49%` FP32) is reported without a cross-pianist CI; `carve80` `104`-work clean macro is `60.56%` (`[54.0, 67.0]`). The embedded level selector skips duplicate BeatMetre passes on **75.4%** of items (`1,110 / 1,473` INT8; `2` BeatMetre calls on dedup pieces, **`3`** on non-dedup via lazy `nom1`). All 3-genre `score_midi.py --validate` MusicXML 3.1 DTD smoke tests pass (`valid=True` on classical, pop, and jazz). Dev-only manifests & loaders live in `scorer/m2/manifests/` and `scorer/m2/corpora/`; in-tree trainers live in `scorer/m2/v12/`.
 
 ---
 
@@ -102,7 +102,9 @@ JAX_PLATFORMS=cpu python -m scorer.m2.export_nnx \
 | `model2_pass1` | `MidiToScore_NoteRefinerPass1.mlpackage` (`fp16` + `int8`) | `x (1, 512, 64)`, `valid_mask (1, 512)` | `onset_logits (1, 512, 29)`, `scale_logits (1, 3)`, `staff_logits (1, 512, 2)` |
 | `model2_pass2` | `MidiToScore_NoteRefinerPass2.mlpackage` (`fp16` + `int8`) | `x (1, 512, 102)`, `valid_mask (1, 512)` | `duration_log_q (1, 512)`, `duration_logits (1, 512, 25)`, `ottava_logits (1, 512, 3)`, `spelling_logits (1, 512, 7)`, `voice_logits (1, 512, 514)` |
 
-### Tests
+### Tests & CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs these four checks on every push and pull request:
 
 ```bash
 cargo test --workspace --release

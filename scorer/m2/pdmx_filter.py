@@ -486,8 +486,8 @@ def extract_mxl_xml_bytes(path: Path) -> Tuple[Optional[bytes], Optional[str]]:
         return None, "zip_or_xml_error"
 
 
-def _check_part_list_piano(root: ET.Element) -> Tuple[int, Optional[str]]:
-    """Validate 1-2 parts and solo piano/keyboard instrumentation from `<part-list>`."""
+def _check_part_list_piano(root: ET.Element, *, allow_extra_parts: bool = False) -> Tuple[int, Optional[str]]:
+    """Validate 1-2 parts (unless `allow_extra_parts=True`) and solo piano/keyboard instrumentation from `<part-list>`."""
     part_list = None
     for ch in root:
         if _local_tag(ch.tag) == "part-list":
@@ -498,7 +498,7 @@ def _check_part_list_piano(root: ET.Element) -> Tuple[int, Optional[str]]:
         return 0, None
 
     score_parts = [ch for ch in part_list if _local_tag(ch.tag) == "score-part"]
-    if len(score_parts) > 2:
+    if len(score_parts) > 2 and not allow_extra_parts:
         return len(score_parts), "invalid_part_count"
 
     for sp in score_parts:
@@ -567,13 +567,13 @@ def parse_musicxml_bytes(
     if _local_tag(root.tag) != "score-partwise":
         return None, "zip_or_xml_error"
 
-    _, pl_err = _check_part_list_piano(root)
+    _, pl_err = _check_part_list_piano(root, allow_extra_parts=not enforce_sanity)
     if pl_err is not None:
         return None, pl_err
 
     parts = [ch for ch in root if _local_tag(ch.tag) == "part"]
     n_parts = len(parts)
-    if n_parts < 1 or n_parts > 2:
+    if n_parts < 1 or (enforce_sanity and n_parts > 2):
         return None, "invalid_part_count"
 
     # Detect whether each part has 1 or 2 staves so 2-part RH+LH maps cleanly to staff 1 and staff 2
@@ -1049,6 +1049,7 @@ class AntiLeakageGate:
         asap_dir: Path = DEFAULT_ASAP_DIR,
         *,
         splits: Tuple[str, ...] = ("heldout_eval", "internal_dev"),
+        require_full_coverage: bool = True,
     ) -> "AntiLeakageGate":
         """Build Layer 1 denylist and Layer 2 8-gram index from `asap_splits_manifest.json`."""
         manifest_path = Path(manifest_path)
@@ -1105,6 +1106,23 @@ class AntiLeakageGate:
                     continue
                 for stream_id, pos, gram_bytes in extract_interval_8grams(parsed.notes):
                     ref_index[(stream_id, gram_bytes)].append((work_idx, pos))
+
+        if require_full_coverage and protected_works:
+            indexed_work_idxs: Set[int] = set()
+            for hits in ref_index.values():
+                for w_idx, _ in hits:
+                    indexed_work_idxs.add(w_idx)
+            missing_works = [
+                str(w["canonical_work_id"])
+                for w in protected_works
+                if int(w["work_idx"]) not in indexed_work_idxs
+            ]
+            if missing_works:
+                raise RuntimeError(
+                    f"Incomplete AntiLeakageGate 8-gram index: {len(missing_works)}/{len(protected_works)} "
+                    f"protected works lack usable XML fingerprints (e.g. {missing_works[:5]}). "
+                    f"Verify --asap-dir ({asap_dir}) and --manifest ({manifest_path})."
+                )
 
         return cls(protected_works=protected_works, ref_index=dict(ref_index))
 

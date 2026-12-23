@@ -164,13 +164,38 @@ def _build_score_beat_grid(bars: Sequence[ScoreBar]) -> Tuple[np.ndarray, List[b
     return np.asarray(beat_qs, dtype=np.float64), is_db, ts_changes
 
 
-def extract_rubato_bank(beats_list: Sequence[Sequence[float]], min_beats: int = 24) -> List[np.ndarray]:
-    """Extract centered real-human `log(IBI / median_IBI)` trajectories from training performances."""
+def extract_rubato_bank(
+    beats_list: Sequence[Sequence[float]],
+    min_beats: int = 24,
+    beat_types_list: Optional[Sequence[Optional[Sequence[str]]]] = None,
+) -> List[np.ndarray]:
+    """Extract centered real-human `log(IBI / median_IBI)` trajectories from training performances.
+
+    When `beat_types_list` is supplied (parallel to `beats_list`), intervals touching any `"bR"`
+    (unreliable/repeat-seam) beat are filtered out so corrupted IBI spikes never enter the bank.
+    """
     bank: List[np.ndarray] = []
-    for beats in beats_list:
+    if beat_types_list is not None and len(beat_types_list) != len(beats_list):
+        raise ValueError(
+            f"beat_types_list length ({len(beat_types_list)}) must match beats_list length ({len(beats_list)})"
+        )
+    for idx, beats in enumerate(beats_list):
         if len(beats) < min_beats:
             continue
-        ibis = np.clip(np.diff(np.asarray(beats, dtype=np.float64)), 0.14, 3.0)
+        beats_arr = np.asarray(beats, dtype=np.float64)
+        ibis = np.diff(beats_arr)
+        btypes = beat_types_list[idx] if beat_types_list is not None else None
+        if btypes is not None:
+            if len(btypes) != len(beats_arr):
+                raise ValueError(
+                    f"beat_types_list[{idx}] length ({len(btypes)}) must match beats_list[{idx}] length ({len(beats_arr)})"
+                )
+            rel_beat = np.asarray([str(bt) != "bR" for bt in btypes], dtype=bool)
+            valid_ibi = rel_beat[:-1] & rel_beat[1:]
+            ibis = ibis[valid_ibi]
+            if len(ibis) < max(1, min_beats - 1):
+                continue
+        ibis = np.clip(ibis, 0.14, 3.0)
         med = float(np.median(ibis))
         if med <= 0.05:
             continue
@@ -809,7 +834,33 @@ def synthesize_expressive_performance(
     t_offs = t_ons + raw_durs
 
     vels = base_vel + np.where(staffs == 1, 10.0, -4.0) + np.where(pitches < 48, 6.0, 0.0) + rng.normal(0.0, 7.5, size=m_notes)
-    vel_ints = np.clip(np.rint(vels).astype(np.int32), 12, 124)
+    # Per-piece metrical velocity accents (ported from sim_v25) with vel_flat_mode so models
+    # cannot rely on velocity as a deterministic beat/downbeat shortcut.
+    vel_flat_mode = bool(rng.random() < 0.35)
+    if not vel_flat_mode and len(beat_qs) >= 1:
+        is_db_arr = np.asarray(is_db, dtype=bool)
+        if len(beat_qs) == 1:
+            note_beat_pos = q_ons - beat_qs[0]
+            nearest_b = np.zeros(m_notes, dtype=np.int64)
+        else:
+            b_idx_arr = np.arange(len(beat_qs), dtype=np.float64)
+            note_beat_pos = np.interp(q_ons, beat_qs, b_idx_arr)
+            nearest_b = np.clip(np.rint(note_beat_pos).astype(np.int64), 0, len(beat_qs) - 1)
+        on_beat_mask = np.abs(note_beat_pos - nearest_b.astype(np.float64)) < 0.12
+        on_db_mask = on_beat_mask & is_db_arr[nearest_b]
+        db_accent = float(rng.uniform(-2.0, 6.0))
+        beat_accent = float(rng.uniform(-1.5, 3.0))
+        offbeat_accent = float(rng.uniform(-2.5, 1.0))
+        metrical_acc = np.where(on_db_mask, db_accent, np.where(on_beat_mask, beat_accent, offbeat_accent))
+        if rng.random() < 0.25:
+            off_mask = ~on_beat_mask
+            if np.any(off_mask):
+                sync_prob = float(rng.uniform(0.15, 0.30))
+                sync_mask = off_mask & (rng.random(m_notes) < sync_prob)
+                if np.any(sync_mask):
+                    metrical_acc = metrical_acc + np.where(sync_mask, rng.uniform(3.0, 9.0, size=m_notes), 0.0)
+        vels = vels + metrical_acc
+    vel_ints = np.clip(np.rint(vels).astype(np.int32), 1, 127)
 
     # Discard notes that already ended at or before t=0 (preserve negative onsets for notes still held across t=0!)
     keep_mask = t_offs > 0.0

@@ -468,3 +468,48 @@ def test_compiled_loader_fingerprint_pedal_intensity_license_and_exact_mix(tmp_p
         mix_weights=(0.45, 0.25, 0.23, 0.07, 0.25), global_tokens=0,
     )
     assert batch["x"].shape[0] == 4 and np.isfinite(batch["x"]).all()
+
+
+def test_finalize_beats_preserves_dropped_interior_and_edge_beats_as_br() -> None:
+    """Interior monotonic gap beats stay `bR`; backward seams & t<0 extrapolations never stack fake beats."""
+    beat_qs = [float(i) for i in range(40)]
+    beat_is_db = [(i % 4 == 0) for i in range(40)]
+    beat_m_idx = [i // 4 for i in range(40)]
+    beat_ts = [(4, 4, 4) for _ in range(40)]
+
+    # Drop anchors for leading 4 beats (beats 0..3 all extrapolate below t=0!),
+    # a wide 14-beat interior gap (beats 10..23), and trailing 2 beats.
+    anchor_qs = np.asarray(
+        [float(i) for i in range(4, 10)] + [float(i) for i in range(24, 38)],
+        dtype=np.float64,
+    )
+    anchor_ts = (anchor_qs - 4.0) * 0.5 + 0.4
+    # Inject a backward repeat-seam inversion on beat 30 (drops from beats_sec, marks seam boundary `bR`)
+    anchor_ts[anchor_qs == 30.0] = anchor_ts[anchor_qs == 29.0] - 0.1
+    measure_cov = {m: 1.0 for m in range(10)}
+
+    beats_sec, dbs_sec, btypes, _tss, qual = _finalize_beats_with_confidence_mask(
+        beat_qs,
+        beat_is_db,
+        beat_m_idx,
+        beat_ts,
+        anchor_qs,
+        anchor_ts,
+        measure_cov,
+        total_expected_beats=len(beat_qs),
+    )
+
+    diffs = np.diff(np.asarray(beats_sec, dtype=np.float64))
+    assert np.all(diffs > 0.02)
+    assert not np.any(np.isclose(diffs, 0.021, atol=1e-4)), "Fake +0.021 stacked seam beat emitted"
+    assert not any(t == 0.0 for t in beats_sec), "Clamped t=0 leading extrapolation emitted"
+    assert len(beats_sec) < 40
+    assert qual.num_beats == len(beats_sec)
+    assert len(dbs_sec) >= 8
+    # Interior monotonic gap beats remain present and marked `bR`
+    interior_br = [t for t, bt in zip(beats_sec, btypes) if bt == "bR" and 5.0 <= t <= 9.0]
+    assert len(interior_br) >= 6
+    # `reliable_beat_frac` keeps all 40 expected beats in the denominator
+    assert qual.reliable_beat_frac == pytest.approx((len(beats_sec) - qual.num_br_beats) / 40.0)
+    assert qual.reliable_beat_frac < 0.65
+

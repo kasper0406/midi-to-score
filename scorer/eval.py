@@ -79,6 +79,7 @@ class PieceEvalRecord:
 
     # MUSTER-style error rates
     muster_mean_er: Optional[float]
+    muster_mean_er_strict: Optional[float]
     muster_e_missing: Optional[float]
     muster_e_extra: Optional[float]
     muster_e_onset: Optional[float]
@@ -86,6 +87,11 @@ class PieceEvalRecord:
     muster_e_hand: Optional[float]
     muster_e_voice: Optional[float]
     muster_scale_err: Optional[float]
+
+    # Metre segmentation diagnostics (#12)
+    num_metre_segments: Optional[int] = None
+    written_ts_acc: Optional[float] = None
+    change_boundary_f1: Optional[float] = None
 
 
 def _beat_metrics(ref_beats: Sequence[float], est_beats: Sequence[float]) -> Tuple[float, float, float]:
@@ -161,6 +167,8 @@ def evaluate_score_result(
     input_source: str,
     runtime_sec: float,
     raw_input_notes: Optional[Sequence[NoteEvent]] = None,
+    written_ts_acc: Optional[float] = None,
+    change_boundary_f1: Optional[float] = None,
 ) -> PieceEvalRecord:
     """Evaluate a ScoreResult against an (n)ASAP piece's ground truth."""
     beat_f1, beat_cmlt, beat_amlt = _beat_metrics(piece.beats_sec, result.beat_grid.beats_sec)
@@ -272,6 +280,10 @@ def evaluate_score_result(
         spelling_acc = None
         voice_acc = None
 
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+    ms = meta.get("metre_segments")
+    num_metre_segments = len(ms) if isinstance(ms, (list, tuple)) and len(ms) > 0 else 1
+
     return PieceEvalRecord(
         piece_id=piece.piece_id,
         composer=piece.composer,
@@ -313,6 +325,7 @@ def evaluate_score_result(
         spelling_acc=spelling_acc,
         voice_acc=voice_acc,
         muster_mean_er=muster.mean_er if muster else None,
+        muster_mean_er_strict=muster.mean_er_strict if muster else None,
         muster_e_missing=muster.e_missing if muster else None,
         muster_e_extra=muster.e_extra if muster else None,
         muster_e_onset=muster.e_onset if muster else None,
@@ -320,6 +333,9 @@ def evaluate_score_result(
         muster_e_hand=muster.e_hand if muster else None,
         muster_e_voice=muster.e_voice if muster else None,
         muster_scale_err=muster.scale_err if muster else None,
+        num_metre_segments=int(num_metre_segments),
+        written_ts_acc=float(written_ts_acc) if written_ts_acc is not None else None,
+        change_boundary_f1=float(change_boundary_f1) if change_boundary_f1 is not None else None,
     )
 
 
@@ -359,6 +375,7 @@ def aggregate_records(
         "spelling_acc": _mean_opt(r.spelling_acc for r in note_recs),
         "voice_acc": _mean_opt(r.voice_acc for r in note_recs),
         "muster_mean_er": _mean_opt(r.muster_mean_er for r in note_recs),
+        "muster_mean_er_strict": _mean_opt(r.muster_mean_er_strict for r in note_recs),
         "muster_e_missing": _mean_opt(r.muster_e_missing for r in note_recs),
         "muster_e_extra": _mean_opt(r.muster_e_extra for r in note_recs),
         "muster_e_onset": _mean_opt(r.muster_e_onset for r in note_recs),
@@ -366,6 +383,9 @@ def aggregate_records(
         "muster_e_hand": _mean_opt(r.muster_e_hand for r in note_recs),
         "muster_e_voice": _mean_opt(r.muster_e_voice for r in note_recs),
         "muster_scale_err": _mean_opt(r.muster_scale_err for r in note_recs),
+        "segs_per_piece": _mean_opt(float(r.num_metre_segments) for r in records if r.num_metre_segments is not None),
+        "written_ts_acc": _mean_opt(r.written_ts_acc for r in records),
+        "change_boundary_f1": _mean_opt(r.change_boundary_f1 for r in records),
         "mean_runtime_sec": _mean_opt(r.runtime_sec for r in records),
     }
 
@@ -387,34 +407,61 @@ def build_summary_report(records: Sequence[PieceEvalRecord]) -> dict:
     return summary
 
 
-def format_markdown_summary(summary: dict) -> str:
+def format_markdown_summary(summary: dict, m2_diagnostics: Optional[dict] = None) -> str:
     """Render clean GitHub-flavored Markdown tables from a summary dict."""
     def fmt(val: Optional[float], pct: bool = True) -> str:
         if val is None:
             return "—"
         return f"{100.0 * val:.1f}%" if pct else f"{val:.3f}"
 
+    def _get_diag(src: str, m: dict, key: str) -> Optional[float]:
+        val = m.get(key)
+        if val is None and isinstance(m2_diagnostics, dict):
+            sub = m2_diagnostics.get(src)
+            if isinstance(sub, dict):
+                val = sub.get(key)
+        return val
+
+    by_source = summary["by_source"]
+    show_written_ts = any(_get_diag(src, m, "written_ts_acc") is not None for src, m in by_source.items())
+    show_change_f1 = any(_get_diag(src, m, "change_boundary_f1") is not None for src, m in by_source.items())
+
+    extra_hdr = ""
+    extra_sep = ""
+    if show_written_ts:
+        extra_hdr += " Written TS |"
+        extra_sep += "---:|"
+    if show_change_f1:
+        extra_hdr += " Change F1 |"
+        extra_sep += "---:|"
+
     lines = [
         "### Aggregated Results (Clean MIDI vs v0.4.0 Audio Transcriber)",
         "",
-        "| Input | N (note N) | Beat F1 | Downbeat F1 | TS Exact | Key Exact | Onset Sub-beat | Onset IOI | Dur (Strict) | Dur (Scale-inv) | Staff | Spelling | MUSTER-proxy MeanER |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        f"| Input | N (note N) | Beat F1 | Downbeat F1 | TS Exact | Key Exact | Onset Sub-beat | Onset IOI | Dur (Strict) | Dur (Scale-inv) | Staff | Spelling | MUSTER-proxy MeanER | MUSTER MeanER (Strict) | Scale Err | segs/piece |{extra_hdr}",
+        f"|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|{extra_sep}",
     ]
-    for src, m in summary["by_source"].items():
+    for src, m in by_source.items():
+        extra_cells = ""
+        if show_written_ts:
+            extra_cells += f" {fmt(_get_diag(src, m, 'written_ts_acc'))} |"
+        if show_change_f1:
+            extra_cells += f" {fmt(_get_diag(src, m, 'change_boundary_f1'))} |"
         lines.append(
             f"| `{src}` | {m['count']} ({m['note_eval_count']}) | "
             f"{fmt(m['beat_f1'])} | {fmt(m['downbeat_f1'])} | {fmt(m['ts_exact'])} | {fmt(m['key_fifths_exact'])} | "
             f"{fmt(m['onset_subbeat_acc'])} | {fmt(m['onset_ioi_acc'])} | {fmt(m['duration_acc_strict'])} | "
             f"{fmt(m['duration_acc_scale_inv'])} | {fmt(m['staff_acc'])} | {fmt(m['spelling_acc'])} | "
-            f"{fmt(m['muster_mean_er'])} |"
+            f"{fmt(m['muster_mean_er'])} | {fmt(m.get('muster_mean_er_strict'))} | "
+            f"{fmt(m.get('muster_scale_err'), pct=False)} | {fmt(m.get('segs_per_piece'), pct=False)} |{extra_cells}"
         )
 
     lines.extend([
         "",
         "### Breakdown by Tempo Steadiness (`IQR(IBI)/median(IBI)`: metronomic < 0.10, moderate 0.10–0.20, rubato ≥ 0.20)",
         "",
-        "| Input | Steadiness | N (note N) | Beat F1 | Downbeat F1 | Onset Sub-beat | Dur (Strict) | Dur Dry | Dur Pedal | Staff | MUSTER MeanER |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Input | Steadiness | N (note N) | Beat F1 | Downbeat F1 | Onset Sub-beat | Dur (Strict) | Dur Dry | Dur Pedal | Staff | MUSTER MeanER | MUSTER MeanER (Strict) | Scale Err | segs/piece |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for src, bmap in summary["by_source_and_steadiness"].items():
         for bucket in ("metronomic", "moderate", "rubato"):
@@ -425,7 +472,8 @@ def format_markdown_summary(summary: dict) -> str:
                 f"| `{src}` | {bucket} | {m['count']} ({m['note_eval_count']}) | "
                 f"{fmt(m['beat_f1'])} | {fmt(m['downbeat_f1'])} | {fmt(m['onset_subbeat_acc'])} | "
                 f"{fmt(m['duration_acc_strict'])} | {fmt(m['duration_acc_dry'])} | {fmt(m['duration_acc_under_pedal'])} | "
-                f"{fmt(m['staff_acc'])} | {fmt(m['muster_mean_er'])} |"
+                f"{fmt(m['staff_acc'])} | {fmt(m['muster_mean_er'])} | {fmt(m.get('muster_mean_er_strict'))} | "
+                f"{fmt(m.get('muster_scale_err'), pct=False)} | {fmt(m.get('segs_per_piece'), pct=False)} |"
             )
 
     return "\n".join(lines) + "\n"
@@ -511,6 +559,8 @@ def select_and_export_examples(
                 "ts": f"{src_rec.pred_time_sig} (ref {src_rec.ref_time_sig})" if src_rec else None,
                 "staff_acc": round(src_rec.staff_acc, 4) if (src_rec and src_rec.staff_acc is not None) else None,
                 "muster_mean_er": round(src_rec.muster_mean_er, 4) if (src_rec and src_rec.muster_mean_er is not None) else None,
+                "muster_mean_er_strict": round(src_rec.muster_mean_er_strict, 4) if (src_rec and src_rec.muster_mean_er_strict is not None) else None,
+                "muster_scale_err": round(src_rec.muster_scale_err, 4) if (src_rec and src_rec.muster_scale_err is not None) else None,
             }
         exported_info.append(entry_info)
     return exported_info

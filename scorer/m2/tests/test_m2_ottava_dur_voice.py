@@ -1167,6 +1167,7 @@ def test_fail_closed_missing_reserved_manifest_and_runtime_config_output_names(t
         checkpoint_dir=None,
         pdmx_clean_dir=None,
         output_dir=tmp_path / "out",
+        allow_no_split_policy=True,
     )
     with pytest.raises(FileNotFoundError, match="ottava sidecar"):
         train_model2(**kw_common, ottava_sidecar_path=tmp_path / "no_sidecar.json.gz")
@@ -1697,6 +1698,7 @@ def test_train_model2_fail_closed_dev_coverage_and_atomic_artifacts(tmp_path: Pa
             init_ckpt=init_ckpt,
             freeze_pass1=True,
             output_dir=tmp_path / "run_fail",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -1743,7 +1745,7 @@ def test_train_model2_fail_closed_dev_coverage_and_atomic_artifacts(tmp_path: Pa
         f"best = train_model2(manifest_path=Path({str(manifest_path)!r}), asap_dir=Path({str(asap_dir)!r}), "
         f"maestro_dir=Path({str(maestro_dir)!r}), v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"oof_grid_cache=Path({str(full_oof_cache)!r}), allow_missing_train_grid_fallback=True, init_ckpt=Path({str(init_ckpt)!r}), "
-        "freeze_pass1=True, enable_ottava_head=True, pass2_input_dim=97, use_voice_rel_bias=True, "
+        "freeze_pass1=True, enable_ottava_head=True, pass2_input_dim=97, use_voice_rel_bias=True, allow_no_split_policy=True, "
         f"output_dir=Path({str(out_dir)!r}), num_steps=3, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "assert best.is_file()"
     )

@@ -694,6 +694,7 @@ def load_es_dataset_records(
     seed: int = 42,
     split_policy_path: Optional[Path] = None,
     exclude_works_manifest: Optional[Path] = None,
+    allow_no_split_policy: bool = False,
     allow_stale_cache_rebuild: bool = True,
 ) -> Tuple[List[dict], List[dict], BeatMetreTransformerNNX, dict]:
     """Load strictly split-verified `train` and `internal_dev` records with precomputed trunk activations `h`."""
@@ -701,6 +702,12 @@ def load_es_dataset_records(
     from .external_corpus import resolve_verified_external_shards
     from .ottava_labels import compute_file_sha256
     from .split_policy import build_exclude_filter_digest, build_exclusion_filter
+
+    if split_policy_path is None and not allow_no_split_policy:
+        raise ValueError(
+            "load_es_dataset_records requires split_policy_path (--split-policy) for fail-closed leakage protection. "
+            "Pass allow_no_split_policy=True (--allow-no-split-policy) to explicitly opt out."
+        )
 
     ext_dir_path = Path(external_dir) if (include_external and external_dir is not None) else None
     ext_dir_exists = bool(ext_dir_path is not None and ext_dir_path.is_dir())
@@ -1377,7 +1384,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--eval-every", type=int, default=6)
     p.add_argument("--max-single-works", type=int, default=240)
     p.add_argument("--no-external", action="store_true")
-    p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
+    p.add_argument("--split-policy", type=Path, default=None, help="Fail-closed split_policy.json path enforcing cross-corpus work exclusions (required unless --allow-no-split-policy).")
+    p.add_argument("--allow-no-split-policy", action="store_true", help="Explicitly opt out of requiring --split-policy.")
     p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional excluded-works manifest (reserved_dev_8vb_manifest.json or ext_stress_v2_manifest.json).")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
@@ -1400,6 +1408,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         seed=int(args.seed),
         split_policy_path=args.split_policy,
         exclude_works_manifest=args.exclude_works_manifest,
+        allow_no_split_policy=bool(args.allow_no_split_policy),
     )
 
     # Verify exact linearity identity: Head(h_stitched) == _predict_beat_metre_from_feats(feats)

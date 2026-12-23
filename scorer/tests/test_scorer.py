@@ -188,9 +188,11 @@ def test_muster_metrics_exact_and_scaled():
     ]
     m0 = compute_muster_metrics(list(zip(ests_exact, refs)), num_ref_aligned_notes=3, num_est_notes=3)
     assert m0.mean_er == pytest.approx(0.0)
+    assert m0.mean_er_strict == pytest.approx(0.0)
     assert m0.scale_err == pytest.approx(0.0)
 
-    # Double-tempo version should get scale=0.5, scale_err=1.0, e_onset=0.0, e_offset=0.0
+    # Double-tempo version should get scale=0.5, scale_err=1.0, e_onset=0.0, e_offset=0.0,
+    # while mean_er_strict evaluates e_onset/e_offset at fixed scale=1.0 and is elevated.
     ests_double = [
         QuantizedNote("n0", 60, 0.0, 0.5, 80, 0.0, 2.0, 0.0, 2.0, 1, 0.0, 1, 1, 1, "C", 0, 4),
         QuantizedNote("n1", 64, 0.5, 1.0, 80, 2.0, 2.0, 2.0, 2.0, 1, 2.0, 1, 1, 1, "E", 0, 4),
@@ -201,6 +203,10 @@ def test_muster_metrics_exact_and_scaled():
     assert m2.scale_err == pytest.approx(1.0)
     assert m2.e_onset == pytest.approx(0.0)
     assert m2.e_offset == pytest.approx(0.0)
+    assert m2.mean_er_strict > m2.mean_er
+    # At scale=1.0, both consecutive IOIs (2.0 vs 1.0) and all 3 durations (2/2/4 vs 1/1/2) fail
+    # while missing/extra/hand/voice are all 0.0 -> 2/6
+    assert m2.mean_er_strict == pytest.approx(2.0 / 6.0)
 
 
 def test_muster_penalizes_broken_chord():

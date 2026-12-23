@@ -4075,6 +4075,7 @@ def train_model2(
     reserved_dev_8vb_manifest: Optional[Path] = None,
     split_policy_path: Optional[Path] = None,
     exclude_works_manifest: Optional[Path] = None,
+    allow_no_split_policy: bool = False,
     dotted_dur_weight: float = 1.20,
     dur_exp_log2_weight: float = 0.20,
     ottava_loss_weight: float = 0.20,
@@ -4217,6 +4218,11 @@ def train_model2(
         reserved_dev_8vb_manifest,
         manifest_path=manifest_path,
     )
+    if split_policy_path is None and not allow_no_split_policy:
+        raise ValueError(
+            "train_model2 requires split_policy_path (--split-policy) for fail-closed leakage protection. "
+            "Pass allow_no_split_policy=True (--allow-no-split-policy) to explicitly opt out."
+        )
     exclusion_filter = None
     if split_policy_path is not None or exclude_works_manifest is not None:
         from .split_policy import build_exclusion_filter
@@ -5368,7 +5374,8 @@ def main() -> None:
     p.add_argument("--pass1-oof-warmup-steps", type=int, default=0)
     p.add_argument("--ottava-sidecar", type=Path, default=None)
     p.add_argument("--reserved-dev-8vb-manifest", type=Path, default=None)
-    p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
+    p.add_argument("--split-policy", type=Path, default=None, help="Fail-closed split_policy.json path enforcing cross-corpus work exclusions (required unless --allow-no-split-policy).")
+    p.add_argument("--allow-no-split-policy", action="store_true", help="Explicitly opt out of requiring --split-policy.")
     p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional JSON manifest of extra canonical work_ids to exclude from training.")
     p.add_argument("--dotted-dur-weight", type=float, default=1.20)
     p.add_argument("--dur-exp-log2-weight", type=float, default=0.20)
@@ -5454,6 +5461,7 @@ def main() -> None:
         reserved_dev_8vb_manifest=args.reserved_dev_8vb_manifest,
         split_policy_path=args.split_policy,
         exclude_works_manifest=args.exclude_works_manifest,
+        allow_no_split_policy=bool(args.allow_no_split_policy),
         dotted_dur_weight=args.dotted_dur_weight,
         dur_exp_log2_weight=args.dur_exp_log2_weight,
         ottava_loss_weight=args.ottava_loss_weight,

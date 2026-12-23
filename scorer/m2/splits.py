@@ -187,6 +187,39 @@ def build_asap_split_manifest(
     assert split_works["internal_dev"].isdisjoint(split_works["heldout_eval"]), "LEAKAGE: dev vs heldout_eval!"
     assert split_works["train"].isdisjoint(split_works["internal_dev"]), "LEAKAGE: train vs dev!"
 
+    # Equivalent-work-key disjointness assertion (honoring the documented 5-pair Bach WTC allowlist)
+    from .split_policy import (
+        DOCUMENTED_BACH_WTC_TRAIN_DEV_EQUIV_KEYS,
+        DOCUMENTED_BACH_WTC_TRAIN_PERMITTED_WORK_IDS,
+        canonical_work_equiv_keys,
+    )
+
+    allowed_td_eq_keys: set = set()
+    for _ak in DOCUMENTED_BACH_WTC_TRAIN_DEV_EQUIV_KEYS:
+        allowed_td_eq_keys.update(canonical_work_equiv_keys(_ak))
+
+    split_eq_keys: Dict[str, set] = defaultdict(set)
+    for r in rows:
+        split_eq_keys[r.split].update(canonical_work_equiv_keys(r.canonical_work_id))
+    assert split_eq_keys["train"].isdisjoint(split_eq_keys["heldout_eval"]), (
+        f"LEAKAGE (work_equiv_key): train vs heldout_eval overlap: "
+        f"{sorted(split_eq_keys['train'] & split_eq_keys['heldout_eval'])}"
+    )
+    assert split_eq_keys["internal_dev"].isdisjoint(split_eq_keys["heldout_eval"]), (
+        f"LEAKAGE (work_equiv_key): dev vs heldout_eval overlap: "
+        f"{sorted(split_eq_keys['internal_dev'] & split_eq_keys['heldout_eval'])}"
+    )
+    train_dev_eq_overlap = split_eq_keys["train"] & split_eq_keys["internal_dev"]
+    unexpected_td = train_dev_eq_overlap - allowed_td_eq_keys
+    assert not unexpected_td, (
+        f"LEAKAGE (work_equiv_key): unexpected train vs internal_dev overlap: {sorted(unexpected_td)}"
+    )
+    for r in rows:
+        if r.split == "train" and (canonical_work_equiv_keys(r.canonical_work_id) & train_dev_eq_overlap):
+            assert r.canonical_work_id in DOCUMENTED_BACH_WTC_TRAIN_PERMITTED_WORK_IDS, (
+                f"LEAKAGE (work_equiv_key): unpermitted train work_id {r.canonical_work_id!r} in train/dev overlap"
+            )
+
     summary = {}
     for sp in ("train", "internal_dev", "heldout_eval", "excluded_overlap"):
         sub = [r for r in rows if r.split == sp]

@@ -379,6 +379,7 @@ def test_train_model2_fail_closed_missing_train_grid_and_no_m1_backfill(
             oof_grid_cache=prod_dev_cache,
             init_ckpt=env["init_v2"],
             output_dir=tmp_path / "out_fail_prod_dev",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -406,6 +407,7 @@ def test_train_model2_fail_closed_missing_train_grid_and_no_m1_backfill(
             allow_missing_train_grid_fallback=False,
             init_ckpt=env["init_v2"],
             output_dir=tmp_path / "out_fail_explicit_false",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -431,6 +433,7 @@ def test_train_model2_fail_closed_missing_train_grid_and_no_m1_backfill(
             str(env["init_v2"]),
             "--output-dir",
             str(tmp_path / "out_cli_fail"),
+            "--allow-no-split-policy",
             "--steps",
             "1",
             "--batch-size",
@@ -456,7 +459,7 @@ def test_train_model2_fail_closed_missing_train_grid_and_no_m1_backfill(
         "v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"oof_grid_cache=Path({str(prod_dev_cache)!r}), expected_grid_artifact_kind='production_dev_prediction', "
         f"allow_missing_train_grid_fallback=True, model1_ckpt=Path({str(dummy_m1)!r}), "
-        f"init_ckpt=Path({str(env['init_v2'])!r}), freeze_pass1=True, "
+        f"init_ckpt=Path({str(env['init_v2'])!r}), freeze_pass1=True, allow_no_split_policy=True, "
         f"output_dir=Path({str(out_ok)!r}), num_steps=1, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "assert best.is_file()"
     )
@@ -480,6 +483,7 @@ def test_train_model2_fail_closed_insample_pass1_fallback(tmp_path: Path, monkey
             oof_pass1_ckpt=None,
             pass1_oof_mix=0.45,
             output_dir=tmp_path / "out_p1_fail",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -498,6 +502,7 @@ def test_train_model2_fail_closed_insample_pass1_fallback(tmp_path: Path, monkey
             allow_insample_pass1_fallback=True,
             pass1_oof_mix=0.45,
             output_dir=tmp_path / "out_p1_fail_noinit",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -522,6 +527,7 @@ def test_train_model2_fail_closed_insample_pass1_fallback(tmp_path: Path, monkey
             "0.45",
             "--output-dir",
             str(tmp_path / "out_cli_p1_fail"),
+            "--allow-no-split-policy",
         ],
     )
     with pytest.raises(ValueError, match="pass1_oof_mix > 0 requires --oof-pass1-ckpt"):
@@ -557,6 +563,7 @@ def test_warm_start_strict_arch_conflicts_and_no_strict_resize(
                 pdmx_clean_dir=None,
                 init_ckpt=env["init_v2"],
                 output_dir=tmp_path / f"out_{kw}",
+                allow_no_split_policy=True,
                 num_steps=1,
                 batch_size=1,
                 num_workers=1,
@@ -603,6 +610,7 @@ def test_warm_start_strict_arch_conflicts_and_no_strict_resize(
             "--no-full-window-voice-pointer",
             "--output-dir",
             str(tmp_path / "out_cli_arch_fail"),
+            "--allow-no-split-policy",
         ],
     )
     with pytest.raises(ValueError, match="Architecture config mismatch vs init_ckpt"):
@@ -620,7 +628,7 @@ def test_warm_start_strict_arch_conflicts_and_no_strict_resize(
         "v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"init_ckpt=Path({str(env['init_v2'])!r}), strict_arch=False, voice_dim=32, "
         "enable_ottava_head=True, pass2_input_dim=97, use_voice_rel_bias=True, "
-        "new_head_lr_mult=3.0, freeze_pass1=True, "
+        "new_head_lr_mult=3.0, freeze_pass1=True, allow_no_split_policy=True, "
         f"output_dir=Path({str(out_resize)!r}), num_steps=1, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "ckpt = pickle.loads(best.read_bytes()); "
         "assert ckpt['config']['d_model'] == 64; "
@@ -1017,6 +1025,7 @@ def test_true_oof_strict_per_entry_and_oracle_or_perturbed_guards(tmp_path: Path
             oof_grid_cache=legacy_dev_only,
             init_ckpt=env["init_v2"],
             output_dir=tmp_path / "out_api_default_fail",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -1032,7 +1041,7 @@ def test_true_oof_strict_per_entry_and_oracle_or_perturbed_guards(tmp_path: Path
         "v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"oof_grid_cache=Path({str(legacy_dev_only)!r}), "
         f"init_ckpt=Path({str(env['init_v2'])!r}), freeze_pass1=True, "
-        "prod_grid_mix=0.0, oracle_grid_mix=1.0, perturb_grid_mix=0.0, "
+        "prod_grid_mix=0.0, oracle_grid_mix=1.0, perturb_grid_mix=0.0, allow_no_split_policy=True, "
         f"output_dir=Path({str(out_devonly_mix0)!r}), num_steps=1, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "assert best.is_file()"
     )
@@ -1076,6 +1085,7 @@ def test_oof_pass1_ckpt_identity_and_provenance_guards(tmp_path: Path) -> None:
             oof_pass1_ckpt=sym_ckpt,
             pass1_oof_mix=0.5,
             output_dir=tmp_path / "out_sym",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -1098,6 +1108,7 @@ def test_oof_pass1_ckpt_identity_and_provenance_guards(tmp_path: Path) -> None:
             oof_pass1_ckpt=copy_ckpt,
             pass1_oof_mix=0.5,
             output_dir=tmp_path / "out_copy",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -1129,6 +1140,7 @@ def test_oof_pass1_ckpt_identity_and_provenance_guards(tmp_path: Path) -> None:
             oof_pass1_ckpt=insample_ckpt,
             pass1_oof_mix=0.5,
             output_dir=tmp_path / "out_insample",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -1156,6 +1168,7 @@ def test_oof_pass1_ckpt_identity_and_provenance_guards(tmp_path: Path) -> None:
             oof_pass1_ckpt=unverified_ckpt,
             pass1_oof_mix=0.5,
             output_dir=tmp_path / "out_unverified",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -1183,6 +1196,7 @@ def test_oof_pass1_ckpt_identity_and_provenance_guards(tmp_path: Path) -> None:
             oof_pass1_ckpt=wrong_fold_ckpt,
             pass1_oof_mix=0.5,
             output_dir=tmp_path / "out_wrong_fold",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -1210,6 +1224,7 @@ def test_oof_pass1_ckpt_identity_and_provenance_guards(tmp_path: Path) -> None:
             oof_pass1_ckpt=ordinary_ckpt,
             pass1_oof_mix=0.5,
             output_dir=tmp_path / "out_ordinary_no_prov",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -1225,7 +1240,7 @@ def test_oof_pass1_ckpt_identity_and_provenance_guards(tmp_path: Path) -> None:
         "v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"oof_grid_cache=Path({str(oof_cache)!r}), expected_grid_artifact_kind='true_oof', "
         f"init_ckpt=Path({str(env['init_v2'])!r}), oof_pass1_ckpt=Path({str(copy_ckpt)!r}), "
-        "allow_insample_pass1_fallback=True, pass1_oof_mix=0.5, prod_grid_mix=0.5, freeze_pass1=True, "
+        "allow_insample_pass1_fallback=True, pass1_oof_mix=0.5, prod_grid_mix=0.5, freeze_pass1=True, allow_no_split_policy=True, "
         f"output_dir=Path({str(out_opt_in)!r}), num_steps=1, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "assert best.is_file()"
     )
@@ -1285,7 +1300,7 @@ def test_pass1_oof_precompute_partial_and_pred_grid_fail_closed(tmp_path: Path) 
         "v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"oof_grid_cache=Path({str(oof_cache)!r}), expected_grid_artifact_kind='true_oof', "
         f"init_ckpt=Path({str(env['init_v2'])!r}), oof_pass1_ckpt=Path({str(oof_ckpt)!r}), "
-        "pass1_oof_mix=0.5, prod_grid_mix=0.5, freeze_pass1=True, "
+        "pass1_oof_mix=0.5, prod_grid_mix=0.5, freeze_pass1=True, allow_no_split_policy=True, "
         f"output_dir=Path({str(tmp_path / 'out_missing_pred')!r}), num_steps=1, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1)\n"
         "    raise AssertionError('Expected RuntimeError for missing pred Pass-1 OOF')\n"
         "except RuntimeError as exc:\n"
@@ -1336,7 +1351,7 @@ def test_pass1_oof_precompute_partial_and_pred_grid_fail_closed(tmp_path: Path) 
         "v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"oof_grid_cache=Path({str(oof_cache)!r}), expected_grid_artifact_kind='true_oof', "
         f"init_ckpt=Path({str(env['init_v2'])!r}), oof_pass1_ckpt=Path({str(oof_ckpt)!r}), "
-        "pass1_oof_mix=0.5, prod_grid_mix=0.5, freeze_pass1=True, "
+        "pass1_oof_mix=0.5, prod_grid_mix=0.5, freeze_pass1=True, allow_no_split_policy=True, "
         f"output_dir=Path({str(tmp_path / 'out_worker_err')!r}), num_steps=1, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1)\n"
         "    raise AssertionError('Expected RuntimeError on worker failure')\n"
         "except RuntimeError as exc:\n"
@@ -1726,7 +1741,7 @@ def test_external_reserved_key_matching_and_zero_external_mix_oof_guard(tmp_path
         f"external_dir=Path({str(ext_dir)!r}), external_mix=0.0, "
         f"reserved_dev_8vb_manifest=Path({str(reserved_man)!r}), "
         f"oof_grid_cache=Path({str(asap_only_oof)!r}), expected_grid_artifact_kind='true_oof', "
-        f"init_ckpt=Path({str(env['init_v2'])!r}), freeze_pass1=True, "
+        f"init_ckpt=Path({str(env['init_v2'])!r}), freeze_pass1=True, allow_no_split_policy=True, "
         f"output_dir=Path({str(out_zero_ext)!r}), num_steps=1, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "assert best.is_file()"
     )
@@ -1749,6 +1764,7 @@ def test_external_reserved_key_matching_and_zero_external_mix_oof_guard(tmp_path
             expected_grid_artifact_kind="true_oof",
             init_ckpt=env["init_v2"],
             output_dir=tmp_path / "out_ext_missing",
+            allow_no_split_policy=True,
             num_steps=1,
             batch_size=1,
             num_workers=1,
@@ -1780,7 +1796,7 @@ def test_external_reserved_key_matching_and_zero_external_mix_oof_guard(tmp_path
         f"external_dir=Path({str(ext_dir)!r}), external_mix=0.25, "
         f"reserved_dev_8vb_manifest=Path({str(reserved_man)!r}), "
         f"oof_grid_cache=Path({str(teacher_ext_cache)!r}), expected_grid_artifact_kind='frozen_teacher_prediction', "
-        f"init_ckpt=Path({str(env['init_v2'])!r}), freeze_pass1=True, "
+        f"init_ckpt=Path({str(env['init_v2'])!r}), freeze_pass1=True, allow_no_split_policy=True, "
         f"output_dir=Path({str(out_with_ext)!r}), num_steps=1, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "assert best.is_file()"
     )

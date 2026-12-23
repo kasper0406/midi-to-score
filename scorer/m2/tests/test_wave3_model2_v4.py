@@ -727,7 +727,7 @@ def test_dev_grid_cache_separation_asap_reserved_exclusion_and_pass1_hash(tmp_pa
         f"best = train_model2(manifest_path=Path({str(manifest_path)!r}), asap_dir=Path({str(asap_dir)!r}), "
         f"maestro_dir=Path({str(maestro_dir)!r}), v040_cache_dir=None, checkpoint_dir=None, pdmx_clean_dir=None, "
         f"oof_grid_cache=None, dev_grid_cache=Path({str(dev_grid_cache)!r}), init_ckpt=Path({str(init_ckpt)!r}), "
-        f"freeze_pass1=True, prod_grid_mix=0.55, oracle_grid_mix=0.75, perturb_grid_mix=0.25, "
+        f"freeze_pass1=True, prod_grid_mix=0.55, oracle_grid_mix=0.75, perturb_grid_mix=0.25, allow_no_split_policy=True, "
         f"reserved_dev_8vb_manifest=Path({str(res_manifest)!r}), "
         f"output_dir=Path({str(out_dir)!r}), num_steps=2, warmup_steps=1, batch_size=1, eval_every=1, num_workers=1); "
         "assert best.is_file()"

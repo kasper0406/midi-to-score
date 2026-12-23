@@ -959,7 +959,7 @@ def warp_performance_with_rubato_curve(
     for p in pedals:
         ps = max(0.0, fwd(float(p.onset_sec)))
         pe = max(ps + 0.02, fwd(float(p.offset_sec)))
-        w_peds.append(PedalInterval(ps, pe, int(p.value)))
+        w_peds.append(PedalInterval(ps, pe, float(p.value)))
     return w_notes, w_peds, w_beats, w_dbs, w_ts
 
 
@@ -2312,6 +2312,7 @@ def train_model1(
     seed: int = 42,
     split_policy_path: Optional[Path] = None,
     exclude_works_manifest: Optional[Path] = None,
+    allow_no_split_policy: bool = False,
 ) -> Path:
     import multiprocessing as mp
     import queue
@@ -2322,6 +2323,11 @@ def train_model1(
     if init_ckpt is not None and not Path(init_ckpt).is_file():
         raise FileNotFoundError(f"Initial Model 1 checkpoint not found: {init_ckpt}")
 
+    if split_policy_path is None and not allow_no_split_policy:
+        raise ValueError(
+            "train_model1 requires split_policy_path (--split-policy) for fail-closed leakage protection. "
+            "Pass allow_no_split_policy=True (--allow-no-split-policy) to explicitly opt out."
+        )
     if split_policy_path is not None or exclude_works_manifest is not None:
         from .split_policy import build_exclusion_filter
 
@@ -2417,7 +2423,10 @@ def train_model1(
         pdmx_scores = []
     pdmx_rare_indices = [i for i, sc in enumerate(pdmx_scores) if sc[2]]
     pdmx_common_indices = [i for i, sc in enumerate(pdmx_scores) if not sc[2]]
-    rubato_bank = extract_rubato_bank([it.beats_sec for it in pools["train_clean"]])
+    rubato_bank = extract_rubato_bank(
+        [it.beats_sec for it in pools["train_clean"]],
+        beat_types_list=[it.beat_types for it in pools["train_clean"]],
+    )
     print(
         f"Loaded {len(pdmx_scores)} clean PDMX scores ({len(pdmx_rare_indices)} rare/compound/multi-metre, "
         f"{len(pdmx_common_indices)} common) + {len(rubato_bank)} real human rubato trajectories from train split.",
@@ -2828,7 +2837,8 @@ def main() -> None:
     p.add_argument("--min-segment-bars", type=int, default=2, help="Minimum contiguous bars per TS segment for multi-TS eligibility.")
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--num-workers", type=int, default=12)
-    p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
+    p.add_argument("--split-policy", type=Path, default=None, help="Fail-closed split_policy.json path enforcing cross-corpus work exclusions (required unless --allow-no-split-policy).")
+    p.add_argument("--allow-no-split-policy", action="store_true", help="Explicitly opt out of requiring --split-policy.")
     p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional excluded-works manifest (reserved_dev_8vb_manifest.json or ext_stress_v2_manifest.json).")
     args = p.parse_args()
 
@@ -2870,6 +2880,7 @@ def main() -> None:
         num_workers=args.num_workers,
         split_policy_path=args.split_policy,
         exclude_works_manifest=args.exclude_works_manifest,
+        allow_no_split_policy=bool(args.allow_no_split_policy),
     )
 
 

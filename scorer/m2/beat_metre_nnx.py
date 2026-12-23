@@ -329,6 +329,42 @@ def extract_beat_sync_features(
     )
 
 
+def _extract_bm_features_dispatch(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalInterval],
+    beats_sec: Sequence[float],
+    *,
+    m1_preds: Optional[Dict[str, np.ndarray]] = None,
+    feature_dim: int = BM_FEATURE_DIM,
+    start_beat_index: int = 0,
+    total_piece_beats: Optional[int] = None,
+) -> np.ndarray:
+    """Dispatch `feature_dim=138` to Rust `features_extract_bm_rich_138` (with true `total_piece_beats`)."""
+    fd = int(feature_dim)
+    if fd == BM_FEATURE_DIM_RICH_138:
+        b_list = list(beats_sec)
+        tot = len(b_list) if total_piece_beats is None else int(total_piece_beats)
+        return np.asarray(
+            _native.features_extract_bm_rich_138(
+                notes,
+                pedals,
+                b_list,
+                m1_preds=m1_preds,
+                start_beat_index=int(start_beat_index),
+                total_piece_beats=tot,
+            ),
+            dtype=np.float32,
+        )
+    return extract_beat_sync_features(
+        notes,
+        pedals,
+        beats_sec,
+        m1_preds=m1_preds,
+        feature_dim=fd,
+        start_beat_index=int(start_beat_index),
+    )
+
+
 def _m1_timeline_origin_sec(m1_preds: Optional[Mapping[str, Any]]) -> float:
     """Return optional native-timeline origin offset encoded inside an `m1_preds` dict."""
     if not isinstance(m1_preds, Mapping):
@@ -523,106 +559,6 @@ def _extract_beat_ts_change_peaks(
     return _native.bm_extract_beat_ts_change_peaks(beats_sec, m1_preds)
 
 
-def decode_octave_viterbi_and_locks(
-    beats_sec: Sequence[float],
-    octave_logits: np.ndarray,
-    *,
-    min_dwell_beats: int = 4,
-    switch_cost: float = 1.5,
-    non_1x_prior_penalty: float = 0.0,
-    min_span_conf: float = 0.50,
-    span_pad_sec: float = 0.10,
-) -> Tuple[List[int], List[UserOverrideLock]]:
-    """Decode a 3-state (`0.5x, 1x, 2x`, `min_dwell >= 4` beats) Viterbi path over BeatMetre `octave_logits`."""
-    path, lock_tups = _native.bm_decode_octave_viterbi_and_locks(
-        beats_sec,
-        octave_logits,
-        int(min_dwell_beats),
-        float(switch_cost),
-        float(non_1x_prior_penalty),
-        float(min_span_conf),
-        float(span_pad_sec),
-    )
-    locks = [
-        UserOverrideLock(kind=str(k), time_sec=float(t0), end_time_sec=t1, value=v)
-        for (k, t0, t1, v) in lock_tups
-    ]
-    return list(path), locks
-
-
-def repair_grid_local_octaves_two_pass(
-    grid: BeatGridV2,
-    bm_preds: Dict[str, np.ndarray],
-    emissions: Dict[str, np.ndarray],
-    work_notes: Sequence[NoteEvent],
-    work_pedals: Sequence[PedalInterval],
-    beat_metre_model: BeatMetreTransformerNNX,
-    reconciler_cfg,
-    *,
-    locks: Sequence[UserOverrideLock] = (),
-    min_dwell_beats: int = 4,
-    switch_cost: float = 1.5,
-    non_1x_prior_penalty: float = 0.0,
-    min_span_conf: float = 0.50,
-    min_p1x_gain: float = 0.005,
-) -> Tuple[BeatGridV2, Dict[str, np.ndarray], bool]:
-    """Closed-loop 2-pass local octave repair using BeatMetre `octave_logits` -> Rust DP `tempo_scale` locks."""
-    if not grid.beats_sec or "octave_logits" not in bm_preds:
-        return grid, bm_preds, False
-
-    from dataclasses import replace as _dc_replace
-
-    from . import reconciler as _reconciler_mod
-    from .reconciler import _grid_from_native
-
-    def _reconcile_cb(combined_locks_tups, tb_min: int, tb_max: int):
-        combined_locks = [
-            UserOverrideLock(kind=str(k), time_sec=float(t0), end_time_sec=t1, value=v)
-            for (k, t0, t1, v) in combined_locks_tups
-        ]
-        pass2_cfg = _dc_replace(
-            reconciler_cfg,
-            tempo_band_min_bin=int(tb_min),
-            tempo_band_max_bin=int(tb_max),
-        )
-        try:
-            return _reconciler_mod.reconcile_beats_semi_markov(
-                emissions,
-                locks=combined_locks,
-                config=pass2_cfg,
-            )
-        except ValueError:
-            return None
-
-    def _predict_bm_cb(beats2: Sequence[float]) -> Dict[str, np.ndarray]:
-        return predict_beat_metre(
-            beat_metre_model,
-            work_notes,
-            work_pedals,
-            beats2,
-            m1_preds=emissions,
-        )
-
-    repaired, raw_grid, bm_preds2 = _native.bm_repair_grid_local_octaves_two_pass(
-        grid,
-        bm_preds,
-        emissions,
-        work_notes,
-        reconciler_cfg,
-        _reconcile_cb,
-        _predict_bm_cb,
-        list(locks),
-        int(min_dwell_beats),
-        float(switch_cost),
-        float(non_1x_prior_penalty),
-        float(min_span_conf),
-        float(min_p1x_gain),
-    )
-    if repaired and raw_grid is not None and bm_preds2 is not None:
-        return _grid_from_native(raw_grid), bm_preds2, True
-    return grid, bm_preds, False
-
-
 def _contiguous_bar_runs(bar_groupings: Sequence[int]) -> List[Tuple[int, int, int]]:
     """Split bar-level grouping IDs into contiguous `(start_bar, end_bar, grouping_id)` runs."""
     return [tuple(r) for r in _native.bm_contiguous_bar_runs([int(g) for g in bar_groupings])]
@@ -752,25 +688,46 @@ def refine_grid_with_beat_metre(
 # ---------------------------------------------------------------------------
 # Checkpoint Save / Load & Loss Function
 # ---------------------------------------------------------------------------
-def save_beat_metre_checkpoint(path: Path, model: BeatMetreTransformerNNX, config: BeatMetreConfig, extra: dict) -> None:
+def save_beat_metre_checkpoint(path: Path, model: nnx.Module, config: Any, extra: dict) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     _, params, _ = nnx.split(model, nnx.Param, ...)
     params_np = jax.tree.map(lambda x: np.asarray(x, dtype=np.float32), nnx.to_pure_dict(params))
-    export_cfg = BeatMetreConfig(
-        max_beats=config.max_beats,
-        feature_dim=config.feature_dim,
-        d_model=config.d_model,
-        num_heads=config.num_heads,
-        num_layers=config.num_layers,
-        ffn_mult=config.ffn_mult,
-        dropout_rate=config.dropout_rate,
-        base_rope_theta=config.base_rope_theta,
-        compute_dtype="float32",
-        global_feature_dim=int(config.global_feature_dim),
-        local_residual_dim=int(config.local_residual_dim),
-    )
-    payload = {"config": asdict(export_cfg), "params": params_np, "extra": extra}
+    if isinstance(config, BeatMetreV8Config):
+        export_cfg: Any = BeatMetreV8Config(
+            max_beats=config.max_beats,
+            feature_dim=config.feature_dim,
+            d_model=config.d_model,
+            num_heads=config.num_heads,
+            num_layers=config.num_layers,
+            ffn_mult=config.ffn_mult,
+            dropout_rate=config.dropout_rate,
+            feat_dropout_rate=config.feat_dropout_rate,
+            conv_layers=config.conv_layers,
+            base_rope_theta=config.base_rope_theta,
+            compute_dtype="float32",
+        )
+        payload = {
+            "arch": "BeatMetreTransformerV8NNX",
+            "config": asdict(export_cfg),
+            "params": params_np,
+            "extra": extra,
+        }
+    else:
+        export_cfg = BeatMetreConfig(
+            max_beats=config.max_beats,
+            feature_dim=config.feature_dim,
+            d_model=config.d_model,
+            num_heads=config.num_heads,
+            num_layers=config.num_layers,
+            ffn_mult=config.ffn_mult,
+            dropout_rate=config.dropout_rate,
+            base_rope_theta=config.base_rope_theta,
+            compute_dtype="float32",
+            global_feature_dim=int(config.global_feature_dim),
+            local_residual_dim=int(config.local_residual_dim),
+        )
+        payload = {"config": asdict(export_cfg), "params": params_np, "extra": extra}
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as f:
         pickle.dump(payload, f)
@@ -1308,14 +1265,18 @@ def compute_beat_metre_loss(
     v_mask = batch["valid_mask"].astype(jnp.float32)
     m_mask = batch["metre_mask"].astype(jnp.float32) * v_mask  # 1 only on true aligned 1x beats
     o_mask = (batch["octave_mask"].astype(jnp.float32) if "octave_mask" in batch else v_mask) * v_mask
-    out = model(
-        x,
-        v_mask,
-        deterministic=deterministic,
-        rngs=rngs,
-        global_deterministic=global_deterministic,
-        stop_global_grad=stop_global_grad,
-    )
+    is_v8_model = isinstance(model, BeatMetreTransformerV8NNX)
+    if is_v8_model:
+        out = model(x, v_mask, deterministic=deterministic, rngs=rngs)
+    else:
+        out = model(
+            x,
+            v_mask,
+            deterministic=deterministic,
+            rngs=rngs,
+            global_deterministic=global_deterministic,
+            stop_global_grad=stop_global_grad,
+        )
 
     # 1. Downbeat phase BCE (mildly balanced pos weight = 2.0 so 3/4 and 4/4 downbeats stay crisp)
     db_lg = out["downbeat_logits"].astype(jnp.float32)
@@ -1349,25 +1310,30 @@ def compute_beat_metre_loss(
     loss_jit = jnp.asarray(0.0, dtype=jnp.float32)
     j_weight = float(jitter_consistency_weight)
     if j_weight > 0.0 and "x_beats_jitter" in batch:
-        out_c_det = (
-            out
-            if (deterministic and (global_deterministic is None or bool(global_deterministic)))
-            else model(
-                x,
+        if is_v8_model:
+            out_c_det = out if deterministic else model(x, v_mask, deterministic=True)
+            x_j = batch["x_beats_jitter"].astype(cdtype)
+            out_j_det = model(x_j, v_mask, deterministic=True)
+        else:
+            out_c_det = (
+                out
+                if (deterministic and (global_deterministic is None or bool(global_deterministic)))
+                else model(
+                    x,
+                    v_mask,
+                    deterministic=True,
+                    global_deterministic=True,
+                    stop_global_grad=stop_global_grad,
+                )
+            )
+            x_j = batch["x_beats_jitter"].astype(cdtype)
+            out_j_det = model(
+                x_j,
                 v_mask,
                 deterministic=True,
                 global_deterministic=True,
                 stop_global_grad=stop_global_grad,
             )
-        )
-        x_j = batch["x_beats_jitter"].astype(cdtype)
-        out_j_det = model(
-            x_j,
-            v_mask,
-            deterministic=True,
-            global_deterministic=True,
-            stop_global_grad=stop_global_grad,
-        )
         js_grp = _symmetric_js_divergence(out_c_det["grouping_logits"], out_j_det["grouping_logits"], m_mask)
         js_wts = _symmetric_js_divergence(out_c_det["written_ts_logits"], out_j_det["written_ts_logits"], m_mask)
         loss_jit = 0.5 * (js_grp + js_wts)
@@ -1962,8 +1928,11 @@ def _empty_bm_example(max_beats: int = BM_MAX_BEATS, feature_dim: int = BM_FEATU
 
 
 def _copy_m1_channels_to_jitter(feats_jit: Optional[np.ndarray], feats: np.ndarray) -> None:
-    """Synchronize all Model 1 channels (`32:48`, `90:96`, `96:121`) from clean to jittered features."""
+    """Synchronize all Model 1 channels (`116:138` for rich-138; else `32:48`, `90:96`, `96:121`)."""
     if feats_jit is None or feats.shape[1] < BM_FEATURE_DIM:
+        return
+    if feats.shape[1] == BM_FEATURE_DIM_RICH_138:
+        feats_jit[:, 116:138] = feats[:, 116:138]
         return
     feats_jit[:, 32:48] = feats[:, 32:48]
     if feats.shape[1] >= BM_FEATURE_DIM_V4:
@@ -2393,32 +2362,52 @@ def _build_augmented_bm_example(
         b_jit = b_use
 
     eff_start_beat_idx = int(s_i) if bool(is_piece_start) else max(32, int(s_i))
-    feats = extract_beat_sync_features(
-        aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=eff_start_beat_idx
+    eff_total_piece_beats = max(int(n_tot), int(eff_start_beat_idx) + len(b_jit))
+    eff_reg_m1 = bool(int(feature_dim) >= BM_FEATURE_DIM_V7) if regularize_m1 is None else bool(regularize_m1)
+    m1_eff_aug: Optional[Dict[str, np.ndarray]] = None
+    if m1_preds_use is not None and ((not augment) or (rng.random() >= m1_dropout)):
+        m1_eff_aug = (
+            _regularize_m1_preds_for_training(
+                m1_preds_use, rng, ts_change_dropout=float(ts_change_dropout)
+            )
+            if (augment and eff_reg_m1)
+            else m1_preds_use
+        )
+    direct_m1 = m1_eff_aug if (int(feature_dim) == BM_FEATURE_DIM_RICH_138 and not augment) else None
+    feats = _extract_bm_features_dispatch(
+        aug_notes,
+        aug_peds,
+        b_jit,
+        m1_preds=direct_m1,
+        feature_dim=feature_dim,
+        start_beat_index=eff_start_beat_idx,
+        total_piece_beats=eff_total_piece_beats,
     )
     feats_jit: Optional[np.ndarray] = None
     if emit_jitter_pair:
         jit_notes, jit_peds = jitter_performance_for_consistency(
             aug_notes, aug_peds, rng, onset_jitter_ms=float(jitter_onset_ms)
         )
-        feats_jit = extract_beat_sync_features(
-            jit_notes, jit_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=eff_start_beat_idx
+        feats_jit = _extract_bm_features_dispatch(
+            jit_notes,
+            jit_peds,
+            b_jit,
+            m1_preds=None,
+            feature_dim=feature_dim,
+            start_beat_index=eff_start_beat_idx,
+            total_piece_beats=eff_total_piece_beats,
         )
 
-    eff_reg_m1 = bool(int(feature_dim) >= BM_FEATURE_DIM_V7) if regularize_m1 is None else bool(regularize_m1)
-    if m1_preds_use is not None:
+    if m1_eff_aug is not None and direct_m1 is None:
         # Use REAL Model 1 emissions indexed at aligned pre-stretch timestamps `b_use`
-        # (with `m1_dropout` + mild logit regularization during v7 training)
-        if (not augment) or (rng.random() >= m1_dropout):
-            m1_eff = (
-                _regularize_m1_preds_for_training(
-                    m1_preds_use, rng, ts_change_dropout=float(ts_change_dropout)
-                )
-                if (augment and eff_reg_m1)
-                else m1_preds_use
-            )
-            _fill_m1_summary_features(feats, b_use, m1_eff)
-    elif augment and int(feature_dim) < BM_FEATURE_DIM_V7 and rng.random() < 0.40:
+        if int(feature_dim) == BM_FEATURE_DIM_RICH_138:
+            tmp96 = np.zeros((len(b_use), BM_FEATURE_DIM_V4), dtype=np.float32)
+            _fill_m1_summary_features(tmp96, b_use, m1_eff_aug)
+            feats[:, 116:132] = tmp96[:, 32:48]
+            feats[:, 132:138] = tmp96[:, 90:96]
+        else:
+            _fill_m1_summary_features(feats, b_use, m1_eff_aug)
+    elif m1_preds_use is None and augment and int(feature_dim) < BM_FEATURE_DIM_V7 and rng.random() < 0.40:
         # On 40% of synthetic/standalone samples (legacy <128-dim ONLY; disabled for v7 >=128!),
         # synthesize noisy Model 1 summary channels (32..47).
         n_cur = len(b_jit)
@@ -2607,16 +2596,28 @@ def _build_real_grid_bm_example(
     jitter = rng.normal(0.0, 0.004, size=len(b_scaled))
     b_jit = np.maximum.accumulate(b_scaled + jitter)
 
-    feats = extract_beat_sync_features(
-        aug_notes, aug_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
+    feats = _extract_bm_features_dispatch(
+        aug_notes,
+        aug_peds,
+        b_jit,
+        m1_preds=None,
+        feature_dim=feature_dim,
+        start_beat_index=s_i,
+        total_piece_beats=n_tot,
     )
     feats_jit: Optional[np.ndarray] = None
     if emit_jitter_pair:
         jit_notes, jit_peds = jitter_performance_for_consistency(
             aug_notes, aug_peds, rng, onset_jitter_ms=float(jitter_onset_ms)
         )
-        feats_jit = extract_beat_sync_features(
-            jit_notes, jit_peds, b_jit, m1_preds=None, feature_dim=feature_dim, start_beat_index=s_i
+        feats_jit = _extract_bm_features_dispatch(
+            jit_notes,
+            jit_peds,
+            b_jit,
+            m1_preds=None,
+            feature_dim=feature_dim,
+            start_beat_index=s_i,
+            total_piece_beats=n_tot,
         )
     eff_reg_m1 = bool(int(feature_dim) >= BM_FEATURE_DIM_V7) if regularize_m1 is None else bool(regularize_m1)
     if m1_preds is not None and rng.random() >= m1_dropout:
@@ -2627,7 +2628,13 @@ def _build_real_grid_bm_example(
             if eff_reg_m1
             else m1_preds
         )
-        _fill_m1_summary_features(feats, b_use, m1_eff)
+        if int(feature_dim) == BM_FEATURE_DIM_RICH_138:
+            tmp96 = np.zeros((len(b_use), BM_FEATURE_DIM_V4), dtype=np.float32)
+            _fill_m1_summary_features(tmp96, b_use, m1_eff)
+            feats[:, 116:132] = tmp96[:, 32:48]
+            feats[:, 132:138] = tmp96[:, 90:96]
+        else:
+            _fill_m1_summary_features(feats, b_use, m1_eff)
     _copy_m1_channels_to_jitter(feats_jit, feats)
 
     ln = len(b_jit)
@@ -4622,10 +4629,11 @@ def train_beat_metre(
     pdmx_mix: float = 0.35,
     max_pdmx_scores: int = 12000,
     pdmx_window_sec: float = 240.0,
-    feature_dim: int = BM_FEATURE_DIM,
+    feature_dim: Optional[int] = None,
     global_feature_dim: Optional[int] = None,
     local_residual_dim: Optional[int] = None,
     train_stage: str = "scratch",
+    model_arch: Optional[str] = None,
     init_from_ckpt: Optional[Path] = None,
     real_grid_mix: Optional[float] = None,
     multi_ts_sample_prob: Optional[float] = None,
@@ -4638,6 +4646,7 @@ def train_beat_metre(
     oof_grid_cache: Optional[Path] = None,
     oof_allowed_artifact_kinds: Optional[Sequence[str]] = None,
     split_policy_path: Optional[Path] = None,
+    allow_no_split_policy: bool = False,
     exclude_works_manifest: Optional[Path] = None,
     w_downbeat: Optional[float] = None,
     w_grouping: Optional[float] = None,
@@ -4679,15 +4688,57 @@ def train_beat_metre(
     if stage not in ("scratch", "v7a", "v7b"):
         raise ValueError(f"Unsupported train_stage={train_stage!r}")
     is_v7_stage = stage in ("v7a", "v7b")
+
+    # Resolve init checkpoint architecture and effective feature_dim BEFORE preparing examples/caches!
+    init_payload_peek: Optional[Mapping[str, Any]] = None
+    if init_from_ckpt is not None:
+        init_payload_peek = pickle.loads(Path(init_from_ckpt).read_bytes())
+    is_v8_arch = (
+        str(model_arch or "").strip() == "BeatMetreTransformerV8NNX"
+        or (
+            init_payload_peek is not None
+            and (
+                init_payload_peek.get("arch") == "BeatMetreTransformerV8NNX"
+                or "conv_layers" in (init_payload_peek.get("config") or {})
+                or "conv_blocks" in (init_payload_peek.get("params") or {})
+            )
+        )
+    )
+    if is_v8_arch and stage != "scratch":
+        raise ValueError("BeatMetreTransformerV8NNX training supports train_stage='scratch' only")
+
+    init_ckpt_cfg = dict((init_payload_peek or {}).get("config") or {})
+    if feature_dim is not None:
+        eff_feature_dim = int(feature_dim)
+        if is_v8_arch and init_payload_peek is not None and "feature_dim" in init_ckpt_cfg:
+            ckpt_fd = int(init_ckpt_cfg["feature_dim"])
+            if eff_feature_dim != ckpt_fd:
+                raise ValueError(
+                    f"--init-from-ckpt V8 feature_dim {ckpt_fd} != requested feature_dim {eff_feature_dim}"
+                )
+    elif init_payload_peek is not None and "feature_dim" in init_ckpt_cfg:
+        eff_feature_dim = int(init_ckpt_cfg["feature_dim"])
+    elif is_v7_stage:
+        eff_feature_dim = BM_FEATURE_DIM_V7
+    elif is_v8_arch:
+        eff_feature_dim = BM_FEATURE_DIM_RICH_138
+    else:
+        eff_feature_dim = BM_FEATURE_DIM
+
     eff_local_res_dim = (
-        (64 if (is_v7_stage and int(feature_dim) >= BM_FEATURE_DIM_V7) else 0)
+        (64 if (is_v7_stage and eff_feature_dim >= BM_FEATURE_DIM_V7) else 0)
         if local_residual_dim is None
         else int(local_residual_dim)
     )
-    if stage == "v7a" and (int(feature_dim) < BM_FEATURE_DIM_V7 or eff_local_res_dim <= 0):
+    if stage == "v7a" and (eff_feature_dim < BM_FEATURE_DIM_V7 or eff_local_res_dim <= 0):
         raise ValueError(
             f"train_stage='v7a' requires feature_dim >= {BM_FEATURE_DIM_V7} and local_residual_dim > 0 "
-            f"(got feature_dim={feature_dim}, local_residual_dim={eff_local_res_dim})"
+            f"(got feature_dim={eff_feature_dim}, local_residual_dim={eff_local_res_dim})"
+        )
+    if split_policy_path is None and not allow_no_split_policy:
+        raise ValueError(
+            "train_beat_metre requires split_policy_path (--split-policy) for fail-closed leakage protection. "
+            "Pass allow_no_split_policy=True (--allow-no-split-policy) to explicitly opt out."
         )
 
     output_dir = Path(output_dir)
@@ -4914,16 +4965,16 @@ def train_beat_metre(
         if it.get("pred_grid") is not None and len(it["pred_grid"].beats_sec) >= 4:
             real_grid_by_work.setdefault(it["work_id"], []).append(it)
 
-    eff_use_bf16 = (stage == "scratch" and int(feature_dim) < BM_FEATURE_DIM_V7) if use_bf16 is None else bool(use_bf16)
+    eff_use_bf16 = (stage == "scratch" and eff_feature_dim < BM_FEATURE_DIM_V7) if use_bf16 is None else bool(use_bf16)
     eff_global_dim = (
-        (BM_FEATURE_DIM_V4 if (is_v7_stage and int(feature_dim) >= BM_FEATURE_DIM_V7) else 0)
+        (BM_FEATURE_DIM_V4 if (is_v7_stage and eff_feature_dim >= BM_FEATURE_DIM_V7) else 0)
         if global_feature_dim is None
         else int(global_feature_dim)
     )
     eff_boundary_crop_prob = (0.65 if is_v7_stage else 0.0) if boundary_crop_prob is None else float(boundary_crop_prob)
     eff_jitter_weight = (0.03 if is_v7_stage else 0.0) if jitter_consistency_weight is None else float(jitter_consistency_weight)
     eff_multi_ts_prob = (0.35 if is_v7_stage else 0.0) if multi_ts_sample_prob is None else float(multi_ts_sample_prob)
-    eff_reg_m1 = bool(int(feature_dim) >= BM_FEATURE_DIM_V7)
+    eff_reg_m1 = bool(eff_feature_dim >= BM_FEATURE_DIM_V7)
 
     eff_w_db = (0.0 if stage == "v7a" else 1.00) if w_downbeat is None else float(w_downbeat)
     eff_w_grp = 0.70 if w_grouping is None else float(w_grouping)
@@ -5018,7 +5069,7 @@ def train_beat_metre(
         f"{len(real_grid_work_buckets)} real-M1 works ({len(real_grid_multi_ts_buckets)} multi-TS), "
         f"dev(audio={len(dev_audio_items)}, clean={len(dev_clean_items)}, primary={dev_primary_tag}), "
         f"{len(pdmx_scores)} PDMX scores ({len(pdmx_rare_indices)} rare) | "
-        f"stage={stage} feature_dim={int(feature_dim)} global_dim={eff_global_dim} local_res={eff_local_res_dim} "
+        f"stage={stage} feature_dim={eff_feature_dim} global_dim={eff_global_dim} local_res={eff_local_res_dim} "
         f"| mix(real/ora/pdmx)=({mix_weights[0]:.2f}/{mix_weights[1]:.2f}/{mix_weights[2]:.2f})",
         flush=True,
     )
@@ -5034,12 +5085,12 @@ def train_beat_metre(
         m1_p = it.get("m1_preds")
         b_ref = np.asarray(it["beats_sec"], dtype=np.float64)
         db_t, grp_t, wts_t = _align_beat_targets(b_ref, it["downbeats_sec"], it["time_signatures"])
-        f_1x = extract_beat_sync_features(
-            it["notes"], it["pedals"], b_ref, m1_preds=m1_p, feature_dim=int(feature_dim)
+        f_1x = _extract_bm_features_dispatch(
+            it["notes"], it["pedals"], b_ref, m1_preds=m1_p, feature_dim=eff_feature_dim, total_piece_beats=len(b_ref)
         )
         f_half = (
-            extract_beat_sync_features(
-                it["notes"], it["pedals"], b_ref[::2], m1_preds=m1_p, feature_dim=int(feature_dim)
+            _extract_bm_features_dispatch(
+                it["notes"], it["pedals"], b_ref[::2], m1_preds=m1_p, feature_dim=eff_feature_dim, total_piece_beats=len(b_ref[::2])
             )
             if len(b_ref) >= 12
             else None
@@ -5049,8 +5100,8 @@ def train_beat_metre(
             b_dbl = np.empty((2 * len(b_ref) - 1,), dtype=np.float64)
             b_dbl[0::2] = b_ref
             b_dbl[1::2] = mids
-            f_dbl = extract_beat_sync_features(
-                it["notes"], it["pedals"], b_dbl, m1_preds=m1_p, feature_dim=int(feature_dim)
+            f_dbl = _extract_bm_features_dispatch(
+                it["notes"], it["pedals"], b_dbl, m1_preds=m1_p, feature_dim=eff_feature_dim, total_piece_beats=len(b_dbl)
             )
         else:
             f_dbl = None
@@ -5075,12 +5126,12 @@ def train_beat_metre(
                 continue
             m1_p = it.get("m1_preds")
             est_b = np.asarray(pg.beats_sec, dtype=np.float64)
-            f_pg = extract_beat_sync_features(
-                it["notes"], it["pedals"], est_b, m1_preds=m1_p, feature_dim=int(feature_dim)
+            f_pg = _extract_bm_features_dispatch(
+                it["notes"], it["pedals"], est_b, m1_preds=m1_p, feature_dim=eff_feature_dim, total_piece_beats=len(est_b)
             )
             f_pg_half = (
-                extract_beat_sync_features(
-                    it["notes"], it["pedals"], est_b[::2], m1_preds=m1_p, feature_dim=int(feature_dim)
+                _extract_bm_features_dispatch(
+                    it["notes"], it["pedals"], est_b[::2], m1_preds=m1_p, feature_dim=eff_feature_dim, total_piece_beats=len(est_b[::2])
                 )
                 if len(est_b) >= 12
                 else None
@@ -5090,8 +5141,8 @@ def train_beat_metre(
                 est_dbl = np.empty((2 * len(est_b) - 1,), dtype=np.float64)
                 est_dbl[0::2] = est_b
                 est_dbl[1::2] = pg_mids
-                f_pg_dbl = extract_beat_sync_features(
-                    it["notes"], it["pedals"], est_dbl, m1_preds=m1_p, feature_dim=int(feature_dim)
+                f_pg_dbl = _extract_bm_features_dispatch(
+                    it["notes"], it["pedals"], est_dbl, m1_preds=m1_p, feature_dim=eff_feature_dim, total_piece_beats=len(est_dbl)
                 )
                 _, _, _, _, pg_dbl_oct_t, pg_dbl_oct_m = _align_predicted_grid_targets(
                     est_dbl,
@@ -5156,7 +5207,6 @@ def train_beat_metre(
                     "local_onset_stats": loc_stats,
                     "ref_trs": ref_trs,
                     "is_multi_ts": bool(len(ref_trs) > 0),
-                    "is_scriabin": bool("scriabin" in str(wid).lower()),
                     "feats_pg": f_pg,
                     "feats_pg_half": f_pg_half,
                     "feats_pg_dbl": f_pg_dbl,
@@ -5210,21 +5260,48 @@ def train_beat_metre(
         jax.config.update("jax_default_matmul_precision", "bfloat16")
     else:
         jax.config.update("jax_default_matmul_precision", "highest")
-    train_cfg = BeatMetreConfig(
-        feature_dim=int(feature_dim),
-        compute_dtype="bfloat16" if eff_use_bf16 else "float32",
-        global_feature_dim=int(eff_global_dim),
-        local_residual_dim=int(eff_local_res_dim),
-    )
-    eval_cfg = BeatMetreConfig(
-        feature_dim=int(feature_dim),
-        compute_dtype="float32",
-        global_feature_dim=int(eff_global_dim),
-        local_residual_dim=int(eff_local_res_dim),
-    )
-    model, init_extra = load_or_init_beat_metre_v7(init_from_ckpt, train_cfg, rngs=nnx.Rngs(seed))
+
+    if is_v8_arch:
+        if init_payload_peek is not None:
+            rc_v8 = {k: v for k, v in init_ckpt_cfg.items() if k in BeatMetreV8Config.__dataclass_fields__}
+            rc_v8["feature_dim"] = eff_feature_dim
+            rc_v8_train = {**rc_v8, "compute_dtype": "bfloat16" if eff_use_bf16 else "float32"}
+            rc_v8_eval = {**rc_v8, "compute_dtype": "float32"}
+            train_cfg: Any = BeatMetreV8Config(**rc_v8_train)
+            eval_cfg: Any = BeatMetreV8Config(**rc_v8_eval)
+            model: nnx.Module = _instantiate_bm_member(
+                rc_v8_train, init_payload_peek["params"], force_v8=True
+            )
+            init_extra = dict(init_payload_peek.get("extra", {}) or {})
+        else:
+            train_cfg = BeatMetreV8Config(
+                feature_dim=eff_feature_dim,
+                compute_dtype="bfloat16" if eff_use_bf16 else "float32",
+            )
+            eval_cfg = BeatMetreV8Config(
+                feature_dim=eff_feature_dim,
+                compute_dtype="float32",
+            )
+            model = BeatMetreTransformerV8NNX(train_cfg, rngs=nnx.Rngs(seed))
+            init_extra = {}
+        arch_label = "BeatMetreTransformerV8NNX"
+    else:
+        train_cfg = BeatMetreConfig(
+            feature_dim=eff_feature_dim,
+            compute_dtype="bfloat16" if eff_use_bf16 else "float32",
+            global_feature_dim=int(eff_global_dim),
+            local_residual_dim=int(eff_local_res_dim),
+        )
+        eval_cfg = BeatMetreConfig(
+            feature_dim=eff_feature_dim,
+            compute_dtype="float32",
+            global_feature_dim=int(eff_global_dim),
+            local_residual_dim=int(eff_local_res_dim),
+        )
+        model, init_extra = load_or_init_beat_metre_v7(init_from_ckpt, train_cfg, rngs=nnx.Rngs(seed))
+        arch_label = "BeatMetreTransformerNNX"
     print(
-        f"Initialized BeatMetreTransformerNNX (stage={stage}, {'BF16' if eff_use_bf16 else 'FP32'}, "
+        f"Initialized {arch_label} (stage={stage}, {'BF16' if eff_use_bf16 else 'FP32'}, "
         f"bs={batch_size}, grad_accum={grad_accum}, workers={num_workers}, init={init_from_ckpt}): "
         f"{count_parameters(model):,} params",
         flush=True,
@@ -5260,7 +5337,11 @@ def train_beat_metre(
     ema_decay = jnp.asarray(0.995, dtype=jnp.float32)
 
     ref_params_state = jax.tree.map(lambda x: x.astype(jnp.float32).copy(), params_state) if (stage == "v7b" and eff_w_kl_anchor > 0.0) else None
-    ref_tmpl = BeatMetreTransformerNNX(eval_cfg, rngs=nnx.Rngs(0)) if ref_params_state is not None else None
+    ref_tmpl = (
+        (BeatMetreTransformerV8NNX(eval_cfg, rngs=nnx.Rngs(0)) if is_v8_arch else BeatMetreTransformerNNX(eval_cfg, rngs=nnx.Rngs(0)))
+        if ref_params_state is not None
+        else None
+    )
     ref_gd, _, ref_rest = nnx.split(ref_tmpl, nnx.Param, ...) if ref_tmpl is not None else (None, None, None)
 
     frozen_global = stage == "v7a"
@@ -5348,7 +5429,7 @@ def train_beat_metre(
             )
         return new_p, new_o, new_e, met
 
-    eval_tmpl = BeatMetreTransformerNNX(eval_cfg, rngs=nnx.Rngs(0))
+    eval_tmpl = BeatMetreTransformerV8NNX(eval_cfg, rngs=nnx.Rngs(0)) if is_v8_arch else BeatMetreTransformerNNX(eval_cfg, rngs=nnx.Rngs(0))
     eval_gd, _, eval_rest = nnx.split(eval_tmpl, nnx.Param, ...)
 
     def _eval_e2e_cohort(ema_m: BeatMetreTransformerNNX, cache_list: Sequence[dict], prefix: str) -> Dict[str, Any]:
@@ -5412,7 +5493,7 @@ def train_beat_metre(
                 raw_wts_acc_vals.append(raw_m["raw_wts_acc"])
                 raw_wts_nll_vals.append(raw_m["raw_wts_nll"])
                 raw_incompat_vals.append(raw_m["incompat_mass"])
-                if it["is_multi_ts"] and not it["is_scriabin"]:
+                if it["is_multi_ts"]:
                     n_al = int(raw_m["n_aligned"])
                     ns_beats_tot += n_al
                     ns_top1_hits += int(round(raw_m["raw_wts_acc"] * n_al))
@@ -5444,7 +5525,7 @@ def train_beat_metre(
                 e2e_oct_w.setdefault(wid, []).append(ov)
 
         csum = summarize_campaign_rows(camp_rows)
-        ns_sub = csum.get("multi_non_scriabin", {}) or {}
+        multi_sub = csum.get("multi_ts", {}) or {}
         off_f1 = (
             1.0
             if (wts_to_ref == 0 and wts_to_pred == 0)
@@ -5461,17 +5542,17 @@ def train_beat_metre(
             f"{prefix}_bo_f1": float(csum.get("bo_f1", 0.0)),
             f"{prefix}_const_false": int(csum.get("const_false_trans", 0)),
             f"{prefix}_const_false_per_100b": float(csum.get("const_false_per_100b", 0.0)),
-            f"{prefix}_non_scr_wt_f1": float(ns_sub.get("wt_f1", 0.0)),
-            f"{prefix}_non_scr_bo_f1": float(ns_sub.get("bo_f1", 0.0)),
-            f"{prefix}_non_scr_pre_wts_acc": float(ns_sub.get("pre_wts_acc", 0.0)),
-            f"{prefix}_non_scr_post_wts_acc": float(ns_sub.get("post_wts_acc", 0.0)),
+            f"{prefix}_multi_ts_wt_f1": float(multi_sub.get("wt_f1", 0.0)),
+            f"{prefix}_multi_ts_bo_f1": float(multi_sub.get("bo_f1", 0.0)),
+            f"{prefix}_multi_ts_pre_wts_acc": float(multi_sub.get("pre_wts_acc", 0.0)),
+            f"{prefix}_multi_ts_post_wts_acc": float(multi_sub.get("post_wts_acc", 0.0)),
             f"{prefix}_raw_db_f1": float(np.mean(raw_db_vals)) if raw_db_vals else 0.0,
             f"{prefix}_raw_oct_acc": float(np.mean(raw_oct_vals)) if raw_oct_vals else 0.0,
             f"{prefix}_raw_wts_acc": float(np.mean(raw_wts_acc_vals)) if raw_wts_acc_vals else 0.0,
             f"{prefix}_raw_wts_nll": float(np.mean(raw_wts_nll_vals)) if raw_wts_nll_vals else 0.0,
             f"{prefix}_incompat_mass": float(np.mean(raw_incompat_vals)) if raw_incompat_vals else 0.0,
-            f"{prefix}_raw_ns_top1": (ns_top1_hits / ns_beats_tot) if ns_beats_tot > 0 else 0.0,
-            f"{prefix}_raw_ns_top3": (ns_top3_hits / ns_beats_tot) if ns_beats_tot > 0 else 0.0,
+            f"{prefix}_raw_multi_ts_top1": (ns_top1_hits / ns_beats_tot) if ns_beats_tot > 0 else 0.0,
+            f"{prefix}_raw_multi_ts_top3": (ns_top3_hits / ns_beats_tot) if ns_beats_tot > 0 else 0.0,
             f"{prefix}_avg_segs": float(np.mean(e2e_segs)) if e2e_segs else 0.0,
             f"{prefix}_written_to_f1": float(off_f1),
         }
@@ -5531,7 +5612,7 @@ def train_beat_metre(
     cpu_q: Optional["queue.Queue[Tuple[Optional[Dict[str, np.ndarray]], Optional[BaseException]]]"] = None
     if proc_pool is not None:
         task_args = [
-            (s, seed, batch_size, mix_weights, float(pdmx_window_sec), int(feature_dim))
+            (s, seed, batch_size, mix_weights, float(pdmx_window_sec), eff_feature_dim)
             for s in range(1, num_steps + 1)
         ]
         cpu_q = queue.Queue(maxsize=4)
@@ -5578,7 +5659,7 @@ def train_beat_metre(
             has_aud = "audio_n" in dm
             has_cln = "clean_n" in dm
             if has_aud and has_cln:
-                ns_wtf1 = 0.5 * (float(dm["audio_non_scr_wt_f1"]) + float(dm["clean_non_scr_wt_f1"]))
+                ns_wtf1 = 0.5 * (float(dm["audio_multi_ts_wt_f1"]) + float(dm["clean_multi_ts_wt_f1"]))
                 all_wtf1 = 0.5 * (float(dm["audio_all_wt_f1"]) + float(dm["clean_all_wt_f1"]))
                 tie_m = 0.25 * (
                     float(dm["audio_wm_wts"]) + float(dm["clean_wm_wts"])
@@ -5588,7 +5669,7 @@ def train_beat_metre(
             if has_aud or has_cln:
                 pref = "audio" if has_aud else "clean"
                 return (
-                    float(dm[f"{pref}_non_scr_wt_f1"])
+                    float(dm[f"{pref}_multi_ts_wt_f1"])
                     + 0.25 * float(dm[f"{pref}_all_wt_f1"])
                     + 0.05 * 0.5 * (float(dm[f"{pref}_wm_wts"]) + float(dm[f"{pref}_wm_ts_ex"]))
                 )
@@ -5635,17 +5716,17 @@ def train_beat_metre(
             parts.append(
                 f"AUD TS_Ex={100.0 * dm['audio_wm_ts_ex']:.3f}% DB={100.0 * dm['audio_wm_db_f1']:.3f}% "
                 f"Grp={100.0 * dm['audio_wm_grp']:.3f}% WTS={100.0 * dm['audio_wm_wts']:.3f}% "
-                f"wtF1={dm['audio_all_wt_f1']:.4f} NS_wtF1={dm['audio_non_scr_wt_f1']:.4f} "
+                f"wtF1={dm['audio_all_wt_f1']:.4f} MT_wtF1={dm['audio_multi_ts_wt_f1']:.4f} "
                 f"boF1={dm['audio_bo_f1']:.4f} cf={dm['audio_const_false']} "
-                f"pre/post={100.0 * dm['audio_non_scr_pre_wts_acc']:.1f}/{100.0 * dm['audio_non_scr_post_wts_acc']:.1f}% "
-                f"top1/3={100.0 * dm['audio_raw_ns_top1']:.1f}/{100.0 * dm['audio_raw_ns_top3']:.1f}% "
+                f"pre/post={100.0 * dm['audio_multi_ts_pre_wts_acc']:.1f}/{100.0 * dm['audio_multi_ts_post_wts_acc']:.1f}% "
+                f"top1/3={100.0 * dm['audio_raw_multi_ts_top1']:.1f}/{100.0 * dm['audio_raw_multi_ts_top3']:.1f}% "
                 f"nll={dm['audio_raw_wts_nll']:.3f} inc={100.0 * dm['audio_incompat_mass']:.2f}%"
             )
         if "clean_n" in dm:
             parts.append(
                 f"CLN TS_Ex={100.0 * dm['clean_wm_ts_ex']:.3f}% DB={100.0 * dm['clean_wm_db_f1']:.3f}% "
-                f"wtF1={dm['clean_all_wt_f1']:.4f} NS_wtF1={dm['clean_non_scr_wt_f1']:.4f} "
-                f"cf={dm['clean_const_false']} pre/post={100.0 * dm['clean_non_scr_pre_wts_acc']:.1f}/{100.0 * dm['clean_non_scr_post_wts_acc']:.1f}%"
+                f"wtF1={dm['clean_all_wt_f1']:.4f} MT_wtF1={dm['clean_multi_ts_wt_f1']:.4f} "
+                f"cf={dm['clean_const_false']} pre/post={100.0 * dm['clean_multi_ts_pre_wts_acc']:.1f}/{100.0 * dm['clean_multi_ts_post_wts_acc']:.1f}%"
             )
         parts.append(
             f"ORA wDBF1={dm['dev_db_f1']:.3f} wGrp={dm['dev_grp_acc']:.3f} wWts={dm['dev_wts_acc']:.3f} wOct={dm['dev_oct_acc']:.3f}"
@@ -5684,7 +5765,7 @@ def train_beat_metre(
                     sync_rng,
                     mix_weights=mix_weights,
                     pdmx_window_sec=pdmx_window_sec,
-                    feature_dim=int(feature_dim),
+                    feature_dim=eff_feature_dim,
                     pdmx_rare_indices=pdmx_rare_indices,
                     pdmx_common_indices=pdmx_common_indices,
                     boundary_crop_prob=float(eff_boundary_crop_prob),
@@ -5709,7 +5790,8 @@ def train_beat_metre(
                 else:
                     f_real, f_ora, f_pdmx = 0.0, 0.0, 0.0
                 n_1x = int(np.sum(batch_np["metre_mask"] > 0.5))
-                n_m1_cov = int(np.sum((batch_np["metre_mask"] > 0.5) & (batch_np["x_beats"][:, :, 32] > 0.5)))
+                m1_col = 116 if eff_feature_dim == BM_FEATURE_DIM_RICH_138 else 32
+                n_m1_cov = int(np.sum((batch_np["metre_mask"] > 0.5) & (batch_np["x_beats"][:, :, m1_col] > 0.5)))
                 n_pos = int(np.sum(batch_np["pos_bnds"][..., 8] > 0)) if "pos_bnds" in batch_np else 0
                 n_neg = int(np.sum(batch_np["neg_bnds"][..., 4] > 0)) if "neg_bnds" in batch_np else 0
                 n_open = int(np.sum(batch_np["seg_weights"][:, 0] > 1.25)) if "seg_weights" in batch_np else 0
@@ -5811,8 +5893,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "--feature-dim",
         type=int,
         default=None,
-        choices=(BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7),
-        help="Beat-synchronous feature dimension (48=v3, 96=v4, 128=v7 transition-aware; auto-selects 128 for v7a/v7b).",
+        choices=(BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7, BM_FEATURE_DIM_RICH_138),
+        help="Beat-synchronous feature dimension (48=v3, 96=v4, 128=v7, 138=rich; auto-selects 128 for v7a/v7b).",
+    )
+    p.add_argument(
+        "--model-arch",
+        type=str,
+        default=None,
+        choices=("BeatMetreTransformerNNX", "BeatMetreTransformerV8NNX"),
+        help="Explicit model architecture (auto-detects from --init-from-ckpt when omitted).",
     )
     p.add_argument("--global-feature-dim", type=int, default=None, help="Override global trunk feature dim (default auto: 96 for v7).")
     p.add_argument("--local-residual-dim", type=int, default=None, help="Override local directional residual branch dim (default auto: 64 for v7).")
@@ -5853,7 +5942,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
     p.add_argument("--oof-split-policy", type=Path, default=None, help="Optional split policy file to SHA256-tag in OOF provenance.")
     p.add_argument("--oof-split-policy-sha256", type=str, default=None, help="Optional explicit split policy SHA256 tag in OOF provenance.")
-    p.add_argument("--split-policy", type=Path, default=None, help="Optional fail-closed split_policy.json path enforcing cross-corpus work exclusions.")
+    p.add_argument("--split-policy", type=Path, default=None, help="Fail-closed split_policy.json path enforcing cross-corpus work exclusions (required unless --allow-no-split-policy).")
+    p.add_argument("--allow-no-split-policy", action="store_true", help="Explicitly opt out of requiring --split-policy.")
     p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional JSON manifest of extra canonical work_ids to exclude from training.")
     p.add_argument("--w-downbeat", type=float, default=None)
     p.add_argument("--w-grouping", type=float, default=None)
@@ -5892,11 +5982,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
         print(f"Built and validated OOF production grid cache at {cache_path}", flush=True)
     elif args.train:
-        eff_cli_feature_dim = (
-            int(args.feature_dim)
-            if args.feature_dim is not None
-            else (BM_FEATURE_DIM_V7 if str(args.train_stage).strip().lower() in ("v7a", "v7b") else BM_FEATURE_DIM)
-        )
+        if args.feature_dim is not None:
+            eff_cli_feature_dim: Optional[int] = int(args.feature_dim)
+        elif args.init_from_ckpt is not None:
+            eff_cli_feature_dim = None
+        elif str(args.train_stage).strip().lower() in ("v7a", "v7b"):
+            eff_cli_feature_dim = BM_FEATURE_DIM_V7
+        elif str(args.model_arch or "").strip() == "BeatMetreTransformerV8NNX":
+            eff_cli_feature_dim = BM_FEATURE_DIM_RICH_138
+        else:
+            eff_cli_feature_dim = BM_FEATURE_DIM
         ckpt = train_beat_metre(
             manifest_path=args.manifest,
             asap_dir=args.asap_dir,
@@ -5926,6 +6021,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             global_feature_dim=args.global_feature_dim,
             local_residual_dim=args.local_residual_dim,
             train_stage=str(args.train_stage),
+            model_arch=args.model_arch,
             init_from_ckpt=args.init_from_ckpt,
             real_grid_mix=args.real_grid_mix,
             multi_ts_sample_prob=args.multi_ts_sample_prob,
@@ -5938,6 +6034,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             oof_grid_cache=args.oof_grid_cache,
             oof_allowed_artifact_kinds=args.oof_allowed_artifact_kinds,
             split_policy_path=args.split_policy or args.oof_split_policy,
+            allow_no_split_policy=bool(args.allow_no_split_policy),
             exclude_works_manifest=args.exclude_works_manifest,
             w_downbeat=args.w_downbeat,
             w_grouping=args.w_grouping,

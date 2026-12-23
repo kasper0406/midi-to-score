@@ -10,6 +10,7 @@ Hiramatsu et al. (2021):
   - e_voice   (E_v): within-staff voice-grouping consistency error rate
   - scale_err: |log2(best_scale)| capturing tempo-octave errors
   - mean_er: unweighted mean of (e_missing, e_extra, e_onset, e_offset, e_hand, e_voice)
+  - mean_er_strict: unweighted mean using fixed scale=1.0 for e_onset and e_offset
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ class MusterMetrics:
     e_voice: float
     e_spell: float
     mean_er: float
+    mean_er_strict: float = 0.0
 
 
 def compute_muster_metrics(
@@ -73,6 +75,7 @@ def compute_muster_metrics(
             e_voice=1.0,
             e_spell=1.0,
             mean_er=1.0,
+            mean_er_strict=1.0,
         )
 
     # Sort matched pairs in reference score chronological order
@@ -93,6 +96,8 @@ def compute_muster_metrics(
     best_combined = 1e9
     best_e_on = 1.0
     best_e_off = 1.0
+    strict_e_on = 1.0
+    strict_e_off = 1.0
 
     for scale in (1.0, 0.5, 2.0):
         if ioi_pairs:
@@ -112,6 +117,10 @@ def compute_muster_metrics(
             if abs(est.duration_quarter * scale - ref_d) > tol:
                 off_errs += 1
         e_off = off_errs / n_match
+
+        if scale == 1.0:
+            strict_e_on = e_on
+            strict_e_off = e_off
 
         # Tiny tie-breaker toward scale=1.0
         combined = e_on + e_off + (0.01 if scale != 1.0 else 0.0)
@@ -148,6 +157,7 @@ def compute_muster_metrics(
     e_voice = (voice_errs / voice_total) if voice_total > 0 else 0.0
 
     mean_er = float(np.mean([e_missing, e_extra, best_e_on, best_e_off, e_hand, e_voice]))
+    mean_er_strict = float(np.mean([e_missing, e_extra, strict_e_on, strict_e_off, e_hand, e_voice]))
 
     return MusterMetrics(
         num_ref_notes=num_ref_aligned_notes,
@@ -163,4 +173,5 @@ def compute_muster_metrics(
         e_voice=float(e_voice),
         e_spell=float(e_spell),
         mean_er=float(mean_er),
+        mean_er_strict=float(mean_er_strict),
     )

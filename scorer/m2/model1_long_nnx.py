@@ -432,7 +432,11 @@ class RoPETransformerBlockV14(nnx.Module):
         export_mode: bool = False,
         export_q_chunk: int = 512,
     ) -> jax.Array:
-        del deterministic
+        if not deterministic:
+            raise ValueError(
+                "RoPETransformerBlockV14 in model1_long_nnx.py is inference/export-only; "
+                "use scorer/m2/v12/train_model1_long.py for training."
+            )
         b, t, _ = x.shape
         dt = x.dtype
         h1 = self.norm1(x).astype(dt)
@@ -563,7 +567,11 @@ class EventToFrameCrossBlockV14v2(nnx.Module):
         export_mode: bool = False,
         export_q_chunk: int = 512,
     ) -> jax.Array:
-        del deterministic
+        if not deterministic:
+            raise ValueError(
+                "EventToFrameCrossBlockV14v2 in model1_long_nnx.py is inference/export-only; "
+                "use scorer/m2/v12/train_model1_long.py for training."
+            )
         b, t, _ = q_in.shape
         e = kv_in.shape[1]
         dt = q_in.dtype
@@ -774,7 +782,11 @@ class LongHorizonM1V14v2(nnx.Module):
         export_mode: Optional[bool] = None,
         export_q_chunk: Optional[int] = None,
     ) -> Dict[str, jax.Array]:
-        del deterministic
+        if not deterministic:
+            raise ValueError(
+                "LongHorizonM1V14v2 in model1_long_nnx.py is inference/export-only; "
+                "use scorer/m2/v12/train_model1_long.py for training."
+            )
         use_export = self.export_mode if export_mode is None else bool(export_mode)
         q_chunk = self.export_q_chunk if export_q_chunk is None else int(export_q_chunk)
         mode = self.rope_extrap if rope_extrap is None else str(rope_extrap)

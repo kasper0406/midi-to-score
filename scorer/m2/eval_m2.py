@@ -1707,6 +1707,7 @@ def run_m2_evaluation(
     v040_ckpt_dir: Path,
     output_dir: Path,
     splits: Sequence[str] = ("validation", "test"),
+    manifest_path: Optional[Path] = None,
     export_examples_count: int = 5,
     run_oracle_m2_ablation: bool = True,
     finger_release: bool = False,
@@ -1737,6 +1738,26 @@ def run_m2_evaluation(
         maestro_splits=splits,
         require_audio=True,
     )
+    if manifest_path is not None:
+        man_path = Path(manifest_path)
+        man_data = json.loads(man_path.read_text(encoding="utf-8"))
+        req_splits = set(splits)
+        expected_ids = {
+            str(r["piece_id"])
+            for r in man_data.get("rows", [])
+            if r.get("maestro_split") in req_splits and bool(r.get("has_maestro_audio", True))
+        }
+        loaded_ids = {str(e.piece_id) for e in entries}
+        missing_ids = sorted(expected_ids - loaded_ids)
+        extra_ids = sorted(loaded_ids - expected_ids)
+        if not expected_ids or missing_ids or extra_ids:
+            raise RuntimeError(
+                f"Evaluation manifest mismatch for splits={list(splits)}: "
+                f"expected={len(expected_ids)}, loaded={len(loaded_ids)}, "
+                f"missing={len(missing_ids)} (e.g. {missing_ids[:5]}), "
+                f"extra={len(extra_ids)} (e.g. {extra_ids[:5]}). "
+                f"Manifest: {man_path}"
+            )
     tx_probe = AudioTranscriber(
         v040_ckpt_dir,
         cache_dir=v040_cache_dir,
@@ -1785,13 +1806,19 @@ def run_m2_evaluation(
                 composer=piece.composer,
             )
             dt = time.perf_counter() - t0
-            rec = evaluate_score_result(piece, res, input_source=src, runtime_sec=dt)
-            records.append(rec)
-            results_by_key[(piece.piece_id, src)] = res
-
             oct_d = compute_beat_octave_diagnostics(piece.beats_sec, grid_v2.beats_sec)
             oct_cls, oct_ratio = classify_piece_tempo_octave(piece.beats_sec, grid_v2.beats_sec)
             met_d = compute_metre_diagnostics(piece.beats_sec, piece.time_signatures, grid_v2)
+            rec = evaluate_score_result(
+                piece,
+                res,
+                input_source=src,
+                runtime_sec=dt,
+                written_ts_acc=met_d.written_ts_acc,
+                change_boundary_f1=met_d.change_boundary_f1,
+            )
+            records.append(rec)
+            results_by_key[(piece.piece_id, src)] = res
 
             # Bar-preserving placement on matched pairs
             bar_place = None
@@ -1874,7 +1901,6 @@ def run_m2_evaluation(
             )
 
     summary = build_summary_report(records)
-    md_summary = format_markdown_summary(summary)
 
     # Aggregate Milestone 2 diagnostics + work-level 95% bootstrap CIs
     m2_diag_summary: Dict[str, dict] = {}
@@ -1924,6 +1950,8 @@ def run_m2_evaluation(
         else []
     )
 
+    md_summary = format_markdown_summary(summary, m2_diagnostics=m2_diag_summary)
+
     payload = {
         "run_config": {
             "model1_ckpt": str(model1_ckpt),
@@ -1931,6 +1959,7 @@ def run_m2_evaluation(
             "beat_metre_ckpt": str(beat_metre_ckpt) if beat_metre_ckpt is not None else None,
             "topk_rerank": int(topk_rerank),
             "splits": list(splits),
+            "manifest_path": str(manifest_path) if manifest_path is not None else None,
         },
         "summary": summary,
         "m2_diagnostics": m2_diag_summary,
@@ -1962,6 +1991,7 @@ def main() -> None:
     p.add_argument("--a2m-cache", "--v040-cache", dest="v040_cache", type=Path, default=Path.home() / ".cache" / "midi-to-score" / "transcriptions_v050_fr")
     p.add_argument("--a2m-ckpt", "--v040-ckpt", dest="v040_ckpt", type=Path, default=Path("./audio_to_midi_checkpoints"))
     p.add_argument("--finger-release", action="store_true", help="Use audio-to-midi v0.5.0 calibrated --finger-release key-up decoding (offset_semantics=0.0).")
+    p.add_argument("--manifest", type=Path, default=None, help="Optional split manifest JSON to fail closed on missing/extra eval entries.")
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/eval"))
     p.add_argument("--examples", type=int, default=5)
     args = p.parse_args()
@@ -1976,6 +2006,7 @@ def main() -> None:
         v040_cache_dir=args.v040_cache,
         v040_ckpt_dir=args.v040_ckpt,
         output_dir=args.output_dir,
+        manifest_path=args.manifest,
         export_examples_count=args.examples,
         finger_release=args.finger_release,
     )

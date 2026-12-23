@@ -387,6 +387,7 @@ def test_train_beat_metre_e2e_written_to_metrics_recorded(tmp_path, monkeypatch)
         use_bf16=False,
         eval_every=2,
         seed=5,
+        allow_no_split_policy=True,
     )
     assert best_ckpt.is_file()
     hist = json.loads((out_dir / "train_history.json").read_text(encoding="utf-8"))
