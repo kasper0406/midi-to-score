@@ -26,6 +26,7 @@ use score_domain::RuntimeConfig;
 use score_engine::{
     default_runtime_config_json as rs_default_runtime_config_json,
     default_runtime_config_v1_1_json as rs_default_runtime_config_v1_1_json,
+    default_runtime_config_v1_2_json as rs_default_runtime_config_v1_2_json,
     default_runtime_config_v1_json as rs_default_runtime_config_v1_json,
     ottava_config_from_runtime,
     parse_runtime_config_json as rs_parse_runtime_config_json, restore_score_timestamps_native,
@@ -1307,6 +1308,11 @@ fn default_runtime_config_v1_json() -> PyResult<String> {
 #[pyfunction]
 fn default_runtime_config_v1_1_json() -> PyResult<String> {
     rs_default_runtime_config_v1_1_json().map_err(to_py_err)
+}
+
+#[pyfunction]
+fn default_runtime_config_v1_2_json() -> PyResult<String> {
+    rs_default_runtime_config_v1_2_json().map_err(to_py_err)
 }
 
 fn stitched55_to_py_dict(py: Python<'_>, st: Model1StitchedPredictions55) -> PyResult<Py<PyDict>> {
@@ -3368,6 +3374,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(default_runtime_config_json, m)?)?;
     m.add_function(wrap_pyfunction!(default_runtime_config_v1_json, m)?)?;
     m.add_function(wrap_pyfunction!(default_runtime_config_v1_1_json, m)?)?;
+    m.add_function(wrap_pyfunction!(default_runtime_config_v1_2_json, m)?)?;
     m.add_function(wrap_pyfunction!(validate_runtime_config_json, m)?)?;
     m.add_function(wrap_pyfunction!(m1_plan_windows, m)?)?;
     m.add_function(wrap_pyfunction!(m1_stitch_predictions, m)?)?;

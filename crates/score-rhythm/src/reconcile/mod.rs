@@ -2,6 +2,7 @@ pub mod api;
 pub mod auto_slow;
 pub mod config;
 pub mod dp;
+pub mod level_selector;
 pub mod locks;
 pub mod rescore;
 pub mod written_ts;
@@ -18,12 +19,19 @@ pub use config::{
     MAX_FERMATA_FRAMES, MAX_IBI_FRAMES, MIN_IBI_FRAMES, WRITTEN_TS_DEFAULT_GROUPING_ID,
 };
 pub use dp::{align_global_bar_phase, reconcile_dp_core, ReconcileDpOutput};
+pub use level_selector::{
+    build_delta_plus_ctx_42, compute_pre_ambiguity, dp_features_from_terms, extract_bm_features_8,
+    extract_dp_features_16, extract_symbolic_features_18, grids_near_identical,
+    prepare_symbolic_cache, score_selector_mlp, select_primary_or_dn, LevelSelectorDecision,
+    SymbolicCache, LEVEL_SELECTOR_HIDDEN_DIM, LEVEL_SELECTOR_IN_DIM, LEVEL_SELECTOR_TAU,
+    LEVEL_SELECTOR_Z_CLIP,
+};
 pub use locks::{
     assign_beat_written_ts_locks, check_conflicting_overlapping_span_locks, parse_user_locks,
     respects_user_locks, subtract_intervals, ParsedUserLocks,
 };
 pub use rescore::{
-    dominant_segment, downbeat_overlap_ratio, is_distinct_grid, point_recall,
-    score_beatgrid_under_emissions,
+    decompose_beatgrid_under_emissions, dominant_segment, downbeat_overlap_ratio, is_distinct_grid,
+    point_recall, score_beatgrid_under_emissions, DpScoreTerms,
 };
 pub use written_ts::{build_beat_grid_v2, resolve_written_ts_per_segment};

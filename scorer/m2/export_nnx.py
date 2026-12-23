@@ -94,6 +94,11 @@ def _rust_default_runtime_config_v1_1() -> Dict[str, Any]:
     return json.loads(_native.default_runtime_config_v1_1_json())
 
 
+def _rust_default_runtime_config_v1_2() -> Dict[str, Any]:
+    """Load the authoritative `v1.2.0` (standalone `Model1Long` + `bs2_cap8000` + `dn_true` selector) RuntimeConfig defaults from Rust."""
+    return json.loads(_native.default_runtime_config_v1_2_json())
+
+
 _M1_LONG_BUCKET_MAP: Dict[str, Tuple[int, int]] = {
     name: (wf, emax) for name, wf, emax in M1_LONG_BUCKETS
 }
@@ -679,12 +684,21 @@ def validate_runtime_config(cfg: Mapping[str, Any]) -> Dict[str, Any]:
     if not isinstance(m1_sec.get("prior_logit_offsets"), Mapping):
         raise ValueError("model1.prior_logit_offsets must be a mapping")
 
+    optional_reconciler_keys = frozenset({"enable_dn_level_selector", "dn_selector_ambig_thresh"})
     for sec_name in ("reconciler", "beat_metre_refiner", "rerank"):
         sec_map = cfg[sec_name]
         req_keys = set(rust_defaults[sec_name].keys())
+        if sec_name == "reconciler":
+            req_keys -= optional_reconciler_keys
         if not req_keys.issubset(sec_map.keys()):
             raise ValueError(f"{sec_name} missing required fields: {sorted(req_keys - set(sec_map.keys()))}")
-        _coerce_typed_section_overlay(rust_defaults[sec_name], sec_map, section_name=sec_name)
+        eff_sec_map = dict(sec_map)
+        if sec_name == "reconciler":
+            for opt_k in optional_reconciler_keys:
+                if opt_k not in eff_sec_map:
+                    eff_sec_map[opt_k] = rust_defaults["reconciler"][opt_k]
+                    sec_map[opt_k] = rust_defaults["reconciler"][opt_k]
+        _coerce_typed_section_overlay(rust_defaults[sec_name], eff_sec_map, section_name=sec_name)
 
     ottava_keys = {
         "neural_weight",
@@ -1485,7 +1499,17 @@ def build_v1_runtime_config(
         raise ValueError("build_v1_runtime_config requires at least one of m1_long or m1_v13.")
     standalone_long = m1_long is not None and m1_v13 is None
     eff_bundle_id = ("v1.1.0" if standalone_long else "v1.0.0") if bundle_id is None else str(bundle_id)
-    cfg = _rust_default_runtime_config_v1_1() if standalone_long else _rust_default_runtime_config_v1()
+    if eff_bundle_id == "v1.2.0":
+        if not standalone_long or bm is None:
+            raise ValueError(
+                "bundle_id='v1.2.0' requires standalone Model1Long (m1_long != None, m1_v13 == None) "
+                "and BeatMetre (bm != None)."
+            )
+        cfg = _rust_default_runtime_config_v1_2()
+    elif standalone_long:
+        cfg = _rust_default_runtime_config_v1_1()
+    else:
+        cfg = _rust_default_runtime_config_v1()
     cfg["model_bundle_id"] = eff_bundle_id
     cfg["model_version"] = eff_bundle_id
     m2_ext = m2_extra if isinstance(m2_extra, Mapping) else {}
@@ -1661,6 +1685,10 @@ def export_v1_bundle_checkpoints(
         raise ValueError("export_v1_bundle_checkpoints requires at least one of model1_long_ckpt or model1_ckpt.")
     standalone_long = model1_long_ckpt is not None and model1_ckpt is None
     eff_bundle_id = ("v1.1.0" if standalone_long else "v1.0.0") if bundle_id is None else str(bundle_id)
+    if eff_bundle_id == "v1.2.0" and (not standalone_long or beat_metre_ckpt is None):
+        raise ValueError(
+            "bundle_id='v1.2.0' requires standalone --model1-long-ckpt (no --model1-ckpt) and --beat-metre-ckpt."
+        )
 
     from .beat_metre_nnx import load_beat_metre_checkpoint
     from .model1_long_nnx import load_model1_long_checkpoint

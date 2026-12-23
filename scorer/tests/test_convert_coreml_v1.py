@@ -560,9 +560,11 @@ def test_review_fixes_replay_partial_override_calibration_and_guards(tmp_path: P
     assert cfg_ov["reconciler"]["candidate_block_size"] == 2
     assert cfg_ov["reconciler"]["max_candidates_per_5min"] == 8000
 
-    # 3. score_piece_m2 fails early when no Model 1 source is given
+    # 3. score_piece_m2 fails early on non-empty input when no Model 1 source is given
+    # (empty input intentionally returns an empty score per test_silence_trimming_m2_invariance_pickup_locks_and_empty).
+    from scorer.types import NoteEvent
     with pytest.raises(ValueError, match="at least one Model 1 source"):
-        eval_m2.score_piece_m2([], [])
+        eval_m2.score_piece_m2([NoteEvent(0.0, 0.5, 60, 80, "n0")], [])
 
     # 4. convert_coreml rejects empty model1_long_buckets, string bools, and --fp32 disables int8
     mlir_dir = _write_stub_v1_1_dir(tmp_path / "mlir")

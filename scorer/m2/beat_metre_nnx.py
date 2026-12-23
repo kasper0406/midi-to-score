@@ -2738,7 +2738,7 @@ def _precompute_m1_subprocess(model1_ckpt_str: str, in_path_str: str, out_path_s
             ordered_p,
             model1=None,
             model1_extra=m1_extra,
-            reconciler_cfg=rec_cfg,
+            reconciler_cfg=None,
             offset_semantics=offset_sem,
             precomputed_emissions=em_with_origin,
             return_aux=True,
@@ -3936,11 +3936,19 @@ def build_oof_production_grid_cache(
     topk_rerank: int = 1,
     rerank_cfg: Optional[object] = None,
     use_rust: bool = True,
+    runtime_version: Optional[str] = None,
+    enable_dn_level_selector: Optional[bool] = None,
+    dn_selector_ambig_thresh: Optional[float] = None,
 ) -> Path:
     """Build and validate a manifest-provenance OOF production beat-grid cache."""
     import dataclasses
 
-    from .eval_m2 import _resolve_reconciler_config, _resolve_rerank_config, infer_production_beatgrid
+    from .eval_m2 import (
+        _extract_reconciler_override_map,
+        _resolve_reconciler_config,
+        _resolve_rerank_config,
+        infer_production_beatgrid,
+    )
 
     if any(s in FORBIDDEN_OOF_SPLITS for s in allowed_splits):
         raise ValueError(f"allowed_splits cannot include {FORBIDDEN_OOF_SPLITS}; got {allowed_splits}")
@@ -4067,9 +4075,21 @@ def build_oof_production_grid_cache(
                         f"metadata on contributing checkpoint '{lbl}'."
                     )
 
+    rec_override_map = _extract_reconciler_override_map(reconciler_config, m1_extra)
     rec_cfg = _resolve_reconciler_config(reconciler_config, m1_extra)
     eff_rerank_cfg = _resolve_rerank_config(rerank_cfg)
-    rec_hash = compute_reconciler_config_hash(dataclasses.asdict(rec_cfg))
+    rec_hash_payload = dict(dataclasses.asdict(rec_cfg))
+    if runtime_version is not None:
+        rec_hash_payload["runtime_version"] = str(runtime_version)
+    if enable_dn_level_selector is not None:
+        rec_hash_payload["enable_dn_level_selector"] = bool(enable_dn_level_selector)
+    elif runtime_version == "v1.2.0":
+        rec_hash_payload["enable_dn_level_selector"] = True
+    if dn_selector_ambig_thresh is not None:
+        rec_hash_payload["dn_selector_ambig_thresh"] = float(dn_selector_ambig_thresh)
+    elif runtime_version == "v1.2.0":
+        rec_hash_payload["dn_selector_ambig_thresh"] = 0.0
+    rec_hash = compute_reconciler_config_hash(rec_hash_payload)
     rerank_hash = compute_reconciler_config_hash(dataclasses.asdict(eff_rerank_cfg))
 
     raw_entries: List[Tuple[dict, Optional[dict]]] = []
@@ -4154,9 +4174,12 @@ def build_oof_production_grid_cache(
                     topk_rerank=int(topk_rerank),
                     rerank_cfg=eff_rerank_cfg,
                     offset_semantics=off_sem,
-                    reconciler_cfg=rec_cfg,
+                    reconciler_cfg=rec_override_map,
                     use_rust=bool(use_rust),
                     return_aux=True,
+                    runtime_version=runtime_version,
+                    enable_dn_level_selector=enable_dn_level_selector,
+                    dn_selector_ambig_thresh=dn_selector_ambig_thresh,
                 )
                 em_trim = aux.get("emissions")
                 trim_off = float(aux.get("trim_offset_sec", 0.0))

@@ -57,6 +57,13 @@ pub fn default_runtime_config_v1_1_json() -> ScoreResult<String> {
     serde_json::to_string_pretty(&cfg).map_err(|e| ScoreError::ConfigError(e.to_string()))
 }
 
+/// Serialize the `v1.2.0` (standalone `Model1Long` + `bs2_cap8000` + pure-Rust `dn_true` level selector) [`RuntimeConfig`] v2 to pretty JSON.
+pub fn default_runtime_config_v1_2_json() -> ScoreResult<String> {
+    let cfg = RuntimeConfig::v1_2_0_default();
+    cfg.validate()?;
+    serde_json::to_string_pretty(&cfg).map_err(|e| ScoreError::ConfigError(e.to_string()))
+}
+
 /// Deserialize and validate a [`RuntimeConfig`] JSON string (v2 schema, defaults for missing fields).
 pub fn parse_runtime_config_json(json_str: &str) -> ScoreResult<RuntimeConfig> {
     let cfg: RuntimeConfig =
@@ -1456,5 +1463,198 @@ mod tests {
         assert!(res.score.is_some());
         let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
         assert!(xml.contains("<score-partwise"));
+    }
+
+    #[test]
+    fn v1_2_0_standalone_dn_selector_dedup_and_non_dedup_paths() {
+        use score_domain::vocabulary::NUM_IBI_BINS_55;
+
+        let make_m1_long_out = |req: &ModelRequest, mode: u8| -> ModelOutputs {
+            // mode: 0 = clean single-tempo (dedup_same), 1 = dual-tempo (non-dedup), 2 = auto_slow tail (bin 54)
+            let bs = req.batch_size;
+            let sl = req.seq_len;
+            let tw = sl / 2;
+            let mut ev = vec![0.0_f32; bs * sl * NUM_EVENT_CLASSES];
+            let mut ibi = vec![-6.0_f32; bs * sl * NUM_IBI_BINS_55];
+            for b in 0..bs {
+                if mode == 1 {
+                    // Rapid 0.16s (8-frame) alternating pulses with heavy mass at bin 0 (0.156s) vs bin 16 (0.39s)
+                    // forces `dn_false` (fast) and `dn_true` (duration-normalized slower) to produce distinct grids.
+                    for f in (0..sl).step_by(8) {
+                        let idx = (b * sl + f) * NUM_EVENT_CLASSES;
+                        let step = f / 8;
+                        ev[idx + if step % 4 == 0 { 2 } else { 1 }] = if step % 2 == 0 { 6.0 } else { 4.2 };
+                    }
+                    for f in 0..sl {
+                        ibi[(b * sl + f) * NUM_IBI_BINS_55 + 2] = 4.2;
+                        ibi[(b * sl + f) * NUM_IBI_BINS_55 + 14] = 4.5;
+                    }
+                } else if mode == 2 {
+                    // Trigger auto_slow (tail mass in bins 47..55 > 0.40) with beats every 100 frames (2.0s)
+                    for f in (0..sl).step_by(100) {
+                        let idx = (b * sl + f) * NUM_EVENT_CLASSES;
+                        ev[idx + if (f / 100) % 4 == 0 { 2 } else { 1 }] = 6.0;
+                    }
+                    for f in 0..sl {
+                        ibi[(b * sl + f) * NUM_IBI_BINS_55 + 52] = 6.0;
+                    }
+                } else {
+                    for f in (0..sl).step_by(25) {
+                        let idx = (b * sl + f) * NUM_EVENT_CLASSES;
+                        ev[idx + if (f / 25) % 4 == 0 { 2 } else { 1 }] = 6.0;
+                    }
+                    for f in 0..sl {
+                        ibi[(b * sl + f) * NUM_IBI_BINS_55 + 20] = 6.0;
+                    }
+                }
+            }
+            let mut grp = vec![-4.0_f32; bs * tw * NUM_PULSE_GROUPINGS];
+            for b in 0..bs {
+                for t in 0..tw {
+                    grp[(b * tw + t) * NUM_PULSE_GROUPINGS + 2] = 4.0;
+                }
+            }
+            let mut wts = vec![-4.0_f32; bs * tw * NUM_WRITTEN_TS];
+            for b in 0..bs {
+                for t in 0..tw {
+                    wts[(b * tw + t) * NUM_WRITTEN_TS] = 4.0;
+                }
+            }
+            ModelOutputs::Model1 {
+                event_logits: ev,
+                ibi_logits: ibi,
+                phase_sc: vec![0.0_f32; bs * sl * 2],
+                subframe: vec![0.0_f32; bs * sl],
+                subbeat_logits: Some(vec![0.0_f32; bs * sl]),
+                grouping_logits: grp,
+                written_ts_logits: wts,
+                ts_change_logits: vec![-5.0_f32; bs * tw],
+            }
+        };
+
+        let run_case = |mode: u8, ambig_thresh: f64, w_nom1: f64, nan_bm: bool| -> (PipelineResult, usize, usize, usize) {
+            let mut cfg = RuntimeConfig::v1_2_0_default();
+            cfg.reconciler.dn_selector_ambig_thresh = ambig_thresh;
+            cfg.beat_metre.nom1_blend_weight = w_nom1;
+            let engine = Engine::try_new(cfg.clone()).unwrap();
+            let mut scfg = SessionConfig::from_runtime_config(&cfg);
+            scfg.mode = SessionMode::GridOnly;
+            scfg.has_model2 = true;
+            let (notes, pedals) = if mode == 1 {
+                let ns = (0..48)
+                    .map(|i| NoteEvent {
+                        onset_sec: 0.16 * i as f64,
+                        offset_sec: 0.16 * i as f64 + 0.14,
+                        pitch: if i % 4 == 0 { 48 } else { 60 + (i % 5) },
+                        velocity: if i % 2 == 0 { 95 } else { 70 },
+                        note_id: format!("d_{i}"),
+                    })
+                    .collect();
+                (ns, Vec::new())
+            } else {
+                make_synthetic_notes()
+            };
+            let mut sess = engine
+                .session_infer_grid(scfg, notes, pedals, Vec::new())
+                .unwrap();
+
+            let mut m1_cnt = 0usize;
+            let mut bm_cnt = 0usize;
+            let mut m2_p1_cnt = 0usize;
+            loop {
+                match sess.next().unwrap() {
+                    NextAction::Done => break,
+                    NextAction::Cancelled => panic!("cancelled"),
+                    NextAction::RunModel(req) => {
+                        let out = match req.model_kind {
+                            ModelKind::Model1Long => make_m1_long_out(&req, mode),
+                            ModelKind::Model1 => {
+                                m1_cnt += 1;
+                                make_dummy_output(&req)
+                            }
+                            ModelKind::BeatMetre => {
+                                bm_cnt += 1;
+                                if nan_bm && bm_cnt == 1 {
+                                    let bs = req.batch_size;
+                                    let sl = req.seq_len;
+                                    let mut db = vec![0.0_f32; bs * sl];
+                                    db[0] = f32::NAN;
+                                    ModelOutputs::BeatMetre {
+                                        downbeat_logits: db,
+                                        grouping_logits: vec![0.0_f32; bs * sl * NUM_PULSE_GROUPINGS],
+                                        written_ts_logits: vec![0.0_f32; bs * sl * NUM_WRITTEN_TS],
+                                        octave_logits: vec![0.0_f32; bs * sl * 3],
+                                    }
+                                } else {
+                                    make_dummy_output(&req)
+                                }
+                            }
+                            ModelKind::Model2Pass1 => {
+                                m2_p1_cnt += 1;
+                                make_dummy_output(&req)
+                            }
+                            _ => make_dummy_output(&req),
+                        };
+                        sess.submit(req.request_id, out).unwrap();
+                    }
+                }
+            }
+            (sess.take_result().unwrap(), m1_cnt, bm_cnt, m2_p1_cnt)
+        };
+
+        // Case 1: Clean single-tempo signal -> dedup_same skips 2nd BeatMetre pass & MLP never runs!
+        let (res_dedup, m1_c, bm_c, _m2_c) = run_case(0, 0.0, 0.35, false);
+        assert_eq!(m1_c, 0, "v1.2.0 must never request Model1");
+        assert_eq!(bm_c, 2, "dedup_same runs 1 candidate x (full + nom1) = 2 BM calls");
+        assert_eq!(res_dedup.work_grid_v2.debug.get("dn_selector_ran").copied(), Some(1.0));
+        assert_eq!(res_dedup.work_grid_v2.debug.get("dn_selector_mlp_ran").copied(), Some(0.0));
+        assert_eq!(res_dedup.work_grid_v2.debug.get("dn_selector_dedup_skip").copied(), Some(1.0));
+        assert_eq!(res_dedup.work_grid_v2.debug.get("dn_selector_winner").copied(), Some(0.0));
+        assert_eq!(res_dedup.rerank_method, "none");
+        assert!(!res_dedup.rerank_executed);
+        assert_eq!(res_dedup.effective_topk_rerank, 1);
+
+        // Case 2: High ambig_thresh=0.999999 skips running dn_true cleanly.
+        let (res_gate, m1_g, bm_g, _m2_g) = run_case(1, 0.999999, 0.35, false);
+        assert_eq!(m1_g, 0);
+        assert_eq!(bm_g, 2);
+        assert_eq!(res_gate.work_grid_v2.debug.get("dn_selector_ran").copied(), Some(0.0));
+        assert_eq!(res_gate.work_grid_v2.debug.get("dn_selector_mlp_ran").copied(), Some(0.0));
+
+        // Case 3: Deterministic non-dedup dual-tempo signal with default blend (0.35) -> EXACTLY 4 BM calls!
+        let (res_sel, m1_s, bm_s, m2_s) = run_case(1, 0.0, 0.35, false);
+        assert_eq!(m1_s, 0);
+        assert!(m2_s <= 1, "dn_level_selector must NOT invoke Model2 rerank (saw {m2_s})");
+        assert_eq!(res_sel.work_grid_v2.debug.get("dn_selector_ran").copied(), Some(1.0));
+        assert_eq!(res_sel.work_grid_v2.debug.get("dn_selector_dedup_skip").copied(), Some(0.0), "dual-tempo fixture must exercise non-dedup path");
+        assert_eq!(res_sel.work_grid_v2.debug.get("dn_selector_mlp_ran").copied(), Some(1.0));
+        assert_eq!(bm_s, 4, "non-dedup runs 2 candidates x (full + nom1) = 4 BM calls");
+        assert_eq!(res_sel.rerank_method, "none", "selector preserves OOF topk=1 contract");
+        assert!(!res_sel.rerank_executed);
+        assert_eq!(res_sel.effective_topk_rerank, 1);
+        let diff_s = res_sel.work_grid_v2.debug.get("dn_selector_score_diff").copied().unwrap();
+        assert!(diff_s.is_finite());
+        let expected_win = if diff_s >= 0.0 { 1.0 } else { 0.0 };
+        assert_eq!(res_sel.work_grid_v2.debug.get("dn_selector_winner").copied(), Some(expected_win));
+
+        // Case 4: No-blend non-dedup (`nom1_blend_weight = 0.0`) -> EXACTLY 2 BM calls & identical selector winner!
+        let (res_nb, m1_nb, bm_nb, _m2_nb) = run_case(1, 0.0, 0.0, false);
+        assert_eq!(m1_nb, 0);
+        assert_eq!(bm_nb, 2, "unblended non-dedup runs 2 candidates x 1 BM call = 2 BM calls");
+        assert_eq!(res_nb.work_grid_v2.debug.get("dn_selector_score_diff").copied(), Some(diff_s));
+        assert_eq!(res_nb.work_grid_v2.debug.get("dn_selector_winner").copied(), Some(expected_win));
+
+        // Case 5: NaN BeatMetre output must NOT crash session; abstains to primary with dn_selector_error=1.0!
+        let (res_nan, _, _, _) = run_case(1, 0.0, 0.35, true);
+        assert_eq!(res_nan.work_grid_v2.debug.get("dn_selector_error").copied(), Some(1.0));
+        assert_eq!(res_nan.work_grid_v2.debug.get("dn_selector_winner").copied(), Some(0.0));
+        assert_eq!(res_nan.work_grid_v2.debug.get("dn_selector_mlp_ran").copied(), Some(0.0));
+
+        // Case 6: auto_slow triggered (bin 52 tail mass) completes cleanly with valid finite monotonic beats!
+        let (res_slow, m1_sl, _, _) = run_case(2, 0.0, 0.35, false);
+        assert_eq!(m1_sl, 0);
+        assert_eq!(res_slow.work_grid_v2.debug.get("dn_selector_ran").copied(), Some(1.0));
+        assert!(res_slow.work_grid_v2.beats_sec.iter().all(|b| b.is_finite()));
+        assert!(res_slow.work_grid_v2.beats_sec.windows(2).all(|w| w[1] > w[0]));
     }
 }

@@ -1065,3 +1065,136 @@ def test_export_runtime_config_v2_interoperates_with_rust_native_engine() -> Non
         },
     )
     assert sess_loc.next() is None
+
+
+def test_v1_2_0_legacy_config_compat_precedence_replay_and_validation() -> None:
+    """Verify legacy v1.0/v1.1 JSON compat, kwarg precedence, 55-bin replay, and invalid v1.2 rejection."""
+    from types import SimpleNamespace
+    from scorer.m2.eval_m2 import _build_runtime_config_v2
+    from scorer.m2.reconciler import ReconcilerConfig
+    from scorer.m2.rerank import RerankConfig
+    from scorer.m2.export_nnx import build_v1_runtime_config
+    from scorer.m2.vocab import NUM_IBI_BINS_55
+
+    # 1. Astra H1: Legacy v1.0.0 & v1.1.0 runtime configs missing both v1.2.0 selector keys must validate!
+    ott_exported_keys = (
+        "neural_weight",
+        "neural_weight_8va",
+        "neural_weight_8vb",
+        "cost_8va",
+        "cost_8vb",
+        "bias_8va",
+        "bias_8vb",
+    )
+    for raw_fn in (_native.default_runtime_config_v1_json, _native.default_runtime_config_v1_1_json):
+        legacy = json.loads(raw_fn())
+        legacy["ottava"] = {
+            k: (0.0 if legacy["ottava"][k] is None else legacy["ottava"][k])
+            for k in ott_exported_keys
+        }
+        legacy["reconciler"].pop("enable_dn_level_selector", None)
+        legacy["reconciler"].pop("dn_selector_ambig_thresh", None)
+        validated = validate_runtime_config(legacy)
+        assert validated["reconciler"]["enable_dn_level_selector"] is False
+        assert validated["reconciler"]["dn_selector_ambig_thresh"] == 0.0
+
+    fake_bm = SimpleNamespace(config=SimpleNamespace(feature_dim=138, max_beats=1024))
+    fake_m1l = SimpleNamespace(config=SimpleNamespace(input_dim=290, num_ibi_bins=NUM_IBI_BINS_55, event_dim=48))
+    fake_m1_short = SimpleNamespace(config=SimpleNamespace(input_dim=290, global_dim=128, global_tokens=192))
+
+    # 2. Astra H3: 55-bin precomputed_emissions replay with runtime_version="v1.2.0" preserves M1L contracts!
+    em_55 = {"ibi_probs_55": np.zeros((32, NUM_IBI_BINS_55), dtype=np.float32)}
+    cfg_replay = json.loads(
+        _build_runtime_config_v2(
+            model1=None,
+            model1_long=None,
+            beat_metre_model=fake_bm,
+            reconciler_cfg=ReconcilerConfig(),
+            rerank_cfg=RerankConfig(),
+            precomputed_emissions=em_55,
+            explicit_reconciler_override=False,
+            runtime_version="v1.2.0",
+        )
+    )
+    assert cfg_replay["model_bundle_id"] == "v1.2.0"
+    assert cfg_replay["model1"]["model1_long_enabled"] is True
+    assert any(k.startswith("model1_long_beat_tracker:") for k in cfg_replay["models"])
+    assert cfg_replay["reconciler"]["enable_dn_level_selector"] is True
+
+    # 3. Astra M2: Explicit caller kwargs override checkpoint / reconciler_override map!
+    cfg_ov = json.loads(
+        _build_runtime_config_v2(
+            model1=None,
+            model1_long=fake_m1l,
+            beat_metre_model=fake_bm,
+            reconciler_cfg=ReconcilerConfig(),
+            rerank_cfg=RerankConfig(),
+            explicit_reconciler_override=True,
+            reconciler_override={"enable_dn_level_selector": True, "dn_selector_ambig_thresh": 0.9},
+            runtime_version="v1.2.0",
+            enable_dn_level_selector=False,
+            dn_selector_ambig_thresh=0.25,
+        )
+    )
+    assert cfg_ov["reconciler"]["enable_dn_level_selector"] is False
+    assert cfg_ov["reconciler"]["dn_selector_ambig_thresh"] == pytest.approx(0.25)
+
+    # 4. Opus L7: Opt-in enable_dn_level_selector=True on v1.1.0 does NOT silently mutate model_bundle_id!
+    cfg_opt = json.loads(
+        _build_runtime_config_v2(
+            model1=None,
+            model1_long=fake_m1l,
+            beat_metre_model=fake_bm,
+            reconciler_cfg=ReconcilerConfig(),
+            rerank_cfg=RerankConfig(),
+            explicit_reconciler_override=False,
+            runtime_version=None,
+            enable_dn_level_selector=True,
+        )
+    )
+    assert cfg_opt["model_bundle_id"] == "v1.1.0"
+    assert cfg_opt["reconciler"]["enable_dn_level_selector"] is True
+
+    # 5. Astra M6 / Opus M4: Invalid runtime_version or incompatible v1.2.0 stacks raise ValueError!
+    with pytest.raises(ValueError, match="Unsupported runtime_version"):
+        _build_runtime_config_v2(
+            model1=None,
+            model1_long=fake_m1l,
+            beat_metre_model=fake_bm,
+            reconciler_cfg=ReconcilerConfig(),
+            rerank_cfg=RerankConfig(),
+            runtime_version="v9.9.9",
+        )
+    with pytest.raises(ValueError, match="standalone Model1Long"):
+        _build_runtime_config_v2(
+            model1=fake_m1_short,
+            model1_long=fake_m1l,
+            beat_metre_model=fake_bm,
+            reconciler_cfg=ReconcilerConfig(),
+            rerank_cfg=RerankConfig(),
+            runtime_version="v1.2.0",
+        )
+    with pytest.raises(ValueError, match="beat_metre_model"):
+        _build_runtime_config_v2(
+            model1=None,
+            model1_long=fake_m1l,
+            beat_metre_model=None,
+            reconciler_cfg=ReconcilerConfig(),
+            rerank_cfg=RerankConfig(),
+            runtime_version="v1.2.0",
+        )
+    with pytest.raises(ValueError, match="ibi_probs_55"):
+        _build_runtime_config_v2(
+            model1=None,
+            model1_long=None,
+            beat_metre_model=fake_bm,
+            reconciler_cfg=ReconcilerConfig(),
+            rerank_cfg=RerankConfig(),
+            precomputed_emissions={"event_probs": np.zeros((32, 3), dtype=np.float32)},
+            runtime_version="v1.2.0",
+        )
+    with pytest.raises(ValueError, match="bundle_id='v1.2.0'"):
+        build_v1_runtime_config(fake_m1l, {}, fake_m1_short, {}, fake_bm, {}, None, {}, bundle_id="v1.2.0")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bundle_id='v1.2.0'"):
+        build_v1_runtime_config(fake_m1l, {}, None, None, None, None, None, {}, bundle_id="v1.2.0")  # type: ignore[arg-type]
+

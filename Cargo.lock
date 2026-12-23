@@ -340,6 +340,7 @@ dependencies = [
  "score-domain",
  "score-features",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

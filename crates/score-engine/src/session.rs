@@ -57,16 +57,16 @@ use score_features::{
 use score_rhythm::{
     aggregate_candidate_window_metrics, beat_sequence_key, build_beat_level_confidence,
     build_qpb_scale_candidates, build_short_piece_fallback_grid,
-    compute_model2_grid_metrics_from_logits, detect_qpb_scale_direction,
-    prepend_opening_beats_for_notes, reconcile_beats_semi_markov,
+    compute_model2_grid_metrics_from_logits, compute_pre_ambiguity, detect_qpb_scale_direction,
+    grids_near_identical, prepend_opening_beats_for_notes, reconcile_beats_semi_markov,
     reconcile_beats_semi_markov_with_ref, reconcile_beats_topk_with_stats_with_ref,
     refine_grid_with_beat_metre, rerank_beatgrids_with_model2, resolve_downbeat_log_probs,
     respects_user_locks, score_beatgrid_under_emissions, score_candidate_grid_with_beat_metre,
-    select_disputed_note_windows, select_qpb_scale_candidate, select_representative_note_windows,
-    BeatMetrePredsView, BeatMetreRefinerConfig, CandidateRerankDiagnostic, EmissionsView,
-    M1PriorInputs, M1RefinerInputs, MeasureSpanRow, QpbScaleCandidate, QpbScaleDirection,
-    QpbScaleRepairConfig, ReconcilerConfig, ReconcilerError, ReconciliationContext,
-    RerankCandidate, RerankConfig,
+    select_disputed_note_windows, select_primary_or_dn, select_qpb_scale_candidate,
+    select_representative_note_windows, BeatMetrePredsView, BeatMetreRefinerConfig,
+    CandidateRerankDiagnostic, EmissionsView, M1PriorInputs, M1RefinerInputs, MeasureSpanRow,
+    QpbScaleCandidate, QpbScaleDirection, QpbScaleRepairConfig, ReconcilerConfig, ReconcilerError,
+    ReconciliationContext, RerankCandidate, RerankConfig,
 };
 
 use crate::timeline::{restore_score_timestamps_native, shift_events_by_origin};
@@ -238,6 +238,8 @@ fn to_reconciler_config(c: &score_domain::ReconcilerRuntimeConfig) -> Reconciler
         anchor_tempo: c.anchor_tempo,
         anchor_max_drift_bins: c.anchor_max_drift_bins,
         anchor_barline_drift_bins: c.anchor_barline_drift_bins,
+        enable_dn_level_selector: c.enable_dn_level_selector,
+        dn_selector_ambig_thresh: c.dn_selector_ambig_thresh,
     }
 }
 
@@ -544,12 +546,14 @@ pub struct Session {
     cand_grids: Vec<BeatGridV2>,
     cand_kinds: Vec<String>,
     bm_cache: HashMap<[u8; 16], BeatMetreOutputsOwned>,
+    bm_full_cache: HashMap<[u8; 16], BeatMetreOutputsOwned>,
     work_grid_v2: Option<BeatGridV2>,
     qpb_scale_repaired: bool,
     rerank_diagnostics: Option<Vec<CandidateRerankDiagnostic>>,
     effective_topk_rerank: usize,
     rerank_executed: bool,
     rerank_method: String,
+    dn_selector_active: bool,
     final_result: Option<PipelineResult>,
     state: EngineState,
     next_request_seq: u64,
@@ -582,12 +586,14 @@ impl Session {
             cand_grids: Vec::new(),
             cand_kinds: Vec::new(),
             bm_cache: HashMap::new(),
+            bm_full_cache: HashMap::new(),
             work_grid_v2: None,
             qpb_scale_repaired: false,
             rerank_diagnostics: None,
             effective_topk_rerank: 1,
             rerank_executed: false,
             rerank_method: "none".to_string(),
+            dn_selector_active: false,
             final_result: None,
             state: EngineState::Done,
             next_request_seq: 1,
@@ -1248,6 +1254,10 @@ impl Session {
                 if run.batch_idx >= run.plan.batches.len() {
                     let completed_pass = Self::finalize_bm_run(run)?;
                     let w_nom1 = self.runtime_config.beat_metre.nom1_blend_weight;
+                    if !run.is_nom1_pass {
+                        self.bm_full_cache
+                            .insert(run.target_key, completed_pass.clone());
+                    }
                     if !run.is_nom1_pass && w_nom1 > 0.0 {
                         let beats = run.beats_sec.clone();
                         let tkey = run.target_key;
@@ -2374,6 +2384,7 @@ impl Session {
             Ok((t_ref, req_te, raw_grids, prepped, raw_kinds))
         };
 
+        let orig_ctx = ctx.clone();
         let (t_ref_opt, req_te, raw_grids_virt, prepped_grids, raw_kinds) = if ctx.triggered {
             match run_reconcile(&ctx) {
                 Ok(res) if res.3.first().is_some_and(|g| g.beats_sec.len() >= 4) => res,
@@ -2389,20 +2400,172 @@ impl Session {
 
         self.tempo_ref_grid = t_ref_opt.map(|rg| ctx.to_physical_grid(&rg, &[]));
         self.req_tempo_ev = req_te;
-        let pre_sigs: Vec<PostBmGridSig> = raw_grids_virt
+        let mut pre_sigs: Vec<PostBmGridSig> = raw_grids_virt
             .iter()
             .map(|g| post_bm_grid_sig(&ctx.to_physical_grid(g, &self.work_locks)))
             .collect();
-        let phys_grids: Vec<BeatGridV2> = prepped_grids
+        let mut phys_grids: Vec<BeatGridV2> = prepped_grids
             .into_iter()
             .map(|g| ctx.to_physical_grid(&g, &self.work_locks))
             .collect();
+        let mut kinds = raw_kinds;
+        let mut dn_sel_active = false;
+
+        let beats_finite_mono = |g: &BeatGridV2| -> bool {
+            g.beats_sec.len() >= 2
+                && g.beats_sec.iter().all(|b| b.is_finite())
+                && g.beats_sec.windows(2).all(|w| w[1] > w[0])
+        };
+        let record_dn_skip = |g: &mut BeatGridV2, ran: f64, mlp_ran: f64, dedup_skip: f64| {
+            g.debug.insert("dn_selector_ran".to_string(), ran);
+            g.debug.insert("dn_selector_mlp_ran".to_string(), mlp_ran);
+            g.debug
+                .insert("dn_selector_dedup_skip".to_string(), dedup_skip);
+            g.debug.insert("dn_selector_winner".to_string(), 0.0);
+            g.debug.insert("dn_selector_score_diff".to_string(), 0.0);
+        };
+
+        let use_topk = self.session_config.topk_rerank > 1
+            && (self.session_config.has_model2 || self.session_config.has_beat_metre);
+        if reconciler_cfg.enable_dn_level_selector && !phys_grids.is_empty() {
+            let can_run_gate = !use_topk
+                && !has_tempo_scale
+                && self.session_config.has_beat_metre
+                && em.total_frames >= 20
+                && !self.work_notes.is_empty()
+                && beats_finite_mono(&phys_grids[0]);
+            if !can_run_gate {
+                record_dn_skip(&mut phys_grids[0], 0.0, 0.0, 0.0);
+            } else {
+                let view_phys = emissions_view(em);
+                let ambig_thresh = reconciler_cfg.dn_selector_ambig_thresh;
+                let should_run_dn = if ambig_thresh > 0.0 {
+                    compute_pre_ambiguity(&phys_grids[0], &view_phys, em.ibi_probs_55.as_deref())
+                        >= ambig_thresh
+                } else {
+                    true
+                };
+
+                if should_run_dn {
+                    // Retain `orig_ctx` independently of whether primary fell back to physical space
+                    // (matching `dp_common.py:decode_primary_auto_slow` + `run_dp_half_rate_slow_55_grid`).
+                    let dn_virt_opt = if orig_ctx.triggered {
+                        let eff_notes_ctx = orig_ctx.effective_notes(&self.work_notes);
+                        let eff_locks_ctx = orig_ctx.effective_locks(&self.work_locks);
+                        let mut cfg_dn_ctx = orig_ctx.config;
+                        cfg_dn_ctx.duration_normalize = true;
+                        let view_ctx = match &orig_ctx.virtual_emissions {
+                            Some(ve) => ve.as_view(),
+                            None => view_phys,
+                        };
+                        reconcile_beats_semi_markov_with_ref(
+                            &view_ctx,
+                            eff_locks_ctx,
+                            &cfg_dn_ctx,
+                            None,
+                            None,
+                        )
+                        .ok()
+                        .and_then(|raw_dn| {
+                            let prep_dn = prepend_opening_beats_for_notes(
+                                &raw_dn,
+                                eff_notes_ctx,
+                                eff_locks_ctx,
+                                0.25,
+                                0.15,
+                                0.08,
+                                8,
+                                None,
+                                false,
+                            );
+                            if prep_dn.beats_sec.len() < 4 {
+                                return None;
+                            }
+                            let raw_phys = orig_ctx.to_physical_grid(&raw_dn, &self.work_locks);
+                            let prep_phys = orig_ctx.to_physical_grid(&prep_dn, &self.work_locks);
+                            if beats_finite_mono(&prep_phys) {
+                                Some((raw_phys, prep_phys))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let dn_pair_opt = dn_virt_opt.or_else(|| {
+                        let mut cfg_dn_phys = reconciler_cfg;
+                        cfg_dn_phys.duration_normalize = true;
+                        reconcile_beats_semi_markov_with_ref(
+                            &view_phys,
+                            &self.work_locks,
+                            &cfg_dn_phys,
+                            None,
+                            None,
+                        )
+                        .ok()
+                        .and_then(|raw_dn| {
+                            let prep_dn = prepend_opening_beats_for_notes(
+                                &raw_dn,
+                                &self.work_notes,
+                                &self.work_locks,
+                                0.25,
+                                0.15,
+                                0.08,
+                                8,
+                                None,
+                                false,
+                            );
+                            if beats_finite_mono(&prep_dn) {
+                                Some((raw_dn, prep_dn))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+
+                    if let Some((raw_dn_phys, prep_dn_phys)) = dn_pair_opt {
+                        let locks_ok = self.work_locks.is_empty() || {
+                            let ibi_f64: Vec<f64> = em.ibi_probs.iter().map(|&v| v as f64).collect();
+                            respects_user_locks(
+                                &prep_dn_phys,
+                                &self.work_locks,
+                                Some(&ibi_f64),
+                                em.total_frames,
+                                None,
+                                false,
+                            )
+                        };
+                        if locks_ok {
+                            let dedup_same = grids_near_identical(&phys_grids[0], &prep_dn_phys)
+                                || beat_sequence_key(&phys_grids[0].beats_sec)
+                                    == beat_sequence_key(&prep_dn_phys.beats_sec);
+                            if dedup_same {
+                                record_dn_skip(&mut phys_grids[0], 1.0, 0.0, 1.0);
+                            } else {
+                                pre_sigs.push(post_bm_grid_sig(&raw_dn_phys));
+                                phys_grids.push(prep_dn_phys);
+                                kinds.push("dn_true".to_string());
+                                dn_sel_active = true;
+                            }
+                        } else {
+                            record_dn_skip(&mut phys_grids[0], 0.0, 0.0, 0.0);
+                        }
+                    } else {
+                        record_dn_skip(&mut phys_grids[0], 0.0, 0.0, 0.0);
+                    }
+                } else {
+                    record_dn_skip(&mut phys_grids[0], 0.0, 0.0, 0.0);
+                }
+            }
+        }
+
+        self.dn_selector_active = dn_sel_active;
         self.cand_grids = phys_grids;
-        self.cand_kinds = raw_kinds;
+        self.cand_kinds = kinds;
         self.reconcile_ctx = Some(ctx);
 
         if self.session_config.has_beat_metre {
-            let collect_bm_scores = self.cand_grids.len() > 1;
+            let collect_bm_scores = self.cand_grids.len() > 1 && !self.dn_selector_active;
             let bm_scores = if collect_bm_scores {
                 Some(Vec::with_capacity(self.cand_grids.len()))
             } else {
@@ -2581,13 +2744,16 @@ impl Session {
                     &[],
                 )?;
                 self.bm_cache.insert(bkey, bm_outputs_from_stitched(&empty));
+                self.bm_full_cache
+                    .insert(bkey, bm_outputs_from_stitched(&empty));
                 cand_idx += 1;
                 continue;
             }
             let run = self.plan_bm_run(beats, true)?;
             if run.plan.batches.is_empty() {
                 let empty_bm = Self::finalize_bm_run(&run)?;
-                self.bm_cache.insert(bkey, empty_bm);
+                self.bm_cache.insert(bkey, empty_bm.clone());
+                self.bm_full_cache.insert(bkey, empty_bm);
                 cand_idx += 1;
                 continue;
             }
@@ -2601,11 +2767,8 @@ impl Session {
             return Ok(());
         }
 
-        // All candidate grids now have cached BeatMetre predictions: refine & score them.
-        let mut refined_grids = Vec::with_capacity(self.cand_grids.len());
-        let mut out_bm_scores = bm_scores;
+        // All candidate grids now have cached BeatMetre predictions.
         let refiner_cfg = to_bm_refiner_config(&self.runtime_config.beat_metre_refiner);
-
         let em = self.m1_emissions.as_ref().unwrap();
         let ts_change_f64: Vec<f64> = em.ts_change_probs.iter().map(|&v| v as f64).collect();
         let wts_f64: Vec<f64> = em.written_ts_logits.iter().map(|&v| v as f64).collect();
@@ -2615,6 +2778,205 @@ impl Session {
             written_ts_logits: Some((&wts_f64, em.total_tokens, em.num_written_ts_classes)),
             timeline_origin_sec: 0.0,
         };
+
+        if self.dn_selector_active && self.cand_grids.len() == 2 {
+            let key0 = beat_sequence_key(&self.cand_grids[0].beats_sec);
+            let key1 = beat_sequence_key(&self.cand_grids[1].beats_sec);
+            let bm0_blend = &self.bm_cache[&key0];
+            let bm1_blend = &self.bm_cache[&key1];
+            // Selector consumes the un-blended full M1-conditioned BM predictions (matching
+            // Python `dp_sym_bm` training / golden parity), while refinement retains the blended
+            // `nom1_blend_weight` outputs (preserving v1.1.0 refinement behavior).
+            let bm0_sel = self.bm_full_cache.get(&key0).unwrap_or(bm0_blend);
+            let bm1_sel = self.bm_full_cache.get(&key1).unwrap_or(bm1_blend);
+            let to_f64_bufs = |bm: &BeatMetreOutputsOwned| {
+                (
+                    bm.n_beats,
+                    bm.downbeat_logits.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                    bm.downbeat_probs.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                    bm.grouping_logits.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                    bm.grouping_probs.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                    bm.written_ts_logits.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                    bm.written_ts_probs.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                    bm.octave_logits.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                    bm.octave_probs.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                )
+            };
+            let b0_sel = to_f64_bufs(bm0_sel);
+            let b1_sel = to_f64_bufs(bm1_sel);
+            let view0_sel = BeatMetrePredsView {
+                n_beats: b0_sel.0,
+                downbeat_logits: Some(&b0_sel.1),
+                downbeat_probs: Some(&b0_sel.2),
+                grouping_logits: Some((&b0_sel.3, NUM_PULSE_GROUPINGS)),
+                grouping_probs: Some((&b0_sel.4, NUM_PULSE_GROUPINGS)),
+                written_ts_logits: Some((&b0_sel.5, NUM_WRITTEN_TS)),
+                written_ts_probs: Some((&b0_sel.6, NUM_WRITTEN_TS)),
+                octave_logits: Some((&b0_sel.7, 3)),
+                octave_probs: Some((&b0_sel.8, 3)),
+            };
+            let view1_sel = BeatMetrePredsView {
+                n_beats: b1_sel.0,
+                downbeat_logits: Some(&b1_sel.1),
+                downbeat_probs: Some(&b1_sel.2),
+                grouping_logits: Some((&b1_sel.3, NUM_PULSE_GROUPINGS)),
+                grouping_probs: Some((&b1_sel.4, NUM_PULSE_GROUPINGS)),
+                written_ts_logits: Some((&b1_sel.5, NUM_WRITTEN_TS)),
+                written_ts_probs: Some((&b1_sel.6, NUM_WRITTEN_TS)),
+                octave_logits: Some((&b1_sel.7, 3)),
+                octave_probs: Some((&b1_sel.8, 3)),
+            };
+            let b0_ref = to_f64_bufs(bm0_blend);
+            let b1_ref = to_f64_bufs(bm1_blend);
+            let view0_ref = BeatMetrePredsView {
+                n_beats: b0_ref.0,
+                downbeat_logits: Some(&b0_ref.1),
+                downbeat_probs: Some(&b0_ref.2),
+                grouping_logits: Some((&b0_ref.3, NUM_PULSE_GROUPINGS)),
+                grouping_probs: Some((&b0_ref.4, NUM_PULSE_GROUPINGS)),
+                written_ts_logits: Some((&b0_ref.5, NUM_WRITTEN_TS)),
+                written_ts_probs: Some((&b0_ref.6, NUM_WRITTEN_TS)),
+                octave_logits: Some((&b0_ref.7, 3)),
+                octave_probs: Some((&b0_ref.8, 3)),
+            };
+            let view1_ref = BeatMetrePredsView {
+                n_beats: b1_ref.0,
+                downbeat_logits: Some(&b1_ref.1),
+                downbeat_probs: Some(&b1_ref.2),
+                grouping_logits: Some((&b1_ref.3, NUM_PULSE_GROUPINGS)),
+                grouping_probs: Some((&b1_ref.4, NUM_PULSE_GROUPINGS)),
+                written_ts_logits: Some((&b1_ref.5, NUM_WRITTEN_TS)),
+                written_ts_probs: Some((&b1_ref.6, NUM_WRITTEN_TS)),
+                octave_logits: Some((&b1_ref.7, 3)),
+                octave_probs: Some((&b1_ref.8, 3)),
+            };
+            let view_phys = emissions_view(em);
+            let mut cfg_dn = to_reconciler_config(&self.runtime_config.reconciler);
+            cfg_dn.duration_normalize = true;
+            let (mut win_idx, sel_ran, sel_mlp_ran, sel_dedup, mut sel_err, sel_diff, sel_sc_p, sel_sc_d) =
+                match select_primary_or_dn(
+                    &self.work_notes,
+                    &self.work_pedals,
+                    &view_phys,
+                    em.ibi_probs_55.as_deref(),
+                    &self.cand_grids[0],
+                    &self.cand_grids[1],
+                    Some(&view0_sel),
+                    Some(&view1_sel),
+                    &cfg_dn,
+                ) {
+                    Ok(decision) => {
+                        let wi = if decision.dedup_same {
+                            0
+                        } else {
+                            decision.winner_idx.min(1)
+                        };
+                        let mlp_ran = if decision.dedup_same { 0.0 } else { 1.0 };
+                        let dedup = if decision.dedup_same { 1.0 } else { 0.0 };
+                        (
+                            wi,
+                            1.0,
+                            mlp_ran,
+                            dedup,
+                            0.0,
+                            decision.score_diff,
+                            Some(decision.score_primary),
+                            Some(decision.score_dn_true),
+                        )
+                    }
+                    Err(_) => (0, 1.0, 0.0, 0.0, 1.0, 0.0, None, None),
+                };
+
+            let refine_cand = |idx: usize| -> ScoreResult<BeatGridV2> {
+                let g_c = &self.cand_grids[idx];
+                let v_c = if idx == 0 { &view0_ref } else { &view1_ref };
+                refine_grid_with_beat_metre(
+                    g_c,
+                    v_c,
+                    &m1_ref,
+                    &self.work_locks,
+                    &refiner_cfg,
+                    Some(&self.work_notes),
+                    None,
+                )
+                .map_err(map_rhythm_err)
+            };
+
+            let mut g_ref = if win_idx == 1 {
+                let cand1 = refine_cand(1);
+                let locks_ok = cand1.as_ref().is_ok_and(|gr| {
+                    self.work_locks.is_empty() || {
+                        let ibi_f64: Vec<f64> = em.ibi_probs.iter().map(|&v| v as f64).collect();
+                        respects_user_locks(
+                            gr,
+                            &self.work_locks,
+                            Some(&ibi_f64),
+                            em.total_frames,
+                            self.tempo_ref_grid.as_ref(),
+                            self.req_tempo_ev,
+                        )
+                    }
+                });
+                match cand1 {
+                    Ok(gr) if locks_ok => gr,
+                    _ => {
+                        win_idx = 0;
+                        sel_err = 1.0;
+                        refine_cand(0)?
+                    }
+                }
+            } else {
+                refine_cand(0)?
+            };
+            let win_grid = &self.cand_grids[win_idx];
+            let win_kind = self.cand_kinds[win_idx].clone();
+            g_ref.debug.insert(
+                "dp_score".to_string(),
+                win_grid.debug.get("dp_score").copied().unwrap_or(0.0),
+            );
+            if let Some(&dpb) = win_grid.debug.get("dp_score_per_beat") {
+                g_ref.debug.insert("dp_score_per_beat".to_string(), dpb);
+            }
+            g_ref.debug.insert("dn_selector_ran".to_string(), sel_ran);
+            g_ref
+                .debug
+                .insert("dn_selector_mlp_ran".to_string(), sel_mlp_ran);
+            g_ref
+                .debug
+                .insert("dn_selector_dedup_skip".to_string(), sel_dedup);
+            g_ref
+                .debug
+                .insert("dn_selector_winner".to_string(), win_idx as f64);
+            g_ref
+                .debug
+                .insert("dn_selector_score_diff".to_string(), sel_diff);
+            if sel_err > 0.0 {
+                g_ref.debug.insert("dn_selector_error".to_string(), sel_err);
+            }
+            if let Some(sp) = sel_sc_p {
+                g_ref
+                    .debug
+                    .insert("dn_selector_score_primary".to_string(), sp);
+            }
+            if let Some(sd) = sel_sc_d {
+                g_ref
+                    .debug
+                    .insert("dn_selector_score_dn_true".to_string(), sd);
+            }
+
+            // Preserve top-K=1 / rerank_executed=false contract so `validate_oof_production_grid_cache(expected_topk_rerank=1)` passes.
+            self.cand_grids = vec![g_ref.clone()];
+            self.cand_kinds = vec![win_kind];
+            self.work_grid_v2 = Some(g_ref);
+            self.rerank_executed = false;
+            self.rerank_method = "none".to_string();
+            self.effective_topk_rerank = 1;
+            self.dn_selector_active = false;
+            return self.after_rerank();
+        }
+
+        let mut refined_grids = Vec::with_capacity(self.cand_grids.len());
+        let mut out_bm_scores = bm_scores;
 
         for (g, hyp) in self.cand_grids.iter().zip(self.cand_kinds.iter()) {
             let bkey = beat_sequence_key(&g.beats_sec);

@@ -135,6 +135,43 @@ pub fn is_distinct_grid(cand: &BeatGridV2, existing: &[BeatGridV2]) -> bool {
     true
 }
 
+/// Per-term decomposition of the unconstrained DP + written-TS rescore objective.
+/// Mirrors `dp_score_decomp.py::decompose_beatgrid_score` along the winning state trace.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DpScoreTerms {
+    pub event_logodds: f64,
+    pub ibi: f64,
+    pub subbeat: f64,
+    pub phase: f64,
+    pub missed_beat: f64,
+    pub grouping: f64,
+    pub huber: f64,
+    pub rubato_extra: f64,
+    pub fermata: f64,
+    pub metre_change: f64,
+    pub phase_resync: f64,
+    pub seed_offset: f64,
+    pub tail_stop: f64,
+    pub written_ts: f64,
+    pub written_ts_change: f64,
+    pub total: f64,
+    pub per_beat: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct EdgeBaseTerms {
+    ev: f64,
+    ibi: f64,
+    sb: f64,
+    ph: f64,
+    miss: f64,
+    grp: f64,
+    metre: f64,
+    resync: f64,
+    rub_scale: f64,
+    ferm_cost: f64,
+}
+
 /// Evaluate ANY `BeatGridV2` under the exact unconstrained DP + written-TS objective.
 pub fn score_beatgrid_under_emissions<T: FloatElem>(
     grid: &BeatGridV2,
@@ -142,11 +179,31 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
     config: &ReconcilerConfig,
     ibi_prior: Option<&[T]>,
 ) -> Result<(f64, f64), ReconcilerError> {
+    let terms = score_beatgrid_impl::<false, T>(grid, emissions, config, ibi_prior)?;
+    Ok((terms.total, terms.per_beat))
+}
+
+/// Evaluate ANY `BeatGridV2` and return exact backpointer-traced per-term DP score contributions.
+pub fn decompose_beatgrid_under_emissions<T: FloatElem>(
+    grid: &BeatGridV2,
+    emissions: &EmissionsView<'_, T>,
+    config: &ReconcilerConfig,
+    ibi_prior: Option<&[T]>,
+) -> Result<DpScoreTerms, ReconcilerError> {
+    score_beatgrid_impl::<true, T>(grid, emissions, config, ibi_prior)
+}
+
+fn score_beatgrid_impl<const TRACK_TERMS: bool, T: FloatElem>(
+    grid: &BeatGridV2,
+    emissions: &EmissionsView<'_, T>,
+    config: &ReconcilerConfig,
+    ibi_prior: Option<&[T]>,
+) -> Result<DpScoreTerms, ReconcilerError> {
     let n_beats = grid.beats_sec.len();
     let n_frames = emissions.n_frames;
     let n_tok = emissions.n_tok;
     if n_beats == 0 || n_frames < 20 || n_tok == 0 {
-        return Ok((0.0, 0.0));
+        return Ok(DpScoreTerms::default());
     }
     emissions.validate_for_rescore()?;
     if let Some(pr) = ibi_prior {
@@ -276,9 +333,10 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
     } else {
         lo_beat[f0]
     };
-    let seed_sc = ev0 + config.grouping_weight * grp_lp[tok0 * NUM_PULSE_GROUPINGS + m0]
-        - 0.02 * (f0 as f64 / FRAME_RATE_HZ)
-        - sb_end_pen(f0);
+    let grp0 = config.grouping_weight * grp_lp[tok0 * NUM_PULSE_GROUPINGS + m0];
+    let seed_off = -0.02 * (f0 as f64 / FRAME_RATE_HZ);
+    let sb0 = -sb_end_pen(f0);
+    let seed_sc = ev0 + grp0 + seed_off + sb0;
 
     let anchor_max_drift = config.anchor_max_drift_bins.min(max_delta);
     let anchor_barline_drift = config
@@ -317,6 +375,27 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
     }
 
     let mut prev_db_idx: isize = if db_set.contains(&0) { 0 } else { -1 };
+    let n_edges = n_beats.saturating_sub(1);
+    let mut bp_prev_slot: Vec<[i16; NUM_IBI_BINS * 2]> = if TRACK_TERMS {
+        Vec::with_capacity(n_edges)
+    } else {
+        Vec::new()
+    };
+    let mut bp_edge_kind: Vec<[u8; NUM_IBI_BINS * 2]> = if TRACK_TERMS {
+        Vec::with_capacity(n_edges)
+    } else {
+        Vec::new()
+    };
+    let mut bp_edge_dk: Vec<[u8; NUM_IBI_BINS * 2]> = if TRACK_TERMS {
+        Vec::with_capacity(n_edges)
+    } else {
+        Vec::new()
+    };
+    let mut edge_base_records: Vec<EdgeBaseTerms> = if TRACK_TERMS {
+        Vec::with_capacity(n_edges)
+    } else {
+        Vec::new()
+    };
 
     for b in 1..n_beats {
         let f_s = beat_frames[b - 1];
@@ -342,13 +421,14 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
             && bar_len != PULSE_GROUPING_BEATS_PER_BAR[m_prev] as isize;
         let chg_p_raw = emissions.ts_change_probs[chg_idx].to_f64();
         let chg_p = chg_p_raw.clamp(1e-5, 1.0 - 1e-5);
-        let mut bar_pen = 0.0;
+        let mut metre_pen = 0.0;
+        let mut resync_pen = 0.0;
         if is_db {
             if m_cur != m_prev {
-                bar_pen += config.metre_change_cost * (1.0 - 0.20 * chg_p);
+                metre_pen = config.metre_change_cost * (1.0 - 0.20 * chg_p);
             }
             if is_resync {
-                bar_pen += if config.phase_resync_cost < 1e8 {
+                resync_pen = if config.phase_resync_cost < 1e8 {
                     config.phase_resync_cost
                 } else {
                     9.0
@@ -356,6 +436,7 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
             }
             prev_db_idx = b as isize;
         }
+        let bar_pen = metre_pen + resync_pen;
 
         let miss_pen = if use_missed_beat && d > 0 {
             let margin = 3usize.min((d as usize) / 3);
@@ -423,15 +504,33 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
         } else {
             0.0
         };
+        if TRACK_TERMS {
+            edge_base_records.push(EdgeBaseTerms {
+                ev: ev_term,
+                ibi: ibi_term,
+                sb: sb_term,
+                ph: ph_term,
+                miss: -miss_pen,
+                grp: grp_term,
+                metre: -metre_pen,
+                resync: -resync_pen,
+                rub_scale: rub_scale_t,
+                ferm_cost: -config.fermata_cost,
+            });
+        }
         let in_norm_range = (MIN_IBI_FRAMES..=MAX_IBI_FRAMES).contains(&d);
         let in_ferm_range = (!is_resync) && (MIN_IBI_FRAMES..=MAX_FERMATA_FRAMES).contains(&d);
 
         let mut next_dp = [f64::NEG_INFINITY; NUM_IBI_BINS * 2];
+        let mut prev_slot_row = [-1_i16; NUM_IBI_BINS * 2];
+        let mut kind_row = [255_u8; NUM_IBI_BINS * 2];
+        let mut dk_row = [0_u8; NUM_IBI_BINS * 2];
         let mut next_any = false;
 
         for k_prev in 0..NUM_IBI_BINS {
             for ff_prev in 0..2 {
-                let cur_sc = dp_st[k_prev * 2 + ff_prev];
+                let slot_prev = k_prev * 2 + ff_prev;
+                let cur_sc = dp_st[slot_prev];
                 if cur_sc == f64::NEG_INFINITY {
                     continue;
                 }
@@ -464,6 +563,11 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
                             let slot = k_nxt * 2;
                             if n_sc > next_dp[slot] {
                                 next_dp[slot] = n_sc;
+                                if TRACK_TERMS {
+                                    prev_slot_row[slot] = slot_prev as i16;
+                                    kind_row[slot] = 0;
+                                    dk_row[slot] = dk as u8;
+                                }
                                 next_any = true;
                             }
                         }
@@ -471,6 +575,11 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
                         let slot = kp * 2;
                         if n_sc > next_dp[slot] {
                             next_dp[slot] = n_sc;
+                            if TRACK_TERMS {
+                                prev_slot_row[slot] = slot_prev as i16;
+                                kind_row[slot] = 0;
+                                dk_row[slot] = dk as u8;
+                            }
                             next_any = true;
                         }
                     }
@@ -483,6 +592,11 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
                         let slot = k_prev * 2 + 1;
                         if f_sc > next_dp[slot] {
                             next_dp[slot] = f_sc;
+                            if TRACK_TERMS {
+                                prev_slot_row[slot] = slot_prev as i16;
+                                kind_row[slot] = 1;
+                                dk_row[slot] = dk as u8;
+                            }
                             next_any = true;
                         }
                     }
@@ -492,9 +606,13 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
 
         if !next_any {
             let mut best_sc_fb = -1e18_f64;
+            let mut found_fb = false;
+            let mut best_prev_fb = -1_i16;
+            let mut best_dk_fb = 0_u8;
             for k_prev in 0..NUM_IBI_BINS {
                 for ff_prev in 0..2 {
-                    let cur_sc = dp_st[k_prev * 2 + ff_prev];
+                    let slot_prev = k_prev * 2 + ff_prev;
+                    let cur_sc = dp_st[slot_prev];
                     if cur_sc == f64::NEG_INFINITY {
                         continue;
                     }
@@ -507,19 +625,85 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
                     let cand_fb = cur_sc + edge_emit_base - smooth_lut[dk] - rub_pen;
                     if cand_fb > best_sc_fb {
                         best_sc_fb = cand_fb;
+                        found_fb = true;
+                        if TRACK_TERMS {
+                            best_prev_fb = slot_prev as i16;
+                            best_dk_fb = dk as u8;
+                        }
                     }
                 }
             }
-            next_dp[kp * 2] = best_sc_fb;
+            let slot = kp * 2;
+            if !found_fb {
+                return Err(ReconcilerError::InvalidArgument(
+                    "DP rescore fallback had no finite predecessor (possible non-finite emissions)"
+                        .into(),
+                ));
+            }
+            next_dp[slot] = best_sc_fb;
+            if TRACK_TERMS {
+                prev_slot_row[slot] = best_prev_fb;
+                kind_row[slot] = 2;
+                dk_row[slot] = best_dk_fb;
+            }
         }
         dp_st = next_dp;
+        if TRACK_TERMS {
+            bp_prev_slot.push(prev_slot_row);
+            bp_edge_kind.push(kind_row);
+            bp_edge_dk.push(dk_row);
+        }
     }
 
-    let mut total = dp_st
-        .iter()
-        .copied()
-        .filter(|&v| v > f64::NEG_INFINITY)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let mut best_final_slot: isize = -1;
+    let mut total = f64::NEG_INFINITY;
+    for (sl, &v) in dp_st.iter().enumerate() {
+        if v > total {
+            total = v;
+            best_final_slot = sl as isize;
+        }
+    }
+
+    let mut terms = DpScoreTerms::default();
+    if TRACK_TERMS {
+        terms.event_logodds = ev0;
+        terms.grouping = grp0;
+        terms.seed_offset = seed_off;
+        terms.subbeat = sb0;
+        if best_final_slot >= 0 && total > f64::NEG_INFINITY {
+            let mut sl = best_final_slot as usize;
+            for b_idx in (0..n_edges).rev() {
+                let kind = bp_edge_kind[b_idx][sl];
+                let dk = bp_edge_dk[b_idx][sl] as usize;
+                let rec = edge_base_records[b_idx];
+                terms.event_logodds += rec.ev;
+                terms.missed_beat += rec.miss;
+                terms.metre_change += rec.metre;
+                terms.phase_resync += rec.resync;
+                if kind == 1 {
+                    terms.fermata += rec.ferm_cost;
+                } else {
+                    terms.ibi += rec.ibi;
+                    terms.subbeat += rec.sb;
+                    terms.phase += rec.ph;
+                    terms.grouping += rec.grp;
+                    terms.huber -= smooth_lut[dk];
+                    if dk > 3 {
+                        terms.rubato_extra -= rec.rub_scale * ((dk - 3) as f64);
+                    }
+                }
+                let prev_sl = bp_prev_slot[b_idx][sl];
+                debug_assert!(
+                    prev_sl >= 0,
+                    "unexpected missing backpointer at edge {b_idx}, slot {sl}"
+                );
+                if prev_sl < 0 {
+                    break;
+                }
+                sl = prev_sl as usize;
+            }
+        }
+    }
     if total == f64::NEG_INFINITY {
         total = seed_sc;
     }
@@ -528,10 +712,14 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
     let f_after = n_frames.min(f_end_last + 4);
     let rem_excess = cs_ev_excess[n_frames] - cs_ev_excess[f_after];
     let rem_sec = (n_frames - f_end_last) as f64 / FRAME_RATE_HZ;
-    if rem_excess <= TAIL_STOP_SILENT_MASS {
-        total += TAIL_STOP_BONUS_PER_SEC * rem_sec;
+    let tail_val = if rem_excess <= TAIL_STOP_SILENT_MASS {
+        TAIL_STOP_BONUS_PER_SEC * rem_sec
     } else {
-        total -= TAIL_STOP_MISS_WEIGHT * (rem_excess - TAIL_STOP_SILENT_MASS);
+        -TAIL_STOP_MISS_WEIGHT * (rem_excess - TAIL_STOP_SILENT_MASS)
+    };
+    total += tail_val;
+    if TRACK_TERMS {
+        terms.tail_stop = tail_val;
     }
 
     // Bar-level written-TS emission score
@@ -574,11 +762,18 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
                 for tok in t_lo..t_hi {
                     acc += wts_lp[tok * n_wts_cls + w_id];
                 }
-                total += acc / ((t_hi - t_lo) as f64);
+                let w_sc = acc / ((t_hi - t_lo) as f64);
+                total += w_sc;
+                if TRACK_TERMS {
+                    terms.written_ts += w_sc;
+                }
             }
             if let (Some(pg), Some(pw)) = (prev_bar_g, prev_bar_w) {
                 if pg == g_id && pw != w_id {
                     total -= config.written_ts_change_cost;
+                    if TRACK_TERMS {
+                        terms.written_ts_change -= config.written_ts_change_cost;
+                    }
                 }
             }
             prev_bar_g = Some(g_id);
@@ -586,5 +781,129 @@ pub fn score_beatgrid_under_emissions<T: FloatElem>(
         }
     }
 
-    Ok((total, total / (n_beats.max(1) as f64)))
+    terms.total = total;
+    terms.per_beat = total / (n_beats.max(1) as f64);
+    Ok(terms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reconcile::config::MIN_IBI_FRAMES;
+    use score_domain::grid::BeatGridV2;
+    use score_domain::metre::MetreSegment;
+    use score_domain::vocabulary::{NUM_EVENT_CLASSES, NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn decompose_terms_sum_matches_total_and_rejects_nan_fallback() {
+        // Build emissions with a clean 0.5s beat pulse (25 frames) plus a long fermata gap
+        // and a deliberately abrupt jump to hit normal (0), fermata (1), and fallback (2) edges.
+        let n_frames = 400usize;
+        let n_tok = n_frames / 2;
+        let mut ev = vec![0.02_f32; n_frames * NUM_EVENT_CLASSES];
+        for f in 0..n_frames {
+            if f % 25 == 0 {
+                ev[f * 3 + 1] = 0.70;
+                ev[f * 3 + 2] = 0.25;
+                ev[f * 3] = 0.05;
+            } else {
+                ev[f * 3] = 0.96;
+            }
+        }
+        let mut ibi = vec![1e-4_f32; n_frames * NUM_IBI_BINS];
+        for f in 0..n_frames {
+            ibi[f * NUM_IBI_BINS + 20] = 0.95;
+        }
+        let sf = vec![0.0_f32; n_frames];
+        let grp = vec![0.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        let wts = vec![0.0_f32; n_tok * NUM_WRITTEN_TS];
+        let tsch = vec![0.01_f32; n_tok];
+        let em = EmissionsView {
+            event_probs: &ev,
+            ibi_probs: &ibi,
+            grouping_logits: &grp,
+            written_ts_logits: &wts,
+            ts_change_probs: &tsch,
+            phase_sc: None,
+            subframe: &sf,
+            subbeat_probs: None,
+            n_frames,
+            n_tok,
+            n_wts_tok: n_tok,
+            n_wts_classes: NUM_WRITTEN_TS,
+        };
+        // Beats exercising all 3 edge kinds deterministically:
+        // - normal (0.5s = 25 frames)
+        // - fermata (1.5 -> 2.5 = 50 frames, inside 1.25..=2.55 * 24.8)
+        // - fallback (3.0 -> 3.0 + min_dt, jump > max_ibi_delta_bins=1)
+        let min_dt = (MIN_IBI_FRAMES as f64) / 50.0;
+        let beats = vec![
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.5, // 1.0s fermata gap (50 frames)
+            3.0,
+            3.0 + min_dt, // abrupt step > max_ibi_delta_bins=1 -> forces fallback (kind 2)
+            3.5 + min_dt,
+            4.0 + min_dt,
+        ];
+        let grid = BeatGridV2::new(
+            beats,
+            vec![0, 4],
+            vec![MetreSegment {
+                start_bar: 0,
+                end_bar: 2,
+                pulse_grouping_id: 2,
+                written_ts_id: 0,
+                quarters_per_beat: 1.0,
+                runner_up_ts_id: None,
+                ts_margin: 0.0,
+            }],
+            0,
+            120.0,
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+        );
+        let cfg = ReconcilerConfig {
+            max_ibi_delta_bins: 1, // tighten max_delta so jumping from 0.5s to min_dt forces fallback (kind 2)!
+            ..ReconcilerConfig::default()
+        };
+        let terms = decompose_beatgrid_under_emissions(&grid, &em, &cfg, None).unwrap();
+        let (tot_no_track, pb_no_track) = score_beatgrid_under_emissions(&grid, &em, &cfg, None).unwrap();
+        assert!((terms.total - tot_no_track).abs() < 1e-12);
+        assert!((terms.per_beat - pb_no_track).abs() < 1e-12);
+        let sum = terms.event_logodds
+            + terms.ibi
+            + terms.subbeat
+            + terms.phase
+            + terms.missed_beat
+            + terms.grouping
+            + terms.huber
+            + terms.rubato_extra
+            + terms.fermata
+            + terms.metre_change
+            + terms.phase_resync
+            + terms.seed_offset
+            + terms.tail_stop
+            + terms.written_ts
+            + terms.written_ts_change;
+        assert!(
+            (sum - terms.total).abs() < 1e-9,
+            "DpScoreTerms sum={sum} != total={}",
+            terms.total
+        );
+        assert!(terms.fermata < 0.0, "expected fermata edge penalty to be exercised: {:?}", terms);
+
+        // Non-finite emissions contaminating DP transition must return Err, not -1e18 sentinel.
+        let mut ev_nan = ev.clone();
+        ev_nan[25 * 3 + 1] = f32::NAN;
+        let em_nan = EmissionsView {
+            event_probs: &ev_nan,
+            ..em
+        };
+        assert!(decompose_beatgrid_under_emissions(&grid, &em_nan, &cfg, None).is_err());
+    }
 }

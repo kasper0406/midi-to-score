@@ -342,21 +342,41 @@ def _build_runtime_config_v2(
     precomputed_emissions: Optional[Mapping[str, Any]] = None,
     explicit_reconciler_override: bool = True,
     reconciler_override: Optional[Mapping[str, Any]] = None,
+    runtime_version: Optional[str] = None,
+    enable_dn_level_selector: Optional[bool] = None,
+    dn_selector_ambig_thresh: Optional[float] = None,
 ) -> str:
     """Build and validate a `RuntimeConfig` v2 JSON payload matching checkpoints and CLI flags."""
+    if runtime_version is not None and runtime_version not in ("v1.0.0", "v1.1.0", "v1.2.0"):
+        raise ValueError(
+            f"Unsupported runtime_version={runtime_version!r}; expected None or one of ('v1.0.0', 'v1.1.0', 'v1.2.0')."
+        )
     standalone_v11 = model1 is None and model1_long is not None
+    use_v12 = runtime_version == "v1.2.0"
+    if use_v12:
+        if model1 is not None:
+            raise ValueError("runtime_version='v1.2.0' requires standalone Model1Long (model1 must be None).")
+        if beat_metre_model is None:
+            raise ValueError("runtime_version='v1.2.0' requires beat_metre_model to be provided.")
+        if model1_long is None and precomputed_emissions is None:
+            raise ValueError("runtime_version='v1.2.0' requires model1_long or 55-bin precomputed_emissions.")
+        if precomputed_emissions is not None and precomputed_emissions.get("ibi_probs_55") is None:
+            raise ValueError("runtime_version='v1.2.0' precomputed_emissions replay requires 'ibi_probs_55'.")
     use_v1 = _is_v1_model1_stack(
         model1=model1,
         model1_long=model1_long,
         precomputed_emissions=precomputed_emissions,
     )
-    cfg = json.loads(
-        _native.default_runtime_config_v1_1_json()
-        if standalone_v11
-        else (_native.default_runtime_config_v1_json() if use_v1 else _native.default_runtime_config_json())
-    )
+    if use_v12:
+        cfg = json.loads(_native.default_runtime_config_v1_2_json())
+    elif runtime_version == "v1.1.0" or (runtime_version is None and standalone_v11):
+        cfg = json.loads(_native.default_runtime_config_v1_1_json())
+    elif runtime_version == "v1.0.0" or (runtime_version is None and use_v1):
+        cfg = json.loads(_native.default_runtime_config_v1_json())
+    else:
+        cfg = json.loads(_native.default_runtime_config_json())
     cfg["offset_semantics"] = float(offset_semantics)
-    if use_v1 and model1_long is None:
+    if use_v1 and model1_long is None and runtime_version not in ("v1.1.0", "v1.2.0"):
         cfg["model1"]["model1_long_enabled"] = False
         cfg["models"] = {
             k: v for k, v in cfg.get("models", {}).items() if not k.startswith("model1_long_beat_tracker:")
@@ -467,6 +487,11 @@ def _build_runtime_config_v2(
     if not use_v1 or explicit_reconciler_override:
         eff_rec_ov = reconciler_override if reconciler_override is not None else asdict(reconciler_cfg)
         _overlay_mapping_fields(cfg["reconciler"], eff_rec_ov)
+    # Apply explicit caller selector kwargs LAST so checkpoint/reconciler overlays never clobber them.
+    if enable_dn_level_selector is not None:
+        cfg["reconciler"]["enable_dn_level_selector"] = bool(enable_dn_level_selector)
+    if dn_selector_ambig_thresh is not None:
+        cfg["reconciler"]["dn_selector_ambig_thresh"] = float(dn_selector_ambig_thresh)
     _overlay_mapping_fields(cfg["rerank"], asdict(rerank_cfg))
 
     if isinstance(beat_metre_extra, Mapping):
@@ -899,6 +924,9 @@ def _run_production_pipeline(
     title: str = "",
     composer: str = "",
     full_score: bool = False,
+    runtime_version: Optional[str] = None,
+    enable_dn_level_selector: Optional[bool] = None,
+    dn_selector_ambig_thresh: Optional[float] = None,
 ) -> Tuple[BeatGridV2, Dict[str, Any], bool]:
     """Execute the production pipeline via `NativeSession`, or hook-compatible orchestration if patched."""
     standalone_v11 = model1 is None and model1_long is not None
@@ -949,6 +977,9 @@ def _run_production_pipeline(
             precomputed_emissions=precomputed_emissions,
             explicit_reconciler_override=explicit_reconciler_override,
             reconciler_override=rec_override_map,
+            runtime_version=runtime_version,
+            enable_dn_level_selector=enable_dn_level_selector,
+            dn_selector_ambig_thresh=dn_selector_ambig_thresh,
         )
         engine = _native.NativeEngine(cfg_json)
         if precomputed_emissions is None:
@@ -1422,6 +1453,9 @@ def infer_production_beatgrid(
     precomputed_emissions: Optional[Dict[str, np.ndarray]] = None,
     trim_silence: bool = True,
     return_aux: bool = False,
+    runtime_version: Optional[str] = None,
+    enable_dn_level_selector: Optional[bool] = None,
+    dn_selector_ambig_thresh: Optional[float] = None,
 ) -> Union[BeatGridV2, Tuple[BeatGridV2, Dict[str, Any]]]:
     """Authoritative production BeatGridV2 inference routed through Rust `NativeSession` when unpatched."""
     grid_v2, aux, _used_native = _run_production_pipeline(
@@ -1447,6 +1481,9 @@ def infer_production_beatgrid(
         precomputed_emissions=precomputed_emissions,
         trim_silence=trim_silence,
         full_score=False,
+        runtime_version=runtime_version,
+        enable_dn_level_selector=enable_dn_level_selector,
+        dn_selector_ambig_thresh=dn_selector_ambig_thresh,
     )
     return (grid_v2, aux) if return_aux else grid_v2
 
@@ -1475,9 +1512,42 @@ def score_piece_m2(
     use_rust: bool = True,
     require_native_session: bool = False,
     precomputed_emissions: Optional[Dict[str, np.ndarray]] = None,
+    runtime_version: Optional[str] = None,
+    enable_dn_level_selector: Optional[bool] = None,
+    dn_selector_ambig_thresh: Optional[float] = None,
 ) -> Tuple[ScoreResult, BeatGridV2]:
     """Run the full neural + semi-Markov reconciler (+ BeatMetre + Top-K rerank + Model 2) pipeline."""
-    if model1 is None and model1_long is None and precomputed_emissions is None:
+    if not notes and model1 is None and model1_long is None and precomputed_emissions is None:
+        empty_grid = BeatGridV2(
+            beats_sec=[],
+            downbeat_indices=[],
+            metre_segments=[MetreSegment(0, 1, 2, 0, 1.0, None, 0.0)],
+            pickup_beats=0,
+            tempo_bpm_median=120.0,
+            beat_confidences=[],
+            locks=list(locks),
+            debug={},
+        )
+        empty_res = ScoreResult(
+            beat_grid=empty_grid.to_legacy_beat_grid(),
+            key_fifths=0,
+            key_mode="major",
+            notes=[],
+            pedal_lines=[],
+            title=title,
+            composer=composer,
+            metadata={
+                "metre_segments": empty_grid.measure_time_signatures(),
+                "metre_qpb_segments": [(0, 1, 1.0)],
+                "pickup_quarters": 0.0,
+                "key_segments": [],
+                "tempo_segments": [],
+                "measure_map": [],
+                "trim_offset_sec": 0.0,
+            },
+        )
+        return empty_res, empty_grid
+    if notes and _upstream_hooks_unpatched() and model1 is None and model1_long is None and precomputed_emissions is None:
         raise ValueError(
             "score_piece_m2 requires at least one Model 1 source "
             "(model1, model1_long, or precomputed_emissions)."
@@ -1506,6 +1576,9 @@ def score_piece_m2(
         title=title,
         composer=composer,
         full_score=True,
+        runtime_version=runtime_version,
+        enable_dn_level_selector=enable_dn_level_selector,
+        dn_selector_ambig_thresh=dn_selector_ambig_thresh,
     )
     work_notes: List[NoteEvent] = aux["work_notes"]
     work_pedals: List[PedalInterval] = aux["work_pedals"]

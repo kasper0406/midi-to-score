@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""macOS Core ML vs JAX FP32 parity verifier for MidiToScore v1.1.0 (and v1.0.0) bundles.
+"""macOS Core ML vs JAX FP32 parity verifier for MidiToScore v1.2.0 (and v1.1.0 / v1.0.0) bundles.
 
 Verifies `MidiToScore_BeatTrackerLong.mlpackage` (multifunction XS/S/M/L or standalone packages),
 optional `MidiToScore_BeatTracker.mlpackage` (`M1_v13`, present in v1.0.0 bundles),
-`MidiToScore_BeatMetre.mlpackage` (`ENS_v9b_eq`, FP32),
+`MidiToScore_BeatMetre.mlpackage` (`BeatMetreEnsembleV9b`, FP32),
 and `MidiToScore_NoteRefinerPass{1,2}.mlpackage`, plus reports on-disk MiB sizes.
 
 Run on macOS with `coremltools` installed:
@@ -323,7 +323,7 @@ def verify_bundle(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Verify iOS Core ML v1.1.0/v1.0.0 parity and package sizes on macOS.")
+    p = argparse.ArgumentParser(description="Verify iOS Core ML v1.2.0/v1.1.0/v1.0.0 parity and package sizes on macOS.")
     p.add_argument("--coreml-dir", type=Path, required=True)
     p.add_argument("--runtime-config", type=Path, default=None)
     p.add_argument("--fixtures", type=Path, default=None)

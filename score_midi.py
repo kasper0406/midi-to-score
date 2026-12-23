@@ -47,7 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional path to Model 1 (DualDomainBeatTrackerNNXV13 or SymbolicBeatTrackerNNX) checkpoint .pkl "
-            f"(auto-uses standalone {root / 'checkpoints' / 'model1_long_beat_tracker.pkl'} for v1.1.0, or "
+            f"(auto-uses standalone {root / 'checkpoints' / 'model1_long_beat_tracker.pkl'} for v1.2.0/v1.1.0, or "
             f"blends with {root / 'checkpoints' / 'model1_beat_tracker.pkl'} when both exist)."
         ),
     )
@@ -97,6 +97,39 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _detect_bundle_version(
+    root: Path,
+    *,
+    m1l_path: Optional[Path] = None,
+    bm_ckpt_path: Optional[Path] = None,
+    m2_path: Optional[Path] = None,
+) -> Optional[str]:
+    """Read bundle version metadata (`v1.0.0`, `v1.1.0`, or `v1.2.0`) if present."""
+    candidates: list[Path] = []
+    for ckpt in (m1l_path, bm_ckpt_path, m2_path):
+        if ckpt is not None:
+            resolved = ckpt.resolve()
+            candidates.append(resolved.parent / "runtime_config.json")
+            candidates.append(resolved.parent.parent / "runtime_config.json")
+    candidates.extend([root / "runtime_config.json", root / "checkpoints" / "runtime_config.json"])
+    seen: set[Path] = set()
+    for cfg_cand in candidates:
+        if cfg_cand in seen:
+            continue
+        seen.add(cfg_cand)
+        if not cfg_cand.is_file():
+            continue
+        try:
+            rc_meta = json.loads(cfg_cand.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(rc_meta, dict):
+            raw_bid = rc_meta.get("model_bundle_id") or rc_meta.get("model_version")
+            if isinstance(raw_bid, str) and raw_bid in ("v1.0.0", "v1.1.0", "v1.2.0"):
+                return raw_bid
+    return None
+
+
 def _resolve_checkpoint_paths(
     *,
     root: Path,
@@ -105,18 +138,18 @@ def _resolve_checkpoint_paths(
     model2_ckpt: Path,
     beat_metre_ckpt: Optional[Path],
 ) -> tuple[Optional[Path], Optional[Path], Path, Optional[Path]]:
-    """Resolve Model 1 / Model 1 Long / Model 2 / BeatMetre paths (auto-detecting v1.1.0 standalone vs v1.0.0 blend)."""
+    """Resolve Model 1 / Model 1 Long / Model 2 / BeatMetre paths (auto-detecting v1.2.0/v1.1.0 standalone vs v1.0.0 blend)."""
     if not model2_ckpt.is_file():
         raise FileNotFoundError(
             f"Model 2 checkpoint not found: {model2_ckpt}\n"
-            "Download and unpack MidiToScore_v1.1.0_checkpoints.tgz from GitHub Releases first."
+            "Download and unpack MidiToScore_v1.2.0_checkpoints.tgz from GitHub Releases first."
         )
 
     default_m1_ckpt = root / "checkpoints" / "model1_beat_tracker.pkl"
     default_m1l_ckpt = root / "checkpoints" / "model1_long_beat_tracker.pkl"
     default_bm_ckpt = root / "checkpoints" / "beat_metre_transformer.pkl"
 
-    # Prefer bundle metadata (runtime_config.json) when auto-detecting so upgrading v1.1.0 in place
+    # Prefer bundle metadata (runtime_config.json) when auto-detecting so upgrading v1.2.0/v1.1.0 in place
     # over a v1.0.0 checkpoints/ dir never silently blends with a leftover model1_beat_tracker.pkl.
     bundle_standalone_long = False
     for cfg_cand in (root / "runtime_config.json", root / "checkpoints" / "runtime_config.json"):
@@ -153,7 +186,7 @@ def _resolve_checkpoint_paths(
         if default_m1_ckpt.is_file():
             print(
                 f"[score_midi] Ignoring leftover {default_m1_ckpt} because runtime_config.json "
-                "selects standalone Model 1 Long (v1.1.0). Pass --model1-ckpt explicitly to blend.",
+                "selects standalone Model 1 Long (v1.2.0/v1.1.0). Pass --model1-ckpt explicitly to blend.",
                 file=sys.stderr,
             )
         m1_path = None
@@ -171,7 +204,7 @@ def _resolve_checkpoint_paths(
         raise FileNotFoundError(
             f"No Model 1 checkpoint found in {root / 'checkpoints'} "
             "(expected model1_long_beat_tracker.pkl and/or model1_beat_tracker.pkl).\n"
-            "Download and unpack MidiToScore_v1.1.0_checkpoints.tgz from GitHub Releases first."
+            "Download and unpack MidiToScore_v1.2.0_checkpoints.tgz from GitHub Releases first."
         )
 
     if beat_metre_ckpt is not None:
@@ -197,6 +230,12 @@ def main() -> None:
         model1_long_ckpt=args.model1_long_ckpt,
         model2_ckpt=args.model2_ckpt,
         beat_metre_ckpt=args.beat_metre_ckpt,
+    )
+    bundle_version = _detect_bundle_version(
+        root,
+        m1l_path=m1l_path,
+        bm_ckpt_path=bm_ckpt_path,
+        m2_path=m2_path,
     )
 
     out_path = args.output if args.output is not None else midi_path.with_suffix(".musicxml")
@@ -226,6 +265,15 @@ def main() -> None:
         load_beat_metre_checkpoint(bm_ckpt_path) if bm_ckpt_path is not None else (None, None)
     )
 
+    eff_runtime_version: Optional[str] = None
+    if (
+        bundle_version == "v1.2.0"
+        and m1_path is None
+        and m1l_path is not None
+        and beat_metre_model is not None
+    ):
+        eff_runtime_version = "v1.2.0"
+
     t0 = time.perf_counter()
     score_result, grid_v2 = score_piece_m2(
         notes,
@@ -243,6 +291,7 @@ def main() -> None:
         title=title,
         composer=args.composer,
         use_rust=True,
+        runtime_version=eff_runtime_version,
     )
     elapsed = time.perf_counter() - t0
 

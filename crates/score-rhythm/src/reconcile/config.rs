@@ -118,6 +118,10 @@ pub struct ReconcilerConfig {
     pub anchor_tempo: bool,
     pub anchor_max_drift_bins: usize,
     pub anchor_barline_drift_bins: usize,
+    #[serde(default)]
+    pub enable_dn_level_selector: bool,
+    #[serde(default)]
+    pub dn_selector_ambig_thresh: f64,
 }
 
 impl Default for ReconcilerConfig {
@@ -148,6 +152,8 @@ impl Default for ReconcilerConfig {
             anchor_tempo: false,
             anchor_max_drift_bins: 1,
             anchor_barline_drift_bins: 2,
+            enable_dn_level_selector: false,
+            dn_selector_ambig_thresh: 0.0,
         }
     }
 }

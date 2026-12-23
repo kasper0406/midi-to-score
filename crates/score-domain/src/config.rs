@@ -190,6 +190,10 @@ pub struct ReconcilerRuntimeConfig {
     pub anchor_tempo: bool,
     pub anchor_max_drift_bins: usize,
     pub anchor_barline_drift_bins: usize,
+    #[serde(default)]
+    pub enable_dn_level_selector: bool,
+    #[serde(default)]
+    pub dn_selector_ambig_thresh: f64,
 }
 
 impl Default for ReconcilerRuntimeConfig {
@@ -220,6 +224,8 @@ impl Default for ReconcilerRuntimeConfig {
             anchor_tempo: true,
             anchor_max_drift_bins: 1,
             anchor_barline_drift_bins: 2,
+            enable_dn_level_selector: false,
+            dn_selector_ambig_thresh: 0.0,
         }
     }
 }
@@ -795,6 +801,15 @@ impl RuntimeConfig {
         cfg.reconciler.max_candidates_per_5min = 8000;
         cfg
     }
+
+    /// Construct the default `v1.2.0` runtime configuration (standalone `Model1Long` + `bs2_cap8000` + pure-Rust `dn_true` level selector).
+    pub fn v1_2_0_default() -> Self {
+        let mut cfg = Self::v1_1_0_default();
+        cfg.model_bundle_id = "v1.2.0".to_string();
+        cfg.reconciler.enable_dn_level_selector = true;
+        cfg.reconciler.dn_selector_ambig_thresh = 0.0;
+        cfg
+    }
 }
 
 fn check_finite_nonneg(name: &str, v: f64) -> ScoreResult<()> {
@@ -1068,6 +1083,14 @@ impl RuntimeConfig {
             "reconciler.missed_beat_weight",
             self.reconciler.missed_beat_weight,
         )?;
+        if !self.reconciler.dn_selector_ambig_thresh.is_finite()
+            || !(0.0..=1.0).contains(&self.reconciler.dn_selector_ambig_thresh)
+        {
+            return Err(ScoreError::ConfigError(format!(
+                "reconciler.dn_selector_ambig_thresh must be finite and in [0.0, 1.0] (got {})",
+                self.reconciler.dn_selector_ambig_thresh
+            )));
+        }
 
         if self.beat_metre_refiner.min_dwell_bars == 0
             || self.beat_metre_refiner.written_ts_min_dwell_bars == 0
@@ -1599,6 +1622,29 @@ mod tests {
         bad_bucket_hop.model1.model1_long_buckets[0].hop_frames =
             bad_bucket_hop.model1.model1_long_buckets[0].window_frames + M1_STRIDE;
         assert!(bad_bucket_hop.validate().is_err());
+
+        // v1.0.0 and v1.1.0 keep dn selector off by default; v1.2.0 enables it with thresh=0.0
+        assert!(!RuntimeConfig::v1_0_0_default()
+            .reconciler
+            .enable_dn_level_selector);
+        assert!(!RuntimeConfig::v1_1_0_default()
+            .reconciler
+            .enable_dn_level_selector);
+        let v12 = RuntimeConfig::v1_2_0_default();
+        assert_eq!(v12.model_bundle_id, "v1.2.0");
+        assert!(v12.reconciler.enable_dn_level_selector);
+        assert_eq!(v12.reconciler.dn_selector_ambig_thresh, 0.0);
+        assert!(!v12.models.contains_key("model1_beat_tracker"));
+        assert_eq!(v12.model1.long_blend_weight, 0.0);
+        assert_eq!(v12.reconciler.candidate_block_size, 2);
+        assert_eq!(v12.reconciler.max_candidates_per_5min, 8000);
+        v12.validate().expect("v1.2.0 default config should validate");
+
+        for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut c = RuntimeConfig::v1_2_0_default();
+            c.reconciler.dn_selector_ambig_thresh = bad;
+            assert!(c.validate().is_err(), "expected invalid thresh {bad}");
+        }
 
         let mut bad_ev_tok = RuntimeConfig::v1_0_0_default();
         bad_ev_tok.feature_schema.model1_event_tokens = 0;

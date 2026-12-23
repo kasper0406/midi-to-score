@@ -9,3 +9,6 @@ score-domain = { path = "../score-domain" }
 score-features = { path = "../score-features" }
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
