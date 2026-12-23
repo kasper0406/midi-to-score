@@ -784,6 +784,17 @@ impl RuntimeConfig {
             offset_semantics: 0.0,
         }
     }
+
+    /// Construct the default `v1.1.0` runtime configuration (standalone `Model1Long` + `bs2_cap8000`).
+    pub fn v1_1_0_default() -> Self {
+        let mut cfg = Self::v1_0_0_default();
+        cfg.model_bundle_id = "v1.1.0".to_string();
+        cfg.models.remove("model1_beat_tracker");
+        cfg.model1.long_blend_weight = 0.0;
+        cfg.reconciler.candidate_block_size = 2;
+        cfg.reconciler.max_candidates_per_5min = 8000;
+        cfg
+    }
 }
 
 fn check_finite_nonneg(name: &str, v: f64) -> ScoreResult<()> {
@@ -1156,8 +1167,27 @@ impl RuntimeConfig {
             check_finite_nonneg("ottava.neural_weight_8vb", v)?;
         }
 
-        for required in ["model1_beat_tracker", "model2_pass1", "model2_pass2"] {
-            if !self.models.contains_key(required) {
+        if !self.model1.model1_long_enabled
+            && self
+                .models
+                .keys()
+                .any(|k| k.starts_with("model1_long_beat_tracker:"))
+        {
+            return Err(ScoreError::ConfigError(
+                "models contains model1_long_beat_tracker:* entries while model1.model1_long_enabled=false"
+                    .to_string(),
+            ));
+        }
+
+        let standalone_long =
+            self.model1.model1_long_enabled && self.model1.long_blend_weight == 0.0;
+        let required_models: &[&str] = if standalone_long {
+            &["model2_pass1", "model2_pass2"]
+        } else {
+            &["model1_beat_tracker", "model2_pass1", "model2_pass2"]
+        };
+        for required in required_models {
+            if !self.models.contains_key(*required) {
                 return Err(ScoreError::ConfigError(format!(
                     "models missing required model '{required}'"
                 )));
@@ -1573,5 +1603,39 @@ mod tests {
         let mut bad_ev_tok = RuntimeConfig::v1_0_0_default();
         bad_ev_tok.feature_schema.model1_event_tokens = 0;
         assert!(bad_ev_tok.validate().is_err());
+    }
+
+    #[test]
+    fn v1_1_0_default_validates() {
+        let cfg = RuntimeConfig::v1_1_0_default();
+        assert_eq!(cfg.model_bundle_id, "v1.1.0");
+        assert!(!cfg.models.contains_key("model1_beat_tracker"));
+        assert_eq!(
+            cfg.models
+                .keys()
+                .filter(|k| k.starts_with("model1_long_beat_tracker:"))
+                .count(),
+            4
+        );
+        assert!(cfg.model1.model1_long_enabled);
+        assert_eq!(cfg.model1.long_blend_weight, 0.0);
+        assert_eq!(cfg.reconciler.candidate_block_size, 2);
+        assert_eq!(cfg.reconciler.max_candidates_per_5min, 8000);
+        cfg.validate().expect("v1.1.0 default config should validate");
+    }
+
+    #[test]
+    fn standalone_long_validation_invariants() {
+        let mut nonzero_blend = RuntimeConfig::v1_1_0_default();
+        nonzero_blend.model1.long_blend_weight = 0.40;
+        assert!(nonzero_blend.validate().is_err());
+
+        let mut long_disabled = RuntimeConfig::v1_1_0_default();
+        long_disabled.model1.model1_long_enabled = false;
+        assert!(long_disabled.validate().is_err());
+
+        let mut v10_long_off_leftover = RuntimeConfig::v1_0_0_default();
+        v10_long_off_leftover.model1.model1_long_enabled = false;
+        assert!(v10_long_off_leftover.validate().is_err());
     }
 }

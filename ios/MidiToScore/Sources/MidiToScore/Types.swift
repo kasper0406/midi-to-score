@@ -731,6 +731,17 @@ internal struct RuntimeModelContractMeta: Decodable, Sendable {
     }
 }
 
+internal struct RuntimeModel1Meta: Decodable, Sendable {
+    let model1LongEnabled: Bool?
+    let longBlendWeight: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case model1LongEnabled = "model1_long_enabled"
+        case longBlendWeight = "long_blend_weight"
+    }
+}
+
 internal struct RuntimeBundleConfigMeta: Decodable, Sendable {
+    let model1: RuntimeModel1Meta?
     let models: [String: RuntimeModelContractMeta]
 }

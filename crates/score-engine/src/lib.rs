@@ -50,6 +50,13 @@ pub fn default_runtime_config_v1_json() -> ScoreResult<String> {
     serde_json::to_string_pretty(&cfg).map_err(|e| ScoreError::ConfigError(e.to_string()))
 }
 
+/// Serialize the `v1.1.0` (standalone `Model1Long` + `bs2_cap8000`) [`RuntimeConfig`] v2 to pretty JSON.
+pub fn default_runtime_config_v1_1_json() -> ScoreResult<String> {
+    let cfg = RuntimeConfig::v1_1_0_default();
+    cfg.validate()?;
+    serde_json::to_string_pretty(&cfg).map_err(|e| ScoreError::ConfigError(e.to_string()))
+}
+
 /// Deserialize and validate a [`RuntimeConfig`] JSON string (v2 schema, defaults for missing fields).
 pub fn parse_runtime_config_json(json_str: &str) -> ScoreResult<RuntimeConfig> {
     let cfg: RuntimeConfig =
@@ -1368,5 +1375,86 @@ mod tests {
         // past the last published measure nothing exists
         assert_eq!(bars(key_lock(1, KeyMode::Major, start(last) + 1e-6, None)), None);
         assert_eq!(bars(key_lock(1, KeyMode::Major, start(last) + 100.0, Some(start(last) + 200.0))), None);
+    }
+
+    #[test]
+    fn v1_1_0_standalone_model1_long_session_skips_model1() {
+        use score_domain::vocabulary::NUM_IBI_BINS_55;
+
+        let cfg = RuntimeConfig::v1_1_0_default();
+        let engine = Engine::try_new(cfg.clone()).unwrap();
+        let mut scfg = SessionConfig::from_runtime_config(&cfg);
+        scfg.engrave_musicxml = true;
+        let (notes, pedals) = make_synthetic_notes();
+        let mut sess = engine
+            .session_from_events(scfg, notes, pedals, Vec::new())
+            .unwrap();
+
+        let mut model1_long_count = 0usize;
+        let mut model1_count = 0usize;
+        loop {
+            match sess.next().unwrap() {
+                NextAction::Done => break,
+                NextAction::Cancelled => panic!("cancelled"),
+                NextAction::RunModel(req) => {
+                    let out = match req.model_kind {
+                        ModelKind::Model1Long => {
+                            model1_long_count += 1;
+                            let bs = req.batch_size;
+                            let sl = req.seq_len;
+                            let tw = sl / 2;
+                            let mut ev = vec![0.0_f32; bs * sl * NUM_EVENT_CLASSES];
+                            for b in 0..bs {
+                                for f in (0..sl).step_by(25) {
+                                    let idx = (b * sl + f) * NUM_EVENT_CLASSES;
+                                    ev[idx + if (f / 25) % 4 == 0 { 2 } else { 1 }] = 6.0;
+                                }
+                            }
+                            let mut ibi = vec![-6.0_f32; bs * sl * NUM_IBI_BINS_55];
+                            for b in 0..bs {
+                                for f in 0..sl {
+                                    ibi[(b * sl + f) * NUM_IBI_BINS_55 + 20] = 6.0;
+                                }
+                            }
+                            let mut grp = vec![-4.0_f32; bs * tw * NUM_PULSE_GROUPINGS];
+                            for b in 0..bs {
+                                for t in 0..tw {
+                                    grp[(b * tw + t) * NUM_PULSE_GROUPINGS + 2] = 4.0;
+                                }
+                            }
+                            let mut wts = vec![-4.0_f32; bs * tw * NUM_WRITTEN_TS];
+                            for b in 0..bs {
+                                for t in 0..tw {
+                                    wts[(b * tw + t) * NUM_WRITTEN_TS] = 4.0;
+                                }
+                            }
+                            ModelOutputs::Model1 {
+                                event_logits: ev,
+                                ibi_logits: ibi,
+                                phase_sc: vec![0.0_f32; bs * sl * 2],
+                                subframe: vec![0.0_f32; bs * sl],
+                                subbeat_logits: Some(vec![0.0_f32; bs * sl]),
+                                grouping_logits: grp,
+                                written_ts_logits: wts,
+                                ts_change_logits: vec![-5.0_f32; bs * tw],
+                            }
+                        }
+                        ModelKind::Model1 => {
+                            model1_count += 1;
+                            make_dummy_output(&req)
+                        }
+                        _ => make_dummy_output(&req),
+                    };
+                    sess.submit(req.request_id, out).unwrap();
+                }
+            }
+        }
+
+        assert!(model1_long_count >= 1, "expected at least one Model1Long request");
+        assert_eq!(model1_count, 0, "standalone v1.1.0 must never request Model1");
+        let res = sess.take_result().unwrap();
+        assert!(res.score.is_some());
+        let xml = String::from_utf8(res.musicxml_bytes.unwrap()).unwrap();
+        assert!(xml.contains("<score-partwise"));
     }
 }

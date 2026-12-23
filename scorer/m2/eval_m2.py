@@ -128,21 +128,36 @@ from .vocab import (
 )
 
 
+def _extract_reconciler_override_map(
+    reconciler_cfg: Optional[Union[ReconcilerConfig, Mapping[str, Any]]],
+    model1_extra: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Return ONLY explicitly supplied reconciler override keys (preserving Rust defaults for omitted keys)."""
+    if isinstance(reconciler_cfg, ReconcilerConfig):
+        return asdict(reconciler_cfg)
+    if isinstance(reconciler_cfg, Mapping):
+        return dict(reconciler_cfg)
+    if isinstance(model1_extra, Mapping):
+        top_rc = model1_extra.get("reconciler_config")
+        if isinstance(top_rc, Mapping):
+            return dict(top_rc)
+        cal_raw = model1_extra.get("calibration")
+        if isinstance(cal_raw, Mapping) and isinstance(cal_raw.get("reconciler_config"), Mapping):
+            return dict(cal_raw["reconciler_config"])
+    return None
+
+
 def _resolve_reconciler_config(
     reconciler_cfg: Optional[Union[ReconcilerConfig, Mapping[str, Any]]],
-    model1_extra: Optional[dict],
+    model1_extra: Optional[Mapping[str, Any]],
 ) -> ReconcilerConfig:
     """Resolve explicit or calibrated `ReconcilerConfig`, filtering unknown fields safely."""
     if isinstance(reconciler_cfg, ReconcilerConfig):
         return reconciler_cfg
     valid_fields = set(ReconcilerConfig.__dataclass_fields__.keys())
-    if isinstance(reconciler_cfg, Mapping):
-        return ReconcilerConfig(**{k: v for k, v in reconciler_cfg.items() if k in valid_fields})
-    cal_raw = model1_extra.get("calibration") if isinstance(model1_extra, Mapping) else None
-    cal = cal_raw if isinstance(cal_raw, Mapping) else {}
-    rc_dict = cal.get("reconciler_config")
-    if isinstance(rc_dict, Mapping):
-        return ReconcilerConfig(**{k: v for k, v in rc_dict.items() if k in valid_fields})
+    ov = _extract_reconciler_override_map(reconciler_cfg, model1_extra)
+    if ov is not None:
+        return ReconcilerConfig(**{k: v for k, v in ov.items() if k in valid_fields})
     return ReconcilerConfig()
 
 
@@ -326,15 +341,19 @@ def _build_runtime_config_v2(
     offset_semantics: float = 0.0,
     precomputed_emissions: Optional[Mapping[str, Any]] = None,
     explicit_reconciler_override: bool = True,
+    reconciler_override: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Build and validate a `RuntimeConfig` v2 JSON payload matching checkpoints and CLI flags."""
+    standalone_v11 = model1 is None and model1_long is not None
     use_v1 = _is_v1_model1_stack(
         model1=model1,
         model1_long=model1_long,
         precomputed_emissions=precomputed_emissions,
     )
     cfg = json.loads(
-        _native.default_runtime_config_v1_json() if use_v1 else _native.default_runtime_config_json()
+        _native.default_runtime_config_v1_1_json()
+        if standalone_v11
+        else (_native.default_runtime_config_v1_json() if use_v1 else _native.default_runtime_config_json())
     )
     cfg["offset_semantics"] = float(offset_semantics)
     if use_v1 and model1_long is None:
@@ -342,10 +361,14 @@ def _build_runtime_config_v2(
         cfg["models"] = {
             k: v for k, v in cfg.get("models", {}).items() if not k.startswith("model1_long_beat_tracker:")
         }
-    _ = model1_long_extra
 
     fs = cfg["feature_schema"]
     models_map = cfg.get("models", {})
+    if model1_long is not None and model1 is None and getattr(model1_long, "config", None) is not None:
+        cfg_l = model1_long.config
+        fs["model1_input_dim"] = int(getattr(cfg_l, "input_dim", fs["model1_input_dim"]))
+        fs["model1_ibi_bins"] = int(getattr(cfg_l, "num_ibi_bins", fs["model1_ibi_bins"]))
+        fs["model1_event_dim"] = int(getattr(cfg_l, "event_dim", fs["model1_event_dim"]))
     if model1 is not None and getattr(model1, "config", None) is not None:
         fs["model1_input_dim"] = int(getattr(model1.config, "input_dim", fs["model1_input_dim"]))
         fs["model1_global_dim"] = int(getattr(model1.config, "global_dim", fs["model1_global_dim"]))
@@ -417,7 +440,8 @@ def _build_runtime_config_v2(
                 osh.pop("ottava_logits", None)
                 p2_m.get("dtypes", {}).pop("ottava_logits", None)
 
-    m1_ex = model1_extra if isinstance(model1_extra, Mapping) else {}
+    m1_active_extra = model1_long_extra if standalone_v11 else model1_extra
+    m1_ex = m1_active_extra if isinstance(m1_active_extra, Mapping) else {}
     cal = m1_ex.get("calibration") if isinstance(m1_ex.get("calibration"), Mapping) else {}
     raw_ev_cal = m1_ex.get("event_calib")
     if not isinstance(raw_ev_cal, Mapping):
@@ -441,7 +465,8 @@ def _build_runtime_config_v2(
         }
 
     if not use_v1 or explicit_reconciler_override:
-        _overlay_mapping_fields(cfg["reconciler"], asdict(reconciler_cfg))
+        eff_rec_ov = reconciler_override if reconciler_override is not None else asdict(reconciler_cfg)
+        _overlay_mapping_fields(cfg["reconciler"], eff_rec_ov)
     _overlay_mapping_fields(cfg["rerank"], asdict(rerank_cfg))
 
     if isinstance(beat_metre_extra, Mapping):
@@ -876,7 +901,10 @@ def _run_production_pipeline(
     full_score: bool = False,
 ) -> Tuple[BeatGridV2, Dict[str, Any], bool]:
     """Execute the production pipeline via `NativeSession`, or hook-compatible orchestration if patched."""
-    resolved_reconciler_cfg = _resolve_reconciler_config(reconciler_cfg, model1_extra)
+    standalone_v11 = model1 is None and model1_long is not None
+    eff_m1_extra = model1_long_extra if standalone_v11 else model1_extra
+    rec_override_map = _extract_reconciler_override_map(reconciler_cfg, eff_m1_extra)
+    resolved_reconciler_cfg = _resolve_reconciler_config(reconciler_cfg, eff_m1_extra)
     resolved_rerank_cfg = _resolve_rerank_config(rerank_cfg)
 
     can_native = (
@@ -905,16 +933,7 @@ def _run_production_pipeline(
             "v1.0.0 Model 1 stack requires NativeSession (use_rust=True with unpatched hooks)."
         )
     if can_native:
-        explicit_reconciler_override = reconciler_cfg is not None or (
-            isinstance(model1_extra, Mapping)
-            and (
-                isinstance(model1_extra.get("reconciler_config"), Mapping)
-                or (
-                    isinstance(model1_extra.get("calibration"), Mapping)
-                    and isinstance(model1_extra["calibration"].get("reconciler_config"), Mapping)
-                )
-            )
-        )
+        explicit_reconciler_override = rec_override_map is not None
         cfg_json = _build_runtime_config_v2(
             model1=model1,
             model1_extra=model1_extra,
@@ -929,6 +948,7 @@ def _run_production_pipeline(
             offset_semantics=offset_semantics,
             precomputed_emissions=precomputed_emissions,
             explicit_reconciler_override=explicit_reconciler_override,
+            reconciler_override=rec_override_map,
         )
         engine = _native.NativeEngine(cfg_json)
         if precomputed_emissions is None:
@@ -1435,8 +1455,8 @@ def score_piece_m2(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalInterval],
     *,
-    model1,
-    model1_extra: dict,
+    model1=None,
+    model1_extra: Optional[dict] = None,
     model1_long=None,
     model1_long_extra: Optional[Mapping[str, Any]] = None,
     model2=None,
@@ -1457,6 +1477,11 @@ def score_piece_m2(
     precomputed_emissions: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[ScoreResult, BeatGridV2]:
     """Run the full neural + semi-Markov reconciler (+ BeatMetre + Top-K rerank + Model 2) pipeline."""
+    if model1 is None and model1_long is None and precomputed_emissions is None:
+        raise ValueError(
+            "score_piece_m2 requires at least one Model 1 source "
+            "(model1, model1_long, or precomputed_emissions)."
+        )
     grid_v2, aux, used_native = _run_production_pipeline(
         notes,
         pedals,

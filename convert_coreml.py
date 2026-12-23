@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import re
+import shutil
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Sequence, Set, Tuple
 
@@ -252,9 +253,6 @@ def load_and_validate_runtime_config(mlir_dir: Path) -> Dict[str, Any]:
     if not isinstance(models, Mapping):
         raise ValueError(f"{cfg_path}: missing or invalid 'models' mapping")
 
-    missing_required = [k for k in _REQUIRED_MODELS if k not in models]
-    if missing_required:
-        raise ValueError(f"{cfg_path}: models missing required entries: {missing_required}")
     unknown = [
         k for k in models
         if k not in _COREML_PACKAGE_NAMES
@@ -266,6 +264,59 @@ def load_and_validate_runtime_config(mlir_dir: Path) -> Dict[str, Any]:
     ]
     if unknown:
         raise ValueError(f"{cfg_path}: models contains unsupported model key(s): {unknown}")
+
+    m1_cfg = cfg["model1"]
+    long_keys = sorted(k for k in models if isinstance(k, str) and k.startswith(_LONG_PREFIX))
+    raw_long_enabled = m1_cfg.get("model1_long_enabled", False)
+    if not isinstance(raw_long_enabled, bool):
+        raise ValueError(f"{cfg_path}: model1.model1_long_enabled must be a boolean, got {raw_long_enabled!r}")
+    long_enabled = raw_long_enabled
+    raw_blend_w = m1_cfg.get("long_blend_weight", 0.0)
+    if isinstance(raw_blend_w, bool) or not isinstance(raw_blend_w, (int, float)) or not math.isfinite(float(raw_blend_w)):
+        raise ValueError(f"{cfg_path}: model1.long_blend_weight must be a finite float in [0.0, 1.0], got {raw_blend_w!r}")
+    blend_w = float(raw_blend_w)
+    if not (0.0 <= blend_w <= 1.0):
+        raise ValueError(f"{cfg_path}: model1.long_blend_weight must be in [0.0, 1.0], got {blend_w!r}")
+    if long_enabled:
+        if not long_keys:
+            raise ValueError(f"{cfg_path}: model1.model1_long_enabled=true requires model1_long_beat_tracker:* entries in models")
+        buckets = m1_cfg.get("model1_long_buckets")
+        if not isinstance(buckets, list) or not buckets:
+            raise ValueError(
+                f"{cfg_path}: model1.model1_long_enabled=true requires non-empty model1.model1_long_buckets"
+            )
+        for b in buckets:
+            if not isinstance(b, Mapping):
+                raise ValueError(f"{cfg_path}: invalid model1.model1_long_buckets entry: {b!r}")
+            ck = b.get("contract_key")
+            wf = b.get("window_frames")
+            hf = b.get("hop_frames")
+            me = b.get("max_events")
+            if (
+                not isinstance(ck, str)
+                or not ck.startswith(_LONG_PREFIX)
+                or ck not in models
+                or isinstance(wf, bool)
+                or not isinstance(wf, int)
+                or wf <= 0
+                or wf % 2 != 0
+                or isinstance(hf, bool)
+                or not isinstance(hf, int)
+                or hf <= 0
+                or hf > wf
+                or hf % 2 != 0
+                or isinstance(me, bool)
+                or not isinstance(me, int)
+                or me <= 0
+            ):
+                raise ValueError(f"{cfg_path}: invalid model1.model1_long_buckets entry: {b!r}")
+    elif long_keys:
+        raise ValueError(f"{cfg_path}: models contains model1_long_beat_tracker:* entries while model1.model1_long_enabled is false")
+    standalone_long = long_enabled and blend_w == 0.0 and bool(long_keys)
+    req_models = ("model2_pass1", "model2_pass2") if standalone_long else _REQUIRED_MODELS
+    missing_required = [k for k in req_models if k not in models]
+    if missing_required:
+        raise ValueError(f"{cfg_path}: models missing required entries: {missing_required}")
 
     if "beat_metre_transformer" not in models and (mlir_dir / "beat_metre_transformer.mlir").is_file():
         raise ValueError(
@@ -339,12 +390,34 @@ def load_and_validate_runtime_config(mlir_dir: Path) -> Dict[str, Any]:
         _validate_dtypes_map(meta["dtypes"], in_names, out_names, f"models.{model_key}.dtypes")
         parsed_shapes[model_key] = (in_shapes, out_shapes)
 
-    m1_in_sh = parsed_shapes["model1_beat_tracker"][0]
-    if "x" not in m1_in_sh or m1_in_sh["x"][-1] != fs_vals["model1_input_dim"]:
-        raise ValueError(
-            f"{cfg_path}: models.model1_beat_tracker input 'x' dim mismatches feature_schema.model1_input_dim="
-            f"{fs_vals['model1_input_dim']}"
-        )
+    if "model1_beat_tracker" in parsed_shapes:
+        m1_in_sh = parsed_shapes["model1_beat_tracker"][0]
+        if "x" not in m1_in_sh or m1_in_sh["x"][-1] != fs_vals["model1_input_dim"]:
+            raise ValueError(
+                f"{cfg_path}: models.model1_beat_tracker input 'x' dim mismatches feature_schema.model1_input_dim="
+                f"{fs_vals['model1_input_dim']}"
+            )
+    for lk in long_keys:
+        l_in_sh, l_out_sh = parsed_shapes[lk]
+        if "x" not in l_in_sh or l_in_sh["x"][-1] != fs_vals["model1_input_dim"]:
+            raise ValueError(
+                f"{cfg_path}: models.{lk} input 'x' dim mismatches feature_schema.model1_input_dim="
+                f"{fs_vals['model1_input_dim']}"
+            )
+        if "model1_event_dim" in fs_vals and (
+            "ev_feats" not in l_in_sh or l_in_sh["ev_feats"][-1] != fs_vals["model1_event_dim"]
+        ):
+            raise ValueError(
+                f"{cfg_path}: models.{lk} input 'ev_feats' dim mismatches feature_schema.model1_event_dim="
+                f"{fs_vals['model1_event_dim']}"
+            )
+        if "model1_ibi_bins" in fs_vals and (
+            "ibi_logits" not in l_out_sh or l_out_sh["ibi_logits"][-1] != fs_vals["model1_ibi_bins"]
+        ):
+            raise ValueError(
+                f"{cfg_path}: models.{lk} output 'ibi_logits' dim mismatches feature_schema.model1_ibi_bins="
+                f"{fs_vals['model1_ibi_bins']}"
+            )
     p1_in_sh, p1_out_sh = parsed_shapes["model2_pass1"]
     if "x" not in p1_in_sh or p1_in_sh["x"][-1] != fs_vals["model2_pass1_dim"]:
         raise ValueError(
@@ -589,6 +662,46 @@ def make_selective_fp32_op_selector(model_key: str, input_names: Sequence[str] =
     return _op_selector
 
 
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file():
+        return int(path.stat().st_size)
+    return sum(int(f.stat().st_size) for f in path.rglob("*") if f.is_file())
+
+
+def _weight_bin_size_bytes(pkg_path: Path) -> int:
+    return int((pkg_path / "Data" / "com.apple.CoreML" / "weights" / "weight.bin").stat().st_size) if (
+        pkg_path / "Data" / "com.apple.CoreML" / "weights" / "weight.bin"
+    ).is_file() else 0
+
+
+def _apply_weight_quantization(mlmodel: Any, *, model_key: str, weight_quantize: str) -> Any:
+    """Apply per-channel symmetric INT8 quantization scoped ONLY to linear/conv/matmul weights (BeatMetre ALWAYS strict FP32)."""
+    if weight_quantize == "none" or model_key == "beat_metre_transformer":
+        return mlmodel
+    if weight_quantize != "int8":
+        raise ValueError(f"Unsupported weight_quantize={weight_quantize!r}; expected 'int8' or 'none'")
+    import coremltools.optimize.coreml as cto
+
+    q_cfg = cto.OpLinearQuantizerConfig(
+        mode="linear_symmetric",
+        dtype="int8",
+        granularity="per_channel",
+        weight_threshold=512,
+    )
+    opt_cfg = cto.OptimizationConfig(
+        global_config=None,
+        op_type_configs={
+            "linear": q_cfg,
+            "conv": q_cfg,
+            "conv_transpose": q_cfg,
+            "matmul": q_cfg,
+        },
+    )
+    return cto.linear_quantize_weights(mlmodel, config=opt_cfg)
+
+
 def convert_mlir_to_mlpackage(
     mlir_path: Path,
     output_path: Path,
@@ -600,6 +713,7 @@ def convert_mlir_to_mlpackage(
     dtypes: Mapping[str, str],
     fp16: bool = True,
     model_key: str = "",
+    weight_quantize: str = "int8",
 ) -> None:
     validate_mlir_against_contract(
         mlir_path,
@@ -651,9 +765,11 @@ def convert_mlir_to_mlpackage(
     if getattr(mlmodel, "__proxy__", None) is not None:
         mlmodel.__proxy__ = None
     renamed = ct.models.model.MLModel(spec, weights_dir=weights_dir)
+    renamed = _apply_weight_quantization(renamed, model_key=model_key, weight_quantize=weight_quantize)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     renamed.save(str(output_path))
-    print(f"Saved Core ML bundle: {output_path}")
+    eff_wq = "none" if model_key == "beat_metre_transformer" else weight_quantize
+    print(f"Saved Core ML bundle: {output_path} (weight_quantize={eff_wq})")
 
 
 def merge_multifunction_mlpackage(
@@ -672,12 +788,32 @@ def merge_multifunction_mlpackage(
     desc.default_function_name = str(first_name)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ct.utils.save_multifunction(desc, str(output_path))
-    print(f"Saved multifunction Core ML bundle: {output_path} (functions={[b for b, _ in bucket_packages]})")
+    total_mib = _dir_size_bytes(output_path) / (1024.0 * 1024.0)
+    merged_wb = _weight_bin_size_bytes(output_path)
+    single_wb = max((_weight_bin_size_bytes(p) for _, p in bucket_packages), default=0)
+    print(
+        f"Saved multifunction Core ML bundle: {output_path} "
+        f"(functions={[b for b, _ in bucket_packages]}, size={total_mib:.2f} MiB, "
+        f"weight_bin={merged_wb / (1024.0 * 1024.0):.2f} MiB)"
+    )
+    if single_wb > 0 and merged_wb > 1.5 * single_wb:
+        print(
+            f"[WARNING] Merged weight.bin ({merged_wb / (1024.0 * 1024.0):.2f} MiB) exceeds "
+            f"1.5x single bucket ({single_wb / (1024.0 * 1024.0):.2f} MiB); "
+            "coremltools may not have deduplicated shared weights across buckets!"
+        )
     return output_path
 
 
-def resolve_conversion_plan(mlir_dir: Path, *, force_fp32: bool = False) -> List[Dict[str, Any]]:
+def resolve_conversion_plan(
+    mlir_dir: Path,
+    *,
+    force_fp32: bool = False,
+    weight_quantize: str = "int8",
+) -> List[Dict[str, Any]]:
     """Validate `runtime_config.json` + all StableHLO `.mlir` graphs and return concrete conversion entries."""
+    if weight_quantize not in ("int8", "none"):
+        raise ValueError(f"Unsupported weight_quantize={weight_quantize!r}; expected 'int8' or 'none'")
     cfg = load_and_validate_runtime_config(mlir_dir)
     models = cfg["models"]
 
@@ -719,6 +855,7 @@ def resolve_conversion_plan(mlir_dir: Path, *, force_fp32: bool = False) -> List
         else:
             standalone_pkg_name = pkg_name
         eff_fp16 = False if (force_fp32 or model_key == "beat_metre_transformer") else _parse_compute_precision(meta["compute_precision"], model_key)
+        eff_wq = "none" if (force_fp32 or weight_quantize == "none" or model_key == "beat_metre_transformer") else weight_quantize
         plan.append(
             {
                 "mlir_path": mp,
@@ -733,6 +870,7 @@ def resolve_conversion_plan(mlir_dir: Path, *, force_fp32: bool = False) -> List
                 "output_shapes": out_shapes,
                 "dtypes": dtypes,
                 "fp16": eff_fp16,
+                "weight_quantize": eff_wq,
             }
         )
     return plan
@@ -744,11 +882,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--mlir-dir", type=Path, default=root / "stablehlo")
     p.add_argument("--output-dir", type=Path, default=root / "coreml_models")
     p.add_argument("--fp32", action="store_true", help="Keep FP32 compute instead of FP16.")
+    p.add_argument(
+        "--weight-quantize",
+        choices=("int8", "none"),
+        default="int8",
+        help="Post-training weight-only compression for M1/M2 (BeatMetre always stays strict FP32).",
+    )
     p.add_argument("--no-multifunction", action="store_true", help="Emit standalone per-bucket Model1Long packages.")
     p.add_argument("--validate-only", action="store_true", help="Validate runtime_config.json and MLIR signatures only (Linux safe).")
     args = p.parse_args(argv)
 
-    plan = resolve_conversion_plan(args.mlir_dir, force_fp32=bool(args.fp32))
+    plan = resolve_conversion_plan(
+        args.mlir_dir,
+        force_fp32=bool(args.fp32),
+        weight_quantize=str(args.weight_quantize),
+    )
     if args.validate_only:
         summary = [
             {
@@ -756,6 +904,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "file": item["mlir_path"].name,
                 "pkg_name": item["standalone_pkg_name"] if args.no_multifunction else item["pkg_name"],
                 "fp16": bool(item["fp16"]),
+                "weight_quantize": str(item["weight_quantize"]),
                 "inputs": item["input_shapes"],
                 "outputs": item["output_shapes"],
             }
@@ -781,12 +930,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             dtypes=item["dtypes"],
             fp16=bool(item["fp16"]),
             model_key=str(item["model_key"]),
+            weight_quantize=str(item["weight_quantize"]),
         )
         if item["is_long_bucket"] and not args.no_multifunction:
             long_pkgs.append((str(item["bucket_name"]), dst))
 
     if long_pkgs:
         merge_multifunction_mlpackage(long_pkgs, args.output_dir / _COREML_PACKAGE_NAMES["model1_long_beat_tracker"])
+        shutil.rmtree(tmp_long_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

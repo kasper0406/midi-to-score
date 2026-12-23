@@ -785,23 +785,52 @@ def test_convert_coreml_main_converts_all_four_models_ios18_mocked(tmp_path: Pat
         )
         return _FakeMLModel(_FakeSpec(raw_in, raw_out))
 
+    quantized_calls: List[str] = []
+
+    class _FakeOptConfig:
+        def __init__(self, global_config: Any = None, op_type_configs: Any = None) -> None:
+            self.global_config = global_config
+            self.op_type_configs = op_type_configs
+
+    class _FakeLinQuantCfg:
+        def __init__(self, **kw: Any) -> None:
+            self.kw = kw
+
+    def _fake_linear_quantize_weights(model: _FakeMLModel, *, config: _FakeOptConfig) -> _FakeMLModel:
+        assert config.global_config is None
+        assert set(config.op_type_configs.keys()) == {"linear", "conv", "conv_transpose", "matmul"}
+        assert config.op_type_configs["linear"].kw["dtype"] == "int8"
+        quantized_calls.append(",".join(model.input_description))
+        return model
+
+    fake_cto = types.ModuleType("coremltools.optimize.coreml")
+    fake_cto.OptimizationConfig = _FakeOptConfig
+    fake_cto.OpLinearQuantizerConfig = _FakeLinQuantCfg
+    fake_cto.linear_quantize_weights = _fake_linear_quantize_weights
+    fake_opt_pkg = types.ModuleType("coremltools.optimize")
+    fake_opt_pkg.coreml = fake_cto
+
     fake_ct = types.ModuleType("coremltools")
     fake_ct.target = types.SimpleNamespace(iOS18="iOS18")
     fake_ct.convert = _fake_ct_convert
     fake_ct.utils = types.SimpleNamespace(rename_feature=_fake_rename_feature)
     fake_ct.models = types.SimpleNamespace(model=types.SimpleNamespace(MLModel=_FakeMLModel))
+    fake_ct.optimize = fake_opt_pkg
 
     fake_shlo = types.ModuleType("stablehlo_coreml")
     fake_shlo.build_pass_pipeline = _FakePassPipeline
     fake_shlo.convert = _fake_shlo_convert
 
     monkeypatch.setitem(sys.modules, "coremltools", fake_ct)
+    monkeypatch.setitem(sys.modules, "coremltools.optimize", fake_opt_pkg)
+    monkeypatch.setitem(sys.modules, "coremltools.optimize.coreml", fake_cto)
     monkeypatch.setitem(sys.modules, "stablehlo_coreml", fake_shlo)
     monkeypatch.setattr(sys, "argv", ["convert_coreml.py", "--mlir-dir", str(mlir_dir), "--output-dir", str(out_dir)])
 
     convert_coreml.main()
 
     assert len(recorded) == 4
+    assert len(quantized_calls) == 3  # model1 + pass1 + pass2; beat_metre stays strict FP32
     assert all(r["shlo_target"] == "iOS18" and r["ct_target"] == "iOS18" for r in recorded)
     # Order: model1 (fp16), beat_metre (fp32), pass1 (fp16), pass2 (fp16)
     assert "common::add_fp16_cast" in recorded[0]["passes"]

@@ -923,8 +923,8 @@ impl Session {
 
                 *batch_idx += 1;
                 if *batch_idx >= plan.batches.len() {
-                    // Exact Astra H1 order: stitch W7-3c1 with temp=1.0, bias=[0,0,0] before blending!
-                    let em_long = stitch_model1_v14_log_55(
+                    // Stitch Model1Long with temp=1.0, bias=[0,0,0] before standalone calibration or blending.
+                    let mut em_long = stitch_model1_v14_log_55(
                         collect.total_frames,
                         collect.window_frames,
                         &collect.starts,
@@ -941,35 +941,63 @@ impl Session {
                         1.0,
                         None,
                     )?;
-                    let v13_plan = plan_model1_windows_v13(
-                        x_full,
-                        &self.work_notes,
-                        &self.work_pedals,
-                        M1_WINDOW_FRAMES,
-                        M1_HOP_FRAMES,
-                        self.session_config.model1_batch_size,
-                        self.runtime_config.feature_schema.model1_input_dim,
-                        self.session_config.model1_global_tokens,
-                        self.runtime_config.feature_schema.model1_global_dim,
-                        self.session_config.model1_event_tokens,
-                        self.runtime_config.model1.cluster_gap_sec,
-                    )?;
-                    let tf = v13_plan.total_frames;
-                    let wf_v = v13_plan.window_frames;
-                    let st_v = v13_plan.starts.clone();
-                    self.state = EngineState::RunModel1V13 {
-                        plan: v13_plan,
-                        batch_idx: 0,
-                        collect: M1Collector {
-                            total_frames: tf,
-                            window_frames: wf_v,
-                            starts: st_v,
-                            ..M1Collector::default()
-                        },
-                        long_emissions: Some(em_long),
-                    };
+                    if self.runtime_config.model1.long_blend_weight == 0.0 {
+                        apply_m1_calibration_once(
+                            &mut em_long,
+                            self.runtime_config.model1.event_calib.event_temp,
+                            self.runtime_config.model1.event_calib.event_bias,
+                            Some(&self.runtime_config.model1.prior_logit_offsets),
+                        )?;
+                        self.m1_emissions = Some(M1EmissionsOwned {
+                            total_frames: em_long.total_frames,
+                            total_tokens: em_long.total_tokens,
+                            num_written_ts_classes: NUM_WRITTEN_TS,
+                            event_logits: em_long.event_logits.data,
+                            event_probs: em_long.event_probs.data,
+                            ibi_probs: em_long.ibi_probs.data,
+                            ibi_probs_55: Some(em_long.ibi_probs_55.data),
+                            phase_sc: em_long.phase_sc.data,
+                            subframe: em_long.subframe,
+                            subbeat_probs: em_long.subbeat_probs,
+                            grouping_logits: em_long.grouping_logits.data,
+                            written_ts_logits: em_long.written_ts_logits.data,
+                            ts_change_probs: em_long.ts_change_probs,
+                            timeline_origin_sec: 0.0,
+                        });
+                        self.enter_after_model1()?;
+                    } else {
+                        let v13_plan = plan_model1_windows_v13(
+                            x_full,
+                            &self.work_notes,
+                            &self.work_pedals,
+                            M1_WINDOW_FRAMES,
+                            M1_HOP_FRAMES,
+                            self.session_config.model1_batch_size,
+                            self.runtime_config.feature_schema.model1_input_dim,
+                            self.session_config.model1_global_tokens,
+                            self.runtime_config.feature_schema.model1_global_dim,
+                            self.session_config.model1_event_tokens,
+                            self.runtime_config.model1.cluster_gap_sec,
+                        )?;
+                        let tf = v13_plan.total_frames;
+                        let wf_v = v13_plan.window_frames;
+                        let st_v = v13_plan.starts.clone();
+                        self.state = EngineState::RunModel1V13 {
+                            plan: v13_plan,
+                            batch_idx: 0,
+                            collect: M1Collector {
+                                total_frames: tf,
+                                window_frames: wf_v,
+                                starts: st_v,
+                                ..M1Collector::default()
+                            },
+                            long_emissions: Some(em_long),
+                        };
+                        self.prepare_next_request()?;
+                    }
+                } else {
+                    self.prepare_next_request()?;
                 }
-                self.prepare_next_request()?;
             }
             (
                 EngineState::RunModel1V13 {

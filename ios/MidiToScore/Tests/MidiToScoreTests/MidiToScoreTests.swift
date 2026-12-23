@@ -327,4 +327,40 @@ final class MidiToScoreTests: XCTestCase {
         XCTAssertEqual(ModelSlot.model1Long.contractKey, "model1_long_beat_tracker")
         XCTAssertEqual(ModelSlot.model1Long.defaultCoreMLPackageStem, "MidiToScore_BeatTrackerLong")
     }
+
+    func testStandaloneV11RuntimeConfigMetaDecodesWithoutModel1() throws {
+        let json = """
+        {
+          "model1": {
+            "model1_long_enabled": true,
+            "long_blend_weight": 0.0
+          },
+          "models": {
+            "model1_long_beat_tracker:XS": {
+              "file": "model1_long_XS.mlir",
+              "compute_precision": "fp16",
+              "input_names": ["x", "valid_mask", "ev_feats", "ev_times", "ev_mask"],
+              "output_names": ["event_logits", "grouping_logits", "ibi_logits", "phase_sc", "subbeat_logits", "subframe", "ts_change_logits", "written_ts_logits"]
+            },
+            "model2_pass1": {
+              "file": "model2_pass1.mlir",
+              "compute_precision": "fp16",
+              "input_names": ["x", "valid_mask"],
+              "output_names": ["onset_logits", "scale_logits", "staff_logits"]
+            },
+            "model2_pass2": {
+              "file": "model2_pass2.mlir",
+              "compute_precision": "fp16",
+              "input_names": ["x", "valid_mask"],
+              "output_names": ["duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"]
+            }
+          }
+        }
+        """
+        let meta = try JSONDecoder().decode(RuntimeBundleConfigMeta.self, from: Data(json.utf8))
+        XCTAssertEqual(meta.model1?.model1LongEnabled, true)
+        XCTAssertEqual(meta.model1?.longBlendWeight, 0.0)
+        XCTAssertNil(meta.models["model1_beat_tracker"])
+        XCTAssertNotNil(meta.models["model1_long_beat_tracker:XS"])
+    }
 }

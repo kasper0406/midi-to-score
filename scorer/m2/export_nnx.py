@@ -89,6 +89,11 @@ def _rust_default_runtime_config_v1() -> Dict[str, Any]:
     return json.loads(_native.default_runtime_config_v1_json())
 
 
+def _rust_default_runtime_config_v1_1() -> Dict[str, Any]:
+    """Load the authoritative `v1.1.0` (standalone `Model1Long` + `bs2_cap8000`) RuntimeConfig defaults from Rust."""
+    return json.loads(_native.default_runtime_config_v1_1_json())
+
+
 _M1_LONG_BUCKET_MAP: Dict[str, Tuple[int, int]] = {
     name: (wf, emax) for name, wf, emax in M1_LONG_BUCKETS
 }
@@ -1466,19 +1471,23 @@ def _check_fp16_parity_v1_model1(
 def build_v1_runtime_config(
     m1_long: Optional[LongHorizonM1V14v2],
     m1_long_extra: Optional[Mapping[str, Any]],
-    m1_v13: DualDomainBeatTrackerNNXV13,
+    m1_v13: Optional[DualDomainBeatTrackerNNXV13],
     m1_v13_extra: Optional[Mapping[str, Any]],
     bm: Optional[nnx.Module],
     bm_extra: Optional[Mapping[str, Any]],
     m2: TwoPassNoteRefinerNNX,
     m2_extra: Optional[Mapping[str, Any]],
     *,
-    bundle_id: str = "v1.0.0",
+    bundle_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build validated `v1.0.0` (`FINAL_W7`) or standalone v13 `runtime_config.json` from Rust defaults."""
-    cfg = _rust_default_runtime_config_v1()
-    cfg["model_bundle_id"] = str(bundle_id)
-    cfg["model_version"] = str(bundle_id)
+    """Build validated `v1.1.0` standalone `Model1Long`, `v1.0.0` (`FINAL_W7`), or standalone v13 `runtime_config.json`."""
+    if m1_long is None and m1_v13 is None:
+        raise ValueError("build_v1_runtime_config requires at least one of m1_long or m1_v13.")
+    standalone_long = m1_long is not None and m1_v13 is None
+    eff_bundle_id = ("v1.1.0" if standalone_long else "v1.0.0") if bundle_id is None else str(bundle_id)
+    cfg = _rust_default_runtime_config_v1_1() if standalone_long else _rust_default_runtime_config_v1()
+    cfg["model_bundle_id"] = eff_bundle_id
+    cfg["model_version"] = eff_bundle_id
     m2_ext = m2_extra if isinstance(m2_extra, Mapping) else {}
     m1l_ext = m1_long_extra if isinstance(m1_long_extra, Mapping) else {}
     m13_ext = m1_v13_extra if isinstance(m1_v13_extra, Mapping) else {}
@@ -1487,6 +1496,10 @@ def build_v1_runtime_config(
     # Update contracts cleanly from live NNX modules
     models = dict(cfg["models"])
     if m1_long is not None:
+        if int(m1_long.config.num_ibi_bins) != NUM_IBI_BINS_55:
+            raise ValueError(
+                f"Enabled Model1Long requires num_ibi_bins={NUM_IBI_BINS_55}, got {m1_long.config.num_ibi_bins}"
+            )
         for b_name, _wf, _emax in M1_LONG_BUCKETS:
             c = resolve_model_io_contract(m1_long, batch_size=1, dtype=jnp.float32, bucket_name=b_name)
             entry = c.to_runtime_dict()
@@ -1498,17 +1511,21 @@ def build_v1_runtime_config(
         cfg["model1"]["model1_long_buckets"] = []
         models = {k: v for k, v in models.items() if not k.startswith("model1_long_beat_tracker:")}
 
-    c_v13 = resolve_model_io_contract(m1_v13, batch_size=1, dtype=jnp.float32)
-    v13_entry = c_v13.to_runtime_dict()
-    v13_entry.update(
-        {
-            "frame_rate_hz": float(FRAME_RATE_HZ),
-            "frame_hop_sec": float(FRAME_HOP_SEC),
-            "stride": int(M1_STRIDE),
-            "checkpoint_step": _to_jsonable(m13_ext.get("step")),
-        }
-    )
-    models["model1_beat_tracker"] = v13_entry
+    if m1_v13 is not None:
+        c_v13 = resolve_model_io_contract(m1_v13, batch_size=1, dtype=jnp.float32)
+        v13_entry = c_v13.to_runtime_dict()
+        v13_entry.update(
+            {
+                "frame_rate_hz": float(FRAME_RATE_HZ),
+                "frame_hop_sec": float(FRAME_HOP_SEC),
+                "stride": int(M1_STRIDE),
+                "checkpoint_step": _to_jsonable(m13_ext.get("step")),
+            }
+        )
+        models["model1_beat_tracker"] = v13_entry
+    else:
+        models.pop("model1_beat_tracker", None)
+        cfg["model1"]["long_blend_weight"] = 0.0
 
     if bm is not None:
         c_bm = resolve_model_io_contract(bm, batch_size=1, dtype=jnp.float32)
@@ -1542,29 +1559,43 @@ def build_v1_runtime_config(
     models["model2_pass2"] = p2_entry
     cfg["models"] = models
 
-    # Update feature_schema from live models
+    # Update feature_schema from live models (keep all schema keys positive for Core ML contract checks).
+    if m1_v13 is not None:
+        m1_in_dim = int(m1_v13.config.input_dim)
+        m1_g_dim = int(m1_v13.config.global_dim)
+        m1_ibi_bins = int(m1_v13.config.num_ibi_bins)
+        m1_ev_dim = int(m1_v13.config.event_dim)
+        m1_ev_tok = int(m1_v13.config.event_tokens)
+    else:
+        assert m1_long is not None
+        m1_in_dim = int(m1_long.config.input_dim)
+        m1_g_dim = int(M1_GLOBAL_DIM_V13)
+        m1_ibi_bins = int(m1_long.config.num_ibi_bins)
+        m1_ev_dim = int(m1_long.config.event_dim)
+        m1_ev_tok = int(M1_EVENT_TOKENS_V13)
     cfg["feature_schema"] = {
-        "model1_input_dim": int(m1_v13.config.input_dim),
-        "model1_global_dim": int(m1_v13.config.global_dim),
-        "model1_ibi_bins": int(m1_v13.config.num_ibi_bins),
-        "model1_event_dim": int(m1_v13.config.event_dim),
-        "model1_event_tokens": int(m1_v13.config.event_tokens),
+        "model1_input_dim": m1_in_dim,
+        "model1_global_dim": m1_g_dim,
+        "model1_ibi_bins": m1_ibi_bins,
+        "model1_event_dim": m1_ev_dim,
+        "model1_event_tokens": m1_ev_tok,
         "beat_metre_feature_dim": int(bm.config.feature_dim) if bm is not None else int(cfg["feature_schema"]["beat_metre_feature_dim"]),
         "model2_pass1_dim": int(m2.pass1.config.input_dim),
         "model2_pass2_extra_dim": int(m2.pass2.config.pass2_extra_dim),
     }
     # Overlay checkpoint calibration / refiner / rerank overrides consistently with eval_m2._build_runtime_config_v2
-    cal = m13_ext.get("calibration") if isinstance(m13_ext.get("calibration"), Mapping) else {}
-    raw_ev_cal = m13_ext.get("event_calib")
+    m1_cal_ext = m13_ext if m1_v13 is not None else m1l_ext
+    cal = m1_cal_ext.get("calibration") if isinstance(m1_cal_ext.get("calibration"), Mapping) else {}
+    raw_ev_cal = m1_cal_ext.get("event_calib")
     if not isinstance(raw_ev_cal, Mapping):
         raw_ev_cal = cal.get("event_calib") if isinstance(cal.get("event_calib"), Mapping) else {}
-    ev_temp = raw_ev_cal.get("event_temp", cal.get("event_temp", m13_ext.get("event_temp")))
+    ev_temp = raw_ev_cal.get("event_temp", cal.get("event_temp", m1_cal_ext.get("event_temp")))
     if ev_temp is not None:
         cfg["model1"]["event_calib"]["event_temp"] = _coerce_finite_float(ev_temp, "model1.event_calib.event_temp")
-    ev_bias = raw_ev_cal.get("event_bias", cal.get("event_bias", m13_ext.get("event_bias")))
+    ev_bias = raw_ev_cal.get("event_bias", cal.get("event_bias", m1_cal_ext.get("event_bias")))
     if ev_bias is not None and len(ev_bias) == NUM_EVENT_CLASSES:
         cfg["model1"]["event_calib"]["event_bias"] = [_coerce_finite_float(x, "event_bias") for x in ev_bias]
-    raw_priors = m13_ext.get("prior_logit_offsets")
+    raw_priors = m1_cal_ext.get("prior_logit_offsets")
     if not isinstance(raw_priors, Mapping):
         raw_priors = cal.get("prior_logit_offsets")
     if isinstance(raw_priors, Mapping):
@@ -1572,7 +1603,7 @@ def build_v1_runtime_config(
             str(k): [_coerce_finite_float(x, f"prior_logit_offsets.{k}") for x in v]
             for k, v in raw_priors.items()
         }
-    raw_rec = m13_ext.get("reconciler_config")
+    raw_rec = m1_cal_ext.get("reconciler_config")
     if not isinstance(raw_rec, Mapping):
         raw_rec = cal.get("reconciler_config")
     if isinstance(raw_rec, Mapping):
@@ -1618,14 +1649,19 @@ def build_v1_runtime_config(
 
 def export_v1_bundle_checkpoints(
     model1_long_ckpt: Optional[Path],
-    model1_ckpt: Path,
+    model1_ckpt: Optional[Path],
     model2_ckpt: Path,
     save_mlir_dir: Path,
     *,
     beat_metre_ckpt: Optional[Path] = None,
-    bundle_id: str = "v1.0.0",
+    bundle_id: Optional[str] = None,
 ) -> dict:
-    """Export all `v1.0.0` (or standalone v13) StableHLO graphs, enforce 0 forbidden ops, and write `runtime_config.json` + `MANIFEST.json`."""
+    """Export `v1.1.0` standalone `Model1Long`, `v1.0.0` (`FINAL_W7`), or standalone v13 StableHLO graphs."""
+    if model1_long_ckpt is None and model1_ckpt is None:
+        raise ValueError("export_v1_bundle_checkpoints requires at least one of model1_long_ckpt or model1_ckpt.")
+    standalone_long = model1_long_ckpt is not None and model1_ckpt is None
+    eff_bundle_id = ("v1.1.0" if standalone_long else "v1.0.0") if bundle_id is None else str(bundle_id)
+
     from .beat_metre_nnx import load_beat_metre_checkpoint
     from .model1_long_nnx import load_model1_long_checkpoint
     from .model1_v13_nnx import load_model1_v13_checkpoint
@@ -1639,7 +1675,11 @@ def export_v1_bundle_checkpoints(
         if model1_long_ckpt is not None
         else (None, None)
     )
-    m1_v13, m13_extra = load_model1_v13_checkpoint(model1_ckpt, export_mode=True)
+    m1_v13, m13_extra = (
+        load_model1_v13_checkpoint(model1_ckpt, export_mode=True)
+        if model1_ckpt is not None
+        else (None, None)
+    )
     m2, m2_extra = load_model2_checkpoint(model2_ckpt)
     bm, bm_extra = load_beat_metre_checkpoint(beat_metre_ckpt) if beat_metre_ckpt is not None else (None, None)
 
@@ -1667,24 +1707,30 @@ def export_v1_bundle_checkpoints(
             mlirs[fname] = mlir_txt
             audits[fname] = aud
             params_map[fname] = int(count_parameters(m1_long))
+    else:
+        for stale_long in save_mlir_dir.glob("model1_long_*.mlir"):
+            stale_long.unlink(missing_ok=True)
 
-    _, mlir_v13 = export_nnx_to_stablehlo(
-        m1_v13,
-        (1, int(m1_v13.config.window_frames), int(m1_v13.config.input_dim)),
-        (1, int(m1_v13.config.window_frames)),
-        x_global_shape=(1, int(m1_v13.config.global_tokens), int(m1_v13.config.global_dim)),
-        global_mask_shape=(1, int(m1_v13.config.global_tokens)),
-        ev_feats_shape=(1, int(m1_v13.config.event_tokens), int(m1_v13.config.event_dim)),
-        ev_times_shape=(1, int(m1_v13.config.event_tokens)),
-        ev_mask_shape=(1, int(m1_v13.config.event_tokens)),
-        dtype=jnp.float32,
-        platform="cpu",
-    )
-    aud_v13 = audit_stablehlo_mlir(mlir_v13)
-    _assert_clean_op_audit("model1_beat_tracker.mlir", aud_v13)
-    (save_mlir_dir / "model1_beat_tracker.mlir").write_text(mlir_v13, encoding="utf-8")
-    audits["model1_beat_tracker.mlir"] = aud_v13
-    params_map["model1_beat_tracker.mlir"] = int(count_parameters(m1_v13))
+    if m1_v13 is not None:
+        _, mlir_v13 = export_nnx_to_stablehlo(
+            m1_v13,
+            (1, int(m1_v13.config.window_frames), int(m1_v13.config.input_dim)),
+            (1, int(m1_v13.config.window_frames)),
+            x_global_shape=(1, int(m1_v13.config.global_tokens), int(m1_v13.config.global_dim)),
+            global_mask_shape=(1, int(m1_v13.config.global_tokens)),
+            ev_feats_shape=(1, int(m1_v13.config.event_tokens), int(m1_v13.config.event_dim)),
+            ev_times_shape=(1, int(m1_v13.config.event_tokens)),
+            ev_mask_shape=(1, int(m1_v13.config.event_tokens)),
+            dtype=jnp.float32,
+            platform="cpu",
+        )
+        aud_v13 = audit_stablehlo_mlir(mlir_v13)
+        _assert_clean_op_audit("model1_beat_tracker.mlir", aud_v13)
+        (save_mlir_dir / "model1_beat_tracker.mlir").write_text(mlir_v13, encoding="utf-8")
+        audits["model1_beat_tracker.mlir"] = aud_v13
+        params_map["model1_beat_tracker.mlir"] = int(count_parameters(m1_v13))
+    else:
+        (save_mlir_dir / "model1_beat_tracker.mlir").unlink(missing_ok=True)
 
     if bm is not None:
         bm_max_b = int(bm.config.max_beats)
@@ -1738,29 +1784,30 @@ def export_v1_bundle_checkpoints(
             rope_extrap=str(getattr(m1_long, "rope_extrap", "yarn")),
         )
 
-    v13_wf = int(m1_v13.config.window_frames)
-    v13_gt = int(m1_v13.config.global_tokens)
-    v13_et = int(m1_v13.config.event_tokens)
-    x_v13 = rng.uniform(0.0, 1.0, size=(1, v13_wf, int(m1_v13.config.input_dim))).astype(np.float32)
-    m_v13 = np.zeros((1, v13_wf), dtype=np.float32)
-    m_v13[:, : min(320, v13_wf)] = 1.0
-    xg_v13 = rng.uniform(0.0, 1.0, size=(1, v13_gt, int(m1_v13.config.global_dim))).astype(np.float32)
-    gm_v13 = np.zeros((1, v13_gt), dtype=np.float32)
-    gm_v13[:, v13_gt // 4 : (3 * v13_gt) // 4] = 1.0
-    ef_v13 = rng.uniform(-0.5, 0.5, size=(1, v13_et, int(m1_v13.config.event_dim))).astype(np.float32)
-    et_v13 = np.sort(rng.uniform(0.0, 6.0, size=(1, v13_et)).astype(np.float32), axis=1)
-    em_v13 = np.zeros((1, v13_et), dtype=np.float32)
-    em_v13[:, : min(64, v13_et)] = 1.0
-    parity["model1_v13_fp16_max_abs_err"] = _check_fp16_parity_v1_model1(
-        m1_v13,
-        x_v13,
-        m_v13,
-        x_global_np=xg_v13,
-        global_mask_np=gm_v13,
-        ev_feats_np=ef_v13,
-        ev_times_np=et_v13,
-        ev_mask_np=em_v13,
-    )
+    if m1_v13 is not None:
+        v13_wf = int(m1_v13.config.window_frames)
+        v13_gt = int(m1_v13.config.global_tokens)
+        v13_et = int(m1_v13.config.event_tokens)
+        x_v13 = rng.uniform(0.0, 1.0, size=(1, v13_wf, int(m1_v13.config.input_dim))).astype(np.float32)
+        m_v13 = np.zeros((1, v13_wf), dtype=np.float32)
+        m_v13[:, : min(320, v13_wf)] = 1.0
+        xg_v13 = rng.uniform(0.0, 1.0, size=(1, v13_gt, int(m1_v13.config.global_dim))).astype(np.float32)
+        gm_v13 = np.zeros((1, v13_gt), dtype=np.float32)
+        gm_v13[:, v13_gt // 4 : (3 * v13_gt) // 4] = 1.0
+        ef_v13 = rng.uniform(-0.5, 0.5, size=(1, v13_et, int(m1_v13.config.event_dim))).astype(np.float32)
+        et_v13 = np.sort(rng.uniform(0.0, 6.0, size=(1, v13_et)).astype(np.float32), axis=1)
+        em_v13 = np.zeros((1, v13_et), dtype=np.float32)
+        em_v13[:, : min(64, v13_et)] = 1.0
+        parity["model1_v13_fp16_max_abs_err"] = _check_fp16_parity_v1_model1(
+            m1_v13,
+            x_v13,
+            m_v13,
+            x_global_np=xg_v13,
+            global_mask_np=gm_v13,
+            ev_feats_np=ef_v13,
+            ev_times_np=et_v13,
+            ev_mask_np=em_v13,
+        )
 
     x2_p1 = rng.uniform(-1.0, 1.0, size=(1, p1_win, p1_dim)).astype(np.float32)
     x2_p2 = _make_sample_pass2_inputs(m2, rng)
@@ -1770,7 +1817,7 @@ def export_v1_bundle_checkpoints(
     parity["model2_pass2_fp16_max_abs_err"] = check_fp16_parity(m2.pass2, x2_p2, mask2)
 
     runtime_cfg = build_v1_runtime_config(
-        m1_long, m1l_extra, m1_v13, m13_extra, bm, bm_extra, m2, m2_extra, bundle_id=bundle_id
+        m1_long, m1l_extra, m1_v13, m13_extra, bm, bm_extra, m2, m2_extra, bundle_id=eff_bundle_id
     )
     runtime_cfg_path = save_mlir_dir / "runtime_config.json"
     runtime_cfg_path.write_text(json.dumps(runtime_cfg, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -1787,15 +1834,15 @@ def export_v1_bundle_checkpoints(
 
     manifest = {
         "schema_version": 2,
-        "bundle_id": str(bundle_id),
-        "architecture": "FINAL_W7",
+        "bundle_id": eff_bundle_id,
+        "architecture": "V1_1_SMALL_M1_LONG" if standalone_long else "FINAL_W7",
         "files": files_meta,
         "parity": parity,
     }
     manifest_path = save_mlir_dir / "MANIFEST.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return {
-        "bundle_id": str(bundle_id),
+        "bundle_id": eff_bundle_id,
         "mlir_dir": str(save_mlir_dir),
         "runtime_config_path": str(runtime_cfg_path),
         "manifest_path": str(manifest_path),
@@ -1807,7 +1854,7 @@ def export_v1_bundle_checkpoints(
 
 
 def export_trained_checkpoints(
-    model1_ckpt: Path,
+    model1_ckpt: Optional[Path],
     model2_ckpt: Path,
     save_mlir_dir: Path,
     *,
@@ -1823,6 +1870,8 @@ def export_trained_checkpoints(
             save_mlir_dir,
             beat_metre_ckpt=beat_metre_ckpt,
         )
+    if model1_ckpt is None:
+        raise ValueError("Pass --model1-ckpt, --model1-long-ckpt, or both.")
     import pickle
 
     with Path(model1_ckpt).open("rb") as f:
@@ -1961,7 +2010,7 @@ if __name__ == "__main__":
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/mlir_export"))
     args = p.parse_args()
 
-    if args.model1_ckpt and args.model2_ckpt:
+    if (args.model1_ckpt or args.model1_long_ckpt) and args.model2_ckpt:
         res = export_trained_checkpoints(
             args.model1_ckpt,
             args.model2_ckpt,
@@ -1969,8 +2018,10 @@ if __name__ == "__main__":
             beat_metre_ckpt=args.beat_metre_ckpt,
             model1_long_ckpt=args.model1_long_ckpt,
         )
-    elif args.model1_ckpt or args.model2_ckpt:
-        raise ValueError("Pass both --model1-ckpt and --model2-ckpt, or neither for the smoke check.")
+    elif args.model1_ckpt or args.model1_long_ckpt or args.model2_ckpt:
+        raise ValueError(
+            "Pass --model2-ckpt together with --model1-long-ckpt and/or --model1-ckpt, or neither for the smoke check."
+        )
     else:
         res = run_phase20_smoke_check(args.output_dir)
     print(json.dumps(res, indent=2))

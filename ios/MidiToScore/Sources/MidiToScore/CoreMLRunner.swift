@@ -123,7 +123,13 @@ internal final class CoreMLRunner: @unchecked Sendable {
         mlConfig.computeUnits = computeUnits
 
         var loaded: [String: LoadedCoreMLModel] = [:]
-        let requiredSlots: [ModelSlot] = [.model1, .model2Pass1, .model2Pass2]
+        let longKeys = meta.models.keys.filter { $0.hasPrefix("model1_long_beat_tracker:") }.sorted()
+        let standaloneLong = (meta.model1?.model1LongEnabled == true)
+            && ((meta.model1?.longBlendWeight ?? 0.0) == 0.0)
+            && !longKeys.isEmpty
+        let requiredSlots: [ModelSlot] = standaloneLong
+            ? [.model2Pass1, .model2Pass2]
+            : [.model1, .model2Pass1, .model2Pass2]
         let allSlots: [ModelSlot] = [.model1, .beatMetre, .model2Pass1, .model2Pass2]
 
         for slot in allSlots {
@@ -187,7 +193,6 @@ internal final class CoreMLRunner: @unchecked Sendable {
 
         // Load Model1Long bucketed graphs (iOS 18 multifunction package compiled once, with
         // standalone per-bucket .mlpackage/.mlmodelc fallback — Astra H6).
-        let longKeys = meta.models.keys.filter { $0.hasPrefix("model1_long_beat_tracker:") }.sorted()
         if !longKeys.isEmpty {
             let multiURL = Self.findExistingPackage(bundleURL: modelBundle, stem: ModelSlot.model1Long.defaultCoreMLPackageStem)
             var compiledMultiURL: URL? = nil

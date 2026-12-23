@@ -4119,4 +4119,143 @@ mod tests {
             mts_engine_destroy(eng);
         }
     }
+
+    #[test]
+    fn v1_1_0_standalone_model1_long_session_skips_model1_via_c_abi() {
+        unsafe {
+            let cfg_json =
+                CString::new(score_engine::default_runtime_config_v1_1_json().unwrap()).unwrap();
+            let mut eng: *mut MTS_Engine = ptr::null_mut();
+            assert_eq!(mts_engine_create(cfg_json.as_ptr(), &mut eng), MTS_Status::Ok as i32);
+
+            let notes: Vec<MTS_NoteEvent> = (0..16)
+                .map(|i| MTS_NoteEvent {
+                    onset_sec: 0.5 * i as f64,
+                    offset_sec: 0.5 * i as f64 + 0.45,
+                    pitch: 60 + (i % 7),
+                    velocity: 80,
+                    note_id: ptr::null(),
+                })
+                .collect();
+            let mut sess: *mut MTS_Session = ptr::null_mut();
+            assert_eq!(
+                mts_session_from_events(
+                    eng,
+                    notes.as_ptr(),
+                    notes.len() as u32,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    &mut sess
+                ),
+                MTS_Status::Ok as i32
+            );
+
+            let mut saw_m1_long = false;
+            let mut saw_m1_v13 = false;
+            loop {
+                let mut action: MTS_NextAction = std::mem::zeroed();
+                assert_eq!(mts_session_next(sess, &mut action), MTS_Status::Ok as i32);
+                if action.kind == MTS_NextActionKind::Done as u32 {
+                    mts_next_action_release(&mut action);
+                    break;
+                }
+                let model = action.request.model;
+                let bs = action.request.batch_size as usize;
+                let sl = action.request.seq_len as usize;
+                let req_id = action.request.request_id;
+                let in_cnt = action.request.input_count;
+                let ckey = CStr::from_ptr(action.request.contract_key)
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+
+                let mut owned_vecs: Vec<(CString, Vec<f32>, Vec<u64>)> = Vec::new();
+                if model == MTS_ModelKind::Model1Long as u32 {
+                    saw_m1_long = true;
+                    assert_eq!(in_cnt, 5);
+                    assert!(ckey.starts_with("model1_long_beat_tracker:"));
+                    let tw = sl / 2;
+                    let mut ev = vec![0.0_f32; bs * sl * 3];
+                    let mut ibi = vec![-6.0_f32; bs * sl * 55];
+                    for b in 0..bs {
+                        for f in (0..sl).step_by(25) {
+                            ev[(b * sl + f) * 3 + if (f / 25) % 4 == 0 { 2 } else { 1 }] = 6.0;
+                        }
+                        for f in 0..sl {
+                            ibi[(b * sl + f) * 55 + 20] = 6.0;
+                        }
+                    }
+                    owned_vecs.push((CString::new("event_logits").unwrap(), ev, vec![bs as u64, sl as u64, 3]));
+                    owned_vecs.push((CString::new("ibi_logits").unwrap(), ibi, vec![bs as u64, sl as u64, 55]));
+                    owned_vecs.push((CString::new("phase_sc").unwrap(), vec![0.0; bs * sl * 2], vec![bs as u64, sl as u64, 2]));
+                    owned_vecs.push((CString::new("subframe").unwrap(), vec![0.0; bs * sl], vec![bs as u64, sl as u64]));
+                    owned_vecs.push((CString::new("subbeat_logits").unwrap(), vec![0.0; bs * sl], vec![bs as u64, sl as u64]));
+                    owned_vecs.push((CString::new("grouping_logits").unwrap(), vec![0.0; bs * tw * 10], vec![bs as u64, tw as u64, 10]));
+                    owned_vecs.push((CString::new("written_ts_logits").unwrap(), vec![0.0; bs * tw * 18], vec![bs as u64, tw as u64, 18]));
+                    owned_vecs.push((CString::new("ts_change_logits").unwrap(), vec![-5.0; bs * tw], vec![bs as u64, tw as u64]));
+                } else if model == MTS_ModelKind::Model1 as u32 {
+                    saw_m1_v13 = true;
+                    panic!("standalone v1.1.0 must never request Model1");
+                } else if model == MTS_ModelKind::BeatMetre as u32 {
+                    owned_vecs.push((CString::new("downbeat_logits").unwrap(), vec![0.0; bs * sl], vec![bs as u64, sl as u64]));
+                    owned_vecs.push((CString::new("grouping_logits").unwrap(), vec![0.0; bs * sl * 10], vec![bs as u64, sl as u64, 10]));
+                    owned_vecs.push((CString::new("written_ts_logits").unwrap(), vec![0.0; bs * sl * 18], vec![bs as u64, sl as u64, 18]));
+                    owned_vecs.push((CString::new("octave_logits").unwrap(), vec![0.0; bs * sl * 3], vec![bs as u64, sl as u64, 3]));
+                } else if model == MTS_ModelKind::Model2Pass1 as u32 {
+                    owned_vecs.push((CString::new("onset_logits").unwrap(), vec![0.0; bs * sl * 29], vec![bs as u64, sl as u64, 29]));
+                    owned_vecs.push((CString::new("staff_logits").unwrap(), vec![0.0; bs * sl * 2], vec![bs as u64, sl as u64, 2]));
+                    owned_vecs.push((CString::new("scale_logits").unwrap(), vec![0.0; bs * 3], vec![bs as u64, 3]));
+                } else if model == MTS_ModelKind::Model2Pass2 as u32 {
+                    owned_vecs.push((CString::new("duration_logits").unwrap(), vec![0.0; bs * sl * 25], vec![bs as u64, sl as u64, 25]));
+                    owned_vecs.push((CString::new("duration_log_q").unwrap(), vec![0.0; bs * sl], vec![bs as u64, sl as u64]));
+                    owned_vecs.push((CString::new("spelling_logits").unwrap(), vec![0.0; bs * sl * 7], vec![bs as u64, sl as u64, 7]));
+                    owned_vecs.push((CString::new("voice_logits").unwrap(), vec![0.0; bs * sl * 514], vec![bs as u64, sl as u64, 514]));
+                    owned_vecs.push((CString::new("ottava_logits").unwrap(), vec![0.0; bs * sl * 3], vec![bs as u64, sl as u64, 3]));
+                } else {
+                    panic!("unexpected model kind {model}");
+                }
+
+                let views: Vec<MTS_NamedTensorView> = owned_vecs
+                    .iter()
+                    .map(|(name, data, shape)| {
+                        let mut sh = [0u64; 4];
+                        let mut st = [0u64; 4];
+                        let r = shape.len();
+                        let mut prod = 1u64;
+                        for ax in (0..r).rev() {
+                            sh[ax] = shape[ax];
+                            st[ax] = prod;
+                            prod *= shape[ax];
+                        }
+                        MTS_NamedTensorView {
+                            name: name.as_ptr(),
+                            view: MTS_TensorView {
+                                data: data.as_ptr() as *const c_void,
+                                byte_length: (data.len() * std::mem::size_of::<f32>()) as u64,
+                                dtype: MTS_DTYPE_F32,
+                                rank: r as u32,
+                                shape: sh,
+                                strides: st,
+                            },
+                        }
+                    })
+                    .collect();
+
+                let rc = mts_session_submit(sess, req_id, views.as_ptr(), views.len() as u32);
+                assert_eq!(rc, MTS_Status::Ok as i32);
+                mts_next_action_release(&mut action);
+            }
+
+            assert!(saw_m1_long);
+            assert!(!saw_m1_v13);
+            let mut res: *mut MTS_Result = ptr::null_mut();
+            assert_eq!(mts_session_take_result(sess, &mut res), MTS_Status::Ok as i32);
+            mts_result_destroy(res);
+            mts_session_destroy(sess);
+            mts_engine_destroy(eng);
+        }
+    }
 }
