@@ -9,11 +9,12 @@ use score_domain::vocabulary::{
 };
 
 use super::config::{
-    build_missed_beat_prefix, compute_tok_stride, frames_to_coarse_bin, huber, log_softmax_rows,
-    EmissionsView, FloatElem, ReconcilerConfig, ReconcilerError, MAX_FERMATA_FRAMES,
-    MAX_IBI_FRAMES, MIN_IBI_FRAMES, TAIL_STOP_BONUS_PER_SEC, TAIL_STOP_MISS_WEIGHT,
-    TAIL_STOP_SILENT_MASS,
+    build_missed_beat_prefix, compute_grouping_log_probs, compute_tok_stride,
+    frames_to_coarse_bin, huber, log_softmax_rows, EmissionsView, FloatElem, ReconcilerConfig,
+    ReconcilerError, MAX_FERMATA_FRAMES, MAX_IBI_FRAMES, MIN_IBI_FRAMES, TAIL_STOP_BONUS_PER_SEC,
+    TAIL_STOP_MISS_WEIGHT, TAIL_STOP_SILENT_MASS,
 };
+use super::locks::has_active_grouping_locks;
 
 /// Return the dominant (longest bar-count) `MetreSegment` in `grid`.
 pub fn dominant_segment(grid: &BeatGridV2) -> MetreSegment {
@@ -217,28 +218,18 @@ fn score_beatgrid_impl<const TRACK_TERMS: bool, T: FloatElem>(
     let tok_stride = compute_tok_stride(n_frames, n_tok);
     let chg_is_frame_rate = emissions.ts_change_probs.len() == n_frames && n_tok != n_frames;
 
-    // Unconstrained grouping log-probs with soft piece-level prior
-    let (mut grp_lp, mean_grp) =
-        log_softmax_rows(emissions.grouping_logits, n_tok, NUM_PULSE_GROUPINGS);
-    for tok in 0..n_tok {
-        let base = tok * NUM_PULSE_GROUPINGS;
-        let mut max_v = f64::NEG_INFINITY;
-        for g in 0..NUM_PULSE_GROUPINGS {
-            let v = grp_lp[base + g] + mean_grp[g];
-            grp_lp[base + g] = v;
-            if v > max_v {
-                max_v = v;
-            }
-        }
-        let mut sum_exp = 0.0_f64;
-        for g in 0..NUM_PULSE_GROUPINGS {
-            sum_exp += (grp_lp[base + g] - max_v).exp();
-        }
-        let log_sum = sum_exp.ln();
-        for g in 0..NUM_PULSE_GROUPINGS {
-            grp_lp[base + g] = (grp_lp[base + g] - max_v) - log_sum;
-        }
-    }
+    // Grouping log-probs match dp.rs: disable soft piece-level prior when grouping locks are active
+    let n_wts_opt = if emissions.n_wts_classes > 0 {
+        Some(emissions.n_wts_classes)
+    } else {
+        None
+    };
+    let has_grp_locks = has_active_grouping_locks(&grid.locks, n_frames, n_wts_opt);
+    let (grp_lp, _mean_grp) = compute_grouping_log_probs(
+        emissions.grouping_logits,
+        n_tok,
+        config.apply_grouping_piece_prior && !has_grp_locks,
+    );
 
     // Event log-odds and total event prob
     let mut lo_beat = Vec::with_capacity(n_frames);
@@ -921,5 +912,165 @@ mod tests {
         assert!((terms_v12.total - tot_v12).abs() < 1e-12);
         assert!((terms_v12.per_beat - pb_v12).abs() < 1e-12);
         assert!(terms_v12.total.is_finite());
+    }
+
+    #[test]
+    fn locked_grouping_dp_vs_rescore_parity() {
+        use crate::reconcile::api::reconcile_beats_topk_with_stats;
+        use crate::reconcile::dp::reconcile_dp_core;
+        use score_domain::locks::{LockKind, LockValue, UserOverrideLock};
+
+        // Build clean 3-beat bar sequence at 0.5s (25 frames) with strongly skewed grouping logits
+        // across time so the piece-level prior materially shifts grp_lp[tok, 1].
+        let n_beats = 18usize;
+        let n_frames = 500usize;
+        let n_tok = n_frames / 2;
+        let mut ev = vec![0.0_f32; n_frames * NUM_EVENT_CLASSES];
+        for f in 0..n_frames {
+            ev[f * 3] = 0.985;
+            ev[f * 3 + 1] = 0.010;
+            ev[f * 3 + 2] = 0.005;
+        }
+        for b in 0..n_beats {
+            let f = 20 + b * 25;
+            if b % 3 == 0 {
+                ev[f * 3] = 0.05;
+                ev[f * 3 + 1] = 0.10;
+                ev[f * 3 + 2] = 0.85;
+            } else {
+                ev[f * 3] = 0.08;
+                ev[f * 3 + 1] = 0.85;
+                ev[f * 3 + 2] = 0.07;
+            }
+        }
+        let mut ibi = vec![1.0_f32 / (NUM_IBI_BINS as f32); n_frames * NUM_IBI_BINS];
+        let pos = 24.0 + 12.0 * (0.5_f64 / 0.625).log2();
+        let mut soft = [0.0_f32; NUM_IBI_BINS];
+        let mut s = 0.0_f64;
+        for (k, slot) in soft.iter_mut().enumerate() {
+            let d = (k as f64 - pos) / 0.8;
+            let v = (-0.5 * d * d).exp();
+            *slot = v as f32;
+            s += v;
+        }
+        for v in &mut soft {
+            *v /= s as f32;
+        }
+        for f in 0..n_frames {
+            ibi[f * NUM_IBI_BINS..(f + 1) * NUM_IBI_BINS].copy_from_slice(&soft);
+        }
+        let sf = vec![0.0_f32; n_frames];
+        let mut grp = vec![-2.0_f32; n_tok * NUM_PULSE_GROUPINGS];
+        for tok in 0..n_tok {
+            let base = tok * NUM_PULSE_GROUPINGS;
+            if tok < n_tok / 2 {
+                grp[base + 1] = 2.0; // 3-sim
+                grp[base + 2] = -3.0; // 4-sim
+            } else {
+                grp[base + 1] = -0.5; // 3-sim
+                grp[base + 2] = 4.0; // 4-sim (strongly shifts mean_grp!)
+            }
+        }
+        let wts = vec![0.0_f32; n_tok * NUM_WRITTEN_TS];
+        let tsch = vec![0.01_f32; n_tok];
+        let em = EmissionsView {
+            event_probs: &ev,
+            ibi_probs: &ibi,
+            subframe: &sf,
+            grouping_logits: &grp,
+            written_ts_logits: &wts,
+            ts_change_probs: &tsch,
+            phase_sc: None,
+            subbeat_probs: None,
+            n_frames,
+            n_tok,
+            n_wts_tok: n_tok,
+            n_wts_classes: NUM_WRITTEN_TS,
+        };
+        let cfg = ReconcilerConfig {
+            apply_grouping_piece_prior: true,
+            ..ReconcilerConfig::default()
+        };
+
+        // 1. Explicit full-piece grouping lock (3-sim = 1)
+        let grp_locks = vec![UserOverrideLock {
+            kind: LockKind::Grouping,
+            time_sec: 0.0,
+            end_time_sec: None,
+            value: LockValue::Int(1),
+        }];
+        let (hyps, _stats) =
+            reconcile_beats_topk_with_stats(&em, None, 1, &grp_locks, &cfg, None, true).unwrap();
+        let grid = &hyps[0].grid;
+        let dp_out = reconcile_dp_core(
+            &ev,
+            &ibi,
+            &sf,
+            &grp,
+            &tsch,
+            None,
+            None,
+            n_frames,
+            n_tok,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[(0, n_frames, 1)],
+            &[],
+            None,
+            &cfg,
+        )
+        .unwrap();
+        let terms = decompose_beatgrid_under_emissions(grid, &em, &cfg, None).unwrap();
+        let comp_score = grid.debug["comparable_dp_score"];
+        assert!((comp_score - terms.total).abs() < 1e-12);
+        let dp_part = terms.total - terms.written_ts - terms.written_ts_change;
+        assert!(
+            (dp_part - dp_out.dp_score).abs() < 1e-9,
+            "locked-grouping rescore dp_part={dp_part} != dp_out.dp_score={}",
+            dp_out.dp_score
+        );
+
+        // Stripping locks with apply_grouping_piece_prior=false matches the locked score identically;
+        // stripping locks with apply_grouping_piece_prior=true diverges materially (proves #17 fixed).
+        let mut unlocked_grid = grid.clone();
+        unlocked_grid.locks.clear();
+        let cfg_no_prior = ReconcilerConfig {
+            apply_grouping_piece_prior: false,
+            ..cfg
+        };
+        let (tot_no_prior, _) =
+            score_beatgrid_under_emissions(&unlocked_grid, &em, &cfg_no_prior, None).unwrap();
+        let (tot_with_prior, _) =
+            score_beatgrid_under_emissions(&unlocked_grid, &em, &cfg, None).unwrap();
+        assert!((comp_score - tot_no_prior).abs() < 1e-12);
+        assert!(
+            (comp_score - tot_with_prior).abs() > 0.1,
+            "expected piece prior to shift skewed grouping score: comp={comp_score}, with_prior={tot_with_prior}"
+        );
+
+        // 2. Implied grouping lock via WrittenTs(3/4 = 1) matches dp_score; WrittenTs("other" = 17) does not lock.
+        let wts_locks = vec![UserOverrideLock {
+            kind: LockKind::WrittenTs,
+            time_sec: 0.0,
+            end_time_sec: None,
+            value: LockValue::Int(1),
+        }];
+        assert!(has_active_grouping_locks(&wts_locks, n_frames, Some(NUM_WRITTEN_TS)));
+        let (wts_hyps, _) =
+            reconcile_beats_topk_with_stats(&em, None, 1, &wts_locks, &cfg, None, true).unwrap();
+        let wts_terms = decompose_beatgrid_under_emissions(&wts_hyps[0].grid, &em, &cfg, None).unwrap();
+        let wts_dp_part = wts_terms.total - wts_terms.written_ts - wts_terms.written_ts_change;
+        assert!((wts_hyps[0].grid.debug["comparable_dp_score"] - wts_terms.total).abs() < 1e-12);
+        assert!((wts_dp_part - dp_out.dp_score).abs() < 1e-9);
+
+        let other_locks = vec![UserOverrideLock {
+            kind: LockKind::WrittenTs,
+            time_sec: 0.0,
+            end_time_sec: None,
+            value: LockValue::Int(17),
+        }];
+        assert!(!has_active_grouping_locks(&other_locks, n_frames, Some(NUM_WRITTEN_TS)));
     }
 }

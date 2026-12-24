@@ -14,10 +14,12 @@ use score_domain::vocabulary::{
     FRAME_HOP_SEC, FRAME_RATE_HZ, NUM_IBI_BINS, NUM_IBI_BINS_55, NUM_PULSE_GROUPINGS,
     NUM_WRITTEN_TS,
 };
+use score_rhythm::beat_metre::NUM_PHASE_CLASSES;
 use score_rhythm::{
-    build_delta_plus_ctx_42, compute_pre_ambiguity, extract_bm_features_8, extract_dp_features_16,
+    build_delta_plus_ctx_48, compute_pre_ambiguity, extract_bm_features_14, extract_dp_features_16,
     extract_symbolic_features_18, grids_near_identical, prepare_symbolic_cache, score_selector_mlp,
-    select_primary_or_dn, BeatMetrePredsView, EmissionsView, ReconcilerConfig,
+    select_best_level_candidate, BeatMetrePredsView, EmissionsView, LevelCandidateInput,
+    ReconcilerConfig,
 };
 use serde_json::Value;
 
@@ -188,7 +190,11 @@ fn softmax_mat(logits: &[f64], rows: usize, cols: usize) -> Vec<f64> {
     out
 }
 
-fn build_bm_buffers(n_b: usize, spec: &Value, mode: &str) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+fn build_bm_buffers(
+    n_b: usize,
+    spec: &Value,
+    mode: &str,
+) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
     if spec.is_null() || mode == "none" {
         return None;
     }
@@ -197,6 +203,10 @@ fn build_bm_buffers(n_b: usize, spec: &Value, mode: &str) -> Option<(Vec<f64>, V
     let wts_id = spec["wts_id"].as_u64().unwrap() as usize;
     let db_hi = spec["db_hi"].as_f64().unwrap();
     let db_lo = spec["db_lo"].as_f64().unwrap();
+    let phase_high_bump = spec
+        .get("phase_high_bump")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let oct: Vec<f64> = spec["oct_logits"]
         .as_array()
         .unwrap()
@@ -210,20 +220,26 @@ fn build_bm_buffers(n_b: usize, spec: &Value, mode: &str) -> Option<(Vec<f64>, V
     let mut gl = vec![-2.5_f64; n_b * NUM_PULSE_GROUPINGS];
     let mut wl = vec![-2.8_f64; n_b * NUM_WRITTEN_TS];
     let mut ol = vec![0.0_f64; n_b * 3];
+    let mut pl = vec![-2.0_f64; n_b * NUM_PHASE_CLASSES];
     for i in 0..n_b {
         gl[i * NUM_PULSE_GROUPINGS + grp_id] = 3.2;
         wl[i * NUM_WRITTEN_TS + wts_id] = 3.4;
         ol[i * 3..i * 3 + 3].copy_from_slice(&oct);
+        pl[i * NUM_PHASE_CLASSES + (i % bpb.clamp(1, NUM_PHASE_CLASSES))] = 2.6;
+        if bpb >= 4 && (i % NUM_PHASE_CLASSES) >= 4 && phase_high_bump {
+            pl[i * NUM_PHASE_CLASSES + (i % NUM_PHASE_CLASSES).min(7)] += 0.35;
+        }
     }
 
     if mode == "logits" {
-        Some((dl, gl, wl, ol))
+        Some((dl, gl, wl, ol, pl))
     } else {
         Some((
             dl.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect(),
             softmax_mat(&gl, n_b, NUM_PULSE_GROUPINGS),
             softmax_mat(&wl, n_b, NUM_WRITTEN_TS),
             softmax_mat(&ol, n_b, 3),
+            softmax_mat(&pl, n_b, NUM_PHASE_CLASSES),
         ))
     }
 }
@@ -231,9 +247,9 @@ fn build_bm_buffers(n_b: usize, spec: &Value, mode: &str) -> Option<(Vec<f64>, V
 fn make_bm_view<'a>(
     mode: &str,
     n_b: usize,
-    bufs: Option<&'a (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)>,
+    bufs: Option<&'a (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)>,
 ) -> Option<BeatMetrePredsView<'a>> {
-    bufs.map(|(d0, d1, d2, d3)| {
+    bufs.map(|(d0, d1, d2, d3, d4)| {
         if mode == "logits" {
             BeatMetrePredsView {
                 n_beats: n_b,
@@ -245,6 +261,8 @@ fn make_bm_view<'a>(
                 written_ts_probs: None,
                 octave_logits: Some((d3.as_slice(), 3)),
                 octave_probs: None,
+                phase_logits: Some((d4.as_slice(), NUM_PHASE_CLASSES)),
+                phase_probs: None,
             }
         } else {
             BeatMetrePredsView {
@@ -257,6 +275,8 @@ fn make_bm_view<'a>(
                 written_ts_probs: Some((d2.as_slice(), NUM_WRITTEN_TS)),
                 octave_logits: None,
                 octave_probs: Some((d3.as_slice(), 3)),
+                phase_logits: None,
+                phase_probs: Some((d4.as_slice(), NUM_PHASE_CLASSES)),
             }
         }
     })
@@ -371,17 +391,23 @@ fn golden_level_selector_synth_scenarios() {
         let dedup = grids_near_identical(&g_p, &g_d);
         assert_eq!(dedup, exp["dedup_same"].as_bool().unwrap(), "{name} dedup_same");
 
-        // 2. End-to-end select_primary_or_dn
-        let dec = select_primary_or_dn(
-            &notes,
-            &pedals,
-            &view,
-            ibi55_opt,
-            &g_p,
-            &g_d,
-            bmp.as_ref(),
-            bmd.as_ref(),
-            &cfg,
+        // 2. End-to-end select_best_level_candidate
+        let cands = [
+            LevelCandidateInput {
+                grid: &g_p,
+                bm_preds: bmp.as_ref(),
+                is_primary: true,
+                is_dn_true: dedup,
+            },
+            LevelCandidateInput {
+                grid: &g_d,
+                bm_preds: bmd.as_ref(),
+                is_primary: false,
+                is_dn_true: true,
+            },
+        ];
+        let dec = select_best_level_candidate(
+            &notes, &pedals, &view, ibi55_opt, &cands, 0, &cfg,
         )
         .unwrap();
 
@@ -394,9 +420,9 @@ fn golden_level_selector_synth_scenarios() {
             exp["score_primary"]
         );
         assert!(
-            (dec.score_dn_true - exp["score_dn_true"].as_f64().unwrap()).abs() <= 1e-5,
-            "{name} score_dn_true: got={} exp={}",
-            dec.score_dn_true,
+            (dec.score_best_alt - exp["score_dn_true"].as_f64().unwrap()).abs() <= 1e-5,
+            "{name} score_best_alt: got={} exp={}",
+            dec.score_best_alt,
             exp["score_dn_true"]
         );
         assert!(
@@ -406,17 +432,17 @@ fn golden_level_selector_synth_scenarios() {
             exp["score_diff"]
         );
 
-        assert_vec_close(&dec.base_primary_42, &exp["base_primary_42"], 1e-5, &format!("{name}.base_p"));
-        assert_vec_close(&dec.base_dn_true_42, &exp["base_dn_true_42"], 1e-5, &format!("{name}.base_d"));
+        assert_vec_close(&dec.base_features[0], &exp["base_primary_48"], 1e-5, &format!("{name}.base_p"));
+        assert_vec_close(&dec.base_features[1], &exp["base_dn_true_48"], 1e-5, &format!("{name}.base_d"));
         assert_vec_close(
-            &dec.model_input_primary_42,
-            &exp["model_input_primary_42"],
+            &dec.model_inputs[0],
+            &exp["model_input_primary_48"],
             1e-5,
             &format!("{name}.inp_p"),
         );
         assert_vec_close(
-            &dec.model_input_dn_true_42,
-            &exp["model_input_dn_true_42"],
+            &dec.model_inputs[1],
+            &exp["model_input_dn_true_48"],
             1e-5,
             &format!("{name}.inp_d"),
         );
@@ -437,22 +463,22 @@ fn golden_level_selector_synth_scenarios() {
         .unwrap();
         let sym_cache = prepare_symbolic_cache(&notes, &pedals);
         let sym_p = extract_symbolic_features_18(&g_p.beats_sec, &sym_cache);
-        let bm_p = extract_bm_features_8(&g_p, bmp.as_ref());
-        assert_eq!(&dp_p, &dec.base_primary_42[..16], "{name} dp_p mismatch");
-        assert_eq!(&sym_p, &dec.base_primary_42[16..34], "{name} sym_p mismatch");
-        assert_eq!(&bm_p, &dec.base_primary_42[34..42], "{name} bm_p mismatch");
+        let bm_p = extract_bm_features_14(&g_p, bmp.as_ref());
+        assert_eq!(&dp_p, &dec.base_features[0][..16], "{name} dp_p mismatch");
+        assert_eq!(&sym_p, &dec.base_features[0][16..34], "{name} sym_p mismatch");
+        assert_eq!(&bm_p, &dec.base_features[0][34..48], "{name} bm_p mismatch");
         if bm_mode == "none" {
             saw_no_bm = true;
-            assert_eq!(bm_p, [0.0_f32; 8], "{name} absent BM must yield zeros");
-            assert_eq!(&dec.base_dn_true_42[34..42], &[0.0_f32; 8]);
+            assert_eq!(bm_p, [0.0_f32; 14], "{name} absent BM must yield zeros");
+            assert_eq!(&dec.base_features[1][34..48], &[0.0_f32; 14]);
         }
 
-        let inp_p_chk = build_delta_plus_ctx_42(&dec.base_primary_42, &dec.base_primary_42);
-        let inp_d_chk = build_delta_plus_ctx_42(&dec.base_primary_42, &dec.base_dn_true_42);
-        assert_eq!(inp_p_chk, dec.model_input_primary_42, "{name} inp_p_chk");
-        assert_eq!(inp_d_chk, dec.model_input_dn_true_42, "{name} inp_d_chk");
+        let inp_p_chk = build_delta_plus_ctx_48(&dec.base_features[0], &dec.base_features[0]);
+        let inp_d_chk = build_delta_plus_ctx_48(&dec.base_features[0], &dec.base_features[1]);
+        assert_eq!(inp_p_chk, dec.model_inputs[0], "{name} inp_p_chk");
+        assert_eq!(inp_d_chk, dec.model_inputs[1], "{name} inp_d_chk");
         assert!((score_selector_mlp(&inp_p_chk) - dec.score_primary).abs() < 1e-12);
-        assert!((score_selector_mlp(&inp_d_chk) - dec.score_dn_true).abs() < 1e-12);
+        assert!((score_selector_mlp(&inp_d_chk) - dec.score_best_alt).abs() < 1e-12);
 
         if dec.dedup_same {
             saw_dedup = true;

@@ -414,6 +414,8 @@ def test_train_model2_fail_closed_missing_train_grid_and_no_m1_backfill(
         )
 
     # 3) CLI main() defaults to expected_grid_artifact_kind='true_oof' & allow_missing_train_grid_fallback=False
+    empty_pdmx = tmp_path / "empty_pdmx"
+    empty_pdmx.mkdir(exist_ok=True)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -426,7 +428,7 @@ def test_train_model2_fail_closed_missing_train_grid_and_no_m1_backfill(
             "--maestro-dir",
             str(env["maestro_dir"]),
             "--pdmx-dir",
-            str(tmp_path / "missing_pdmx"),
+            str(empty_pdmx),
             "--oof-grid-cache",
             str(prod_dev_cache),
             "--init-ckpt",
@@ -471,7 +473,7 @@ def test_train_model2_fail_closed_missing_train_grid_and_no_m1_backfill(
 def test_train_model2_fail_closed_insample_pass1_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = _build_mini_asap_env(tmp_path)
 
-    with pytest.raises(ValueError, match="pass1_oof_mix > 0 requires --oof-pass1-ckpt"):
+    with pytest.raises(ValueError, match="pass1_oof_mix > 0 requires --oof-pass1-map or --oof-pass1-ckpt"):
         train_model2(
             manifest_path=env["manifest_path"],
             asap_dir=env["asap_dir"],
@@ -508,6 +510,8 @@ def test_train_model2_fail_closed_insample_pass1_fallback(tmp_path: Path, monkey
             num_workers=1,
         )
 
+    empty_pdmx = tmp_path / "empty_pdmx"
+    empty_pdmx.mkdir(exist_ok=True)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -520,7 +524,7 @@ def test_train_model2_fail_closed_insample_pass1_fallback(tmp_path: Path, monkey
             "--maestro-dir",
             str(env["maestro_dir"]),
             "--pdmx-dir",
-            str(tmp_path / "missing_pdmx"),
+            str(empty_pdmx),
             "--init-ckpt",
             str(env["init_v2"]),
             "--pass1-oof-mix",
@@ -530,7 +534,16 @@ def test_train_model2_fail_closed_insample_pass1_fallback(tmp_path: Path, monkey
             "--allow-no-split-policy",
         ],
     )
-    with pytest.raises(ValueError, match="pass1_oof_mix > 0 requires --oof-pass1-ckpt"):
+    with pytest.raises(ValueError, match="pass1_oof_mix > 0 requires --oof-pass1-map or --oof-pass1-ckpt"):
+        train_model2_main()
+
+    # Explicit non-existent --pdmx-dir must fail closed instead of silently dropping PDMX
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train_model2", "--pdmx-dir", str(tmp_path / "missing_pdmx_explicit")],
+    )
+    with pytest.raises(FileNotFoundError, match="--pdmx-dir does not exist"):
         train_model2_main()
 
 
@@ -590,6 +603,8 @@ def test_warm_start_strict_arch_conflicts_and_no_strict_resize(
         )
 
     # CLI conflict detection via main()
+    empty_pdmx = tmp_path / "empty_pdmx"
+    empty_pdmx.mkdir(exist_ok=True)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -602,7 +617,7 @@ def test_warm_start_strict_arch_conflicts_and_no_strict_resize(
             "--maestro-dir",
             str(env["maestro_dir"]),
             "--pdmx-dir",
-            str(tmp_path / "missing_pdmx"),
+            str(empty_pdmx),
             "--init-ckpt",
             str(env["init_v2"]),
             "--d-model",
@@ -1557,7 +1572,7 @@ def test_strict_arch_infers_missing_checkpoint_config_from_params(tmp_path: Path
     assert resolved["full_window_voice_pointer"] is True
     assert resolved["enable_ottava_head"] is True
     assert saved_cfg["pass2_input_dim"] == 97
-    assert resolved["pass2_input_dim"] == 102
+    assert resolved["pass2_input_dim"] == 97
     assert resolved["use_voice_rel_bias"] is True
 
     v3_192_cfg = Model2Config(
@@ -1972,3 +1987,28 @@ def test_phase0_bridges_precompute_worker_pdmx_8vb_priority_and_split_policy(
     bad_ev_no_fold.write_bytes(pickle.dumps(raw_no_fold))
     with pytest.raises(ValueError, match="fold"):
         load_oof_prod_grid_cache(bad_ev_no_fold, manifest_path=man, expected_grid_artifact_kind="true_oof")
+
+
+def test_jtd_aliases_and_fail_closed_dev_exclusions(tmp_path: Path) -> None:
+    from scorer.m2.split_policy import canonical_work_equiv_keys
+    from scorer.m2.train_model2 import _collect_v20_dev_exclusions
+
+    pairs = [
+        ("jtd::surrey with the fringe on top", "jtd::surry with the fringe on top"),
+        ("jtd::lady bird", "jtd::ladybird"),
+        ("jtd::on green dolphin street", "jtd::green dolphin street"),
+        ("jtd::round about midnight", "jtd::round midnight"),
+    ]
+    for a, b in pairs:
+        assert canonical_work_equiv_keys(a) & canonical_work_equiv_keys(b), f"alias missing: {a} vs {b}"
+
+    with pytest.raises(FileNotFoundError):
+        _collect_v20_dev_exclusions(w10_excl_json=tmp_path / "missing.json")
+    bad_json = tmp_path / "bad_excl.json"
+    bad_json.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="excl_score_ids"):
+        _collect_v20_dev_exclusions(w10_excl_json=bad_json)
+    bad_man = tmp_path / "bad_man.json"
+    bad_man.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="eval_slices"):
+        _collect_v20_dev_exclusions(mg_dev_manifest=bad_man)

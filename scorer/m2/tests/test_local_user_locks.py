@@ -25,7 +25,6 @@ from scorer.m2.vocab import (
     NUM_DURATION_CLASSES,
     NUM_IBI_BINS,
     NUM_ONSET_CLASSES,
-    NUM_SPELLING_STEPS,
     PULSE_GROUPING_BEATS_PER_BAR,
     PULSE_GROUPING_TO_ID,
     WRITTEN_TS_DEFAULT_GROUPING,
@@ -431,11 +430,9 @@ def test_7_prepend_opening_and_m2_negative_lead_with_locks(monkeypatch):
         bsz = int(x.shape[0])
         du = np.full((bsz, M2_WINDOW_NOTES, NUM_DURATION_CLASSES), -3.0, dtype=np.float32)
         du[:, :, 4] = 3.0
-        dl = np.zeros((bsz, M2_WINDOW_NOTES), dtype=np.float32)
-        sp = np.zeros((bsz, M2_WINDOW_NOTES, NUM_SPELLING_STEPS), dtype=np.float32)
         vo = np.full((bsz, M2_WINDOW_NOTES, M2_VOICE_LOGITS), -3.0, dtype=np.float32)
         vo[:, :, -2] = 3.0
-        return {"duration_logits": du, "duration_log_q": dl, "spelling_logits": sp, "voice_logits": vo}
+        return {"duration_logits": du, "voice_logits": vo}
 
     monkeypatch.setattr(train_model2, "predict_batch_pass1", _fake_pass1)
     monkeypatch.setattr(train_model2, "predict_batch_pass2", _fake_pass2)
@@ -614,11 +611,9 @@ def test_9_heterogeneous_tempo_gap_wts_24_16_unmatched_anchors_and_earlier_lock(
         bsz = int(x.shape[0])
         du = np.full((bsz, M2_WINDOW_NOTES, NUM_DURATION_CLASSES), -3.0, dtype=np.float32)
         du[:, :, 4] = 3.0
-        dl = np.zeros((bsz, M2_WINDOW_NOTES), dtype=np.float32)
-        sp = np.zeros((bsz, M2_WINDOW_NOTES, NUM_SPELLING_STEPS), dtype=np.float32)
         vo = np.full((bsz, M2_WINDOW_NOTES, M2_VOICE_LOGITS), -3.0, dtype=np.float32)
         vo[:, :, -2] = 3.0
-        return {"duration_logits": du, "duration_log_q": dl, "spelling_logits": sp, "voice_logits": vo}
+        return {"duration_logits": du, "voice_logits": vo}
 
     monkeypatch.setattr(train_model2, "predict_batch_pass1", _fake_pass1)
     monkeypatch.setattr(train_model2, "predict_batch_pass2", _fake_pass2)

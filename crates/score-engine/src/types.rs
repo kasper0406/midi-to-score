@@ -86,6 +86,7 @@ pub enum ModelOutputs {
         grouping_logits: Vec<f32>,
         written_ts_logits: Vec<f32>,
         octave_logits: Vec<f32>,
+        phase_logits: Option<Vec<f32>>,
     },
     Model2Pass1 {
         onset_logits: Vec<f32>,
@@ -95,8 +96,6 @@ pub enum ModelOutputs {
     },
     Model2Pass2 {
         duration_logits: Vec<f32>,
-        duration_log_q: Vec<f32>,
-        spelling_logits: Vec<f32>,
         voice_logits: Vec<f32>,
         ottava_logits: Option<Vec<f32>>,
     },
@@ -141,6 +140,8 @@ pub struct BeatMetreOutputsOwned {
     pub written_ts_probs: Vec<f32>,
     pub octave_logits: Vec<f32>,
     pub octave_probs: Vec<f32>,
+    pub phase_logits: Option<Vec<f32>>,
+    pub phase_probs: Option<Vec<f32>>,
 }
 
 /// Auxiliary score metadata matching Python `ScoreResult.metadata` keys.

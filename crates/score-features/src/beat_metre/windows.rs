@@ -4,6 +4,9 @@ use score_domain::numeric::hanning;
 use score_domain::vocabulary::{NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS};
 use score_domain::{ScoreError, ScoreResult};
 
+/// Number of unified BeatMetre bar-phase classes (`0..=7`).
+pub const BM_NUM_PHASE_CLASSES: usize = 8;
+
 use crate::MatrixF32;
 
 use super::m1_summary::softmax_rows_f32;
@@ -41,6 +44,8 @@ pub struct BeatMetrePredictions {
     pub written_ts_probs: MatrixF32,
     pub octave_logits: MatrixF32,
     pub octave_probs: MatrixF32,
+    pub phase_logits: Option<MatrixF32>,
+    pub phase_probs: Option<MatrixF32>,
 }
 
 /// Plan overlap windows and static-shape padded batches for BeatMetre inference.
@@ -156,7 +161,39 @@ pub fn stitch_beat_metre_predictions(
     wts_windows: &[&[f64]],
     oct_windows: &[&[f64]],
 ) -> ScoreResult<BeatMetrePredictions> {
+    stitch_beat_metre_predictions_with_phase(
+        n_beats,
+        max_beats,
+        starts,
+        db_windows,
+        grp_windows,
+        wts_windows,
+        oct_windows,
+        None,
+    )
+}
+
+/// Hann-stitch per-window BeatMetre logits including optional 8-way `phase_logits [n_beats, 8]`.
+#[allow(clippy::too_many_arguments)]
+pub fn stitch_beat_metre_predictions_with_phase(
+    n_beats: usize,
+    max_beats: usize,
+    starts: &[usize],
+    db_windows: &[&[f64]],
+    grp_windows: &[&[f64]],
+    wts_windows: &[&[f64]],
+    oct_windows: &[&[f64]],
+    phase_windows: Option<&[&[f64]]>,
+) -> ScoreResult<BeatMetrePredictions> {
     if n_beats == 0 {
+        let (phase_logits, phase_probs) = if phase_windows.is_some() {
+            (
+                Some(MatrixF32::zeros(0, BM_NUM_PHASE_CLASSES)),
+                Some(MatrixF32::zeros(0, BM_NUM_PHASE_CLASSES)),
+            )
+        } else {
+            (None, None)
+        };
         return Ok(BeatMetrePredictions {
             downbeat_logits: Vec::new(),
             downbeat_probs: Vec::new(),
@@ -166,6 +203,8 @@ pub fn stitch_beat_metre_predictions(
             written_ts_probs: MatrixF32::zeros(0, NUM_WRITTEN_TS),
             octave_logits: MatrixF32::zeros(0, 3),
             octave_probs: MatrixF32::zeros(0, 3),
+            phase_logits,
+            phase_probs,
         });
     }
     let n_win = starts.len();
@@ -174,6 +213,7 @@ pub fn stitch_beat_metre_predictions(
         || grp_windows.len() != n_win
         || wts_windows.len() != n_win
         || oct_windows.len() != n_win
+        || phase_windows.is_some_and(|pw| pw.len() != n_win)
     {
         return Err(ScoreError::InvalidArgument(
             "stitch_beat_metre_predictions window count mismatch".to_string(),
@@ -185,6 +225,7 @@ pub fn stitch_beat_metre_predictions(
     let mut acc_grp = vec![0.0_f64; n_beats * NUM_PULSE_GROUPINGS];
     let mut acc_wts = vec![0.0_f64; n_beats * NUM_WRITTEN_TS];
     let mut acc_oct = vec![0.0_f64; n_beats * 3];
+    let mut acc_ph = phase_windows.map(|_| vec![0.0_f64; n_beats * BM_NUM_PHASE_CLASSES]);
     let mut acc_w = vec![0.0_f64; n_beats];
 
     let single = n_win == 1;
@@ -200,10 +241,12 @@ pub fn stitch_beat_metre_predictions(
         let grp_w = grp_windows[wi];
         let wts_w = wts_windows[wi];
         let oct_w = oct_windows[wi];
+        let ph_w_opt = phase_windows.map(|pw| pw[wi]);
         if db_w.len() < ln
             || grp_w.len() < ln * NUM_PULSE_GROUPINGS
             || wts_w.len() < ln * NUM_WRITTEN_TS
             || oct_w.len() < ln * 3
+            || ph_w_opt.is_some_and(|pw| pw.len() < ln * BM_NUM_PHASE_CLASSES)
         {
             return Err(ScoreError::InvalidArgument(format!(
                 "window {wi} buffer too small for length {ln}"
@@ -227,6 +270,12 @@ pub fn stitch_beat_metre_predictions(
             }
             for c in 0..3 {
                 acc_oct[out_i * 3 + c] += oct_w[j * 3 + c] * w;
+            }
+            if let (Some(ref mut ph_dst), Some(ph_w)) = (&mut acc_ph, ph_w_opt) {
+                for c in 0..BM_NUM_PHASE_CLASSES {
+                    ph_dst[out_i * BM_NUM_PHASE_CLASSES + c] +=
+                        ph_w[j * BM_NUM_PHASE_CLASSES + c] * w;
+                }
             }
             acc_w[out_i] += w;
         }
@@ -261,6 +310,30 @@ pub fn stitch_beat_metre_predictions(
     let wts_p = softmax_rows_f32(&wts_lg, n_beats, NUM_WRITTEN_TS)?;
     let oct_p = softmax_rows_f32(&oct_lg, n_beats, 3)?;
 
+    let (phase_logits, phase_probs) = if let Some(ph_acc) = acc_ph {
+        let mut ph_lg = vec![0.0_f32; n_beats * BM_NUM_PHASE_CLASSES];
+        for i in 0..n_beats {
+            let w_safe = acc_w[i].max(1e-6);
+            for c in 0..BM_NUM_PHASE_CLASSES {
+                ph_lg[i * BM_NUM_PHASE_CLASSES + c] =
+                    (ph_acc[i * BM_NUM_PHASE_CLASSES + c] / w_safe) as f32;
+            }
+        }
+        let ph_p = softmax_rows_f32(&ph_lg, n_beats, BM_NUM_PHASE_CLASSES)?;
+        // Derive downbeat probability/logit consistently from unified phase class 0.
+        for i in 0..n_beats {
+            let p0 = (ph_p[i * BM_NUM_PHASE_CLASSES] as f64).clamp(1e-6, 1.0 - 1e-6);
+            db_p[i] = p0 as f32;
+            db_lg[i] = (p0 / (1.0 - p0)).ln() as f32;
+        }
+        (
+            Some(MatrixF32::from_vec(ph_lg, n_beats, BM_NUM_PHASE_CLASSES)?),
+            Some(MatrixF32::from_vec(ph_p, n_beats, BM_NUM_PHASE_CLASSES)?),
+        )
+    } else {
+        (None, None)
+    };
+
     Ok(BeatMetrePredictions {
         downbeat_logits: db_lg,
         downbeat_probs: db_p,
@@ -270,5 +343,7 @@ pub fn stitch_beat_metre_predictions(
         written_ts_probs: MatrixF32::from_vec(wts_p, n_beats, NUM_WRITTEN_TS)?,
         octave_logits: MatrixF32::from_vec(oct_lg, n_beats, 3)?,
         octave_probs: MatrixF32::from_vec(oct_p, n_beats, 3)?,
+        phase_logits,
+        phase_probs,
     })
 }

@@ -84,6 +84,7 @@ _CANONICAL_MODEL_IO_VARIANTS: Dict[str, Dict[str, Tuple[Tuple[str, ...], ...]]] 
         "input_names": (("x_beats", "valid_mask"),),
         "output_names": (
             ("downbeat_logits", "grouping_logits", "octave_logits", "written_ts_logits"),
+            ("downbeat_logits", "grouping_logits", "octave_logits", "phase_logits", "written_ts_logits"),
         ),
     },
     "model2_pass1": {
@@ -96,8 +97,8 @@ _CANONICAL_MODEL_IO_VARIANTS: Dict[str, Dict[str, Tuple[Tuple[str, ...], ...]]] 
     "model2_pass2": {
         "input_names": (("x", "valid_mask"),),
         "output_names": (
-            ("duration_log_q", "duration_logits", "spelling_logits", "voice_logits"),
-            ("duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"),
+            ("duration_logits", "voice_logits"),
+            ("duration_logits", "ottava_logits", "voice_logits"),
         ),
     },
 }
@@ -425,12 +426,20 @@ def load_and_validate_runtime_config(mlir_dir: Path) -> Dict[str, Any]:
             f"{fs_vals['model2_pass1_dim']}"
         )
     if "beat_metre_transformer" in parsed_shapes:
-        bm_in_sh = parsed_shapes["beat_metre_transformer"][0]
+        bm_in_sh, bm_out_sh = parsed_shapes["beat_metre_transformer"]
         if "x_beats" not in bm_in_sh or bm_in_sh["x_beats"][-1] != fs_vals["beat_metre_feature_dim"]:
             raise ValueError(
                 f"{cfg_path}: models.beat_metre_transformer input 'x_beats' dim mismatches "
                 f"feature_schema.beat_metre_feature_dim={fs_vals['beat_metre_feature_dim']}"
             )
+        if "phase_logits" in bm_out_sh:
+            ph_sh = bm_out_sh["phase_logits"]
+            max_b = bm_in_sh["x_beats"][1]
+            if len(ph_sh) != 3 or ph_sh[1] != max_b or ph_sh[2] != 8:
+                raise ValueError(
+                    f"{cfg_path}: models.beat_metre_transformer output 'phase_logits' shape={ph_sh} "
+                    f"expected [B, {max_b}, 8]"
+                )
     p2_in_sh = parsed_shapes["model2_pass2"][0]
     p2_base_dim = p1_out_sh["hidden"][-1] if "hidden" in p1_out_sh else fs_vals["model2_pass1_dim"]
     if "x" not in p2_in_sh or p2_in_sh["x"][-1] != p2_base_dim + fs_vals["model2_pass2_extra_dim"]:

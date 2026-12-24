@@ -298,6 +298,44 @@ def test_validate_only_accepts_v1_1_standalone_contract(tmp_path: Path, capsys):
     assert models["beat_metre_transformer"]["weight_quantize"] == "none"
     assert models["model1_long_beat_tracker:XS"]["weight_quantize"] == "int8"
     assert models["model2_pass1"]["weight_quantize"] == "int8"
+
+
+def test_validate_only_accepts_v2_0_0_contract(tmp_path: Path, capsys):
+    mlir_dir = tmp_path / "v200"
+    mlir_dir.mkdir(parents=True, exist_ok=True)
+    cfg = json.loads(_native.default_runtime_config_v2_json())
+    assert cfg["model_bundle_id"] == "v2.0.0"
+    assert cfg["feature_schema"]["model2_pass2_extra_dim"] == 38
+    assert cfg["beat_metre"]["downbeat_logit_bias"] == pytest.approx(0.0)
+    assert cfg["beat_metre"]["nom1_blend_weight"] == pytest.approx(0.35)
+    assert cfg["beat_metre_refiner"]["metre_change_cost"] == pytest.approx(160.0)
+    assert cfg["beat_metre_refiner"]["phase_bpb_log_bonus"] == pytest.approx(1.0)
+    for _key, meta in cfg["models"].items():
+        in_specs = [(meta["input_shapes"][n], _DT_TO_MLIR[meta["dtypes"][n]]) for n in meta["input_names"]]
+        out_specs = [(meta["output_shapes"][n], _DT_TO_MLIR[meta["dtypes"][n]]) for n in meta["output_names"]]
+        (mlir_dir / meta["file"]).write_text(_make_stub_mlir(in_specs, out_specs), encoding="utf-8")
+    (mlir_dir / "runtime_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    convert_coreml.main(["--mlir-dir", str(mlir_dir), "--validate-only"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "ok"
+    models = {m["model_key"]: m for m in out["models"]}
+    assert len(models) == 7
+    assert "model1_beat_tracker" not in models
+    assert models["beat_metre_transformer"]["fp16"] is False
+    assert cfg["models"]["beat_metre_transformer"]["output_names"] == [
+        "downbeat_logits",
+        "grouping_logits",
+        "octave_logits",
+        "phase_logits",
+        "written_ts_logits",
+    ]
+    assert cfg["models"]["model2_pass2"]["input_shapes"]["x"] == [1, 512, 102]
+    assert cfg["models"]["model2_pass2"]["output_names"] == [
+        "duration_logits",
+        "ottava_logits",
+        "voice_logits",
+    ]
     assert models["model2_pass2"]["weight_quantize"] == "int8"
 
 
@@ -603,3 +641,17 @@ def test_review_fixes_replay_partial_override_calibration_and_guards(tmp_path: P
             expected_shapes={"voice_logits": [1, 512, 514]},
             model_label="m2_p2",
         )
+
+
+def test_validate_only_rejects_bad_phase_logits_dim(tmp_path: Path) -> None:
+    mlir_dir = tmp_path / "bad_v2"
+    mlir_dir.mkdir(parents=True, exist_ok=True)
+    cfg = json.loads(_native.default_runtime_config_v2_json())
+    cfg["models"]["beat_metre_transformer"]["output_shapes"]["phase_logits"] = [1, 1024, 7]
+    for _key, meta in cfg["models"].items():
+        in_specs = [(meta["input_shapes"][n], _DT_TO_MLIR[meta["dtypes"][n]]) for n in meta["input_names"]]
+        out_specs = [(meta["output_shapes"][n], _DT_TO_MLIR[meta["dtypes"][n]]) for n in meta["output_names"]]
+        (mlir_dir / meta["file"]).write_text(_make_stub_mlir(in_specs, out_specs), encoding="utf-8")
+    (mlir_dir / "runtime_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="phase_logits"):
+        convert_coreml.load_and_validate_runtime_config(mlir_dir)

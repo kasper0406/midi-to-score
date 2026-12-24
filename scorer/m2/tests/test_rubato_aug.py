@@ -1,37 +1,21 @@
-"""Unit and invariant tests for Wave 1C counterfactual rubato synthesis, corruption & provenance."""
+"""Unit and invariant tests for Wave 1C counterfactual rubato synthesis & corruption."""
 
 from __future__ import annotations
 
-import hashlib
-import json
-from pathlib import Path
 from typing import List, Tuple
 
 import numpy as np
 import pytest
-from flax import nnx
 
 from scorer.m2.features import build_model1_targets, encode_piece_frames
-from scorer.m2.renderer.expressive_renderer_nnx import (
-    ExpressiveRendererConfig,
-    ExpressiveRendererNNX,
-    save_renderer_checkpoint,
-)
 from scorer.m2.rubato_aug import (
-    PROVENANCE_CLEAN,
-    PROVENANCE_LEAKED,
-    PROVENANCE_UNVERIFIED,
-    CounterfactualPair,
-    RendererProvenanceError,
     RubatoTrajectoryConfig,
     ScorePedal,
     TranscriptionCorruptionConfig,
-    audit_renderer_checkpoint_provenance,
     corrupt_performance,
     sample_accelerando_rubato_ibis,
     select_sparse_attack_beat_span,
     synthesize_counterfactual_pair,
-    synthesize_renderer_counterfactual_pair,
 )
 from scorer.m2.synth import (
     ScoreBar,
@@ -381,178 +365,6 @@ def test_synth_py_backward_compat_and_opt_in_hooks() -> None:
     )
     _assert_perf_invariants(p_corr_only, notes)
     assert any(s is None for s in p_corr_only.perf_to_score_idx)
-
-
-def test_provenance_audit_and_renderer_guard(tmp_path: Path) -> None:
-    # 1. Verify synthetic manifest & tiny dummy renderer checkpoint enforcement (all 3 verdicts)
-    manifest_p = tmp_path / "manifest.json"
-    manifest = {
-        "schema_version": 1,
-        "rows": [
-            {"piece_id": "t1", "split": "train", "canonical_work_id": "bach::wtc_1", "source_score_id": "t1.xml"},
-            {"piece_id": "t2", "split": "train", "canonical_work_id": "mozart::k545", "source_score_id": "t2.xml"},
-            {"piece_id": "d1", "split": "internal_dev", "canonical_work_id": "chopin::op28_4", "source_score_id": "d1.xml"},
-            {"piece_id": "e1", "split": "heldout_eval", "canonical_work_id": "beethoven::op13", "source_score_id": "e1.xml"},
-        ],
-    }
-    manifest_p.write_text(json.dumps(manifest), encoding="utf-8")
-    man_sha = hashlib.sha256(manifest_p.read_bytes()).hexdigest()
-
-    cfg = ExpressiveRendererConfig(
-        max_notes=64, max_beats=32, d_model=32, num_heads=2, num_note_layers=1, num_beat_layers=1, ffn_mult=2
-    )
-    model = ExpressiveRendererNNX(cfg, rngs=nnx.Rngs(0))
-    bars, notes = _make_dense_piano_score(num_bars=4)
-
-    # Case A: Unverified checkpoint (matches expressive_renderer_v1_run extra schema without provenance)
-    ckpt_unver = tmp_path / "renderer_unverified.pkl"
-    save_renderer_checkpoint(ckpt_unver, model, cfg, {"step": 1500, "n_params": 123})
-    aud_unver = audit_renderer_checkpoint_provenance(ckpt_unver, manifest_p)
-    assert aud_unver.verdict == PROVENANCE_UNVERIFIED
-    with pytest.raises(RendererProvenanceError):
-        synthesize_renderer_counterfactual_pair(ckpt_unver, manifest_p, bars, notes, np.random.default_rng(1))
-
-    # Case B: Leaked checkpoint (overlap with internal_dev or heldout_eval) -> ALWAYS refused even with override!
-    ckpt_leak = tmp_path / "renderer_leaked.pkl"
-    save_renderer_checkpoint(
-        ckpt_leak,
-        model,
-        cfg,
-        {
-            "step": 1500,
-            "manifest_sha256": man_sha,
-            "train_canonical_work_ids": ["bach::wtc_1", "beethoven::op13"],
-        },
-    )
-    aud_leak = audit_renderer_checkpoint_provenance(ckpt_leak, manifest_p)
-    assert aud_leak.verdict == PROVENANCE_LEAKED
-    assert aud_leak.overlap_heldout_count == 1
-    with pytest.raises(RendererProvenanceError):
-        synthesize_renderer_counterfactual_pair(
-            ckpt_leak, manifest_p, bars, notes, np.random.default_rng(1), allow_unverified_provenance=True
-        )
-
-    # Case B2: Leaked checkpoint with internal_dev overlap -> also PROVENANCE_LEAKED!
-    ckpt_leak_dev = tmp_path / "renderer_leaked_dev.pkl"
-    save_renderer_checkpoint(
-        ckpt_leak_dev,
-        model,
-        cfg,
-        {
-            "step": 1500,
-            "manifest_sha256": man_sha,
-            "train_canonical_work_ids": ["bach::wtc_1", "chopin::op28_4"],
-        },
-    )
-    aud_leak_dev = audit_renderer_checkpoint_provenance(ckpt_leak_dev, manifest_p)
-    assert aud_leak_dev.verdict == PROVENANCE_LEAKED
-    assert aud_leak_dev.overlap_internal_dev_count == 1
-
-    # Case B3: External shards without protected_works_fingerprint OR without external_canonical_work_ids -> PROVENANCE_UNVERIFIED
-    from scorer.m2.pdmx_filter import compute_protected_works_fingerprint
-
-    ckpt_ext_unver = tmp_path / "renderer_ext_unver.pkl"
-    save_renderer_checkpoint(
-        ckpt_ext_unver,
-        model,
-        cfg,
-        {
-            "step": 1500,
-            "manifest_sha256": man_sha,
-            "train_canonical_work_ids": ["bach::wtc_1"],
-            "extra_aligned_dir": "/some/external/dir",
-            "protected_works_fingerprint": compute_protected_works_fingerprint(manifest_p, splits=("heldout_eval", "internal_dev")),
-        },
-    )
-    assert audit_renderer_checkpoint_provenance(ckpt_ext_unver, manifest_p).verdict == PROVENANCE_UNVERIFIED
-
-    # Case B4: Unrecognized work IDs absent from manifest['train'] -> PROVENANCE_UNVERIFIED (never PROVENANCE_CLEAN!)
-    ckpt_unknown = tmp_path / "renderer_unknown_wid.pkl"
-    save_renderer_checkpoint(
-        ckpt_unknown,
-        model,
-        cfg,
-        {
-            "step": 1500,
-            "manifest_sha256": man_sha,
-            "train_canonical_work_ids": ["bach::wtc_1", "unknown_composer::misspelled_piece"],
-        },
-    )
-    assert audit_renderer_checkpoint_provenance(ckpt_unknown, manifest_p).verdict == PROVENANCE_UNVERIFIED
-
-    # Case B5: Unrelated history_path WITHOUT matching checkpoint_sha256 CANNOT upgrade an unverified checkpoint
-    fake_hist = tmp_path / "other_train_history.json"
-    fake_hist.write_text(
-        json.dumps(
-            {
-                "checkpoint_sha256": "0" * 64,
-                "manifest_sha256": man_sha,
-                "train_canonical_work_ids": ["bach::wtc_1", "mozart::k545"],
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert audit_renderer_checkpoint_provenance(ckpt_unver, manifest_p, history_path=fake_hist).verdict == PROVENANCE_UNVERIFIED
-
-    # Case C: Clean checkpoint (train-only + matching manifest_sha256) -> PROVENANCE_CLEAN & renders validly!
-    ckpt_clean = tmp_path / "renderer_clean.pkl"
-    save_renderer_checkpoint(
-        ckpt_clean,
-        model,
-        cfg,
-        {
-            "step": 1500,
-            "manifest_sha256": man_sha,
-            "train_canonical_work_ids": ["bach::wtc_1", "mozart::k545"],
-        },
-    )
-    aud_clean = audit_renderer_checkpoint_provenance(ckpt_clean, manifest_p)
-    assert aud_clean.verdict == PROVENANCE_CLEAN
-
-    # Bound history matching ckpt_clean SHA that leaks or conflicts must be caught!
-    clean_sha = hashlib.sha256(ckpt_clean.read_bytes()).hexdigest()
-    bound_leak_hist = tmp_path / "bound_leak_hist.json"
-    bound_leak_hist.write_text(
-        json.dumps(
-            {
-                "checkpoint_sha256": clean_sha,
-                "manifest_sha256": man_sha,
-                "train_canonical_work_ids": ["bach::wtc_1", "beethoven::op13"],
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert audit_renderer_checkpoint_provenance(ckpt_clean, manifest_p, history_path=bound_leak_hist).verdict == PROVENANCE_LEAKED
-
-    bound_conflict_hist = tmp_path / "bound_conflict_hist.json"
-    bound_conflict_hist.write_text(
-        json.dumps(
-            {
-                "checkpoint_sha256": clean_sha,
-                "manifest_sha256": man_sha,
-                "train_canonical_work_ids": ["bach::wtc_1"],
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert audit_renderer_checkpoint_provenance(ckpt_clean, manifest_p, history_path=bound_conflict_hist).verdict == PROVENANCE_UNVERIFIED
-    pair = synthesize_renderer_counterfactual_pair(ckpt_clean, manifest_p, bars, notes, np.random.default_rng(2))
-    assert isinstance(pair, CounterfactualPair)
-    _assert_perf_invariants(pair.steady, notes)
-    _assert_perf_invariants(pair.expressive, notes)
-
-    # 2. If real repository checkpoint & manifest exist, verify real provenance verdict is PROVENANCE_UNVERIFIED and refused
-    real_ckpt = Path(
-        "/home/knielsen/.gemini/antigravity-cli/scratch/midi-to-score/scorer/results/m2/expressive_renderer_v1_run/expressive_renderer_best.pkl"
-    )
-    real_man = Path(
-        "/home/knielsen/.gemini/antigravity-cli/scratch/midi-to-score/scorer/results/m2/asap_splits_manifest.json"
-    )
-    if real_ckpt.is_file() and real_man.is_file():
-        real_aud = audit_renderer_checkpoint_provenance(real_ckpt, real_man)
-        assert real_aud.verdict == PROVENANCE_UNVERIFIED
-        with pytest.raises(RendererProvenanceError):
-            synthesize_renderer_counterfactual_pair(real_ckpt, real_man, bars, notes, np.random.default_rng(1))
 
 
 def test_edge_cases_empty_and_tiny_scores() -> None:

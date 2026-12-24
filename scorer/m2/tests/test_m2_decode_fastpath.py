@@ -868,7 +868,6 @@ def _ref_decode_durations_and_voices_coupled(
     onset_beats: np.ndarray,
     staff_ids: np.ndarray,
     duration_logits: np.ndarray,
-    duration_log_q: np.ndarray,
     is_grace: np.ndarray,
     qnotes: List[QuantizedNote],
     *,
@@ -879,8 +878,6 @@ def _ref_decode_durations_and_voices_coupled(
     pedals: Optional[Sequence[PedalInterval]] = None,
     offset_semantics: float = 0.0,
     top_k: int = 4,
-    reg_weight: float = 0.0,
-    reg_sigma: float = 0.35,
     lane_next_onset_bonus: float = 2.20,
     pedal_lane_next_onset_bonus: Optional[float] = 2.90,
     bar_fill_bonus: float = 0.50,
@@ -899,8 +896,8 @@ def _ref_decode_durations_and_voices_coupled(
     if n == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=bool), np.empty(0, dtype=np.int32)
     cand_info = compute_duration_candidates(
-        notes, grid, onset_beats, duration_logits, duration_log_q, is_grace,
-        pedals=pedals, offset_semantics=offset_semantics, reg_weight=reg_weight, reg_sigma=reg_sigma, top_k=top_k,
+        notes, grid, onset_beats, duration_logits, is_grace,
+        pedals=pedals, offset_semantics=offset_semantics, top_k=top_k,
     )
     init_durs = cand_info["top_k_durs"][:, 0]
     is_grace_out = cand_info["is_grace_out"]
@@ -1175,13 +1172,13 @@ def test_coupled_decode_full_parity_and_skip_behavior() -> None:
         qn_opt = copy.deepcopy(case["qnotes"])
         out_ref = _ref_decode_durations_and_voices_coupled(
             case["notes"], case["grid"], case["onset_beats"], case["staff_ids"],
-            case["dur_logits"], case["dur_log_q"], case["is_grace"], qn_ref,
+            case["dur_logits"], case["is_grace"], qn_ref,
             acc_v_spec=case["v_spec"], voice_lookback_logp=case["v_lb"],
             pedals=case["pedals"], chord_dur_pool_w=0.25 if (seed_idx % 3 == 0) else 0.0,
         )
         out_opt = decode_durations_and_voices_coupled(
             case["notes"], case["grid"], case["onset_beats"], case["staff_ids"],
-            case["dur_logits"], case["dur_log_q"], case["is_grace"], qn_opt,
+            case["dur_logits"], case["is_grace"], qn_opt,
             acc_v_spec=case["v_spec"], voice_lookback_logp=case["v_lb"],
             pedals=case["pedals"], chord_dur_pool_w=0.25 if (seed_idx % 3 == 0) else 0.0,
         )
@@ -1195,7 +1192,7 @@ def test_coupled_decode_full_parity_and_skip_behavior() -> None:
     qn_s_opt = copy.deepcopy(case_skip["qnotes"])
     out_sr = _ref_decode_durations_and_voices_coupled(
         case_skip["notes"], case_skip["grid"], case_skip["onset_beats"], case_skip["staff_ids"],
-        case_skip["dur_logits"], case_skip["dur_log_q"], case_skip["is_grace"], qn_s_ref,
+        case_skip["dur_logits"], case_skip["is_grace"], qn_s_ref,
         acc_v_spec=case_skip["v_spec"], voice_lookback_logp=case_skip["v_lb"],
         lane_next_onset_bonus=0.0, bar_fill_bonus=0.0, lane_overlap_pen=0.0,
     )
@@ -1209,7 +1206,7 @@ def test_coupled_decode_full_parity_and_skip_behavior() -> None:
     with patch.object(m2d, "assign_voices_structured", side_effect=_spy_assign):
         out_so = decode_durations_and_voices_coupled(
             case_skip["notes"], case_skip["grid"], case_skip["onset_beats"], case_skip["staff_ids"],
-            case_skip["dur_logits"], case_skip["dur_log_q"], case_skip["is_grace"], qn_s_opt,
+            case_skip["dur_logits"], case_skip["is_grace"], qn_s_opt,
             acc_v_spec=case_skip["v_spec"], voice_lookback_logp=case_skip["v_lb"],
             lane_next_onset_bonus=0.0, bar_fill_bonus=0.0, lane_overlap_pen=0.0,
         )
@@ -1251,7 +1248,7 @@ def test_coupled_decode_full_parity_and_skip_behavior() -> None:
     qn_p_ref = copy.deepcopy(qn_st1_tmpl)
     qn_p_opt = copy.deepcopy(qn_st1_tmpl)
     out_pr = _ref_decode_durations_and_voices_coupled(
-        notes_st1, grid_st1, on_b_st1, st_st1, dur_lg_st1, dur_lq_st1, is_gr_st1, qn_p_ref,
+        notes_st1, grid_st1, on_b_st1, st_st1, dur_lg_st1, is_gr_st1, qn_p_ref,
         acc_v_spec=v_spec_st1, voice_lookback_logp=v_lb_st1,
         lane_next_onset_bonus=5.0, bar_fill_bonus=0.0, lane_overlap_pen=5.0,
     )
@@ -1263,7 +1260,7 @@ def test_coupled_decode_full_parity_and_skip_behavior() -> None:
 
     with patch.object(m2d, "assign_voices_structured", side_effect=_spy_assign2):
         out_po = decode_durations_and_voices_coupled(
-            notes_st1, grid_st1, on_b_st1, st_st1, dur_lg_st1, dur_lq_st1, is_gr_st1, qn_p_opt,
+            notes_st1, grid_st1, on_b_st1, st_st1, dur_lg_st1, is_gr_st1, qn_p_opt,
             acc_v_spec=v_spec_st1, voice_lookback_logp=v_lb_st1,
             lane_next_onset_bonus=5.0, bar_fill_bonus=0.0, lane_overlap_pen=5.0,
         )

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""macOS Core ML vs JAX FP32 parity verifier for MidiToScore v1.2.0 (and v1.1.0 / v1.0.0) bundles.
+"""macOS Core ML vs JAX FP32 parity verifier for MidiToScore v2.0.0 (and v1.2.0 / v1.1.0 / v1.0.0) bundles.
 
 Verifies `MidiToScore_BeatTrackerLong.mlpackage` (multifunction XS/S/M/L or standalone packages),
 optional `MidiToScore_BeatTracker.mlpackage` (`M1_v13`, present in v1.0.0 bundles),
@@ -276,10 +276,8 @@ def verify_bundle(
         rc_models,
         "model2_pass2",
         {
-            "duration_log_q": [1, 512],
             "duration_logits": [1, 512, 25],
             "ottava_logits": [1, 512, 3],
-            "spelling_logits": [1, 512, 7],
             "voice_logits": [1, 512, 514],
         },
     )
@@ -291,8 +289,10 @@ def verify_bundle(
 
     report["total_packages_mib"] = round(sum(report["package_sizes_mib"].values()), 3)
 
-    # 5. Optional fixture numerical parity check (when fixtures pickle is present)
-    if fixtures_path is not None and fixtures_path.is_file():
+    # 5. Optional fixture numerical parity check (fails closed if path provided but missing)
+    if fixtures_path is not None:
+        if not fixtures_path.is_file():
+            raise FileNotFoundError(f"Parity fixture file not found: {fixtures_path}")
         pl = pickle.loads(fixtures_path.read_bytes())
         fx = pl["fixtures"][0]
         bm_in = np.zeros((1, 1024, 138), dtype=np.float32)
@@ -302,9 +302,14 @@ def verify_bundle(
         bm_in[0, :nb] = src[:nb]
         bm_m[0, :nb] = 1.0
         bm_pred = bm_model.predict({"x_beats": bm_in, "valid_mask": bm_m})
+        bm_ref_keys = ["downbeat_logits", "grouping_logits", "written_ts_logits", "octave_logits"]
+        if "phase_logits" in bm_exp:
+            if "phase_logits" not in fx["bm_ens_full"]:
+                raise KeyError("Parity fixture missing required 'phase_logits' for phase-head BeatMetre bundle")
+            bm_ref_keys.append("phase_logits")
         bm_ref = {
             k: np.asarray(fx["bm_ens_full"][k], dtype=np.float32)[:nb]
-            for k in ("downbeat_logits", "grouping_logits", "written_ts_logits", "octave_logits")
+            for k in bm_ref_keys
         }
         bm_pred_sl = {k: np.asarray(bm_pred[k], dtype=np.float32)[0, :nb] for k in bm_ref}
         bm_errs = _check_finite_and_stats(bm_pred_sl, bm_ref, model_label="beat_metre_fixture")
@@ -323,12 +328,15 @@ def verify_bundle(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Verify iOS Core ML v1.2.0/v1.1.0/v1.0.0 parity and package sizes on macOS.")
+    p = argparse.ArgumentParser(description="Verify iOS Core ML v2.0.0/v1.2.0/v1.1.0/v1.0.0 parity and package sizes on macOS.")
     p.add_argument("--coreml-dir", type=Path, required=True)
     p.add_argument("--runtime-config", type=Path, default=None)
     p.add_argument("--fixtures", type=Path, default=None)
+    p.add_argument("--strict-fixtures", action="store_true", help="Require --fixtures to be supplied.")
     p.add_argument("--compute-units", type=str, default="ALL", choices=("ALL", "CPU_AND_GPU", "CPU_ONLY"))
     args = p.parse_args()
+    if args.strict_fixtures and args.fixtures is None:
+        p.error("--strict-fixtures requires --fixtures")
     rep = verify_bundle(
         args.coreml_dir,
         args.fixtures,

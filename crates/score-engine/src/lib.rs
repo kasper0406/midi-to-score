@@ -64,6 +64,14 @@ pub fn default_runtime_config_v1_2_json() -> ScoreResult<String> {
     serde_json::to_string_pretty(&cfg).map_err(|e| ScoreError::ConfigError(e.to_string()))
 }
 
+/// Serialize the `v2.0.0` (standalone `Model1Long` YaRN, 8-class bar-phase `BeatMetre`, `A_prim_dn|ph48`,
+/// 38-dim 3-output `Model2`) [`RuntimeConfig`] v2 to pretty JSON.
+pub fn default_runtime_config_v2_json() -> ScoreResult<String> {
+    let cfg = RuntimeConfig::v2_0_0_default();
+    cfg.validate()?;
+    serde_json::to_string_pretty(&cfg).map_err(|e| ScoreError::ConfigError(e.to_string()))
+}
+
 /// Deserialize and validate a [`RuntimeConfig`] JSON string (v2 schema, defaults for missing fields).
 pub fn parse_runtime_config_json(json_str: &str) -> ScoreResult<RuntimeConfig> {
     let cfg: RuntimeConfig =
@@ -227,7 +235,7 @@ mod tests {
     use super::*;
     use score_domain::vocabulary::{
         M1_GLOBAL_DIM, M2_WINDOW_NOTES, NUM_DURATION_CLASSES, NUM_EVENT_CLASSES, NUM_IBI_BINS,
-        NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS, NUM_SPELLING_STEPS,
+        NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS,
         NUM_WRITTEN_TS,
     };
 
@@ -316,6 +324,7 @@ mod tests {
                     grouping_logits: vec![0.0_f32; bs * sl * NUM_PULSE_GROUPINGS],
                     written_ts_logits: vec![0.0_f32; bs * sl * NUM_WRITTEN_TS],
                     octave_logits: oct,
+                    phase_logits: None,
                 }
             }
             ModelKind::Model2Pass1 => {
@@ -346,8 +355,6 @@ mod tests {
                 let v_dim = M2_WINDOW_NOTES + 2;
                 ModelOutputs::Model2Pass2 {
                     duration_logits: dur,
-                    duration_log_q: vec![0.0_f32; bs * M2_WINDOW_NOTES],
-                    spelling_logits: vec![0.0_f32; bs * M2_WINDOW_NOTES * NUM_SPELLING_STEPS],
                     voice_logits: vec![0.0_f32; bs * M2_WINDOW_NOTES * v_dim],
                     ottava_logits: Some(vec![0.0_f32; bs * M2_WINDOW_NOTES * NUM_OTTAVA_CLASSES]),
                 }
@@ -529,11 +536,6 @@ mod tests {
                                     0.0_f32;
                                     bs * M2_WINDOW_NOTES * NUM_DURATION_CLASSES
                                 ],
-                                duration_log_q: vec![0.0_f32; bs * M2_WINDOW_NOTES],
-                                spelling_logits: vec![
-                                    0.0_f32;
-                                    bs * M2_WINDOW_NOTES * NUM_SPELLING_STEPS
-                                ],
                                 voice_logits: vec![0.0_f32; bs * M2_WINDOW_NOTES * bad_v_dim],
                                 ottava_logits: None,
                             },
@@ -676,6 +678,7 @@ mod tests {
                     grouping_logits: grp,
                     written_ts_logits: wts,
                     octave_logits: oct,
+                    phase_logits: None,
                 }
             }
             ModelKind::Model2Pass1 => {
@@ -729,8 +732,6 @@ mod tests {
                 let v_dim = M2_WINDOW_NOTES + 2;
                 ModelOutputs::Model2Pass2 {
                     duration_logits: dur,
-                    duration_log_q: vec![0.0_f32; bs * M2_WINDOW_NOTES],
-                    spelling_logits: vec![0.0_f32; bs * M2_WINDOW_NOTES * NUM_SPELLING_STEPS],
                     voice_logits: vec![0.0_f32; bs * M2_WINDOW_NOTES * v_dim],
                     ottava_logits: Some(vec![0.0_f32; bs * M2_WINDOW_NOTES * NUM_OTTAVA_CLASSES]),
                 }
@@ -1586,6 +1587,7 @@ mod tests {
                                         grouping_logits: vec![0.0_f32; bs * sl * NUM_PULSE_GROUPINGS],
                                         written_ts_logits: vec![0.0_f32; bs * sl * NUM_WRITTEN_TS],
                                         octave_logits: vec![0.0_f32; bs * sl * 3],
+                                        phase_logits: None,
                                     }
                                 } else {
                                     make_dummy_output(&req)
@@ -1636,7 +1638,7 @@ mod tests {
         assert_eq!(res_sel.effective_topk_rerank, 1);
         let diff_s = res_sel.work_grid_v2.debug.get("dn_selector_score_diff").copied().unwrap();
         assert!(diff_s.is_finite());
-        let expected_win = if diff_s >= 0.0 { 1.0 } else { 0.0 };
+        let expected_win = if diff_s >= score_rhythm::LEVEL_SELECTOR_TAU { 1.0 } else { 0.0 };
         assert_eq!(res_sel.work_grid_v2.debug.get("dn_selector_winner").copied(), Some(expected_win));
 
         // Case 4: No-blend non-dedup (`nom1_blend_weight = 0.0`) -> EXACTLY 2 BM calls & exact output parity with dummy-identical eager nom1!
@@ -1699,6 +1701,7 @@ mod tests {
                                         grouping_logits: vec![0.0_f32; bs * sl * NUM_PULSE_GROUPINGS],
                                         written_ts_logits: vec![0.0_f32; bs * sl * NUM_WRITTEN_TS],
                                         octave_logits: vec![0.0_f32; bs * sl * 3],
+                                        phase_logits: None,
                                     }
                                 }
                                 _ => make_dummy_output(&req),
@@ -1752,8 +1755,8 @@ mod tests {
         scfg.has_model2 = true;
         let notes: Vec<NoteEvent> = (0..48)
             .map(|i| NoteEvent {
-                onset_sec: 0.16 * i as f64,
-                offset_sec: 0.16 * i as f64 + 0.14,
+                onset_sec: 0.30 * i as f64,
+                offset_sec: 0.30 * i as f64 + 0.24,
                 pitch: if i % 4 == 0 { 48 } else { 60 + (i % 5) },
                 velocity: if i % 2 == 0 { 95 } else { 70 },
                 note_id: format!("fb_{i}"),
@@ -1778,15 +1781,23 @@ mod tests {
                             let mut ev = vec![0.0_f32; bs * sl * NUM_EVENT_CLASSES];
                             let mut ibi = vec![-6.0_f32; bs * sl * NUM_IBI_BINS_55];
                             for b in 0..bs {
-                                for f in (0..sl).step_by(8) {
+                                for f in 0..sl {
+                                    ev[(b * sl + f) * NUM_EVENT_CLASSES] = 4.5;
+                                }
+                                for f in (0..sl).step_by(15) {
                                     let idx = (b * sl + f) * NUM_EVENT_CLASSES;
-                                    let step = f / 8;
-                                    ev[idx + if step % 4 == 0 { 2 } else { 1 }] =
-                                        if step % 2 == 0 { 6.0 } else { 4.2 };
+                                    let step = f / 15;
+                                    if step % 2 == 0 {
+                                        ev[idx] = 0.0;
+                                        ev[idx + if (step / 2) % 4 == 0 { 2 } else { 1 }] = 3.0;
+                                    } else {
+                                        ev[idx] = 4.5;
+                                        ev[idx + 1] = 3.5;
+                                    }
                                 }
                                 for f in 0..sl {
-                                    ibi[(b * sl + f) * NUM_IBI_BINS_55 + 2] = 4.2;
-                                    ibi[(b * sl + f) * NUM_IBI_BINS_55 + 14] = 4.5;
+                                    ibi[(b * sl + f) * NUM_IBI_BINS_55 + 11] = 4.0;
+                                    ibi[(b * sl + f) * NUM_IBI_BINS_55 + 23] = 4.2;
                                 }
                             }
                             let mut grp = vec![-4.0_f32; bs * tw * NUM_PULSE_GROUPINGS];
@@ -1815,8 +1826,9 @@ mod tests {
                         ModelKind::BeatMetre => {
                             let is_nom1 = req.x[116] == 0.0;
                             let n_valid = req.valid_mask.iter().filter(|&&m| m > 0.5).count();
+                            let cand_i = sess.test_pending_bm_cand_idx();
                             bm_log.push((is_nom1, n_valid));
-                            if !is_nom1 && sess.test_pending_bm_cand_idx() == Some(1) {
+                            if !is_nom1 && cand_i == Some(1) {
                                 // Inject a Downbeat lock matching candidate 0 only (>55ms from all
                                 // candidate 1 beats) right before full1 completes, so `finish_dn_selector`
                                 // runs lazy nom1 on winner 1, fails refinement on 1, then falls back to
@@ -1827,7 +1839,34 @@ mod tests {
                                     "expected distinct beats between candidate 0 and 1"
                                 );
                             }
-                            make_dummy_output(&req)
+                            let bs = req.batch_size;
+                            let sl = req.seq_len;
+                            let mut db = vec![-4.0_f32; bs * sl];
+                            let mut grp = vec![-2.5_f32; bs * sl * NUM_PULSE_GROUPINGS];
+                            let mut wts = vec![-2.5_f32; bs * sl * NUM_WRITTEN_TS];
+                            let mut oct = vec![-4.0_f32; bs * sl * 3];
+                            for b in 0..bs {
+                                for i in 0..sl {
+                                    if cand_i == Some(0) && !is_nom1 {
+                                        db[b * sl + i] = if i % 4 == 0 { 0.8 } else { -0.8 };
+                                        oct[(b * sl + i) * 3 + 2] = 5.0;
+                                        grp[(b * sl + i) * NUM_PULSE_GROUPINGS + 2] = 0.5;
+                                        wts[(b * sl + i) * NUM_WRITTEN_TS] = 0.5;
+                                    } else {
+                                        db[b * sl + i] = if i % 4 == 0 { 4.5 } else { -4.5 };
+                                        oct[(b * sl + i) * 3 + 1] = 5.0;
+                                        grp[(b * sl + i) * NUM_PULSE_GROUPINGS + 2] = 4.0;
+                                        wts[(b * sl + i) * NUM_WRITTEN_TS] = 4.0;
+                                    }
+                                }
+                            }
+                            ModelOutputs::BeatMetre {
+                                downbeat_logits: db,
+                                grouping_logits: grp,
+                                written_ts_logits: wts,
+                                octave_logits: oct,
+                                phase_logits: None,
+                            }
                         }
                         _ => make_dummy_output(&req),
                     };
@@ -1840,7 +1879,7 @@ mod tests {
         let res = sess.take_result().unwrap();
         let diff = res.work_grid_v2.debug["dn_selector_score_diff"];
         assert!(
-            diff >= 0.0,
+            diff >= score_rhythm::LEVEL_SELECTOR_TAU,
             "fixture must initially pick win_idx == 1, got diff={diff}"
         );
         assert_eq!(
@@ -1884,5 +1923,114 @@ mod tests {
         parsed_no_bm
             .validate()
             .expect("legacy JSON without beat_metre section should validate");
+    }
+
+    #[test]
+    fn v2_0_0_session_rejects_missing_phase_and_ottava_outputs() {
+        let cfg = RuntimeConfig::v2_0_0_default();
+        let scfg = SessionConfig::from_runtime_config(&cfg);
+        let eng = Engine::new(cfg);
+        let (notes, pedals) = make_synthetic_notes();
+        let mut sess = eng
+            .session_from_events(scfg, notes, pedals, Vec::new())
+            .unwrap();
+
+        let mut tested_missing_phase = false;
+        let mut tested_missing_ottava = false;
+        loop {
+            match sess.next().unwrap() {
+                NextAction::Done => break,
+                NextAction::Cancelled => panic!("unexpected cancel"),
+                NextAction::RunModel(req) => {
+                    let bs = req.batch_size;
+                    let sl = req.seq_len;
+                    let req_id = req.request_id;
+                    if req.model_kind == ModelKind::BeatMetre && !tested_missing_phase {
+                        tested_missing_phase = true;
+                        let bad = ModelOutputs::BeatMetre {
+                            downbeat_logits: vec![0.0; bs * sl],
+                            grouping_logits: vec![0.0; bs * sl * NUM_PULSE_GROUPINGS],
+                            written_ts_logits: vec![0.0; bs * sl * NUM_WRITTEN_TS],
+                            octave_logits: vec![0.0; bs * sl * 3],
+                            phase_logits: None,
+                        };
+                        let err = sess.submit(req_id, bad).unwrap_err();
+                        assert!(err.to_string().contains("phase_logits"), "{err}");
+                        // Pending request must be preserved after rejection.
+                        match sess.next().unwrap() {
+                            NextAction::RunModel(retry_req) => assert_eq!(retry_req.request_id, req_id),
+                            other => panic!("expected preserved request, got {other:?}"),
+                        }
+                    } else if req.model_kind == ModelKind::Model2Pass2 && !tested_missing_ottava {
+                        tested_missing_ottava = true;
+                        let bad = ModelOutputs::Model2Pass2 {
+                            duration_logits: vec![0.0; bs * M2_WINDOW_NOTES * NUM_DURATION_CLASSES],
+                            voice_logits: vec![0.0; bs * M2_WINDOW_NOTES * (M2_WINDOW_NOTES + 2)],
+                            ottava_logits: None,
+                        };
+                        let err = sess.submit(req_id, bad).unwrap_err();
+                        assert!(err.to_string().contains("ottava_logits"), "{err}");
+                        match sess.next().unwrap() {
+                            NextAction::RunModel(retry_req) => assert_eq!(retry_req.request_id, req_id),
+                            other => panic!("expected preserved request, got {other:?}"),
+                        }
+                    }
+                    let good = match req.model_kind {
+                        ModelKind::Model1Long => {
+                            let tw = sl / 2;
+                            let mut ev = vec![0.0_f32; bs * sl * NUM_EVENT_CLASSES];
+                            let mut ibi = vec![-6.0_f32; bs * sl * score_domain::vocabulary::NUM_IBI_BINS_55];
+                            for b in 0..bs {
+                                for f in (0..sl).step_by(25) {
+                                    ev[(b * sl + f) * NUM_EVENT_CLASSES + if (f / 25) % 4 == 0 { 2 } else { 1 }] = 6.0;
+                                }
+                                for f in 0..sl {
+                                    ibi[(b * sl + f) * score_domain::vocabulary::NUM_IBI_BINS_55 + 20] = 6.0;
+                                }
+                            }
+                            ModelOutputs::Model1 {
+                                event_logits: ev,
+                                ibi_logits: ibi,
+                                phase_sc: vec![0.0; bs * sl * 2],
+                                subframe: vec![0.0; bs * sl],
+                                subbeat_logits: Some(vec![0.0; bs * sl]),
+                                grouping_logits: vec![0.0; bs * tw * NUM_PULSE_GROUPINGS],
+                                written_ts_logits: vec![0.0; bs * tw * NUM_WRITTEN_TS],
+                                ts_change_logits: vec![-5.0; bs * tw],
+                            }
+                        }
+                        ModelKind::BeatMetre => {
+                            let mut ph = vec![-4.0_f32; bs * sl * 8];
+                            for b in 0..bs {
+                                for i in 0..sl {
+                                    ph[(b * sl + i) * 8 + (i % 4)] = 4.0;
+                                }
+                            }
+                            ModelOutputs::BeatMetre {
+                                downbeat_logits: vec![0.0; bs * sl],
+                                grouping_logits: vec![0.0; bs * sl * NUM_PULSE_GROUPINGS],
+                                written_ts_logits: vec![0.0; bs * sl * NUM_WRITTEN_TS],
+                                octave_logits: vec![0.0; bs * sl * 3],
+                                phase_logits: Some(ph),
+                            }
+                        }
+                        ModelKind::Model2Pass1 => ModelOutputs::Model2Pass1 {
+                            onset_logits: vec![0.0; bs * sl * NUM_ONSET_CLASSES],
+                            staff_logits: vec![0.0; bs * sl * 2],
+                            scale_logits: vec![0.0; bs * 3],
+                            hidden: None,
+                        },
+                        ModelKind::Model2Pass2 => ModelOutputs::Model2Pass2 {
+                            duration_logits: vec![0.0; bs * M2_WINDOW_NOTES * NUM_DURATION_CLASSES],
+                            voice_logits: vec![0.0; bs * M2_WINDOW_NOTES * (M2_WINDOW_NOTES + 2)],
+                            ottava_logits: Some(vec![0.0; bs * M2_WINDOW_NOTES * NUM_OTTAVA_CLASSES]),
+                        },
+                        ModelKind::Model1 => panic!("v2.0.0 must not request Model1"),
+                    };
+                    sess.submit(req_id, good).unwrap();
+                }
+            }
+        }
+        assert!(tested_missing_phase && tested_missing_ottava);
     }
 }

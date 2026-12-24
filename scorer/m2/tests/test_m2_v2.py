@@ -370,7 +370,7 @@ def test_coupled_voice_duration_preserves_held_bass_under_moving_eighths(tmp_pat
 
     # 1. Old uncoupled decoder truncates bass notes 0 & 4 to 0.5q (next_staff_q = 0.5q!)
     uncoupled_durs, _, _ = decode_durations_structured(
-        notes, grid, onset_beats, staff_ids, dur_logits, dur_log_q, is_grace,
+        notes, grid, onset_beats, staff_ids, dur_logits, is_grace,
         pedals=pedals, offset_semantics=0.0,
     )
     assert uncoupled_durs[0] == pytest.approx(0.5)
@@ -389,7 +389,7 @@ def test_coupled_voice_duration_preserves_held_bass_under_moving_eighths(tmp_pat
             )
         )
     coupled_durs, _, _ = decode_durations_and_voices_coupled(
-        notes, grid, onset_beats, staff_ids, dur_logits, dur_log_q, is_grace,
+        notes, grid, onset_beats, staff_ids, dur_logits, is_grace,
         qnotes, voice_logits=v_logits, full_window_pointer=False,
         pedals=pedals, offset_semantics=0.0,
     )
@@ -559,7 +559,7 @@ def test_decoder_edge_cases_second_pass_grace_pickup_three_voice_entrance_and_pe
     # 1. Empty & single-note safety + max_voices_per_staff=1 enforcement
     d_empty, g_empty, c_empty = decode_durations_and_voices_coupled(
         [], grid, np.empty(0), np.empty(0, dtype=np.int32),
-        np.empty((0, NUM_DURATION_CLASSES)), np.empty(0), np.empty(0, dtype=bool), [],
+        np.empty((0, NUM_DURATION_CLASSES)), np.empty(0, dtype=bool), [],
     )
     assert d_empty.size == 0 and g_empty.size == 0 and c_empty.size == 0
 
@@ -567,7 +567,7 @@ def test_decoder_edge_cases_second_pass_grace_pickup_three_voice_entrance_and_pe
     one_qn = [QuantizedNote("only", 60, 0.0, 0.4, 80, 0.0, 1.0, 0.0, 1.0, 1, 0.0, 4, 1, 1)]
     d1, _, _ = decode_durations_and_voices_coupled(
         one_n, grid, np.array([0.0]), np.array([0], dtype=np.int32),
-        np.zeros((1, NUM_DURATION_CLASSES), dtype=np.float32), np.zeros(1, dtype=np.float32),
+        np.zeros((1, NUM_DURATION_CLASSES), dtype=np.float32),
         np.array([False]), one_qn, max_voices_per_staff=1,
     )
     assert d1.size == 1 and one_qn[0].voice == 1
@@ -590,9 +590,9 @@ def test_decoder_edge_cases_second_pass_grace_pickup_three_voice_entrance_and_pe
         vo6 = rng.normal(size=(n6, 34)).astype(np.float32)
         for i in range(n6):
             vo6[i, i:32] = -10000.0
-        d_ret, _, _ = decode_durations_and_voices_coupled(nts6, grid, t6, st6, logits6, dl6, gr6, qns6, voice_logits=vo6)
+        d_ret, _, _ = decode_durations_and_voices_coupled(nts6, grid, t6, st6, logits6, gr6, qns6, voice_logits=vo6)
         v_fin = np.array([q.voice for q in qns6], dtype=np.int64)
-        c6 = compute_duration_candidates(nts6, grid, t6, logits6, dl6, gr6)
+        c6 = compute_duration_candidates(nts6, grid, t6, logits6, gr6)
         d_chk, _, _ = refine_durations_by_voice_lane(c6, st6, v_fin)
         np.testing.assert_allclose(d_ret, d_chk, atol=1e-9)
 
@@ -612,7 +612,7 @@ def test_decoder_edge_cases_second_pass_grace_pickup_three_voice_entrance_and_pe
     g_dl[0, idx_q] = 1.2  # 1.0q is in top-2 and matches principal gap 1.0q!
     g_dl[2, idx_q] = 3.0
     g_dlog = np.array([math.log2(0.75), -3.0, 0.0], dtype=np.float32)
-    c_gr = compute_duration_candidates(g_notes, grid, g_ob, g_dl, g_dlog, g_isg)
+    c_gr = compute_duration_candidates(g_notes, grid, g_ob, g_dl, g_isg)
     d_gr, _, _ = refine_durations_by_voice_lane(c_gr, g_st, np.ones(3, dtype=np.int64))
     assert d_gr[0] == pytest.approx(1.0)
 
@@ -627,7 +627,7 @@ def test_decoder_edge_cases_second_pass_grace_pickup_three_voice_entrance_and_pe
     pu_notes = [NoteEvent(0.0, 0.45, 67, 80, "pu0"), NoteEvent(0.5, 0.95, 72, 85, "db1")]
     pu_c = compute_duration_candidates(
         pu_notes, pu_grid, np.array([0.0, 1.0]),
-        np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32), np.zeros(2, dtype=np.float32),
+        np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32),
         np.array([False, False]),
     )
     assert pu_c["bar_rem_q"][0] == pytest.approx(1.0)
@@ -653,12 +653,12 @@ def test_decoder_edge_cases_second_pass_grace_pickup_three_voice_entrance_and_pe
     np_notes = [NoteEvent(0.0, 0.25, 48, 80, "b0"), NoteEvent(2.5, 2.9, 55, 80, "b1")]
     c_fr = compute_duration_candidates(
         np_notes, grid, np.array([0.0, 5.0]),
-        np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32), np.zeros(2, dtype=np.float32),
+        np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32),
         np.array([False, False]), pedals=nested_peds, offset_semantics=0.0,
     )
     c_ac = compute_duration_candidates(
         np_notes, grid, np.array([0.0, 5.0]),
-        np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32), np.zeros(2, dtype=np.float32),
+        np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32),
         np.array([False, False]), pedals=nested_peds, offset_semantics=1.0,
     )
     # Under nested pedal [0.0, 3.0] containing [0.2, 0.6], finger-release extends eff_sound_dur_sec to 3.0s (not 0.6s!)
@@ -708,8 +708,8 @@ def test_ios_memo_determinism_stable_sort_seq_mean_and_chunked_stitching() -> No
     tied_logits = np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32)
     tied_dlog = np.zeros(2, dtype=np.float32)
     cands = compute_duration_candidates(
-        cluster_notes[:2], grid, np.array([0.0, 1.0]), tied_logits, tied_dlog,
-        np.array([False, False]), reg_weight=0.0, top_k=3,
+        cluster_notes[:2], grid, np.array([0.0, 1.0]), tied_logits,
+        np.array([False, False]), top_k=3,
     )
     assert cands["top_k_classes"].shape == (2, 3)
     assert cands["top_k_classes"][0].tolist() == [0, 1, 2]

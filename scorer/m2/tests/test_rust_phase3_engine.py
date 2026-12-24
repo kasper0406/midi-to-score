@@ -784,39 +784,54 @@ def test_engine_preserves_runtime_dims_shape_checks_ottava_rerank_and_clefs():
             req_p2["request_id"],
             {
                 "duration_logits": np.zeros((bs2, M2_WINDOW_NOTES, 16), dtype=np.float32),
-                "duration_log_q": np.zeros((bs2, M2_WINDOW_NOTES), dtype=np.float32),
-                "spelling_logits": np.zeros((bs2, M2_WINDOW_NOTES, 7), dtype=np.float32),
                 "voice_logits": np.zeros((bs2, M2_WINDOW_NOTES, M2_WINDOW_NOTES + 2), dtype=np.float32),
             },
         )
     assert sess_p2.next()["request_id"] == req_p2["request_id"]
 
     # 2. Checkpoint ottava config applies in BOTH session engraving & deferred export
-    hi_notes = [
-        NoteEvent(1.0 + i * 0.5, 1.45 + i * 0.5, 92 + (i % 3), 82, f"hi_{i}")
-        for i in range(16)
-    ]
-    res_ott, _ = score_piece_m2(
-        hi_notes,
-        [],
-        model1=m1,
-        model1_extra={},
-        model2=m2,
-        model2_extra={"ottava": {"bias_8va": -100.0}},
-        beat_metre_model=bm,
-    )
-    assert res_ott.metadata["ottava_config"]["bias_8va"] == pytest.approx(-100.0)
-    xml_suppressed = _prepare_musicxml_render_bytes(res_ott).decode("utf-8")
-    assert "<octave-shift" not in xml_suppressed
-    res_def, _ = score_piece_m2(
-        hi_notes,
-        [],
-        model1=m1,
-        model1_extra={},
-        model2=m2,
-        beat_metre_model=bm,
-    )
-    assert "<octave-shift type=\"down\" size=\"8\"" in _prepare_musicxml_render_bytes(res_def).decode("utf-8")
+    import jax.numpy as jnp
+    from scorer.m2.vocab import DURATION_QUARTERS_VOCAB, NUM_DURATION_CLASSES
+
+    orig_staff_bias = m2.pass1.staff_head.bias[...]
+    orig_ott_bias = m2.pass2.ottava_head.bias[...] if m2.pass2.ottava_head is not None else None
+    orig_dur_bias = m2.pass2.duration_head.bias[...]
+    m2.pass1.staff_head.bias[...] = jnp.array([5.0, -5.0], dtype=jnp.float32)
+    if m2.pass2.ottava_head is not None:
+        m2.pass2.ottava_head.bias[...] = jnp.array([-5.0, 5.0, -5.0], dtype=jnp.float32)
+    idx_2q = DURATION_QUARTERS_VOCAB.index(2.0)
+    m2.pass2.duration_head.bias[...] = jnp.full((NUM_DURATION_CLASSES,), -5.0, dtype=jnp.float32).at[idx_2q].set(5.0)
+    try:
+        hi_notes = [
+            NoteEvent(1.0 + i * 0.5, 1.45 + i * 0.5, 92 + (i % 3), 82, f"hi_{i}")
+            for i in range(16)
+        ]
+        res_ott, _ = score_piece_m2(
+            hi_notes,
+            [],
+            model1=m1,
+            model1_extra={},
+            model2=m2,
+            model2_extra={"ottava": {"bias_8va": -100.0}},
+            beat_metre_model=bm,
+        )
+        assert res_ott.metadata["ottava_config"]["bias_8va"] == pytest.approx(-100.0)
+        xml_suppressed = _prepare_musicxml_render_bytes(res_ott).decode("utf-8")
+        assert "<octave-shift" not in xml_suppressed
+        res_def, _ = score_piece_m2(
+            hi_notes,
+            [],
+            model1=m1,
+            model1_extra={},
+            model2=m2,
+            beat_metre_model=bm,
+        )
+        assert "<octave-shift type=\"down\" size=\"8\"" in _prepare_musicxml_render_bytes(res_def).decode("utf-8")
+    finally:
+        m2.pass1.staff_head.bias[...] = orig_staff_bias
+        m2.pass2.duration_head.bias[...] = orig_dur_bias
+        if m2.pass2.ottava_head is not None and orig_ott_bias is not None:
+            m2.pass2.ottava_head.bias[...] = orig_ott_bias
 
     # 3. infer_production_beatgrid(..., topk_rerank=2, return_aux=True) returns CandidateRerankDiagnostic objects
     _, aux_rr = eval_m2.infer_production_beatgrid(
@@ -1068,8 +1083,6 @@ def test_cycle3a_rust_bar_phase_resync_qpb_helpers_and_native_session() -> None:
             dur[:, :, 10] = 4.0
             sess.submit(req["request_id"], {
                 "duration_logits": dur,
-                "duration_log_q": np.zeros((bs, sl), dtype=np.float32),
-                "spelling_logits": np.zeros((bs, sl, 7), dtype=np.float32),
                 "voice_logits": np.zeros((bs, sl, M2_WINDOW_NOTES + 2), dtype=np.float32),
                 "ottava_logits": np.zeros((bs, sl, 3), dtype=np.float32),
             })

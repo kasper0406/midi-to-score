@@ -98,6 +98,9 @@ pub const M2_PASS2_EXTRA_DIM_V3: usize = 33;
 pub const M2_PASS2_DIM_V3: usize = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM_V3; // 97
 pub const M2_PASS2_EXTRA_DIM_V4: usize = 38;
 pub const M2_PASS2_DIM_V4: usize = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM_V4; // 102
+pub const M2_PASS2_EXTRA_DIM_V5: usize = 43;
+pub const M2_PASS2_DIM_V5: usize = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM_V5; // 107
+pub const M2_PASS1_UNC_DIM: usize = 5;
 
 pub const OTTAVA_LOCO: i32 = 0;
 pub const OTTAVA_8VA: i32 = 1;

@@ -352,7 +352,7 @@ final class MidiToScoreTests: XCTestCase {
               "file": "model2_pass2.mlir",
               "compute_precision": "fp16",
               "input_names": ["x", "valid_mask"],
-              "output_names": ["duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"]
+              "output_names": ["duration_logits", "ottava_logits", "voice_logits"]
             }
           }
         }
@@ -362,5 +362,47 @@ final class MidiToScoreTests: XCTestCase {
         XCTAssertEqual(meta.model1?.longBlendWeight, 0.0)
         XCTAssertNil(meta.models["model1_beat_tracker"])
         XCTAssertNotNil(meta.models["model1_long_beat_tracker:XS"])
+    }
+
+    func testStandaloneV200RuntimeConfigMetaDeclaresPhaseAndOttavaOutputs() throws {
+        let json = """
+        {
+          "model1": {
+            "model1_long_enabled": true,
+            "long_blend_weight": 0.0
+          },
+          "models": {
+            "model1_long_beat_tracker:XS": {
+              "file": "model1_long_XS.mlir",
+              "compute_precision": "fp16",
+              "input_names": ["x", "valid_mask", "ev_feats", "ev_times", "ev_mask"],
+              "output_names": ["event_logits", "grouping_logits", "ibi_logits", "phase_sc", "subbeat_logits", "subframe", "ts_change_logits", "written_ts_logits"]
+            },
+            "beat_metre_transformer": {
+              "file": "beat_metre_transformer.mlir",
+              "compute_precision": "fp32",
+              "input_names": ["x_beats", "valid_mask"],
+              "output_names": ["downbeat_logits", "grouping_logits", "octave_logits", "phase_logits", "written_ts_logits"]
+            },
+            "model2_pass1": {
+              "file": "model2_pass1.mlir",
+              "compute_precision": "fp16",
+              "input_names": ["x", "valid_mask"],
+              "output_names": ["onset_logits", "scale_logits", "staff_logits"]
+            },
+            "model2_pass2": {
+              "file": "model2_pass2.mlir",
+              "compute_precision": "fp16",
+              "input_names": ["x", "valid_mask"],
+              "output_names": ["duration_logits", "ottava_logits", "voice_logits"]
+            }
+          }
+        }
+        """
+        let meta = try JSONDecoder().decode(RuntimeBundleConfigMeta.self, from: Data(json.utf8))
+        let bm = try XCTUnwrap(meta.models["beat_metre_transformer"])
+        XCTAssertEqual(bm.outputNames, ["downbeat_logits", "grouping_logits", "octave_logits", "phase_logits", "written_ts_logits"])
+        let p2 = try XCTUnwrap(meta.models["model2_pass2"])
+        XCTAssertEqual(p2.outputNames, ["duration_logits", "ottava_logits", "voice_logits"])
     }
 }

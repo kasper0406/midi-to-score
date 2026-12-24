@@ -5,7 +5,6 @@ use score_domain::events::{NoteEvent, PedalInterval};
 use score_domain::grid::BeatGridV2;
 use score_domain::vocabulary::{
     M2_PASS1_DIM, M2_WINDOW_NOTES, NUM_DURATION_CLASSES, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES,
-    NUM_SPELLING_STEPS,
 };
 use score_domain::{ScoreError, ScoreResult};
 
@@ -58,8 +57,6 @@ pub struct Model2Pass1Stitched {
 pub struct Model2Pass2Stitched {
     pub n_total: usize,
     pub duration_logits: Vec<f64>,       // [n_total, 25]
-    pub duration_log_q: Vec<f64>,        // [n_total]
-    pub spelling_logits: Vec<f64>,       // [n_total, 7]
     pub ottava_probs: Option<Vec<f64>>,  // [n_total, 3]
     pub voice_lookback_logp: Vec<f32>,   // [n_total, v_lb_dim]
     pub voice_spec_logp: Vec<f32>,       // [n_total, 2]
@@ -503,8 +500,6 @@ pub fn stitch_model2_pass2_predictions(
     full_vptr: bool,
     v_lb_dim: usize,
     duration_logits_windows: &[f32],
-    duration_log_q_windows: &[f32],
-    spelling_logits_windows: &[f32],
     voice_logits_windows: &[f32],
     ottava_logits_windows: Option<&[f32]>,
 ) -> ScoreResult<Model2Pass2Stitched> {
@@ -518,8 +513,6 @@ pub fn stitch_model2_pass2_predictions(
         return Ok(Model2Pass2Stitched {
             n_total: 0,
             duration_logits: Vec::new(),
-            duration_log_q: Vec::new(),
-            spelling_logits: Vec::new(),
             ottava_probs: ottava_logits_windows.map(|_| Vec::new()),
             voice_lookback_logp: vec![-1e9_f32; 0],
             voice_spec_logp: Vec::new(),
@@ -538,20 +531,6 @@ pub fn stitch_model2_pass2_predictions(
             "duration_logits_windows length {} != expected {}",
             duration_logits_windows.len(),
             w_count * M2_WINDOW_NOTES * NUM_DURATION_CLASSES
-        )));
-    }
-    if duration_log_q_windows.len() != w_count * M2_WINDOW_NOTES {
-        return Err(ScoreError::InvalidArgument(format!(
-            "duration_log_q_windows length {} != expected {}",
-            duration_log_q_windows.len(),
-            w_count * M2_WINDOW_NOTES
-        )));
-    }
-    if spelling_logits_windows.len() != w_count * M2_WINDOW_NOTES * NUM_SPELLING_STEPS {
-        return Err(ScoreError::InvalidArgument(format!(
-            "spelling_logits_windows length {} != expected {}",
-            spelling_logits_windows.len(),
-            w_count * M2_WINDOW_NOTES * NUM_SPELLING_STEPS
         )));
     }
     if voice_logits_windows.len() != w_count * M2_WINDOW_NOTES * expected_v_dim {
@@ -573,8 +552,6 @@ pub fn stitch_model2_pass2_predictions(
 
     let tri_w = triangular_weights_512();
     let mut acc_dur = vec![0.0_f64; n_total * NUM_DURATION_CLASSES];
-    let mut acc_dur_log = vec![0.0_f64; n_total];
-    let mut acc_spell = vec![0.0_f64; n_total * NUM_SPELLING_STEPS];
     let mut acc_ottava = ottava_logits_windows.map(|_| vec![0.0_f64; n_total * NUM_OTTAVA_CLASSES]);
     let mut acc_v_spec = vec![0.0_f64; n_total * 2];
     let mut acc_v_lb = vec![0.0_f64; n_total * v_lb_dim];
@@ -605,8 +582,6 @@ pub fn stitch_model2_pass2_predictions(
         }
 
         let du_base = w_idx * M2_WINDOW_NOTES * NUM_DURATION_CLASSES;
-        let dl_base = w_idx * M2_WINDOW_NOTES;
-        let sp_base = w_idx * M2_WINDOW_NOTES * NUM_SPELLING_STEPS;
         let vo_base = w_idx * M2_WINDOW_NOTES * expected_v_dim;
         let ott_base = w_idx * M2_WINDOW_NOTES * NUM_OTTAVA_CLASSES;
 
@@ -629,15 +604,6 @@ pub fn stitch_model2_pass2_predictions(
                 &mut acc_dur[gn * NUM_DURATION_CLASSES..(gn + 1) * NUM_DURATION_CLASSES];
             for c in 0..NUM_DURATION_CLASSES {
                 du_dst[c] += (du_src[c] * ww) as f64;
-            }
-
-            acc_dur_log[gn] += (duration_log_q_windows[dl_base + loc] * ww) as f64;
-
-            let sp_src = &spelling_logits_windows
-                [sp_base + loc * NUM_SPELLING_STEPS..sp_base + (loc + 1) * NUM_SPELLING_STEPS];
-            let sp_dst = &mut acc_spell[gn * NUM_SPELLING_STEPS..(gn + 1) * NUM_SPELLING_STEPS];
-            for c in 0..NUM_SPELLING_STEPS {
-                sp_dst[c] += (sp_src[c] * ww) as f64;
             }
 
             if let (Some(ott_all), Some(acc_o)) = (ottava_logits_windows, acc_ottava.as_mut()) {
@@ -691,10 +657,6 @@ pub fn stitch_model2_pass2_predictions(
         for c in 0..NUM_DURATION_CLASSES {
             acc_dur[gn * NUM_DURATION_CLASSES + c] *= inv_w;
         }
-        acc_dur_log[gn] *= inv_w;
-        for c in 0..NUM_SPELLING_STEPS {
-            acc_spell[gn * NUM_SPELLING_STEPS + c] *= inv_w;
-        }
         if let Some(acc_o) = acc_ottava.as_mut() {
             let base = gn * NUM_OTTAVA_CLASSES;
             let mut sum_o = 0.0_f64;
@@ -722,8 +684,6 @@ pub fn stitch_model2_pass2_predictions(
     Ok(Model2Pass2Stitched {
         n_total,
         duration_logits: acc_dur,
-        duration_log_q: acc_dur_log,
-        spelling_logits: acc_spell,
         ottava_probs: acc_ottava,
         voice_lookback_logp,
         voice_spec_logp,

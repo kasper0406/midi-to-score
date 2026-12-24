@@ -8,9 +8,10 @@ use crate::vocabulary::{
     M1_CLUSTER_GAP_SEC, M1_EVENT_DIM, M1_EVENT_TOKENS_V13, M1_GLOBAL_DIM, M1_GLOBAL_DIM_V13,
     M1_GLOBAL_TOKENS, M1_INPUT_DIM, M1_INPUT_DIM_V13, M1_INPUT_DIM_V7, M1_LONG_BUCKETS, M1_STRIDE,
     M1_TOKENS, M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_PASS2_DIM, M2_PASS2_DIM_V3, M2_PASS2_DIM_V4,
-    M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4, M2_WINDOW_NOTES,
-    NUM_DURATION_CLASSES, NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_IBI_BINS_55, NUM_ONSET_CLASSES,
-    NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS, NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
+    M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4,
+    M2_PASS2_EXTRA_DIM_V5, M2_WINDOW_NOTES, NUM_DURATION_CLASSES, NUM_EVENT_CLASSES,
+    NUM_IBI_BINS, NUM_IBI_BINS_55, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS,
+    NUM_WRITTEN_TS,
 };
 
 fn default_model1_ibi_bins() -> usize {
@@ -260,6 +261,14 @@ pub struct BeatMetreRefinerRuntimeConfig {
     /// Penalty for paid same-grouping bar-phase resync; values `>= 1e5` (e.g. `1e9` in JSON) disable it.
     pub bar_phase_resync_cost: f64,
     pub bar_phase_resync_min_dwell_bars: usize,
+    #[serde(default)]
+    pub phase_prior_alpha: f64,
+    #[serde(default)]
+    pub phase_log_prior: Option<[f64; 8]>,
+    #[serde(default)]
+    pub phase_bpb_log_bonus: f64,
+    #[serde(default)]
+    pub renorm_active_groupings: bool,
 }
 
 impl Default for BeatMetreRefinerRuntimeConfig {
@@ -280,6 +289,10 @@ impl Default for BeatMetreRefinerRuntimeConfig {
             local_boundary_max_shift_bars: 2,
             bar_phase_resync_cost: 28.0,
             bar_phase_resync_min_dwell_bars: 6,
+            phase_prior_alpha: 0.0,
+            phase_log_prior: None,
+            phase_bpb_log_bonus: 0.0,
+            renorm_active_groupings: false,
         }
     }
 }
@@ -503,7 +516,6 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
     p2_in.insert("x".to_string(), vec![1, M2_WINDOW_NOTES, p2_dim]);
     p2_in.insert("valid_mask".to_string(), vec![1, M2_WINDOW_NOTES]);
     let mut p2_out = BTreeMap::new();
-    p2_out.insert("duration_log_q".to_string(), vec![1, M2_WINDOW_NOTES]);
     p2_out.insert(
         "duration_logits".to_string(),
         vec![1, M2_WINDOW_NOTES, NUM_DURATION_CLASSES],
@@ -511,10 +523,6 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
     p2_out.insert(
         "ottava_logits".to_string(),
         vec![1, M2_WINDOW_NOTES, NUM_OTTAVA_CLASSES],
-    );
-    p2_out.insert(
-        "spelling_logits".to_string(),
-        vec![1, M2_WINDOW_NOTES, NUM_SPELLING_STEPS],
     );
     p2_out.insert(
         "voice_logits".to_string(),
@@ -531,10 +539,8 @@ fn default_models_map(schema: &FeatureSchemaConfig) -> BTreeMap<String, ModelCon
             compute_precision: "float32".to_string(),
             input_names: vec!["x".to_string(), "valid_mask".to_string()],
             output_names: vec![
-                "duration_log_q".to_string(),
                 "duration_logits".to_string(),
                 "ottava_logits".to_string(),
-                "spelling_logits".to_string(),
                 "voice_logits".to_string(),
             ],
             input_shapes: p2_in,
@@ -824,6 +830,62 @@ impl RuntimeConfig {
         cfg.reconciler.dn_selector_ambig_thresh = 0.0;
         cfg
     }
+
+    /// Construct the default `v2.0.0` runtime configuration (standalone `Model1Long` YaRN,
+    /// 8-class bar-phase `BeatMetre` FP32, `locked_dp_refiner_v20.json`, pure-Rust `A_prim_dn|ph48`
+    /// selector, and 38-dim 3-output `Model2` Pass 2 FP16).
+    pub fn v2_0_0_default() -> Self {
+        let mut cfg = Self::v1_2_0_default();
+        cfg.model_bundle_id = "v2.0.0".to_string();
+        cfg.feature_schema.model2_pass2_extra_dim = M2_PASS2_EXTRA_DIM_V4;
+
+        cfg.beat_metre.nom1_blend_weight = 0.35;
+        cfg.beat_metre.downbeat_logit_bias = 0.0;
+        cfg.beat_metre.downbeat_logit_temp = 1.0;
+
+        cfg.beat_metre_refiner.grouping_weight = 1.0;
+        cfg.beat_metre_refiner.downbeat_weight = 1.2;
+        cfg.beat_metre_refiner.metre_change_cost = 160.0;
+        cfg.beat_metre_refiner.bar_phase_resync_cost = 28.0;
+        cfg.beat_metre_refiner.phase_prior_alpha = 0.0;
+        cfg.beat_metre_refiner.phase_log_prior = None;
+        cfg.beat_metre_refiner.phase_bpb_log_bonus = 1.0;
+        cfg.beat_metre_refiner.renorm_active_groupings = false;
+
+        cfg.reconciler.candidate_block_size = 2;
+        cfg.reconciler.max_candidates_per_5min = 8000;
+        cfg.reconciler.enable_dn_level_selector = true;
+        cfg.reconciler.dn_selector_ambig_thresh = 0.0;
+
+        if let Some(bm) = cfg.models.get_mut("beat_metre_transformer") {
+            bm.compute_precision = "fp32".to_string();
+            bm.output_names = vec![
+                "downbeat_logits".to_string(),
+                "grouping_logits".to_string(),
+                "octave_logits".to_string(),
+                "phase_logits".to_string(),
+                "written_ts_logits".to_string(),
+            ];
+            bm.output_shapes
+                .insert("phase_logits".to_string(), vec![1, BM_MAX_BEATS, 8]);
+            bm.dtypes
+                .insert("phase_logits".to_string(), "float32".to_string());
+        }
+        if let Some(p1) = cfg.models.get_mut("model2_pass1") {
+            p1.compute_precision = "fp16".to_string();
+        }
+        if let Some(p2) = cfg.models.get_mut("model2_pass2") {
+            p2.compute_precision = "fp16".to_string();
+            p2.input_shapes
+                .insert("x".to_string(), vec![1, M2_WINDOW_NOTES, M2_PASS2_DIM_V4]);
+            p2.output_names = vec![
+                "duration_logits".to_string(),
+                "ottava_logits".to_string(),
+                "voice_logits".to_string(),
+            ];
+        }
+        cfg
+    }
 }
 
 fn check_finite_nonneg(name: &str, v: f64) -> ScoreResult<()> {
@@ -915,7 +977,10 @@ impl RuntimeConfig {
         }
         if !matches!(
             self.feature_schema.model2_pass2_extra_dim,
-            M2_PASS2_EXTRA_DIM | M2_PASS2_EXTRA_DIM_V3 | M2_PASS2_EXTRA_DIM_V4
+            M2_PASS2_EXTRA_DIM
+                | M2_PASS2_EXTRA_DIM_V3
+                | M2_PASS2_EXTRA_DIM_V4
+                | M2_PASS2_EXTRA_DIM_V5
         ) {
             return Err(ScoreError::ConfigError(format!(
                 "unsupported feature_schema.model2_pass2_extra_dim {}",
@@ -1173,6 +1238,19 @@ impl RuntimeConfig {
             "beat_metre_refiner.bar_phase_resync_cost",
             self.beat_metre_refiner.bar_phase_resync_cost,
         )?;
+        check_finite(
+            "beat_metre_refiner.phase_prior_alpha",
+            self.beat_metre_refiner.phase_prior_alpha,
+        )?;
+        check_finite(
+            "beat_metre_refiner.phase_bpb_log_bonus",
+            self.beat_metre_refiner.phase_bpb_log_bonus,
+        )?;
+        if let Some(ref lp) = self.beat_metre_refiner.phase_log_prior {
+            for (idx, &v) in lp.iter().enumerate() {
+                check_finite(&format!("beat_metre_refiner.phase_log_prior[{idx}]"), v)?;
+            }
+        }
 
         if self.rerank.window_notes == 0 || self.rerank.disputed_window_min_notes == 0 {
             return Err(ScoreError::ConfigError(
@@ -1349,6 +1427,12 @@ impl RuntimeConfig {
                             "grouping_logits",
                             "octave_logits",
                             "written_ts_logits"
+                        ] | [
+                            "downbeat_logits",
+                            "grouping_logits",
+                            "octave_logits",
+                            "phase_logits",
+                            "written_ts_logits"
                         ]
                     ),
                 ),
@@ -1364,18 +1448,8 @@ impl RuntimeConfig {
                     matches!(in_refs.as_slice(), ["x", "valid_mask"]),
                     matches!(
                         out_refs.as_slice(),
-                        [
-                            "duration_log_q",
-                            "duration_logits",
-                            "spelling_logits",
-                            "voice_logits"
-                        ] | [
-                            "duration_log_q",
-                            "duration_logits",
-                            "ottava_logits",
-                            "spelling_logits",
-                            "voice_logits"
-                        ]
+                        ["duration_logits", "voice_logits"]
+                            | ["duration_logits", "ottava_logits", "voice_logits"]
                     ),
                 ),
                 _ => (false, false),
@@ -1552,6 +1626,52 @@ impl RuntimeConfig {
                         self.feature_schema.beat_metre_feature_dim
                     )));
                 }
+            }
+            if bm.output_names.iter().any(|n| n == "phase_logits")
+                && self.beat_metre.downbeat_logit_bias.abs() > 1e-12
+            {
+                return Err(ScoreError::ConfigError(format!(
+                    "beat_metre.downbeat_logit_bias must be 0.0 when beat_metre_transformer declares phase_logits, got {}",
+                    self.beat_metre.downbeat_logit_bias
+                )));
+            }
+        }
+
+        if self.model_bundle_id == "v2.0.0" {
+            let bm = self.models.get("beat_metre_transformer").ok_or_else(|| {
+                ScoreError::ConfigError(
+                    "v2.0.0 config requires models.beat_metre_transformer".to_string(),
+                )
+            })?;
+            if !bm.output_names.iter().any(|n| n == "phase_logits") {
+                return Err(ScoreError::ConfigError(
+                    "v2.0.0 beat_metre_transformer must declare output 'phase_logits'".to_string(),
+                ));
+            }
+            if bm
+                .output_shapes
+                .get("phase_logits")
+                .and_then(|s| s.last().copied())
+                != Some(8)
+            {
+                return Err(ScoreError::ConfigError(format!(
+                    "v2.0.0 beat_metre_transformer phase_logits last dim must be 8, got {:?}",
+                    bm.output_shapes.get("phase_logits")
+                )));
+            }
+            let p2 = self.models.get("model2_pass2").ok_or_else(|| {
+                ScoreError::ConfigError("v2.0.0 config requires models.model2_pass2".to_string())
+            })?;
+            if !p2.output_names.iter().any(|n| n == "ottava_logits") {
+                return Err(ScoreError::ConfigError(
+                    "v2.0.0 model2_pass2 must declare output 'ottava_logits'".to_string(),
+                ));
+            }
+            if self.feature_schema.model2_pass2_extra_dim != M2_PASS2_EXTRA_DIM_V4 {
+                return Err(ScoreError::ConfigError(format!(
+                    "v2.0.0 feature_schema.model2_pass2_extra_dim must be {M2_PASS2_EXTRA_DIM_V4}, got {}",
+                    self.feature_schema.model2_pass2_extra_dim
+                )));
             }
         }
 
@@ -1732,5 +1852,107 @@ mod tests {
             c.beat_metre.downbeat_logit_temp = bad_temp;
             assert!(c.validate().is_err(), "expected invalid temp {bad_temp}");
         }
+    }
+
+    #[test]
+    fn v2_0_0_default_validates() {
+        let cfg = RuntimeConfig::v2_0_0_default();
+        assert_eq!(cfg.model_bundle_id, "v2.0.0");
+        assert_eq!(cfg.feature_schema.model2_pass2_extra_dim, M2_PASS2_EXTRA_DIM_V4);
+        assert!(!cfg.models.contains_key("model1_beat_tracker"));
+        assert_eq!(
+            cfg.models
+                .keys()
+                .filter(|k| k.starts_with("model1_long_beat_tracker:"))
+                .count(),
+            4
+        );
+        assert_eq!(cfg.beat_metre.nom1_blend_weight, 0.35);
+        assert_eq!(cfg.beat_metre.downbeat_logit_bias, 0.0);
+        assert_eq!(cfg.beat_metre.downbeat_logit_temp, 1.0);
+        assert_eq!(cfg.beat_metre_refiner.grouping_weight, 1.0);
+        assert_eq!(cfg.beat_metre_refiner.downbeat_weight, 1.2);
+        assert_eq!(cfg.beat_metre_refiner.metre_change_cost, 160.0);
+        assert_eq!(cfg.beat_metre_refiner.bar_phase_resync_cost, 28.0);
+        assert_eq!(cfg.beat_metre_refiner.phase_prior_alpha, 0.0);
+        assert_eq!(cfg.beat_metre_refiner.phase_log_prior, None);
+        assert_eq!(cfg.beat_metre_refiner.phase_bpb_log_bonus, 1.0);
+        assert!(!cfg.beat_metre_refiner.renorm_active_groupings);
+        assert_eq!(cfg.reconciler.candidate_block_size, 2);
+        assert_eq!(cfg.reconciler.max_candidates_per_5min, 8000);
+        assert!(cfg.reconciler.enable_dn_level_selector);
+        assert_eq!(cfg.reconciler.dn_selector_ambig_thresh, 0.0);
+
+        let bm = &cfg.models["beat_metre_transformer"];
+        assert_eq!(bm.compute_precision, "fp32");
+        assert_eq!(
+            bm.output_names,
+            vec![
+                "downbeat_logits",
+                "grouping_logits",
+                "octave_logits",
+                "phase_logits",
+                "written_ts_logits"
+            ]
+        );
+        assert_eq!(bm.output_shapes["phase_logits"], vec![1, BM_MAX_BEATS, 8]);
+        assert_eq!(bm.dtypes["phase_logits"], "float32");
+
+        assert_eq!(cfg.models["model2_pass1"].compute_precision, "fp16");
+        let p2 = &cfg.models["model2_pass2"];
+        assert_eq!(p2.compute_precision, "fp16");
+        assert_eq!(p2.input_shapes["x"], vec![1, M2_WINDOW_NOTES, M2_PASS2_DIM_V4]);
+        assert_eq!(
+            p2.output_names,
+            vec!["duration_logits", "ottava_logits", "voice_logits"]
+        );
+
+        cfg.validate().expect("v2.0.0 default config should validate");
+
+        // Missing phase_logits rejected on v2.0.0
+        let mut no_ph = RuntimeConfig::v2_0_0_default();
+        if let Some(bm_m) = no_ph.models.get_mut("beat_metre_transformer") {
+            bm_m.output_names.retain(|n| n != "phase_logits");
+            bm_m.output_shapes.remove("phase_logits");
+            bm_m.dtypes.remove("phase_logits");
+        }
+        assert!(no_ph.validate().is_err());
+
+        // Missing ottava_logits rejected on v2.0.0
+        let mut no_ott = RuntimeConfig::v2_0_0_default();
+        if let Some(p2_m) = no_ott.models.get_mut("model2_pass2") {
+            p2_m.output_names.retain(|n| n != "ottava_logits");
+            p2_m.output_shapes.remove("ottava_logits");
+            p2_m.dtypes.remove("ottava_logits");
+        }
+        assert!(no_ott.validate().is_err());
+
+        // extra_dim != 38 rejected on v2.0.0
+        let mut bad_ext = RuntimeConfig::v2_0_0_default();
+        bad_ext.feature_schema.model2_pass2_extra_dim = M2_PASS2_EXTRA_DIM_V5;
+        if let Some(p2_m) = bad_ext.models.get_mut("model2_pass2") {
+            if let Some(x_sh) = p2_m.input_shapes.get_mut("x") {
+                if let Some(last) = x_sh.last_mut() {
+                    *last = M2_PASS2_DIM_V4 + 5;
+                }
+            }
+        }
+        assert!(bad_ext.validate().is_err());
+
+        // Non-zero downbeat_logit_bias rejected when phase_logits declared
+        let mut bad_bias = RuntimeConfig::v2_0_0_default();
+        bad_bias.beat_metre.downbeat_logit_bias = -0.25;
+        assert!(bad_bias.validate().is_err());
+
+        // Non-finite phase_bpb_log_bonus / phase_prior_alpha / phase_log_prior rejected
+        let mut bad_bonus = RuntimeConfig::v2_0_0_default();
+        bad_bonus.beat_metre_refiner.phase_bpb_log_bonus = f64::NAN;
+        assert!(bad_bonus.validate().is_err());
+        let mut bad_alpha = RuntimeConfig::v2_0_0_default();
+        bad_alpha.beat_metre_refiner.phase_prior_alpha = f64::INFINITY;
+        assert!(bad_alpha.validate().is_err());
+        let mut bad_lp = RuntimeConfig::v2_0_0_default();
+        bad_lp.beat_metre_refiner.phase_log_prior = Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, f64::NAN]);
+        assert!(bad_lp.validate().is_err());
     }
 }

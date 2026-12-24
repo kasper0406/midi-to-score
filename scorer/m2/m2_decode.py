@@ -30,7 +30,6 @@ from .vocab import (
 # ---------------------------------------------------------------------------
 _N_OFFSET_CLASSES: int = len(ONSET_OFFSET_BEATS)  # 27
 _BINARY_MODE_PEN, _TERNARY_MODE_PEN, _EXTREME_SUBDIV_MASK = _native.m2_onset_mode_tables()
-_VALID_SPELLING_MASK: np.ndarray = _native.m2_valid_spelling_mask()
 
 _VOICE_TIE_EPS: float = 1e-12
 _DUR_24_TUPLE: Tuple[float, ...] = tuple(
@@ -156,20 +155,17 @@ def decode_staves_viterbi(
 
 
 # ---------------------------------------------------------------------------
-# 3. Structured & Coupled Duration Decoding (duration_logits + duration_log_q)
+# 3. Structured & Coupled Duration Decoding (duration_logits)
 # ---------------------------------------------------------------------------
 def compute_duration_candidates(
     notes: Sequence[NoteEvent],
     grid: BeatGridV2,
     onset_beats: np.ndarray,
     duration_logits: np.ndarray,
-    duration_log_q: np.ndarray,
     is_grace: np.ndarray,
     *,
     pedals: Optional[Sequence[PedalInterval]] = None,
     offset_semantics: float = 0.0,
-    reg_weight: float = 0.0,
-    reg_sigma: float = 0.35,
     top_k: int = 4,
 ) -> Dict[str, np.ndarray]:
     """Compute base neural + same-pitch-capped duration scores, posteriors & top-K candidates per note."""
@@ -178,12 +174,9 @@ def compute_duration_candidates(
         grid._ensure_native(),
         np.asarray(onset_beats, dtype=np.float64),
         np.asarray(duration_logits, dtype=np.float64),
-        np.asarray(duration_log_q, dtype=np.float64),
         np.asarray(is_grace, dtype=bool),
         pedals=pedals,
         offset_semantics=float(offset_semantics),
-        reg_weight=float(reg_weight),
-        reg_sigma=float(reg_sigma),
         top_k=int(top_k),
     )
 
@@ -250,13 +243,10 @@ def decode_durations_structured(
     onset_beats: np.ndarray,
     staff_ids: np.ndarray,
     duration_logits: np.ndarray,
-    duration_log_q: np.ndarray,
     is_grace: np.ndarray,
     *,
     pedals: Optional[Sequence[PedalInterval]] = None,
     offset_semantics: float = 0.0,
-    reg_weight: float = 0.0,
-    reg_sigma: float = 0.35,
     next_onset_bonus: float = 0.32,
     bar_fill_bonus: float = 0.22,
     voice_ids: Optional[np.ndarray] = None,
@@ -264,19 +254,16 @@ def decode_durations_structured(
     chord_dur_pool_w: float = 0.0,
     restrict_to_top_k: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Fuse `duration_logits` + `duration_log_q` with same-pitch cap and pedal-aware next-onset / bar-fill bonuses."""
+    """Decode `duration_logits` with same-pitch cap and pedal-aware next-onset / bar-fill bonuses."""
     return _native.m2_decode_durations_structured(
         notes,
         grid._ensure_native(),
         np.asarray(onset_beats, dtype=np.float64),
         np.asarray(staff_ids, dtype=np.int64),
         np.asarray(duration_logits, dtype=np.float64),
-        np.asarray(duration_log_q, dtype=np.float64),
         np.asarray(is_grace, dtype=bool),
         pedals=pedals,
         offset_semantics=float(offset_semantics),
-        reg_weight=float(reg_weight),
-        reg_sigma=float(reg_sigma),
         next_onset_bonus=float(next_onset_bonus),
         bar_fill_bonus=float(bar_fill_bonus),
         voice_ids=(None if voice_ids is None else np.asarray(voice_ids, dtype=np.int64)),
@@ -447,7 +434,6 @@ def decode_durations_and_voices_coupled(
     onset_beats: np.ndarray,
     staff_ids: np.ndarray,
     duration_logits: np.ndarray,
-    duration_log_q: np.ndarray,
     is_grace: np.ndarray,
     qnotes: List[QuantizedNote],
     *,
@@ -458,8 +444,6 @@ def decode_durations_and_voices_coupled(
     pedals: Optional[Sequence[PedalInterval]] = None,
     offset_semantics: float = 0.0,
     top_k: int = 4,
-    reg_weight: float = 0.0,
-    reg_sigma: float = 0.35,
     lane_next_onset_bonus: float = 2.20,
     pedal_lane_next_onset_bonus: Optional[float] = 2.90,
     bar_fill_bonus: float = 0.50,
@@ -486,7 +470,6 @@ def decode_durations_and_voices_coupled(
         np.asarray(onset_beats, dtype=np.float64),
         np.asarray(staff_ids, dtype=np.int64),
         np.asarray(duration_logits, dtype=np.float64),
-        np.asarray(duration_log_q, dtype=np.float64),
         np.asarray(is_grace, dtype=bool),
         qnotes,
         acc_v_spec=(None if acc_v_spec is None else np.asarray(acc_v_spec, dtype=np.float64)),
@@ -498,8 +481,6 @@ def decode_durations_and_voices_coupled(
         pedals=pedals,
         offset_semantics=float(offset_semantics),
         top_k=int(top_k),
-        reg_weight=float(reg_weight),
-        reg_sigma=float(reg_sigma),
         lane_next_onset_bonus=float(lane_next_onset_bonus),
         pedal_lane_next_onset_bonus=(
             None if pedal_lane_next_onset_bonus is None else float(pedal_lane_next_onset_bonus)
@@ -520,30 +501,7 @@ def decode_durations_and_voices_coupled(
 
 
 # ---------------------------------------------------------------------------
-# 5. Neural Pitch Spelling Decoder (with hard |alter| <= 2 mask & ps13 fallback)
-# ---------------------------------------------------------------------------
-def decode_pitch_spelling_neural(
-    pitches: Sequence[int],
-    spelling_logits: Optional[np.ndarray] = None,
-    *,
-    key_fifths: int = 0,
-    note_key_fifths: Optional[Sequence[int]] = None,
-) -> List[Tuple[str, int, int]]:
-    """Decode `(step, alter, octave)` from Pass-2 `spelling_logits (N, 7)` or fall back to `ps13`."""
-    return _native.m2_decode_pitch_spelling_neural(
-        np.asarray(pitches, dtype=np.int32),
-        spelling_logits=(
-            None if spelling_logits is None else np.asarray(spelling_logits, dtype=np.float64)
-        ),
-        key_fifths=int(key_fifths),
-        note_key_fifths=(
-            None if note_key_fifths is None else np.asarray(note_key_fifths, dtype=np.int32)
-        ),
-    )
-
-
-# ---------------------------------------------------------------------------
-# 6. Fast Pass-1 Grid Parsimony Scorer (for Track 3 Top-K Reranker)
+# 5. Fast Pass-1 Grid Parsimony Scorer (for Track 3 Top-K Reranker)
 # ---------------------------------------------------------------------------
 @nnx.jit
 def _predict_pass1_batch(

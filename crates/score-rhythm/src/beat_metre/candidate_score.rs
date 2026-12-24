@@ -3,8 +3,10 @@
 use score_domain::grid::BeatGridV2;
 
 use super::predictions::{
-    resolve_downbeat_probs, resolve_probs_2d, BeatMetrePredsView, OCTAVE_ONE,
+    pickup_phase, resolve_downbeat_probs, resolve_probs_2d, softmax_rows_f64, BeatMetrePredsView,
+    NUM_PHASE_CLASSES, OCTAVE_ONE,
 };
+use score_domain::vocabulary::PULSE_GROUPING_BEATS_PER_BAR;
 
 /// Score a candidate `BeatGridV2`'s actual octave, downbeats, pulse grouping, and written TS under BeatMetre.
 pub fn score_candidate_grid_with_beat_metre(
@@ -34,8 +36,65 @@ pub fn score_candidate_grid_with_beat_metre(
         }
     }
 
-    // 2. Actual beat downbeat alignment
-    if let Some((db_p, len_db)) = resolve_downbeat_probs(bm_preds) {
+    let beat_seg = grid.beat_seg();
+    let has_seg_lut = !grid.metre_segments.is_empty() && beat_seg.len() == n_b;
+
+    // 2. Actual beat bar-phase (8-way when present) or downbeat alignment
+    let phase_p_8: Option<Vec<f64>> = if let Some((pp, cols)) = bm_preds.phase_probs {
+        if cols == NUM_PHASE_CLASSES && pp.len() == n_b * NUM_PHASE_CLASSES {
+            Some(pp.to_vec())
+        } else {
+            None
+        }
+    } else if let Some((pl, cols)) = bm_preds.phase_logits {
+        if cols == NUM_PHASE_CLASSES && pl.len() == n_b * NUM_PHASE_CLASSES {
+            Some(softmax_rows_f64(pl, n_b, NUM_PHASE_CLASSES))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(phase_p) = phase_p_8 {
+        let mut db_set = std::collections::BTreeSet::new();
+        for &di in &grid.downbeat_indices {
+            if di < n_b {
+                db_set.insert(di);
+            }
+        }
+        let mut sum_ll = 0.0_f64;
+        if let Some(&db0) = db_set.first() {
+            let g0_raw = if has_seg_lut {
+                grid.metre_segments[beat_seg[db0]].pulse_grouping_id
+            } else {
+                grid.segment_at_beat(db0 as isize).pulse_grouping_id
+            };
+            let bpb0 = PULSE_GROUPING_BEATS_PER_BAR
+                [g0_raw.min(PULSE_GROUPING_BEATS_PER_BAR.len() - 1)]
+            .max(1) as usize;
+            let mut cur_ph = 0usize;
+            for i in 0..n_b {
+                let ph_i = if i < db0 {
+                    pickup_phase(i, db0, bpb0)
+                } else if db_set.contains(&i) {
+                    cur_ph = 0;
+                    0
+                } else {
+                    cur_ph += 1;
+                    cur_ph
+                };
+                let k = ph_i.min(NUM_PHASE_CLASSES - 1);
+                let p = phase_p[i * NUM_PHASE_CLASSES + k].clamp(1e-4, 1.0);
+                sum_ll += p.ln();
+            }
+        } else {
+            for i in 0..n_b {
+                let p_not_db = (1.0 - phase_p[i * NUM_PHASE_CLASSES]).clamp(1e-4, 1.0);
+                sum_ll += p_not_db.ln();
+            }
+        }
+        total += downbeat_weight * (sum_ll / (n_b as f64));
+    } else if let Some((db_p, len_db)) = resolve_downbeat_probs(bm_preds) {
         if len_db == n_b {
             let mut is_db = vec![false; n_b];
             for &di in &grid.downbeat_indices {
@@ -51,9 +110,6 @@ pub fn score_candidate_grid_with_beat_metre(
             total += downbeat_weight * (sum_ll / (n_b as f64));
         }
     }
-
-    let beat_seg = grid.beat_seg();
-    let has_seg_lut = !grid.metre_segments.is_empty() && beat_seg.len() == n_b;
 
     // 3. Actual per-beat pulse grouping
     if let Some((grp_p, rows, n_gc)) = resolve_probs_2d(bm_preds.grouping_probs, bm_preds.grouping_logits) {

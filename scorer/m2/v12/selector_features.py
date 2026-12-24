@@ -8,9 +8,9 @@ Hard invariants:
                                  `ibi_probs_55` band mass & peak distance, M1 phase cosine,
                                  and candidate provenance metadata.
     * Block `sym` (18 features): whole-piece symbolic piano hierarchy on trimmed `(notes, pedals)`.
-    * Block `bm`  ( 8 features): BeatMetre v1.2 candidate signals.
+    * Block `bm`  (14 features): BeatMetre v2.0 candidate signals (8 core + 6 phase_logits).
     * Block `m2`  ( 6 features): Model 2 Pass-1 notation-simplicity features.
-  Total base features per candidate: `16 + 18 + 8 + 6 = 48`.
+  Total base features per candidate: `16 + 18 + 14 + 6 = 54`.
 """
 
 from __future__ import annotations
@@ -122,6 +122,12 @@ BM_FEATURE_NAMES: Tuple[str, ...] = (
     "bm_grp_entropy",
     "bm_wts_max",
     "bm_db_sharpness",
+    "bm_ph_max_mean",
+    "bm_ph_ent_mean",
+    "bm_ph_p0_qsharp",
+    "bm_ph_adv_coh",
+    "bm_ph_top_phase_frac",
+    "bm_ph_high_mass",
 )
 
 M2_FEATURE_NAMES: Tuple[str, ...] = (
@@ -175,15 +181,12 @@ _MAX_IBI_SEC_F32 = float(IBI_BIN_CENTERS_SEC[NUM_IBI_BINS - 1])
 
 def make_default_dn_config() -> ReconcilerConfig:
     """Build the default duration-normalized reconciler config matching v1.1.0 (`bs=2, cap=8000`)."""
-    base = ReconcilerConfig()
-    updates: Dict[str, Any] = {}
-    if hasattr(base, "duration_normalize"):
-        updates["duration_normalize"] = True
-    if hasattr(base, "beam_size"):
-        updates["beam_size"] = 2
-    if hasattr(base, "max_frames"):
-        updates["max_frames"] = 8000
-    return dataclasses.replace(base, **updates) if updates else base
+    return dataclasses.replace(
+        ReconcilerConfig(),
+        duration_normalize=True,
+        candidate_block_size=2,
+        max_candidates_per_5min=8000,
+    )
 
 
 DEFAULT_DN_CFG: ReconcilerConfig = make_default_dn_config()
@@ -1020,7 +1023,7 @@ def _normalize_prob_rows(arr: np.ndarray) -> np.ndarray:
 def _resolve_bm_probs(bm_preds: Mapping[str, np.ndarray]) -> Dict[str, np.ndarray]:
     """Normalize BeatMetre logits or probs into canonical probability arrays once."""
     resolved: Dict[str, np.ndarray] = {}
-    for head in ("octave", "grouping", "written_ts"):
+    for head in ("octave", "grouping", "written_ts", "phase"):
         p_raw = bm_preds.get(f"{head}_probs")
         l_raw = bm_preds.get(f"{head}_logits")
         if p_raw is not None and np.asarray(p_raw).size > 0:
@@ -1090,6 +1093,35 @@ def extract_bm_features(
     except Exception:
         bm_sc = 0.0
 
+    ph_max_mean = 0.0
+    ph_ent_mean = 0.0
+    ph_p0_qsharp = 0.0
+    ph_adv_coh = 0.0
+    ph_top_phase_frac = 0.0
+    ph_high_mass = 0.0
+    ph_arr = bm_probs.get("phase_probs")
+    if ph_arr is not None and ph_arr.size > 0:
+        ph_2d = ph_arr.reshape(1, -1) if ph_arr.ndim == 1 else ph_arr
+        if ph_2d.shape[1] >= 8 and ph_2d.shape[0] >= 1:
+            ph8 = ph_2d[:, :8]
+            ph_max_mean = float(np.mean(np.max(ph8, axis=1)))
+            ph_ent_mean = float(np.mean(-np.sum(ph8 * np.log(np.clip(ph8, 1e-12, 1.0)), axis=1)))
+            p0 = ph8[:, 0]
+            if p0.size >= 4:
+                q25, q75 = np.percentile(p0, [25.0, 75.0])
+                ph_p0_qsharp = float(np.mean(p0[p0 >= q75])) - float(np.mean(p0[p0 <= q25]))
+            else:
+                ph_p0_qsharp = float(np.max(p0) - np.min(p0))
+            if ph8.shape[0] >= 2:
+                # sum_{k=0..6} P_t(k) * (P_{t+1}(k+1) + P_{t+1}(0)) + P_t(7) * P_{t+1}(0)
+                p_cur = ph8[:-1]
+                p_nxt = ph8[1:]
+                adv_step = np.sum(p_cur[:, :7] * (p_nxt[:, 1:8] + p_nxt[:, 0:1]), axis=1) + p_cur[:, 7] * p_nxt[:, 0]
+                ph_adv_coh = float(np.mean(adv_step))
+            mean_ph = np.mean(ph8, axis=0)
+            ph_top_phase_frac = float(np.max(mean_ph))
+            ph_high_mass = float(np.mean(np.sum(ph8[:, 4:8], axis=1)))
+
     return {
         "bm_p_oct_half": _safe_float(p_half, 0.0, 1.0),
         "bm_p_oct_one": _safe_float(p_one, 0.0, 1.0),
@@ -1099,6 +1131,12 @@ def extract_bm_features(
         "bm_grp_entropy": _safe_float(grp_ent, 0.0, 4.0),
         "bm_wts_max": _safe_float(wts_max, 0.0, 1.0),
         "bm_db_sharpness": _safe_float(db_sharp, 0.0, 1.0),
+        "bm_ph_max_mean": _safe_float(ph_max_mean, 0.0, 1.0),
+        "bm_ph_ent_mean": _safe_float(ph_ent_mean, 0.0, 3.0),
+        "bm_ph_p0_qsharp": _safe_float(ph_p0_qsharp, 0.0, 1.0),
+        "bm_ph_adv_coh": _safe_float(ph_adv_coh, 0.0, 1.0),
+        "bm_ph_top_phase_frac": _safe_float(ph_top_phase_frac, 0.0, 1.0),
+        "bm_ph_high_mass": _safe_float(ph_high_mass, 0.0, 1.0),
     }
 
 

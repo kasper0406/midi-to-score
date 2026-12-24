@@ -6,6 +6,8 @@ use score_domain::events::NoteEvent;
 use score_domain::numeric::{cmp_f64_numpy, median_f64, searchsorted_left};
 use score_domain::vocabulary::{PULSE_GROUPING_BEATS_PER_BAR, PULSE_GROUPING_IS_COMPOUND};
 
+use super::predictions::{pickup_phase, PhaseEmissionTable};
+
 /// Non-smeared per-beat note onset summary vectors used for boundary refinement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalBeatOnsetStats {
@@ -302,8 +304,7 @@ fn score_boundary_window(
     bpb_r: usize,
     scores: &WindowBeatScores,
     eff_switch_cost: Option<&[f64]>,
-    log_db: &[f64],
-    log_not_db: &[f64],
+    phase_tbl: &PhaseEmissionTable,
     downbeat_weight: f64,
     incomp_cost: f64,
     bar_phase_resync_cost: f64,
@@ -313,6 +314,22 @@ fn score_boundary_window(
     if let Some(esc) = eff_switch_cost {
         if cut_beat < esc.len() {
             sc -= esc[cut_beat];
+        }
+    }
+    if let Some(&db0) = cand_dbs.first() {
+        if beat_w_lo < db0 {
+            let is_left0 = cand_grps[0] == g_left;
+            let bpb0 = if is_left0 { bpb_l } else { bpb_r }.max(1);
+            for i in beat_w_lo..db0 {
+                let off_i = i - beat_w_lo;
+                sc += if is_left0 {
+                    scores.assign_l[off_i]
+                } else {
+                    scores.assign_r[off_i]
+                };
+                let ph = pickup_phase(i, db0, bpb0);
+                sc += downbeat_weight * phase_tbl.emission(i, ph, bpb0);
+            }
         }
     }
     for (j, &db_s) in cand_dbs.iter().enumerate() {
@@ -342,8 +359,7 @@ fn score_boundary_window(
             } else {
                 scores.assign_r[off_i]
             };
-            let is_db = i == db_s;
-            sc += downbeat_weight * if is_db { log_db[i] } else { log_not_db[i] };
+            sc += downbeat_weight * phase_tbl.emission(i, i - db_s, exp_bpb);
         }
     }
     sc
@@ -373,14 +389,14 @@ pub fn refine_metre_boundaries_locally(
     force_db_boundaries: Option<&[bool]>,
     beat_locked_wts: Option<&[BTreeSet<usize>]>,
 ) -> (Vec<usize>, Vec<usize>) {
+    let phase_tbl = PhaseEmissionTable::from_binary(log_db.to_vec(), log_not_db.to_vec());
     refine_metre_boundaries_locally_with_relax(
         downbeat_indices,
         bar_groupings,
         beats_sec,
         grp_lp,
         n_gc,
-        log_db,
-        log_not_db,
+        &phase_tbl,
         notes,
         local_onset_stats,
         eff_switch_cost,
@@ -406,8 +422,7 @@ pub(crate) fn refine_metre_boundaries_locally_with_relax(
     beats_sec: &[f64],
     grp_lp: &[f64],
     n_gc: usize,
-    log_db: &[f64],
-    log_not_db: &[f64],
+    phase_tbl: &PhaseEmissionTable,
     notes: Option<&[NoteEvent]>,
     local_onset_stats: Option<&LocalBeatOnsetStats>,
     eff_switch_cost: Option<&[f64]>,
@@ -528,8 +543,7 @@ pub(crate) fn refine_metre_boundaries_locally_with_relax(
             bpb_r,
             &scores,
             eff_switch_cost,
-            log_db,
-            log_not_db,
+            phase_tbl,
             downbeat_weight,
             incomplete_bar_switch_cost,
             bar_phase_resync_cost,
@@ -631,8 +645,7 @@ pub(crate) fn refine_metre_boundaries_locally_with_relax(
                 bpb_r,
                 &scores,
                 eff_switch_cost,
-                log_db,
-                log_not_db,
+                phase_tbl,
                 downbeat_weight,
                 incomplete_bar_switch_cost,
                 bar_phase_resync_cost,

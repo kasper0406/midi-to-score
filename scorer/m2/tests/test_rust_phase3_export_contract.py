@@ -210,7 +210,7 @@ def test_stablehlo_ordered_tuple_contract_and_numerical_parity(tmp_path: Path, v
             np.ones((1, 8), dtype=np.float32),
         )
         exp, mlir = export_nnx_to_stablehlo(model, (1, 8, feat_dim), (1, 8), dtype=jnp.float32, platform="cpu")
-        expected_out_names = MODEL_IO_CONTRACTS["beat_metre_transformer"]["output_names"]
+        expected_out_names = MODEL_IO_CONTRACTS["beat_metre_transformer"]["variants"]["base"]["output_names"]
     elif variant in ("model2_pass1_standard", "model2_pass1_shared_encoder"):
         shared = variant == "model2_pass1_shared_encoder"
         m2 = TwoPassNoteRefinerNNX(
@@ -468,10 +468,8 @@ def test_convert_coreml_contract_validator_rejects_missing_and_mismatched_specs(
     assert set(plan.keys()) == {"model1_beat_tracker", "beat_metre_transformer", "model2_pass1", "model2_pass2"}
     assert plan["model2_pass1"]["output_names"] == ["onset_logits", "scale_logits", "staff_logits", "hidden"]
     assert plan["model2_pass2"]["output_names"] == [
-        "duration_log_q",
         "duration_logits",
         "ottava_logits",
-        "spelling_logits",
         "voice_logits",
     ]
     assert plan["beat_metre_transformer"]["fp16"] is False
@@ -860,7 +858,6 @@ def test_export_runtime_config_v2_interoperates_with_rust_native_engine() -> Non
         NUM_ONSET_CLASSES,
         NUM_OTTAVA_CLASSES,
         NUM_PULSE_GROUPINGS,
-        NUM_SPELLING_STEPS,
         NUM_WRITTEN_TS,
     )
     from scorer.types import NoteEvent, PedalInterval
@@ -982,8 +979,6 @@ def test_export_runtime_config_v2_interoperates_with_rust_native_engine() -> Non
         req_p2["request_id"],
         {
             "duration_logits": np.zeros((bp2, sp2, NUM_DURATION_CLASSES), dtype=np.float32),
-            "duration_log_q": np.zeros((bp2, sp2), dtype=np.float32),
-            "spelling_logits": np.zeros((bp2, sp2, NUM_SPELLING_STEPS), dtype=np.float32),
             "voice_logits": np.zeros((bp2, sp2, M2_WINDOW_NOTES + 2), dtype=np.float32),
             "ottava_logits": np.zeros((bp2, sp2, NUM_OTTAVA_CLASSES), dtype=np.float32),
         },
@@ -1059,8 +1054,6 @@ def test_export_runtime_config_v2_interoperates_with_rust_native_engine() -> Non
         req_loc_p2["request_id"],
         {
             "duration_logits": np.zeros((b2, s2, NUM_DURATION_CLASSES), dtype=np.float32),
-            "duration_log_q": np.zeros((b2, s2), dtype=np.float32),
-            "spelling_logits": np.zeros((b2, s2, NUM_SPELLING_STEPS), dtype=np.float32),
             "voice_logits": np.zeros((b2, s2, 34), dtype=np.float32),
         },
     )
@@ -1197,4 +1190,237 @@ def test_v1_2_0_legacy_config_compat_precedence_replay_and_validation() -> None:
         build_v1_runtime_config(fake_m1l, {}, fake_m1_short, {}, fake_bm, {}, None, {}, bundle_id="v1.2.0")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="bundle_id='v1.2.0'"):
         build_v1_runtime_config(fake_m1l, {}, None, None, None, None, None, {}, bundle_id="v1.2.0")  # type: ignore[arg-type]
+
+
+def test_v2_0_0_runtime_config_and_phase_logits_contract() -> None:
+    from scorer.m2.eval_m2 import RerankConfig, _build_runtime_config_v2
+    from scorer.m2.export_nnx import build_v1_runtime_config
+    from scorer.m2.model1_long_nnx import LongHorizonM1V14v2, LongHorizonM1V14v2Config
+    from scorer.m2.reconciler import ReconcilerConfig
+
+    rngs = nnx.Rngs(7)
+    m1l = LongHorizonM1V14v2(
+        LongHorizonM1V14v2Config(d_model=32, num_heads=2, num_layers=1, ffn_mult=2, dropout_rate=0.0, num_ibi_bins=55),
+        rngs=rngs,
+    )
+    bm_ph = BeatMetreTransformerNNX(
+        BeatMetreConfig(
+            max_beats=1024,
+            feature_dim=138,
+            d_model=32,
+            num_heads=2,
+            num_layers=1,
+            ffn_mult=2,
+            dropout_rate=0.0,
+            num_phase_classes=8,
+        ),
+        rngs=rngs,
+    )
+    m2 = TwoPassNoteRefinerNNX(
+        Model2Config(
+            window_notes=512,
+            d_model=32,
+            num_heads=2,
+            pass1_layers=1,
+            pass2_layers=1,
+            ffn_mult=2,
+            voice_dim=8,
+            full_window_voice_pointer=True,
+            shared_encoder=False,
+            enable_ottava_head=True,
+            use_voice_rel_bias=True,
+            pass2_input_dim=M2_PASS2_DIM_V4,
+            dropout_rate=0.0,
+        ),
+        rngs=rngs,
+    )
+    rcfg = build_v1_runtime_config(m1l, {}, None, None, bm_ph, {}, m2, {}, bundle_id="v2.0.0")
+    assert rcfg["model_bundle_id"] == "v2.0.0"
+    assert rcfg["feature_schema"]["model2_pass2_extra_dim"] == 38
+    assert rcfg["beat_metre"]["downbeat_logit_bias"] == pytest.approx(0.0)
+    assert rcfg["beat_metre"]["nom1_blend_weight"] == pytest.approx(0.35)
+    assert rcfg["beat_metre_refiner"]["metre_change_cost"] == pytest.approx(160.0)
+    assert rcfg["beat_metre_refiner"]["phase_bpb_log_bonus"] == pytest.approx(1.0)
+    bm_meta = rcfg["models"]["beat_metre_transformer"]
+    assert bm_meta["compute_precision"] == "fp32"
+    assert bm_meta["output_names"] == [
+        "downbeat_logits",
+        "grouping_logits",
+        "octave_logits",
+        "phase_logits",
+        "written_ts_logits",
+    ]
+    assert bm_meta["output_shapes"]["phase_logits"] == [1, 1024, 8]
+    assert bm_meta["dtypes"]["phase_logits"] == "float32"
+    assert rcfg["models"]["model2_pass2"]["input_shapes"]["x"] == [1, 512, 102]
+    assert rcfg["models"]["model2_pass2"]["output_names"] == [
+        "duration_logits",
+        "ottava_logits",
+        "voice_logits",
+    ]
+
+    # eval_m2 auto-selects v2.0.0 for standalone Model1Long + phase-head BM
+    ev_cfg = json.loads(
+        _build_runtime_config_v2(
+            model1=None,
+            model1_long=m1l,
+            beat_metre_model=bm_ph,
+            model2=m2,
+            reconciler_cfg=ReconcilerConfig(),
+            rerank_cfg=RerankConfig(),
+            explicit_reconciler_override=False,
+        )
+    )
+    assert ev_cfg["model_bundle_id"] == "v2.0.0"
+    assert "phase_logits" in ev_cfg["models"]["beat_metre_transformer"]["output_names"]
+    assert ev_cfg["models"]["beat_metre_transformer"]["output_shapes"]["phase_logits"] == [1, 1024, 8]
+
+    # Rejects v2.0.0 without 8-class phase head
+    bm_noph = BeatMetreTransformerNNX(
+        BeatMetreConfig(max_beats=1024, feature_dim=138, d_model=32, num_heads=2, num_layers=1, ffn_mult=2, dropout_rate=0.0),
+        rngs=rngs,
+    )
+    with pytest.raises(ValueError, match="num_phase_classes"):
+        build_v1_runtime_config(m1l, {}, None, None, bm_noph, {}, m2, {}, bundle_id="v2.0.0")
+
+    # Auto-select v2.0.0 when bundle_id is omitted for standalone Model1Long + 8-class BM
+    rcfg_auto = build_v1_runtime_config(m1l, {}, None, None, bm_ph, {}, m2, {})
+    assert rcfg_auto["model_bundle_id"] == "v2.0.0"
+
+    # Reject V5 (43-dim extra) in v2.0.0 export gate
+    from scorer.m2.vocab import M2_PASS2_DIM_V5
+    m2_v5 = TwoPassNoteRefinerNNX(
+        Model2Config(
+            window_notes=512,
+            d_model=32,
+            num_heads=2,
+            pass1_layers=1,
+            pass2_layers=1,
+            ffn_mult=2,
+            voice_dim=8,
+            full_window_voice_pointer=True,
+            shared_encoder=False,
+            enable_ottava_head=True,
+            use_voice_rel_bias=True,
+            pass2_input_dim=M2_PASS2_DIM_V5,
+            dropout_rate=0.0,
+        ),
+        rngs=rngs,
+    )
+    with pytest.raises(ValueError, match="pass2_extra_dim"):
+        build_v1_runtime_config(m1l, {}, None, None, bm_ph, {}, m2_v5, {}, bundle_id="v2.0.0")
+
+    # Locked v2.0.0 refiner defaults must NOT be clobbered by legacy BM checkpoint extras
+    rcfg_locked = build_v1_runtime_config(
+        m1l, {}, None, None, bm_ph, {"refiner_config": {"metre_change_cost": 99.0}}, m2, {}, bundle_id="v2.0.0"
+    )
+    assert rcfg_locked["beat_metre_refiner"]["metre_change_cost"] == pytest.approx(160.0)
+    ev_cfg_locked = json.loads(
+        _build_runtime_config_v2(
+            model1=None,
+            model1_long=m1l,
+            beat_metre_model=bm_ph,
+            beat_metre_extra={"refiner_config": {"metre_change_cost": 99.0}},
+            model2=m2,
+            reconciler_cfg=ReconcilerConfig(),
+            rerank_cfg=RerankConfig(),
+            explicit_reconciler_override=False,
+        )
+    )
+    assert ev_cfg_locked["beat_metre_refiner"]["metre_change_cost"] == pytest.approx(160.0)
+
+    # refine_grid_with_beat_metre forwards all 4 phase kwargs and rejects malformed phase tensors
+    from scorer.m2.beat_metre_nnx import refine_grid_with_beat_metre
+    from scorer.m2.beatgrid_v2 import BeatGridV2, MetreSegment
+    g_ph = BeatGridV2(
+        beats_sec=[0.5 * i for i in range(8)],
+        downbeat_indices=[0, 4],
+        metre_segments=[MetreSegment(0, 2, 2, 0, 1.0)],
+        pickup_beats=0,
+        tempo_bpm_median=120.0,
+    )
+    bm_preds_ok = {
+        "downbeat_logits": np.zeros((8,), dtype=np.float32),
+        "grouping_logits": np.zeros((8, 10), dtype=np.float32),
+        "written_ts_logits": np.zeros((8, 18), dtype=np.float32),
+        "octave_logits": np.zeros((8, 3), dtype=np.float32),
+        "phase_logits": np.zeros((8, 8), dtype=np.float32),
+    }
+    _ = refine_grid_with_beat_metre(
+        g_ph,
+        bm_preds_ok,
+        phase_prior_alpha=0.5,
+        phase_log_prior=[0.0] * 8,
+        phase_bpb_log_bonus=1.0,
+        renorm_active_groupings=True,
+    )
+    with pytest.raises(ValueError, match="length 8"):
+        refine_grid_with_beat_metre(g_ph, bm_preds_ok, phase_log_prior=[0.0] * 7)
+    for bad_cols in (0, 7):
+        bad_preds = dict(bm_preds_ok)
+        bad_preds["phase_logits"] = np.zeros((8, bad_cols), dtype=np.float32)
+        with pytest.raises(ValueError, match="8 columns"):
+            refine_grid_with_beat_metre(g_ph, bad_preds)
+
+    # NativeSession rejects missing phase_logits and missing ottava_logits on v2.0.0
+    from scorer.types import NoteEvent
+    eng_v2 = _native.NativeEngine(json.dumps(rcfg))
+    ev_notes = [NoteEvent(0.5 * i, 0.5 * i + 0.4, 60 + (i % 7), 80, f"n{i}") for i in range(16)]
+    sess_v2 = eng_v2.session_from_events(ev_notes, [])
+    saw_bm_check = False
+    saw_p2_check = False
+    while True:
+        req = sess_v2.next()
+        if req is None:
+            break
+        mk = req["model_kind"]
+        bs, sl = int(req["batch_size"]), int(req["seq_len"])
+        rid = req["request_id"]
+        if mk == "model1_long":
+            tw = sl // 2
+            ev_lg = np.zeros((bs, sl, 3), dtype=np.float32)
+            ibi_lg = np.full((bs, sl, 55), -6.0, dtype=np.float32)
+            for f in range(0, sl, 25):
+                ev_lg[:, f, 2 if (f // 25) % 4 == 0 else 1] = 6.0
+            ibi_lg[:, :, 20] = 6.0
+            sess_v2.submit(rid, {
+                "event_logits": ev_lg, "ibi_logits": ibi_lg,
+                "phase_sc": np.zeros((bs, sl, 2), dtype=np.float32),
+                "subframe": np.zeros((bs, sl), dtype=np.float32),
+                "subbeat_logits": np.zeros((bs, sl), dtype=np.float32),
+                "grouping_logits": np.zeros((bs, tw, 10), dtype=np.float32),
+                "written_ts_logits": np.zeros((bs, tw, 18), dtype=np.float32),
+                "ts_change_logits": np.full((bs, tw), -5.0, dtype=np.float32),
+            })
+        elif mk == "beat_metre":
+            out_bm = {
+                "downbeat_logits": np.zeros((bs, sl), dtype=np.float32),
+                "grouping_logits": np.zeros((bs, sl, 10), dtype=np.float32),
+                "octave_logits": np.zeros((bs, sl, 3), dtype=np.float32),
+                "written_ts_logits": np.zeros((bs, sl, 18), dtype=np.float32),
+            }
+            if not saw_bm_check:
+                saw_bm_check = True
+                with pytest.raises(ValueError, match="phase_logits"):
+                    sess_v2.submit(rid, out_bm)
+            out_bm["phase_logits"] = np.zeros((bs, sl, 8), dtype=np.float32)
+            sess_v2.submit(rid, out_bm)
+        elif mk == "model2_pass1":
+            sess_v2.submit(rid, {
+                "onset_logits": np.zeros((bs, sl, 29), dtype=np.float32),
+                "staff_logits": np.zeros((bs, sl, 2), dtype=np.float32),
+                "scale_logits": np.zeros((bs, 3), dtype=np.float32),
+            })
+        elif mk == "model2_pass2":
+            out_p2 = {
+                "duration_logits": np.zeros((bs, 512, 25), dtype=np.float32),
+                "voice_logits": np.zeros((bs, 512, 514), dtype=np.float32),
+            }
+            if not saw_p2_check:
+                saw_p2_check = True
+                with pytest.raises(ValueError, match="ottava_logits"):
+                    sess_v2.submit(rid, out_p2)
+            out_p2["ottava_logits"] = np.zeros((bs, 512, 3), dtype=np.float32)
+            sess_v2.submit(rid, out_p2)
+    assert saw_bm_check and saw_p2_check
 

@@ -1,5 +1,5 @@
-//! Model 2 Pass-2 deterministic extra feature builder (20/33/38 dims), whole-piece window slicer,
-//! and static dev-window lookahead builder.
+//! Model 2 Pass-2 deterministic extra feature builder (20/33/38/43 dims), Pass-1 uncertainty
+//! helper, whole-piece window slicer, and static dev-window lookahead builder.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -9,7 +9,9 @@ use score_domain::grid::BeatGridV2;
 use score_domain::numeric::round_ties_even;
 use score_domain::pedal::compute_effective_sounding_offsets;
 use score_domain::vocabulary::{
-    M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4, M2_WINDOW_NOTES,
+    M2_PASS1_UNC_DIM, M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4,
+    M2_PASS2_EXTRA_DIM_V5, M2_WINDOW_NOTES, NUM_ONSET_CLASSES, ONSET_CLASS_FALLBACK,
+    ONSET_CLASS_GRACE,
 };
 use score_domain::{ScoreError, ScoreResult};
 
@@ -151,8 +153,92 @@ impl PartialOrd for OrdFloatPair {
     }
 }
 
-/// Build Pass-2 structural, harmonic, voicing, metrical, and pedal features matching
-/// `model2_nnx.py::build_pass2_extra_features`.
+/// Compute the 5 Pass-1 uncertainty channels per note in `f64` and cast to `f32`:
+/// `[p_lh, onset_top1_prob, onset_entropy_norm, p_fallback, p_grace]`.
+pub fn compute_pass1_uncertainty_5(
+    onset_logits: &[f64],
+    staff_logits: &[f64],
+    n: usize,
+) -> ScoreResult<Vec<f32>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let exp_on = n.checked_mul(NUM_ONSET_CLASSES).ok_or_else(|| {
+        ScoreError::InvalidArgument("onset_logits dimensions overflow".to_string())
+    })?;
+    let exp_st = n.checked_mul(2).ok_or_else(|| {
+        ScoreError::InvalidArgument("staff_logits dimensions overflow".to_string())
+    })?;
+    if onset_logits.len() < exp_on {
+        return Err(ScoreError::InvalidArgument(format!(
+            "onset_logits length ({}) < expected {exp_on}",
+            onset_logits.len()
+        )));
+    }
+    if staff_logits.len() < exp_st {
+        return Err(ScoreError::InvalidArgument(format!(
+            "staff_logits length ({}) < expected {exp_st}",
+            staff_logits.len()
+        )));
+    }
+    let log_n_cls = (NUM_ONSET_CLASSES as f64).ln();
+    let mut out = vec![0.0_f32; n * M2_PASS1_UNC_DIM];
+    let mut probs = [0.0_f64; NUM_ONSET_CLASSES];
+    for i in 0..n {
+        let s0 = staff_logits[i * 2];
+        let s1 = staff_logits[i * 2 + 1];
+        if !s0.is_finite() || !s1.is_finite() {
+            return Err(ScoreError::InvalidArgument(format!(
+                "non-finite staff_logits at note {i}"
+            )));
+        }
+        let ms = s0.max(s1);
+        let e0 = (s0 - ms).clamp(-60.0, 0.0).exp();
+        let e1 = (s1 - ms).clamp(-60.0, 0.0).exp();
+        let p_lh = e1 / (e0 + e1).max(1e-30);
+
+        let obase = i * NUM_ONSET_CLASSES;
+        let mut mx = f64::NEG_INFINITY;
+        for c in 0..NUM_ONSET_CLASSES {
+            let v = onset_logits[obase + c];
+            if !v.is_finite() {
+                return Err(ScoreError::InvalidArgument(format!(
+                    "non-finite onset_logits at note {i} class {c}"
+                )));
+            }
+            if v > mx {
+                mx = v;
+            }
+        }
+        let mut sum_e = 0.0_f64;
+        for c in 0..NUM_ONSET_CLASSES {
+            let e = (onset_logits[obase + c] - mx).clamp(-60.0, 0.0).exp();
+            probs[c] = e;
+            sum_e += e;
+        }
+        let inv_s = 1.0_f64 / sum_e.max(1e-30);
+        let mut top1 = 0.0_f64;
+        let mut ent = 0.0_f64;
+        for p in &mut probs {
+            *p *= inv_s;
+            if *p > top1 {
+                top1 = *p;
+            }
+            ent -= *p * p.max(1e-12).ln();
+        }
+        let ent_norm = (ent / log_n_cls).clamp(0.0, 1.0);
+        let dst = &mut out[i * M2_PASS1_UNC_DIM..(i + 1) * M2_PASS1_UNC_DIM];
+        dst[0] = normalize_zero_f32(p_lh as f32);
+        dst[1] = normalize_zero_f32(top1 as f32);
+        dst[2] = normalize_zero_f32(ent_norm as f32);
+        dst[3] = normalize_zero_f32(probs[ONSET_CLASS_FALLBACK] as f32);
+        dst[4] = normalize_zero_f32(probs[ONSET_CLASS_GRACE] as f32);
+    }
+    Ok(out)
+}
+
+/// Build Pass-2 structural, harmonic, voicing, metrical, pedal, and Pass-1 uncertainty features
+/// matching `model2_nnx.py::build_pass2_extra_features`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_pass2_extra_features(
     notes: &[NoteEvent],
@@ -166,17 +252,38 @@ pub fn build_pass2_extra_features(
     pedals: &[PedalInterval],
     offset_semantics: f64,
     return_aux: bool,
+    pass1_unc: Option<&[f32]>,
 ) -> ScoreResult<(MatrixF32, Option<Pass2ExtraAux>)> {
     if !matches!(
         extra_dim,
-        M2_PASS2_EXTRA_DIM | M2_PASS2_EXTRA_DIM_V3 | M2_PASS2_EXTRA_DIM_V4
+        M2_PASS2_EXTRA_DIM | M2_PASS2_EXTRA_DIM_V3 | M2_PASS2_EXTRA_DIM_V4 | M2_PASS2_EXTRA_DIM_V5
     ) {
         return Err(ScoreError::InvalidArgument(format!(
-            "unsupported Pass-2 extra_dim {extra_dim} (expected 20, 33, or 38)"
+            "unsupported Pass-2 extra_dim {extra_dim} (expected 20, 33, 38, or 43)"
         )));
     }
     let rows = window_size.unwrap_or(notes.len());
     let n = notes.len().min(rows);
+    if extra_dim >= M2_PASS2_EXTRA_DIM_V5 && n > 0 {
+        let Some(unc) = pass1_unc else {
+            return Err(ScoreError::InvalidArgument(
+                "Pass-2 extra_dim=43 requires pass1_unc [n, 5] (refusing silent zero-fill)"
+                    .to_string(),
+            ));
+        };
+        if unc.len() < n * M2_PASS1_UNC_DIM {
+            return Err(ScoreError::InvalidArgument(format!(
+                "pass1_unc length ({}) < required {} for n={n}",
+                unc.len(),
+                n * M2_PASS1_UNC_DIM
+            )));
+        }
+        if !unc[..n * M2_PASS1_UNC_DIM].iter().all(|v| v.is_finite()) {
+            return Err(ScoreError::InvalidArgument(
+                "pass1_unc contains non-finite values".to_string(),
+            ));
+        }
+    }
     if onset_beats.len() < n || staff_ids.len() < n {
         return Err(ScoreError::InvalidArgument(format!(
             "onset_beats ({}) / staff_ids ({}) length < n ({n})",
@@ -697,6 +804,18 @@ pub fn build_pass2_extra_features(
                     row[37] = if under_ped[i] { 1.0 } else { 0.0 };
                 }
             }
+            if extra_dim >= M2_PASS2_EXTRA_DIM_V5 {
+                let unc = pass1_unc.expect("validated above for extra_dim >= 43");
+                for i in 0..n {
+                    let row = extra.row_mut(i);
+                    let src = &unc[i * M2_PASS1_UNC_DIM..(i + 1) * M2_PASS1_UNC_DIM];
+                    row[38] = src[0];
+                    row[39] = src[1];
+                    row[40] = src[2];
+                    row[41] = src[3];
+                    row[42] = src[4];
+                }
+            }
         }
 
         extra.normalize_neg_zero();
@@ -773,6 +892,7 @@ pub fn build_dev_window_pass2_extra(
     st01_w: &[i32],
     extra_dim: usize,
     lookahead: Option<(&[NoteEvent], &[f64])>,
+    pass1_unc: Option<&[f32]>,
 ) -> ScoreResult<MatrixF32> {
     let cnt = sub_notes.len();
     if let Some((sub_n_la, bp_la)) = lookahead {
@@ -788,6 +908,29 @@ pub fn build_dev_window_pass2_extra(
         } else {
             (ob_pred.to_vec(), st01_w.to_vec())
         };
+        let unc_la_owned: Option<Vec<f32>> = if extra_dim >= M2_PASS2_EXTRA_DIM_V5 {
+            let Some(unc) = pass1_unc else {
+                return Err(ScoreError::InvalidArgument(
+                    "build_dev_window_pass2_extra extra_dim=43 requires pass1_unc [cnt, 5]"
+                        .to_string(),
+                ));
+            };
+            if unc.len() < cnt * M2_PASS1_UNC_DIM {
+                return Err(ScoreError::InvalidArgument(format!(
+                    "pass1_unc length ({}) < required {} for cnt={cnt}",
+                    unc.len(),
+                    cnt * M2_PASS1_UNC_DIM
+                )));
+            }
+            let mut v = Vec::with_capacity(cnt_la * M2_PASS1_UNC_DIM);
+            v.extend_from_slice(&unc[..cnt * M2_PASS1_UNC_DIM]);
+            for nt_la in &sub_n_la[cnt..cnt_la] {
+                v.extend_from_slice(&[if nt_la.pitch < 60 { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0, 0.0]);
+            }
+            Some(v)
+        } else {
+            pass1_unc.map(|u| u.to_vec())
+        };
         let (ex_la, _) = build_pass2_extra_features(
             sub_n_la,
             grid,
@@ -800,6 +943,7 @@ pub fn build_dev_window_pass2_extra(
             sub_pedals,
             offset_semantics,
             false,
+            unc_la_owned.as_deref(),
         )?;
         Ok(slice_pass2_window_extras(
             &ex_la,
@@ -820,6 +964,7 @@ pub fn build_dev_window_pass2_extra(
             sub_pedals,
             offset_semantics,
             false,
+            pass1_unc,
         )?;
         Ok(ex_w)
     }
@@ -895,6 +1040,7 @@ mod tests {
             &pedals,
             0.0,
             true,
+            None,
         )
         .unwrap();
         assert_eq!(ex.rows, 3);
@@ -908,5 +1054,51 @@ mod tests {
         assert_eq!(w.rows, M2_WINDOW_NOTES);
         assert_eq!(w.get(0, 31), 0.0);
         assert!((w.get(1, 31) - ((4.0_f32 - 2.0_f32) / 128.0_f32)).abs() < 1e-6);
+
+        // Fail-closed when extra_dim == 43 and pass1_unc is omitted
+        assert!(build_pass2_extra_features(
+            &notes,
+            &grid,
+            &onsets,
+            &staves,
+            None,
+            None,
+            None,
+            M2_PASS2_EXTRA_DIM_V5,
+            &pedals,
+            0.0,
+            false,
+            None,
+        )
+        .is_err());
+
+        let mut on_lg = vec![-2.0_f64; 3 * NUM_ONSET_CLASSES];
+        on_lg[13] = 3.0;
+        on_lg[NUM_ONSET_CLASSES + ONSET_CLASS_FALLBACK] = 2.5;
+        on_lg[2 * NUM_ONSET_CLASSES + ONSET_CLASS_GRACE] = 4.0;
+        let st_lg = vec![2.0_f64, -1.0, -3.0, 3.0, 0.5, 0.5];
+        let unc = compute_pass1_uncertainty_5(&on_lg, &st_lg, 3).unwrap();
+        assert_eq!(unc.len(), 15);
+        let (ex5, _) = build_pass2_extra_features(
+            &notes,
+            &grid,
+            &onsets,
+            &staves,
+            None,
+            None,
+            None,
+            M2_PASS2_EXTRA_DIM_V5,
+            &pedals,
+            0.0,
+            false,
+            Some(&unc),
+        )
+        .unwrap();
+        assert_eq!(ex5.cols, M2_PASS2_EXTRA_DIM_V5);
+        assert!(ex5.data.iter().all(|v| v.is_finite()));
+        assert!((ex5.get(0, 38) - (1.0 / (1.0 + 3.0_f64.exp())) as f32).abs() < 1e-6);
+        assert!(ex5.get(1, 41) > 0.5);
+        assert!(ex5.get(2, 42) > 0.8);
+        assert!((ex5.get(2, 38) - 0.5).abs() < 1e-6);
     }
 }

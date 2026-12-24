@@ -157,7 +157,7 @@ def test_selector_features_and_trainer_synthetic_smoke(tmp_path: Path):
         [{"grid": g0, "is_primary": True}, {"grid": g1, "family": "dn_true"}],
         primary_idx=0,
     )
-    assert base.shape == (2, 48)
+    assert base.shape == (2, 54)
     assert not has_bm and not has_m2
     assert np.all(np.isfinite(base))
 
@@ -437,11 +437,13 @@ def test_selector_decompose_rust_parity_and_bm_probs_resolution():
         "grouping_logits": rng.normal(0.0, 1.0, size=(len(beats), NUM_PULSE_GROUPINGS)).astype(np.float32),
         "written_ts_logits": rng.normal(0.0, 1.0, size=(len(beats), NUM_WRITTEN_TS)).astype(np.float32),
         "downbeat_logits": rng.normal(0.0, 1.0, size=(len(beats),)).astype(np.float32),
+        "phase_logits": rng.normal(0.0, 1.0, size=(len(beats), 8)).astype(np.float32),
     }
     bm_probs = sf._resolve_bm_probs(bm_logits)
     f_lg = sf.extract_bm_features(grid, bm_logits)
     f_pr = sf.extract_bm_features(grid, bm_probs)
     assert f_lg["bm_cand_score"] != 0.0
+    assert f_lg["bm_ph_adv_coh"] > 0.0
     for k in sf.BM_FEATURE_NAMES:
         assert f_lg[k] == pytest.approx(f_pr[k], abs=1e-6)
 

@@ -17,8 +17,6 @@ pub const NUM_VALID_DURATIONS: usize = NUM_DURATION_CLASSES - 1; // 24
 #[derive(Debug, Clone, PartialEq)]
 pub struct DurationCandidatesConfig {
     pub offset_semantics: f64,
-    pub reg_weight: f64,
-    pub reg_sigma: f64,
     pub top_k: usize,
 }
 
@@ -26,8 +24,6 @@ impl Default for DurationCandidatesConfig {
     fn default() -> Self {
         Self {
             offset_semantics: 0.0,
-            reg_weight: 0.0,
-            reg_sigma: 0.35,
             top_k: 4,
         }
     }
@@ -99,7 +95,6 @@ pub fn compute_duration_candidates(
     grid: &BeatGridV2,
     onset_beats: &[f64],
     duration_logits: &[f64],
-    duration_log_q: &[f64],
     is_grace: &[bool],
     pedals: &[PedalInterval],
     cfg: &DurationCandidatesConfig,
@@ -110,12 +105,6 @@ pub fn compute_duration_candidates(
         return Err(ScoreError::InvalidArgument(format!(
             "onset_beats length ({}) != notes length ({n})",
             onset_beats.len()
-        )));
-    }
-    if duration_log_q.len() != n {
-        return Err(ScoreError::InvalidArgument(format!(
-            "duration_log_q length ({}) != notes length ({n})",
-            duration_log_q.len()
         )));
     }
     if is_grace.len() != n {
@@ -220,22 +209,6 @@ pub fn compute_duration_candidates(
     let raw_dur_probs = softmax_masked_rows(&raw_logits_24, n, NUM_VALID_DURATIONS, &no_grace)?;
 
     let mut base_scores = raw_logits_24;
-    if cfg.reg_weight != 0.0 {
-        let inv_2sig2 = 0.5 / (cfg.reg_sigma * cfg.reg_sigma).max(1e-4);
-        let coef = cfg.reg_weight * inv_2sig2;
-        let mut dur_log2 = [0.0_f64; NUM_VALID_DURATIONS];
-        for (c, slot) in dur_log2.iter_mut().enumerate() {
-            *slot = DURATION_QUARTERS_VOCAB[c].log2();
-        }
-        for i in 0..n {
-            let dl = duration_log_q[i];
-            let row = &mut base_scores[i * NUM_VALID_DURATIONS..(i + 1) * NUM_VALID_DURATIONS];
-            for (c, val) in row.iter_mut().enumerate() {
-                let diff = dur_log2[c] - dl;
-                *val -= coef * (diff * diff);
-            }
-        }
-    }
 
     for i in 0..n {
         let sp_cap = same_pitch_gap_q[i];
@@ -631,7 +604,6 @@ pub fn decode_durations_structured(
     onset_beats: &[f64],
     staff_ids: &[i64],
     duration_logits: &[f64],
-    duration_log_q: &[f64],
     is_grace: &[bool],
     pedals: &[PedalInterval],
     cand_cfg: &DurationCandidatesConfig,
@@ -658,7 +630,6 @@ pub fn decode_durations_structured(
         grid,
         onset_beats,
         duration_logits,
-        duration_log_q,
         is_grace,
         pedals,
         &top4_cfg,

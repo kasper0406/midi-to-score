@@ -419,6 +419,9 @@ fn extract_config(obj: Option<&Bound<'_, PyAny>>) -> PyResult<ReconcilerConfig> 
     cfg.anchor_tempo = get_bool("anchor_tempo")?;
     cfg.anchor_max_drift_bins = get_usize("anchor_max_drift_bins", 0, None)?;
     cfg.anchor_barline_drift_bins = get_usize("anchor_barline_drift_bins", 0, None)?;
+    if c.hasattr("apply_grouping_piece_prior")? {
+        cfg.apply_grouping_piece_prior = get_bool("apply_grouping_piece_prior")?;
+    }
     Ok(cfg)
 }
 

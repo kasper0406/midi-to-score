@@ -276,6 +276,10 @@ def _build_equiv_alias_map() -> Dict[str, FrozenSet[str]]:
         {"liszt::mephisto_waltz", "liszt::s_514"},
         {"liszt::ballade_2", "liszt::s_171"},
         {"mozart::fantasie_475", "mozart::k_475"},
+        {"jtd::surrey with the fringe on top", "jtd::surry with the fringe on top", "jtd::the surrey with the fringe on top"},
+        {"jtd::lady bird", "jtd::ladybird"},
+        {"jtd::on green dolphin street", "jtd::green dolphin street"},
+        {"jtd::round about midnight", "jtd::round midnight"},
     ]
     for idx in range(1, 9):
         groups.append({f"schumann::kreisleriana_{idx}", f"schumann::kreisleriana {idx}", f"schumann::op_16_{idx}"})

@@ -14,6 +14,7 @@ pub use m1_summary::{
 };
 pub use rich_138::extract_bm_rich_138;
 pub use windows::{
-    plan_beat_metre_windows, stitch_beat_metre_predictions, BeatMetrePredictions,
-    BeatMetreWindowBatch, BeatMetreWindowPlan,
+    plan_beat_metre_windows, stitch_beat_metre_predictions,
+    stitch_beat_metre_predictions_with_phase, BeatMetrePredictions, BeatMetreWindowBatch,
+    BeatMetreWindowPlan, BM_NUM_PHASE_CLASSES,
 };

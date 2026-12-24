@@ -104,7 +104,7 @@ def _detect_bundle_version(
     bm_ckpt_path: Optional[Path] = None,
     m2_path: Optional[Path] = None,
 ) -> Optional[str]:
-    """Read bundle version metadata (`v1.0.0`, `v1.1.0`, or `v1.2.0`) if present."""
+    """Read bundle version metadata (`v1.0.0`, `v1.1.0`, `v1.2.0`, or `v2.0.0`) if present."""
     candidates: list[Path] = []
     for ckpt in (m1l_path, bm_ckpt_path, m2_path):
         if ckpt is not None:
@@ -125,7 +125,7 @@ def _detect_bundle_version(
             continue
         if isinstance(rc_meta, dict):
             raw_bid = rc_meta.get("model_bundle_id") or rc_meta.get("model_version")
-            if isinstance(raw_bid, str) and raw_bid in ("v1.0.0", "v1.1.0", "v1.2.0"):
+            if isinstance(raw_bid, str) and raw_bid in ("v1.0.0", "v1.1.0", "v1.2.0", "v2.0.0"):
                 return raw_bid
     return None
 
@@ -237,6 +237,8 @@ def main() -> None:
         bm_ckpt_path=bm_ckpt_path,
         m2_path=m2_path,
     )
+    if bundle_version == "v2.0.0" and bm_ckpt_path is None:
+        raise FileNotFoundError("v2.0.0 bundle requires beat_metre_transformer.pkl")
 
     out_path = args.output if args.output is not None else midi_path.with_suffix(".musicxml")
     title = args.title if args.title is not None else midi_path.stem
@@ -266,13 +268,12 @@ def main() -> None:
     )
 
     eff_runtime_version: Optional[str] = None
-    if (
-        bundle_version == "v1.2.0"
-        and m1_path is None
-        and m1l_path is not None
-        and beat_metre_model is not None
-    ):
-        eff_runtime_version = "v1.2.0"
+    bm_num_phase = int(getattr(getattr(beat_metre_model, "config", None), "num_phase_classes", 0) or 0)
+    if m1_path is None and m1l_path is not None and beat_metre_model is not None:
+        if bundle_version == "v2.0.0" or bm_num_phase > 0:
+            eff_runtime_version = "v2.0.0"
+        elif bundle_version == "v1.2.0":
+            eff_runtime_version = "v1.2.0"
 
     t0 = time.perf_counter()
     score_result, grid_v2 = score_piece_m2(
@@ -291,6 +292,7 @@ def main() -> None:
         title=title,
         composer=args.composer,
         use_rust=True,
+        require_native_session=(eff_runtime_version == "v2.0.0"),
         runtime_version=eff_runtime_version,
     )
     elapsed = time.perf_counter() - t0

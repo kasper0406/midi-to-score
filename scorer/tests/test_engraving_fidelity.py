@@ -1123,13 +1123,13 @@ def test_pedal_aware_not_staccato_gate_for_finger_release() -> None:
 
     # Without pedal: short physical tap stays eighth (0.5q)
     dur_dry, _, _ = decode_durations_structured(
-        notes, grid, onset_beats, staff_ids, logits, log_q, is_grace, pedals=[], offset_semantics=0.0
+        notes, grid, onset_beats, staff_ids, logits, is_grace, pedals=[], offset_semantics=0.0
     )
     assert float(dur_dry[0]) == pytest.approx(0.5)
 
     # With active sustain pedal: pedal-sustained sound triggers next_onset_bonus -> quarter (1.0q)
     dur_ped, _, _ = decode_durations_structured(
-        notes, grid, onset_beats, staff_ids, logits, log_q, is_grace, pedals=pedals, offset_semantics=0.0
+        notes, grid, onset_beats, staff_ids, logits, is_grace, pedals=pedals, offset_semantics=0.0
     )
     assert float(dur_ped[0]) == pytest.approx(1.0)
 

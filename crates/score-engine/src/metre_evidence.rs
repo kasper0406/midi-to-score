@@ -342,6 +342,8 @@ mod tests {
             written_ts_probs: one_hot_probs(NUM_WRITTEN_TS, wts_hot),
             octave_logits: vec![0.0; n * 3],
             octave_probs: vec![1.0 / 3.0; n * 3],
+            phase_logits: None,
+            phase_probs: None,
         }
     }
 

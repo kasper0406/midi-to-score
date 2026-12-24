@@ -34,18 +34,22 @@ from .model1_nnx import CoreMLTransformerBlock, precompute_rope_cos_sin, resolve
 from .pedal_utils import compute_effective_sounding_offsets
 from .vocab import (
     M2_PASS1_DIM,
+    M2_PASS1_UNC_DIM,
     M2_PASS2_DIM,
     M2_PASS2_DIM_V3,
     M2_PASS2_DIM_V4,
+    M2_PASS2_DIM_V5,
     M2_PASS2_EXTRA_DIM,
     M2_PASS2_EXTRA_DIM_V3,
     M2_PASS2_EXTRA_DIM_V4,
+    M2_PASS2_EXTRA_DIM_V5,
     M2_VOICE_LOOKBACK,
     M2_WINDOW_NOTES,
     NUM_DURATION_CLASSES,
     NUM_ONSET_CLASSES,
     NUM_OTTAVA_CLASSES,
-    NUM_SPELLING_STEPS,
+    ONSET_CLASS_FALLBACK,
+    ONSET_CLASS_GRACE,
 )
 
 NUM_SCALE_CLASSES: int = 3  # 0 = 0.5x, 1 = 1.0x, 2 = 2.0x
@@ -118,9 +122,14 @@ class Model2Pass2Config:
     pass2_extra_dim: int = M2_PASS2_EXTRA_DIM_V4  # 38
 
     def __post_init__(self) -> None:
-        if int(self.pass2_extra_dim) not in (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4):
+        if int(self.pass2_extra_dim) not in (
+            M2_PASS2_EXTRA_DIM,
+            M2_PASS2_EXTRA_DIM_V3,
+            M2_PASS2_EXTRA_DIM_V4,
+            M2_PASS2_EXTRA_DIM_V5,
+        ):
             raise ValueError(
-                f"Model2Pass2Config: unsupported pass2_extra_dim={self.pass2_extra_dim}; expected 20, 33, or 38."
+                f"Model2Pass2Config: unsupported pass2_extra_dim={self.pass2_extra_dim}; expected 20, 33, 38, or 43."
             )
         if self.use_voice_rel_bias and int(self.pass2_extra_dim) < M2_PASS2_EXTRA_DIM_V3:
             raise ValueError(
@@ -161,7 +170,12 @@ class Model2Config:
 
     @property
     def effective_extra_dim(self) -> int:
-        allowed = (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4)
+        allowed = (
+            M2_PASS2_EXTRA_DIM,
+            M2_PASS2_EXTRA_DIM_V3,
+            M2_PASS2_EXTRA_DIM_V4,
+            M2_PASS2_EXTRA_DIM_V5,
+        )
         p2_in = int(self.pass2_input_dim)
         raw_ext = p2_in - int(self.pass1_input_dim)
         if raw_ext in allowed:
@@ -321,10 +335,8 @@ class NoteRefinerPass2NNX(nnx.Module):
         )
         self.out_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
 
-        # Duration, pitch spelling & optional v3 ottava heads
+        # Duration & optional ottava heads (v2.0 dropped unused duration_log_head & spelling_head)
         self.duration_head = nnx.Linear(d, NUM_DURATION_CLASSES, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
-        self.duration_log_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
-        self.spelling_head = nnx.Linear(d, NUM_SPELLING_STEPS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.ottava_head = (
             nnx.Linear(d, NUM_OTTAVA_CLASSES, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
             if config.enable_ottava_head
@@ -509,9 +521,7 @@ class NoteRefinerPass2NNX(nnx.Module):
 
         out = {
             "duration_logits": self.duration_head(h),             # [B, 512, 25]
-            "duration_log_q": self.duration_log_head(h)[..., 0],  # [B, 512]
             "voice_logits": voice_logits,                         # [B, 512, 34] or [B, 512, 514]
-            "spelling_logits": self.spelling_head(h),             # [B, 512, 7]
         }
         if self.ottava_head is not None:
             out["ottava_logits"] = self.ottava_head(h)            # [B, 512, 3]
@@ -573,6 +583,41 @@ NoteRefinerNNX = TwoPassNoteRefinerNNX
 # ---------------------------------------------------------------------------
 # Deterministic Inter-Pass Feature Builder (20 dims, pure NumPy, FP16-safe)
 # ---------------------------------------------------------------------------
+def compute_pass1_uncertainty_5(
+    onset_logits: np.ndarray,
+    staff_logits: np.ndarray,
+) -> np.ndarray:
+    """Compute exact 5 Pass-1 uncertainty channels `[N, 5]` float32 matching Rust `pass2_extra.rs`:
+    `[p_lh, onset_top1_prob, onset_entropy_norm, p_fallback, p_grace]`.
+    """
+    on = np.asarray(onset_logits, dtype=np.float64)
+    st = np.asarray(staff_logits, dtype=np.float64)
+    if on.ndim != 2 or on.shape[1] != NUM_ONSET_CLASSES:
+        raise ValueError(f"onset_logits expected shape [N, {NUM_ONSET_CLASSES}], got {on.shape}")
+    if st.ndim != 2 or st.shape[1] != 2 or st.shape[0] != on.shape[0]:
+        raise ValueError(f"staff_logits expected shape [{on.shape[0]}, 2], got {st.shape}")
+    n = int(on.shape[0])
+    if n == 0:
+        return np.zeros((0, M2_PASS1_UNC_DIM), dtype=np.float32)
+    if not (np.all(np.isfinite(on)) and np.all(np.isfinite(st))):
+        raise ValueError("compute_pass1_uncertainty_5 received non-finite logits")
+    ms = np.max(st, axis=1, keepdims=True)
+    es = np.exp(np.clip(st - ms, -60.0, 0.0))
+    p_lh = es[:, 1] / np.maximum(1e-30, np.sum(es, axis=1))
+    mo = np.max(on, axis=1, keepdims=True)
+    eo = np.exp(np.clip(on - mo, -60.0, 0.0))
+    po = eo / np.maximum(1e-30, np.sum(eo, axis=1, keepdims=True))
+    top1 = np.max(po, axis=1)
+    ent = -np.sum(po * np.log(np.maximum(po, 1e-12)), axis=1)
+    ent_norm = np.clip(ent / np.log(float(NUM_ONSET_CLASSES)), 0.0, 1.0)
+    out = np.stack(
+        [p_lh, top1, ent_norm, po[:, ONSET_CLASS_FALLBACK], po[:, ONSET_CLASS_GRACE]],
+        axis=1,
+    ).astype(np.float32)
+    out[out == 0.0] = 0.0
+    return out
+
+
 def build_pass2_extra_features(
     notes: Sequence[NoteEvent],
     grid: BeatGridV2,
@@ -586,16 +631,34 @@ def build_pass2_extra_features(
     pedals: Optional[Sequence[PedalInterval]] = None,
     offset_semantics: float = 0.0,
     return_aux: bool = False,
+    pass1_unc: Optional[np.ndarray] = None,
 ) -> np.ndarray | tuple[np.ndarray, Dict[str, np.ndarray]]:
-    """Compute 20-dim, 33-dim (v3), or 38-dim (v4) Pass-2 extra features conditioned on Pass-1 outputs."""
+    """Compute 20/33/38/43-dim Pass-2 extra features conditioned on Pass-1 outputs."""
     out_dim = int(extra_dim)
-    if out_dim not in (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4):
-        raise ValueError(f"Unsupported build_pass2_extra_features extra_dim={out_dim}; expected 20, 33, or 38.")
+    if out_dim not in (
+        M2_PASS2_EXTRA_DIM,
+        M2_PASS2_EXTRA_DIM_V3,
+        M2_PASS2_EXTRA_DIM_V4,
+        M2_PASS2_EXTRA_DIM_V5,
+    ):
+        raise ValueError(
+            f"Unsupported build_pass2_extra_features extra_dim={out_dim}; expected 20, 33, 38, or 43."
+        )
     if return_aux and out_dim < M2_PASS2_EXTRA_DIM_V3:
         raise ValueError(f"build_pass2_extra_features(return_aux=True) requires extra_dim >= 33, got {out_dim}.")
     n_notes = len(notes)
     n = n_notes if window_size is None else min(n_notes, int(window_size))
     out_rows = n_notes if window_size is None else int(window_size)
+    if out_dim >= M2_PASS2_EXTRA_DIM_V5 and n > 0:
+        if pass1_unc is None:
+            raise ValueError("build_pass2_extra_features extra_dim=43 requires pass1_unc [n, 5] (no zero-fill).")
+        unc_arr = np.asarray(pass1_unc, dtype=np.float32)
+        if unc_arr.ndim != 2 or unc_arr.shape[1] != M2_PASS1_UNC_DIM or unc_arr.shape[0] < n:
+            raise ValueError(
+                f"pass1_unc expected shape [>= {n}, {M2_PASS1_UNC_DIM}], got {unc_arr.shape}"
+            )
+        if not np.all(np.isfinite(unc_arr[:n])):
+            raise ValueError("pass1_unc contains non-finite values")
     extra = np.zeros((out_rows, out_dim), dtype=np.float32)
     if n == 0:
         if return_aux:
@@ -1009,6 +1072,9 @@ def build_pass2_extra_features(
                 0.0,
             ).astype(np.float32)
             f[:, 37] = under_ped.astype(np.float32)
+        if out_dim >= M2_PASS2_EXTRA_DIM_V5:
+            assert pass1_unc is not None
+            f[:, 38:43] = np.asarray(pass1_unc, dtype=np.float32)[:n]
 
         if return_aux:
             return extra, {

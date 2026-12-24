@@ -7,6 +7,9 @@ use score_features::{normalize_timeline_origin_sec, round_decimal_9};
 /// Active pulse groupings explored in BeatMetre bar-phase Viterbi (`0..=5, 7`).
 pub const BM_DP_GROUPINGS: [usize; 7] = [0, 1, 2, 3, 4, 5, 7];
 
+/// Number of classes in the unified BeatMetre bar-phase head (`0..=7`).
+pub const NUM_PHASE_CLASSES: usize = 8;
+
 /// Beat-level tempo-octave state `0.5x` (beats are half as dense as 1x).
 pub const OCTAVE_HALF: usize = 0;
 /// Beat-level tempo-octave state `1.0x` (correct metrical beat level).
@@ -26,6 +29,91 @@ pub struct BeatMetrePredsView<'a> {
     pub written_ts_probs: Option<(&'a [f64], usize)>,
     pub octave_logits: Option<(&'a [f64], usize)>,
     pub octave_probs: Option<(&'a [f64], usize)>,
+    pub phase_logits: Option<(&'a [f64], usize)>,
+    pub phase_probs: Option<(&'a [f64], usize)>,
+}
+
+/// Precomputed per-beat bar-phase emission table supporting both binary downbeat
+/// (`log_db` / `log_not_db`) and unified 8-way phase log-probabilities.
+pub(crate) struct PhaseEmissionTable {
+    is_phase_8: bool,
+    log_db: Vec<f64>,
+    log_not_db: Vec<f64>,
+    phase_lp: Vec<f64>,
+    prior_alpha: f64,
+    log_pi: [f64; NUM_PHASE_CLASSES],
+    bpb_log_bonus: f64,
+}
+
+impl PhaseEmissionTable {
+    pub(crate) fn from_binary(log_db: Vec<f64>, log_not_db: Vec<f64>) -> Self {
+        Self {
+            is_phase_8: false,
+            log_db,
+            log_not_db,
+            phase_lp: Vec::new(),
+            prior_alpha: 0.0,
+            log_pi: [0.0; NUM_PHASE_CLASSES],
+            bpb_log_bonus: 0.0,
+        }
+    }
+
+    pub(crate) fn from_phase_8(
+        phase_lp_8: Vec<f64>,
+        prior_alpha: f64,
+        log_pi_phase: Option<&[f64; NUM_PHASE_CLASSES]>,
+    ) -> Self {
+        let (alpha, log_pi) = match log_pi_phase {
+            Some(lp) if prior_alpha != 0.0 => (prior_alpha, *lp),
+            _ => (0.0, [0.0; NUM_PHASE_CLASSES]),
+        };
+        Self {
+            is_phase_8: true,
+            log_db: Vec::new(),
+            log_not_db: Vec::new(),
+            phase_lp: phase_lp_8,
+            prior_alpha: alpha,
+            log_pi,
+            bpb_log_bonus: 0.0,
+        }
+    }
+
+    pub(crate) fn with_bpb_log_bonus(mut self, bonus: f64) -> Self {
+        self.bpb_log_bonus = bonus;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn emission(&self, beat_idx: usize, ph: usize, bpb: usize) -> f64 {
+        if self.is_phase_8 {
+            let k = ph.min(NUM_PHASE_CLASSES - 1);
+            let bonus = if self.bpb_log_bonus != 0.0 {
+                self.bpb_log_bonus * (bpb.max(1) as f64).ln()
+            } else {
+                0.0
+            };
+            self.phase_lp[beat_idx * NUM_PHASE_CLASSES + k] - self.prior_alpha * self.log_pi[k] + bonus
+        } else if ph == 0 {
+            self.log_db[beat_idx]
+        } else {
+            self.log_not_db[beat_idx]
+        }
+    }
+
+    pub(crate) fn db_prob_of_phase_8(phase_logits: &[f64], n_b: usize, n_pc: usize) -> Vec<f64> {
+        if n_b == 0 || n_pc == 0 || phase_logits.len() != n_b * n_pc {
+            return Vec::new();
+        }
+        let sm = softmax_rows_f64(phase_logits, n_b, n_pc);
+        (0..n_b).map(|i| sm[i * n_pc]).collect()
+    }
+}
+
+/// Bar phase for a pickup beat `i < db0` aligned with first downbeat `db0` and bar length `bpb0`.
+#[inline]
+pub(crate) fn pickup_phase(i: usize, db0: usize, bpb0: usize) -> usize {
+    let bpb = bpb0.max(1);
+    (bpb - ((db0 - i) % bpb)) % bpb
 }
 
 /// Optional Model 1 emissions consumed by BeatMetre refinement (`ts_change_probs`, `written_ts_logits`).
@@ -93,7 +181,8 @@ pub fn softmax_rows_f64(logits: &[f64], n_rows: usize, n_cols: usize) -> Vec<f64
     out
 }
 
-/// Resolve `[n_beats]` downbeat probabilities from `downbeat_probs` or sigmoid of `downbeat_logits`.
+/// Resolve `[n_beats]` downbeat probabilities from `downbeat_probs`, sigmoid of `downbeat_logits`,
+/// or phase-0 probability of 8-way `phase_probs` / softmax of `phase_logits`.
 pub fn resolve_downbeat_probs(preds: &BeatMetrePredsView<'_>) -> Option<(Vec<f64>, usize)> {
     if let Some(p) = preds.downbeat_probs {
         return Some((p.to_vec(), p.len()));
@@ -107,6 +196,22 @@ pub fn resolve_downbeat_probs(preds: &BeatMetrePredsView<'_>) -> Option<(Vec<f64
             })
             .collect();
         return Some((probs, lg.len()));
+    }
+    if let Some((pp, cols)) = preds.phase_probs {
+        if cols == NUM_PHASE_CLASSES && pp.len() % NUM_PHASE_CLASSES == 0 {
+            let n_b = pp.len() / NUM_PHASE_CLASSES;
+            let probs = (0..n_b).map(|i| pp[i * NUM_PHASE_CLASSES]).collect();
+            return Some((probs, n_b));
+        }
+    }
+    if let Some((pl, cols)) = preds.phase_logits {
+        if cols == NUM_PHASE_CLASSES && pl.len() % NUM_PHASE_CLASSES == 0 {
+            let n_b = pl.len() / NUM_PHASE_CLASSES;
+            return Some((
+                PhaseEmissionTable::db_prob_of_phase_8(pl, n_b, NUM_PHASE_CLASSES),
+                n_b,
+            ));
+        }
     }
     None
 }
@@ -123,6 +228,17 @@ pub fn resolve_downbeat_probs_calibrated(
     if downbeat_logit_bias == 0.0 && downbeat_logit_temp == 1.0 {
         return resolve_downbeat_probs(preds);
     }
+    let calibrate_probs = |raw_probs: &[f64]| -> Vec<f64> {
+        raw_probs
+            .iter()
+            .map(|&raw| {
+                let pc = raw.clamp(1e-5, 1.0 - 1e-5);
+                let lg = (pc / (1.0 - pc)).ln();
+                let c = ((lg / downbeat_logit_temp) + downbeat_logit_bias).clamp(-30.0, 30.0);
+                1.0 / (1.0 + (-c).exp())
+            })
+            .collect()
+    };
     if let Some(lg) = preds.downbeat_logits {
         let probs = lg
             .iter()
@@ -134,16 +250,21 @@ pub fn resolve_downbeat_probs_calibrated(
         return Some((probs, lg.len()));
     }
     if let Some(p) = preds.downbeat_probs {
-        let probs = p
-            .iter()
-            .map(|&raw| {
-                let pc = raw.clamp(1e-5, 1.0 - 1e-5);
-                let lg = (pc / (1.0 - pc)).ln();
-                let c = ((lg / downbeat_logit_temp) + downbeat_logit_bias).clamp(-30.0, 30.0);
-                1.0 / (1.0 + (-c).exp())
-            })
-            .collect();
-        return Some((probs, p.len()));
+        return Some((calibrate_probs(p), p.len()));
+    }
+    if let Some((pp, cols)) = preds.phase_probs {
+        if cols == NUM_PHASE_CLASSES && pp.len() % NUM_PHASE_CLASSES == 0 {
+            let n_b = pp.len() / NUM_PHASE_CLASSES;
+            let raw_p0: Vec<f64> = (0..n_b).map(|i| pp[i * NUM_PHASE_CLASSES]).collect();
+            return Some((calibrate_probs(&raw_p0), n_b));
+        }
+    }
+    if let Some((pl, cols)) = preds.phase_logits {
+        if cols == NUM_PHASE_CLASSES && pl.len() % NUM_PHASE_CLASSES == 0 {
+            let n_b = pl.len() / NUM_PHASE_CLASSES;
+            let raw_p0 = PhaseEmissionTable::db_prob_of_phase_8(pl, n_b, NUM_PHASE_CLASSES);
+            return Some((calibrate_probs(&raw_p0), n_b));
+        }
     }
     None
 }

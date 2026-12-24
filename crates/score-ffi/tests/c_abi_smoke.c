@@ -228,16 +228,12 @@ static size_t build_dummy_outputs(uint32_t model, uint64_t bs, uint64_t sl,
     } else {
         ASSERT_EQ_U32(model, (uint32_t)MTS_MODEL_MODEL2_PASS2);
         size_t n_dur = (size_t)(bs * 512u * 25u);
-        size_t n_dlq = (size_t)(bs * 512u);
-        size_t n_sp = (size_t)(bs * 512u * 7u);
         size_t n_vo = (size_t)(bs * 512u * 514u);
         size_t n_ott = (size_t)(bs * 512u * 3u);
         float *dur = (float *)calloc(n_dur, sizeof(float));
-        float *dlq = (float *)calloc(n_dlq, sizeof(float));
-        float *sp = (float *)calloc(n_sp, sizeof(float));
         float *vo = (float *)calloc(n_vo, sizeof(float));
         float *ott = (float *)calloc(n_ott, sizeof(float));
-        ASSERT_TRUE(dur && dlq && sp && vo && ott);
+        ASSERT_TRUE(dur && vo && ott);
 
         for (uint64_t b = 0; b < bs; ++b) {
             for (uint64_t n = 0; n < 512u; ++n) {
@@ -247,13 +243,11 @@ static size_t build_dummy_outputs(uint32_t model, uint64_t bs, uint64_t sl,
             }
         }
         out_tensors[0] = make_strided_f32_tensor("duration_logits", 3u, bs, 512u, 25u, dur);
-        out_tensors[1] = make_strided_f32_tensor("duration_log_q", 2u, bs, 512u, 1u, dlq);
-        out_tensors[2] = make_strided_f32_tensor("spelling_logits", 3u, bs, 512u, 7u, sp);
-        out_tensors[3] = make_strided_f32_tensor("voice_logits", 3u, bs, 512u, 514u, vo);
-        out_tensors[4] = make_strided_f32_tensor("ottava_logits", 3u, bs, 512u, 3u, ott);
-        out_count = 5;
+        out_tensors[1] = make_strided_f32_tensor("voice_logits", 3u, bs, 512u, 514u, vo);
+        out_tensors[2] = make_strided_f32_tensor("ottava_logits", 3u, bs, 512u, 3u, ott);
+        out_count = 3;
 
-        free(dur); free(dlq); free(sp); free(vo); free(ott);
+        free(dur); free(vo); free(ott);
     }
 
     return out_count;
@@ -551,16 +545,12 @@ int main(void) {
         } else {
             ASSERT_EQ_U32(action.request.model, (uint32_t)MTS_MODEL_MODEL2_PASS2);
             size_t n_dur = (size_t)(bs * 512u * 25u);
-            size_t n_dlq = (size_t)(bs * 512u);
-            size_t n_sp = (size_t)(bs * 512u * 7u);
             size_t n_vo = (size_t)(bs * 512u * 514u);
             size_t n_ott = (size_t)(bs * 512u * 3u);
             float *dur = (float *)calloc(n_dur, sizeof(float));
-            float *dlq = (float *)calloc(n_dlq, sizeof(float));
-            float *sp = (float *)calloc(n_sp, sizeof(float));
             float *vo = (float *)calloc(n_vo, sizeof(float));
             float *ott = (float *)calloc(n_ott, sizeof(float));
-            ASSERT_TRUE(dur && dlq && sp && vo && ott);
+            ASSERT_TRUE(dur && vo && ott);
 
             for (uint64_t b = 0; b < bs; ++b) {
                 for (uint64_t n = 0; n < 512u; ++n) {
@@ -570,13 +560,11 @@ int main(void) {
                 }
             }
             out_tensors[0] = make_strided_f32_tensor("duration_logits", 3u, bs, 512u, 25u, dur);
-            out_tensors[1] = make_strided_f32_tensor("duration_log_q", 2u, bs, 512u, 1u, dlq);
-            out_tensors[2] = make_strided_f32_tensor("spelling_logits", 3u, bs, 512u, 7u, sp);
-            out_tensors[3] = make_strided_f32_tensor("voice_logits", 3u, bs, 512u, 514u, vo);
-            out_tensors[4] = make_strided_f32_tensor("ottava_logits", 3u, bs, 512u, 3u, ott);
-            out_count = 5;
+            out_tensors[1] = make_strided_f32_tensor("voice_logits", 3u, bs, 512u, 514u, vo);
+            out_tensors[2] = make_strided_f32_tensor("ottava_logits", 3u, bs, 512u, 3u, ott);
+            out_count = 3;
 
-            free(dur); free(dlq); free(sp); free(vo); free(ott);
+            free(dur); free(vo); free(ott);
         }
 
         for (size_t i = 0; i < out_count; ++i) {

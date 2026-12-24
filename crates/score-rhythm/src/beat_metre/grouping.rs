@@ -13,7 +13,7 @@ use crate::reconcile::locks::{
     assign_beat_written_ts_locks, lock_value_as_float, lock_value_as_int,
 };
 
-use super::predictions::BM_DP_GROUPINGS;
+use super::predictions::{pickup_phase, PhaseEmissionTable, BM_DP_GROUPINGS};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LockSpanInt {
@@ -422,8 +422,7 @@ pub(crate) fn enumerate_constant_metre_hypotheses(
     n_b: usize,
     grp_lp: &[f64],
     n_gc: usize,
-    log_db: &[f64],
-    log_not_db: &[f64],
+    phase_tbl: &PhaseEmissionTable,
     grouping_weight: f64,
     downbeat_weight: f64,
     parsed: &ParsedRefinerLocks,
@@ -469,7 +468,7 @@ pub(crate) fn enumerate_constant_metre_hypotheses(
                 continue;
             }
             let db_sum: f64 = (0..n_b)
-                .map(|i| downbeat_weight * if db_mask[i] { log_db[i] } else { log_not_db[i] })
+                .map(|i| downbeat_weight * phase_tbl.emission(i, (i + ph0) % bpb, bpb))
                 .sum();
             let sc = g_sum + db_sum;
             if sc > best_g_const_sc {
@@ -516,8 +515,7 @@ pub(crate) fn evaluate_incoming_grid_hypothesis(
     n_b: usize,
     grp_lp: &[f64],
     n_gc: usize,
-    log_db: &[f64],
-    log_not_db: &[f64],
+    phase_tbl: &PhaseEmissionTable,
     eff_switch_cost: &[f64],
     grouping_weight: f64,
     downbeat_weight: f64,
@@ -562,11 +560,24 @@ pub(crate) fn evaluate_incoming_grid_hypothesis(
     }
 
     let mut inc_sc = 0.0_f64;
+    let db0 = raw_inc_dbs[0];
+    let bpb0 = (PULSE_GROUPING_BEATS_PER_BAR[inc_g[db0]] as usize).max(1);
+    let mut cur_ph = 0usize;
     let mut prev_db_i: Option<usize> = None;
     for i in 0..n_b {
         let is_db = db_set.contains(&i);
+        let ph_i = if i < db0 {
+            pickup_phase(i, db0, bpb0)
+        } else if is_db {
+            cur_ph = 0;
+            0
+        } else {
+            cur_ph += 1;
+            cur_ph
+        };
+        let bpb_i = (PULSE_GROUPING_BEATS_PER_BAR[inc_g[i]] as usize).max(1);
         inc_sc += grouping_weight * grp_lp[i * n_gc + inc_g[i]]
-            + downbeat_weight * if is_db { log_db[i] } else { log_not_db[i] };
+            + downbeat_weight * phase_tbl.emission(i, ph_i, bpb_i);
         if i > 0 && inc_g[i] != inc_g[i - 1] && !tbl.constraint_changed[i] {
             inc_sc -= eff_switch_cost[i];
         }
@@ -608,8 +619,7 @@ pub(crate) fn score_gp_sequence(
     n_b: usize,
     grp_lp: &[f64],
     n_gc: usize,
-    log_db: &[f64],
-    log_not_db: &[f64],
+    phase_tbl: &PhaseEmissionTable,
     eff_switch_cost: &[f64],
     grouping_weight: f64,
     downbeat_weight: f64,
@@ -641,9 +651,27 @@ pub(crate) fn score_gp_sequence(
     }
 
     let mut sc_tot = 0.0_f64;
+    let db0 = cand_dbs.iter().copied().find(|&di| di < n_b);
+    let bpb0 = db0
+        .map(|d0| (PULSE_GROUPING_BEATS_PER_BAR[beat_g[d0]] as usize).max(1))
+        .unwrap_or_else(|| (PULSE_GROUPING_BEATS_PER_BAR[cand_grps[0]] as usize).max(1));
+    let mut cur_ph = 0usize;
     for k in 0..n_b {
+        let ph_k = match db0 {
+            Some(d0) if k < d0 => pickup_phase(k, d0, bpb0),
+            Some(_) if is_db[k] => {
+                cur_ph = 0;
+                0
+            }
+            Some(_) => {
+                cur_ph += 1;
+                cur_ph
+            }
+            None => 1,
+        };
+        let bpb_k = (PULSE_GROUPING_BEATS_PER_BAR[beat_g[k]] as usize).max(1);
         sc_tot += grouping_weight * grp_lp[k * n_gc + beat_g[k]]
-            + downbeat_weight * if is_db[k] { log_db[k] } else { log_not_db[k] };
+            + downbeat_weight * phase_tbl.emission(k, ph_k, bpb_k);
     }
     for b_idx in 1..cand_dbs.len() {
         let prev_db = cand_dbs[b_idx - 1];
@@ -676,8 +704,7 @@ fn run_bm_grouping_dp_single(
     grp_lp: &[f64],
     grp_p: &[f64],
     n_gc: usize,
-    log_db: &[f64],
-    log_not_db: &[f64],
+    phase_tbl: &PhaseEmissionTable,
     eff_switch_cost: &[f64],
     strong_g_peak_vec: &[bool],
     grouping_weight: f64,
@@ -714,6 +741,7 @@ fn run_bm_grouping_dp_single(
     let mut state_allowed = vec![true; n_b * n_s];
 
     for (s_idx, &(g_id, ph)) in states.iter().enumerate() {
+        let bpb = PULSE_GROUPING_BEATS_PER_BAR[g_id] as usize;
         for i in 0..n_b {
             let mut ok = tbl.beat_allowed_g[i].contains(&g_id);
             if ok
@@ -743,7 +771,7 @@ fn run_bm_grouping_dp_single(
             }
             if ok {
                 em_mat[i * n_s + s_idx] = grouping_weight * grp_lp[i * n_gc + g_id]
-                    + downbeat_weight * if ph == 0 { log_db[i] } else { log_not_db[i] };
+                    + downbeat_weight * phase_tbl.emission(i, ph, bpb);
             } else {
                 state_allowed[i * n_s + s_idx] = false;
                 em_mat[i * n_s + s_idx] = -1e12;
@@ -1119,8 +1147,7 @@ pub(crate) fn run_dp_with_pickup_guard(
     grp_lp: &[f64],
     grp_p: &[f64],
     n_gc: usize,
-    log_db: &[f64],
-    log_not_db: &[f64],
+    phase_tbl: &PhaseEmissionTable,
     eff_switch_cost: &[f64],
     strong_g_peak_vec: &[bool],
     grouping_weight: f64,
@@ -1138,8 +1165,7 @@ pub(crate) fn run_dp_with_pickup_guard(
         grp_lp,
         grp_p,
         n_gc,
-        log_db,
-        log_not_db,
+        phase_tbl,
         eff_switch_cost,
         strong_g_peak_vec,
         grouping_weight,
@@ -1161,8 +1187,7 @@ pub(crate) fn run_dp_with_pickup_guard(
             grp_lp,
             grp_p,
             n_gc,
-            log_db,
-            log_not_db,
+            phase_tbl,
             eff_switch_cost,
             strong_g_peak_vec,
             grouping_weight,
@@ -1266,6 +1291,7 @@ mod tests {
             }
             let parsed = parse_and_validate_refiner_locks(&beats, &locks, &[], n_gc).unwrap();
             let tbl = build_beat_constraint_table(&beats, &parsed, n_gc).unwrap();
+            let phase_tbl = PhaseEmissionTable::from_binary(log_db, log_not_db);
 
             let (dp_sc, ok, dbs, grps) = run_dp_with_pickup_guard(
                 n_b,
@@ -1273,8 +1299,7 @@ mod tests {
                 &grp_lp,
                 &grp_p,
                 n_gc,
-                &log_db,
-                &log_not_db,
+                &phase_tbl,
                 &eff_sw,
                 &strong,
                 1.0,
@@ -1293,8 +1318,7 @@ mod tests {
                 n_b,
                 &grp_lp,
                 n_gc,
-                &log_db,
-                &log_not_db,
+                &phase_tbl,
                 &eff_sw,
                 1.0,
                 1.2,
@@ -1318,14 +1342,14 @@ mod tests {
 
         let (db_p6, grp_lp6, grp_p6, log_db6, log_not_db6, eff_sw6, strong6) =
             build_fixture(26, true);
+        let phase_tbl6 = PhaseEmissionTable::from_binary(log_db6, log_not_db6);
         let (_sc6, ok6, dbs6, grps6) = run_dp_with_pickup_guard(
             n_b,
             &db_p6,
             &grp_lp6,
             &grp_p6,
             n_gc,
-            &log_db6,
-            &log_not_db6,
+            &phase_tbl6,
             &eff_sw6,
             &strong6,
             1.0,
@@ -1348,8 +1372,7 @@ mod tests {
             n_b,
             &grp_lp6,
             n_gc,
-            &log_db6,
-            &log_not_db6,
+            &phase_tbl6,
             &eff_sw6,
             1.0,
             1.2,
@@ -1362,14 +1385,14 @@ mod tests {
 
         let (db_p8, grp_lp8, grp_p8, log_db8, log_not_db8, eff_sw8, strong8) =
             build_fixture(34, false);
+        let phase_tbl8 = PhaseEmissionTable::from_binary(log_db8, log_not_db8);
         let (sc8, ok8, dbs8, grps8) = run_dp_with_pickup_guard(
             n_b,
             &db_p8,
             &grp_lp8,
             &grp_p8,
             n_gc,
-            &log_db8,
-            &log_not_db8,
+            &phase_tbl8,
             &eff_sw8,
             &strong8,
             1.0,
@@ -1388,8 +1411,7 @@ mod tests {
             n_b,
             &grp_lp8,
             n_gc,
-            &log_db8,
-            &log_not_db8,
+            &phase_tbl8,
             &eff_sw8,
             1.0,
             1.2,
@@ -1412,14 +1434,14 @@ mod tests {
         let tbl_tail = build_beat_constraint_table(&beats, &parsed_tail, n_gc).unwrap();
         let (db_pt, grp_lpt, grp_pt, log_dbt, log_not_dbt, eff_swt, strongt) =
             build_fixture(n_b - 2, false);
+        let phase_tblt = PhaseEmissionTable::from_binary(log_dbt, log_not_dbt);
         let (sct, okt, dbst, grpst) = run_dp_with_pickup_guard(
             n_b,
             &db_pt,
             &grp_lpt,
             &grp_pt,
             n_gc,
-            &log_dbt,
-            &log_not_dbt,
+            &phase_tblt,
             &eff_swt,
             &strongt,
             1.0,
@@ -1438,8 +1460,7 @@ mod tests {
             n_b,
             &grp_lpt,
             n_gc,
-            &log_dbt,
-            &log_not_dbt,
+            &phase_tblt,
             &eff_swt,
             1.0,
             1.2,
@@ -1454,14 +1475,14 @@ mod tests {
         //    while still allowing a downstream paid phase resync with exact penalty parity.
         let (db_pnp, grp_lpnp, grp_pnp, log_dbnp, log_not_dbnp, eff_swnp, strongnp) =
             build_fixture(34, false);
+        let phase_tblnp = PhaseEmissionTable::from_binary(log_dbnp, log_not_dbnp);
         let (scnp, oknp, dbsnp, grpsnp) = run_bm_grouping_dp_single(
             n_b,
             &db_pnp,
             &grp_lpnp,
             &grp_pnp,
             n_gc,
-            &log_dbnp,
-            &log_not_dbnp,
+            &phase_tblnp,
             &eff_swnp,
             &strongnp,
             1.0,
@@ -1481,8 +1502,7 @@ mod tests {
             n_b,
             &grp_lpnp,
             n_gc,
-            &log_dbnp,
-            &log_not_dbnp,
+            &phase_tblnp,
             &eff_swnp,
             1.0,
             1.2,
@@ -1497,14 +1517,14 @@ mod tests {
         //    even when bar_phase_resync_cost < 1e5; min_dwell_bars=1 preserves DP/scorer parity.
         let (db_p5, grp_lp5, grp_p5, log_db5, log_not_db5, eff_sw5, strong5) =
             build_fixture(34, false);
+        let phase_tbl5 = PhaseEmissionTable::from_binary(log_db5, log_not_db5);
         let (sc_incomp_off, ok_incomp_off, dbs_incomp_off, grps_incomp_off) = run_bm_grouping_dp_single(
             n_b,
             &db_p5,
             &grp_lp5,
             &grp_p5,
             n_gc,
-            &log_db5,
-            &log_not_db5,
+            &phase_tbl5,
             &eff_sw5,
             &strong5,
             1.0,
@@ -1527,8 +1547,7 @@ mod tests {
             n_b,
             &grp_lp5,
             n_gc,
-            &log_db5,
-            &log_not_db5,
+            &phase_tbl5,
             &eff_sw5,
             1.0,
             1.2,
@@ -1545,8 +1564,7 @@ mod tests {
             &grp_lp5,
             &grp_p5,
             n_gc,
-            &log_db5,
-            &log_not_db5,
+            &phase_tbl5,
             &eff_sw5,
             &strong5,
             1.0,
@@ -1566,8 +1584,7 @@ mod tests {
             n_b,
             &grp_lp5,
             n_gc,
-            &log_db5,
-            &log_not_db5,
+            &phase_tbl5,
             &eff_sw5,
             1.0,
             1.2,

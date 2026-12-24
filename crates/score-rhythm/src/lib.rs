@@ -27,18 +27,19 @@ pub use opening::{
 };
 pub use reconcile::{
     align_global_bar_phase, assign_beat_written_ts_locks, build_beat_grid_v2,
-    build_delta_plus_ctx_42, build_missed_beat_prefix, check_conflicting_overlapping_span_locks,
+    build_delta_plus_ctx_48, build_missed_beat_prefix, check_conflicting_overlapping_span_locks,
     compute_ibi_55_tail_prob, compute_pre_ambiguity, compute_tok_stride,
     decompose_beatgrid_under_emissions, dominant_segment, downbeat_overlap_ratio,
-    dp_features_from_terms, extract_bm_features_8, extract_dp_features_16,
+    dp_features_from_terms, extract_bm_features_14, extract_dp_features_16,
     extract_symbolic_features_18, frames_to_coarse_bin, grids_near_identical, huber,
     is_distinct_grid, parse_user_locks, point_recall, prepare_symbolic_cache,
     reconcile_beats_semi_markov, reconcile_beats_semi_markov_with_ref, reconcile_beats_topk,
     reconcile_beats_topk_with_stats, reconcile_beats_topk_with_stats_with_ref,
     reconcile_beats_with_opening_parity, reconcile_dp_core, resolve_written_ts_per_segment,
-    respects_user_locks, score_beatgrid_under_emissions, score_selector_mlp, select_primary_or_dn,
-    subtract_intervals, BeatGridHypothesis, DpInvocationStats, DpScoreTerms, EmissionsView,
-    FloatElem, LevelSelectorDecision, ParsedUserLocks, ReconcileDpOutput, ReconcilerConfig,
+    respects_user_locks, score_beatgrid_under_emissions, score_selector_mlp,
+    select_best_level_candidate, subtract_intervals, BeatGridHypothesis, DpInvocationStats,
+    DpScoreTerms, EmissionsView, FloatElem, LevelCandidateInput, LevelSelectorDecision,
+    ParsedUserLocks, ReconcileDpOutput, ReconcilerConfig,
     ReconcilerError, ReconciliationContext, SymbolicCache, VirtualEmissions, COARSE_BRIDGE_BLOCK,
     DP_GROUPINGS, LEVEL_SELECTOR_HIDDEN_DIM, LEVEL_SELECTOR_IN_DIM, LEVEL_SELECTOR_TAU,
     LEVEL_SELECTOR_Z_CLIP, MAX_FERMATA_FRAMES, MAX_IBI_FRAMES, MIN_IBI_FRAMES,
@@ -451,6 +452,7 @@ mod tests {
             written_ts_probs: None,
             octave_logits: Some((&oct_lg_ref, 3)),
             octave_probs: Some((&oct_p, 3)),
+            ..BeatMetrePredsView::default()
         };
         let mut chg_probs = vec![0.02_f64; n_b * 10];
         chg_probs[16 * 10] = 0.85;
@@ -739,6 +741,7 @@ mod tests {
             written_ts_probs: None,
             octave_logits: Some((&oct_lg, 3)),
             octave_probs: Some((&oct_p, 3)),
+            ..BeatMetrePredsView::default()
         };
         let ts_chg_f = vec![0.02_f64; n_tok];
         let m1_in = M1RefinerInputs {
@@ -1538,6 +1541,7 @@ mod tests {
             written_ts_probs: None,
             octave_logits: Some((&oct_lg, 3)),
             octave_probs: Some((&oct_p, 3)),
+            ..BeatMetrePredsView::default()
         };
         let init_grid = BeatGridV2::new(
             beats_sec.clone(),
@@ -1882,6 +1886,7 @@ mod tests {
             written_ts_probs: None,
             octave_logits: None,
             octave_probs: Some((&oct_p, 3)),
+            ..BeatMetrePredsView::default()
         };
 
         let (p_uncal, _) = resolve_downbeat_probs_calibrated(&preds, 0.0, 1.0).unwrap();

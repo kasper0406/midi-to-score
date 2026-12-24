@@ -90,6 +90,10 @@ impl FloatElem for f64 {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Hyperparameters for the bounded semi-Markov Viterbi beat and metre reconciler.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReconcilerConfig {
@@ -122,6 +126,8 @@ pub struct ReconcilerConfig {
     pub enable_dn_level_selector: bool,
     #[serde(default)]
     pub dn_selector_ambig_thresh: f64,
+    #[serde(default = "default_true")]
+    pub apply_grouping_piece_prior: bool,
 }
 
 impl Default for ReconcilerConfig {
@@ -154,6 +160,7 @@ impl Default for ReconcilerConfig {
             anchor_barline_drift_bins: 2,
             enable_dn_level_selector: false,
             dn_selector_ambig_thresh: 0.0,
+            apply_grouping_piece_prior: true,
         }
     }
 }
@@ -338,4 +345,40 @@ pub(crate) fn log_softmax_rows<T: FloatElem>(
         *m *= inv;
     }
     (lp, mean_col)
+}
+
+/// Row-wise pulse-grouping log-probs at token rate, optionally mixed with the soft piece-level prior.
+/// Returns `(grp_lp, raw_mean_grp)` where `raw_mean_grp` is the per-class mean before prior mixing.
+pub(crate) fn compute_grouping_log_probs<T: FloatElem>(
+    grp_logits: &[T],
+    n_tok: usize,
+    apply_piece_prior: bool,
+) -> (Vec<f64>, [f64; NUM_PULSE_GROUPINGS]) {
+    let (mut grp_lp, mean_grp_vec) = log_softmax_rows(grp_logits, n_tok, NUM_PULSE_GROUPINGS);
+    let mut mean_grp = [0.0_f64; NUM_PULSE_GROUPINGS];
+    for (dst, &src) in mean_grp.iter_mut().zip(mean_grp_vec.iter()) {
+        *dst = src;
+    }
+    if apply_piece_prior && n_tok > 0 {
+        for tok in 0..n_tok {
+            let base = tok * NUM_PULSE_GROUPINGS;
+            let mut max_v = f64::NEG_INFINITY;
+            for g in 0..NUM_PULSE_GROUPINGS {
+                let v = grp_lp[base + g] + mean_grp[g];
+                grp_lp[base + g] = v;
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let mut sum_exp = 0.0_f64;
+            for g in 0..NUM_PULSE_GROUPINGS {
+                sum_exp += (grp_lp[base + g] - max_v).exp();
+            }
+            let log_sum = sum_exp.ln();
+            for g in 0..NUM_PULSE_GROUPINGS {
+                grp_lp[base + g] = (grp_lp[base + g] - max_v) - log_sum;
+            }
+        }
+    }
+    (grp_lp, mean_grp)
 }

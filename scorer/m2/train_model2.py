@@ -9,6 +9,7 @@ import json
 import math
 import os
 import pickle
+import sys
 import time
 import warnings
 from collections import Counter, defaultdict
@@ -54,6 +55,7 @@ from .model2_nnx import (
     NoteRefinerPass2NNX,
     TwoPassNoteRefinerNNX,
     build_pass2_extra_features,
+    compute_pass1_uncertainty_5,
 )
 from .pdmx_filter import compute_protected_works_fingerprint
 from .synth import ScoreNote, synthesize_expressive_performance
@@ -63,12 +65,15 @@ from .vocab import (
     DURATION_LOG2_ARR,
     DURATION_QUARTERS_VOCAB,
     M2_PASS1_DIM,
+    M2_PASS1_UNC_DIM,
     M2_PASS2_DIM,
     M2_PASS2_DIM_V3,
     M2_PASS2_DIM_V4,
+    M2_PASS2_DIM_V5,
     M2_PASS2_EXTRA_DIM,
     M2_PASS2_EXTRA_DIM_V3,
     M2_PASS2_EXTRA_DIM_V4,
+    M2_PASS2_EXTRA_DIM_V5,
     M2_STRIDE_NOTES,
     M2_VOICE_LOGITS,
     M2_VOICE_LOOKBACK,
@@ -76,7 +81,6 @@ from .vocab import (
     NUM_DURATION_CLASSES,
     NUM_ONSET_CLASSES,
     NUM_OTTAVA_CLASSES,
-    NUM_SPELLING_STEPS,
     ONSET_CLASS_FALLBACK,
     ONSET_CLASS_GRACE,
     ONSET_OFFSET_ARR,
@@ -753,6 +757,7 @@ def compute_model2_loss(
     freeze_pass1: bool = False,
     dotted_dur_weight: float = 1.20,
     dur_exp_log2_weight: float = 0.20,
+    use_long_dur_sample_weights: bool = True,
     ottava_loss_weight: float = 0.20,
     ottava_class_weights: Tuple[float, float, float] = (1.0, 1.5, 3.0),
     ottava_focal_gamma: float = 0.50,
@@ -802,7 +807,8 @@ def compute_model2_loss(
             ) * win_has_sup
         ) / jnp.maximum(1.0, jnp.sum(win_has_sup))
 
-    # Pass 2 duration losses: dotted-upweighted CE + continuous Huber + expected-log2-duration Huber
+    # Pass 2 duration losses: dotted-upweighted CE + expected-log2-duration Huber + survival BCE
+    # (v2.0 dropped unused duration_log_head & spelling_head)
     d_cls = batch["dur_cls"]
     dur_logits_f32 = out["duration_logits"].astype(jnp.float32)
     dotted_mask = jnp.zeros_like(dmask)
@@ -811,7 +817,7 @@ def compute_model2_loss(
         for dc in DOTTED_BINARY_DURATION_CLASSES:
             dotted_mask = jnp.maximum(dotted_mask, (d_cls == int(dc)).astype(jnp.float32))
     dotted_mult = jnp.where(dotted_mask > 0.5, jnp.asarray(eff_dotted_w, dtype=jnp.float32), 1.0)
-    if "dur_sample_w" in batch:
+    if bool(use_long_dur_sample_weights) and "dur_sample_w" in batch:
         eff_mult = jnp.minimum(1.75, dotted_mult * jnp.maximum(0.0, batch["dur_sample_w"].astype(jnp.float32)))
     else:
         eff_mult = jnp.minimum(1.75, dotted_mult)
@@ -819,15 +825,6 @@ def compute_model2_loss(
     loss_dur_ce = jnp.sum(
         optax.softmax_cross_entropy_with_integer_labels(dur_logits_f32, d_cls) * dur_w
     ) / jnp.maximum(1.0, jnp.sum(dur_w))
-
-    d_denom = jnp.maximum(1.0, jnp.sum(dmask))
-    loss_dur_reg = jnp.sum(
-        optax.huber_loss(
-            out["duration_log_q"].astype(jnp.float32),
-            batch["dur_log_q"].astype(jnp.float32),
-            delta=0.25,
-        ) * dmask
-    ) / d_denom
 
     # Expected log2-duration Huber loss targeting >= 0.5-octave non-grace duration misses
     n_non_grace_cls = NUM_DURATION_CLASSES - 1
@@ -884,7 +881,6 @@ def compute_model2_loss(
 
     loss_dur = (
         loss_dur_ce
-        + 0.25 * loss_dur_reg
         + float(dur_exp_log2_weight) * loss_dur_exp_log2
         + 0.08 * loss_cont
     )
@@ -931,12 +927,6 @@ def compute_model2_loss(
     v_ce = jnp.where(row_valid, jnp.where(both_ptr_cm, nll_both, nll_other), 0.0)
     loss_voice = jnp.sum(v_ce * vweight) / jnp.maximum(1.0, jnp.sum(vweight))
 
-    smask = batch["spelling_mask"].astype(jnp.float32) * nmask
-    s_ce = optax.softmax_cross_entropy_with_integer_labels(
-        out["spelling_logits"].astype(jnp.float32), batch["spelling_tgt"]
-    )
-    loss_spelling = jnp.sum(s_ce * smask) / jnp.maximum(1.0, jnp.sum(smask))
-
     loss_ottava = jnp.asarray(0.0, dtype=jnp.float32)
     if "ottava_logits" in out and "ottava_cls" in batch and "ottava_mask" in batch:
         omask = batch["ottava_mask"].astype(jnp.float32) * nmask
@@ -962,7 +952,6 @@ def compute_model2_loss(
         (0.0 if freeze_pass1 else (1.0 * loss_onset + 0.5 * loss_staff + 0.25 * loss_scale))
         + 1.0 * loss_dur
         + 0.5 * loss_voice
-        + 0.35 * loss_spelling
         + float(ottava_loss_weight) * loss_ottava
     )
     return total, {
@@ -974,7 +963,6 @@ def compute_model2_loss(
         "dur_exp": loss_dur_exp_log2,
         "cont": loss_cont,
         "voice": loss_voice,
-        "spell": loss_spelling,
         "ottava": loss_ottava,
     }
 
@@ -1117,10 +1105,16 @@ def merge_model2_init_params(
             allowed_in_pairs = {
                 (M2_PASS2_DIM, M2_PASS2_DIM_V3),
                 (M2_PASS2_DIM, M2_PASS2_DIM_V4),
+                (M2_PASS2_DIM, M2_PASS2_DIM_V5),
                 (M2_PASS2_DIM_V3, M2_PASS2_DIM_V4),
+                (M2_PASS2_DIM_V3, M2_PASS2_DIM_V5),
+                (M2_PASS2_DIM_V4, M2_PASS2_DIM_V5),
                 (d_m + M2_PASS2_EXTRA_DIM, d_m + M2_PASS2_EXTRA_DIM_V3),
                 (d_m + M2_PASS2_EXTRA_DIM, d_m + M2_PASS2_EXTRA_DIM_V4),
+                (d_m + M2_PASS2_EXTRA_DIM, d_m + M2_PASS2_EXTRA_DIM_V5),
                 (d_m + M2_PASS2_EXTRA_DIM_V3, d_m + M2_PASS2_EXTRA_DIM_V4),
+                (d_m + M2_PASS2_EXTRA_DIM_V3, d_m + M2_PASS2_EXTRA_DIM_V5),
+                (d_m + M2_PASS2_EXTRA_DIM_V4, d_m + M2_PASS2_EXTRA_DIM_V5),
             }
             if (old_in, new_in) not in allowed_in_pairs:
                 raise ValueError(
@@ -1347,6 +1341,11 @@ def predict_piece_model2(
             extra_dim_p2 = int(p2_in_cfg) - int(getattr(getattr(model2.pass1, "config", None), "input_dim", M2_PASS1_DIM))
         else:
             extra_dim_p2 = M2_PASS2_EXTRA_DIM_V4
+    pass1_unc = (
+        compute_pass1_uncertainty_5(stitched_onset, stitched_staff)
+        if extra_dim_p2 >= M2_PASS2_EXTRA_DIM_V5
+        else None
+    )
     extra_full = _native.m2_build_pass2_extra_features(
         ordered,
         eff_grid,
@@ -1359,9 +1358,10 @@ def predict_piece_model2(
         pedals=pedals,
         offset_semantics=float(offset_semantics),
         return_aux=False,
+        pass1_unc=pass1_unc,
     )
 
-    # ---- PASS 2: duration_logits, duration_log_q, voice_logits, spelling_logits (+ optional ottava_logits) ----
+    # ---- PASS 2: duration_logits, voice_logits (+ optional ottava_logits) ----
     full_vptr = bool(getattr(model2.pass2.config, "full_window_voice_pointer", False))
     v_lb_dim = (M2_WINDOW_NOTES - 1) if full_vptr else int(getattr(model2.pass2.config, "voice_lookback", M2_VOICE_LOOKBACK))
     p2_batches = _native.m2_plan_pass2_batches(
@@ -1374,8 +1374,6 @@ def predict_piece_model2(
     )
 
     du_wins: List[np.ndarray] = []
-    dl_wins: List[np.ndarray] = []
-    sp_wins: List[np.ndarray] = []
     vo_wins: List[np.ndarray] = []
     ott_wins: Optional[List[np.ndarray]] = []
 
@@ -1391,8 +1389,6 @@ def predict_piece_model2(
             else predict_batch_pass2(model2.pass2, x2_b, m2_b)
         )
         du_wins.append(np.asarray(out2["duration_logits"], dtype=np.float32)[:real_n])
-        dl_wins.append(np.asarray(out2["duration_log_q"], dtype=np.float32)[:real_n])
-        sp_wins.append(np.asarray(out2["spelling_logits"], dtype=np.float32)[:real_n])
         vo_np = np.asarray(out2["voice_logits"], dtype=np.float32)[:real_n]
         if not use_pure_p2 and vo_np.shape[-1] > exp_v_dim:
             vo_np = np.ascontiguousarray(vo_np[..., :exp_v_dim])
@@ -1409,8 +1405,6 @@ def predict_piece_model2(
 
     (
         stitched_dur,
-        stitched_dur_log,
-        stitched_spell,
         stitched_ott_probs,
         stitched_v_lb,
         stitched_v_spec,
@@ -1421,8 +1415,6 @@ def predict_piece_model2(
         full_vptr,
         v_lb_dim,
         np.concatenate(du_wins, axis=0),
-        np.concatenate(dl_wins, axis=0),
-        np.concatenate(sp_wins, axis=0),
         np.concatenate(vo_wins, axis=0),
         ottava_windows=(None if ott_wins is None else np.concatenate(ott_wins, axis=0)),
     )
@@ -1516,7 +1508,6 @@ def predict_piece_model2(
         onset_beats,
         staff_ids,
         stitched_dur,
-        stitched_dur_log,
         is_grace_p1,
         qnotes,
         acc_v_spec=stitched_v_spec,
@@ -1793,8 +1784,8 @@ class _M2CachedPiece:
     key_fifths: int = 0
     key_mode: str = "major"
     source_kind: str = "asap_clean"
-    oof_p1_oracle: Optional[Tuple[np.ndarray, np.ndarray]] = None
-    oof_p1_pred: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    oof_p1_oracle: Optional[Tuple[Any, ...]] = None
+    oof_p1_pred: Optional[Tuple[Any, ...]] = None
 
 
 def _beatgrid_from_cache_entry(val: Any) -> Optional[BeatGridV2]:
@@ -2266,13 +2257,14 @@ def _precompute_pass1_oof_worker(
     def _dec(row):
         key, nts, grid, b_pos, s_on, s_st = row
         try:
-            ob, _, _, _ = decode_onsets_structured(nts, b_pos, s_on, grid)
+            ob, _, _, _ = decode_onsets_structured(nts, b_pos, s_on, grid, allow_negative_lead=True)
             st = decode_staves_viterbi(nts, ob, s_st)
-            return True, key, (ob.astype(np.float32), st.astype(np.int8))
+            unc = compute_pass1_uncertainty_5(s_on, s_st)
+            return True, key, (ob.astype(np.float32), st.astype(np.int8), unc.astype(np.float32))
         except Exception as exc:
             return False, key, repr(exc)
 
-    out: Dict[Tuple[str, str, str], Tuple[np.ndarray, np.ndarray]] = {}
+    out: Dict[Tuple[str, str, str], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     with ThreadPoolExecutor(max_workers=12) as ex:
         for ok, key, res_val in ex.map(_dec, stitched_jobs):
             if ok:
@@ -2332,7 +2324,7 @@ def _collect_manifest_protected_eq_keys(manifest_path: Optional[Path]) -> Set[st
     """Build equivalence keys for all heldout/excluded/internal_dev works in the split manifest."""
     if manifest_path is None:
         return set()
-    from .ottava_labels import work_equiv_key
+    from .split_policy import canonical_work_equiv_keys
     from .splits import canonical_work_id
 
     data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
@@ -2344,7 +2336,7 @@ def _collect_manifest_protected_eq_keys(manifest_path: Optional[Path]) -> Set[st
                 or canonical_work_id(str(row.get("composer", "")), str(row.get("title", "")))
             )
             if wid:
-                out.add(work_equiv_key(wid))
+                out.update(k for k in canonical_work_equiv_keys(wid) if k and k != "::")
     return out
 
 
@@ -2365,7 +2357,7 @@ def _collect_reserved_dev_exclusions(
     if act_fp != exp_fp:
         raise ValueError(f"Reserved 8vb dev manifest fingerprint mismatch ({act_fp[:12]} != {exp_fp[:12]})")
 
-    from .ottava_labels import work_equiv_key
+    from .split_policy import canonical_work_equiv_keys
 
     eq_keys: Set[str] = set()
     wids: Set[str] = set()
@@ -2375,9 +2367,8 @@ def _collect_reserved_dev_exclusions(
         wid_v = str(rw.get("canonical_work_id", "")).strip()
         if eq_v:
             eq_keys.add(eq_v)
-        elif wid_v:
-            eq_keys.add(work_equiv_key(wid_v))
         if wid_v:
+            eq_keys.update(k for k in canonical_work_equiv_keys(wid_v) if k and k != "::")
             wids.add(wid_v)
         for sk_field in ("key", "rel_path", "score_id"):
             sv = str(rw.get(sk_field, "")).strip()
@@ -2414,8 +2405,9 @@ def _load_pdmx_scores_with_ottava(
     if ottava_sidecar is None and not has_exclusions and max_scores is None:
         return load_pdmx_scores(pdmx_clean_dir, manifest_path=manifest_path, max_scores=max_scores)
 
-    from .ottava_labels import attach_ottava_to_pdmx_notes, work_equiv_key
+    from .ottava_labels import attach_ottava_to_pdmx_notes
     from .pdmx_filter import resolve_pdmx_shards
+    from .split_policy import canonical_work_equiv_keys
     from .splits import canonical_work_id
     from .synth import ScoreBar
     import gzip
@@ -2443,12 +2435,12 @@ def _load_pdmx_scores_with_ottava(
                     rec.get("canonical_work_id")
                     or canonical_work_id(str(rec.get("composer", "")), str(rec.get("title", "")))
                 )
-                eq_k = work_equiv_key(wid) if wid else ""
+                eq_keys = canonical_work_equiv_keys(wid) if wid else frozenset()
                 if (
                     (reserved_score_keys and (sid in reserved_score_keys or f"pdmx::{sid}" in reserved_score_keys))
                     or (reserved_wids and wid in reserved_wids)
-                    or (reserved_eq_keys and eq_k in reserved_eq_keys)
-                    or (eff_prot_eq and eq_k in eff_prot_eq)
+                    or (reserved_eq_keys and bool(eq_keys & reserved_eq_keys))
+                    or (eff_prot_eq and bool(eq_keys & eff_prot_eq))
                 ):
                     continue
                 sidecar_entry = ottava_sidecar.lookup(key=f"pdmx::{sid}", rel_path=sid) if ottava_sidecar is not None else None
@@ -2486,6 +2478,236 @@ def _load_pdmx_scores_with_ottava(
     return combined[:cap] if cap is not None else combined
 
 
+def _sample_correlated_pass1_uncertainty(
+    rng: np.random.Generator,
+    noisy_st: np.ndarray,
+    flip_mask: np.ndarray,
+    jit_mask: np.ndarray,
+    is_grace_mask: np.ndarray,
+    unc_stats: Optional[Mapping[str, Any]] = None,
+) -> np.ndarray:
+    """Sample correlated realistic `(p_lh, top1, ent_norm, p_fallback, p_grace)` [N, 5] f32.
+
+    Uses empirical stratified OOF Pass-1 banks loaded from `--oof-pass1-map` when available;
+    otherwise uses a correlated analytical Beta/logistic-normal fallback (never constant dummies).
+    """
+    n = int(noisy_st.shape[0])
+    if n == 0:
+        return np.zeros((0, M2_PASS1_UNC_DIM), dtype=np.float32)
+    out = np.empty((n, M2_PASS1_UNC_DIM), dtype=np.float32)
+
+    banks = unc_stats.get("banks") if isinstance(unc_stats, Mapping) else None
+    if isinstance(banks, Mapping) and banks.get("clean_rh") is not None:
+        def _draw(bank_key: str, count: int) -> np.ndarray:
+            arr = banks.get(bank_key)
+            if arr is None or len(arr) == 0:
+                arr = banks.get("all")
+            if arr is None or len(arr) == 0:
+                raise RuntimeError(f"Empty empirical uncertainty bank {bank_key!r}")
+            idx = rng.integers(0, len(arr), size=count)
+            return np.asarray(arr[idx], dtype=np.float32)
+
+        for lh_flag in (0, 1):
+            lh_m = (noisy_st == lh_flag) & (~is_grace_mask)
+            for fl_flag, fl_tag in ((False, "clean"), (True, "flip")):
+                for jt_flag, jt_tag in ((False, ""), (True, "_jit")):
+                    m = lh_m & (flip_mask == fl_flag) & (jit_mask == jt_flag)
+                    cnt = int(np.sum(m))
+                    if cnt > 0:
+                        k = f"{fl_tag}{jt_tag}_{'lh' if lh_flag == 1 else 'rh'}"
+                        if k not in banks or len(banks[k]) < 16:
+                            k = f"{fl_tag}_{'lh' if lh_flag == 1 else 'rh'}"
+                        out[m] = _draw(k, cnt)
+        g_cnt = int(np.sum(is_grace_mask))
+        if g_cnt > 0:
+            out[is_grace_mask] = _draw("grace" if ("grace" in banks and len(banks["grace"]) >= 16) else "all", g_cnt)
+        out = np.clip(out, 0.0, 1.0)
+        out[out == 0.0] = 0.0
+        return out
+
+    z = rng.standard_normal(size=(n, 3))
+    st_sign = np.where(noisy_st == 1, 1.0, -1.0)
+    st_mag = np.where(flip_mask, rng.uniform(0.2, 2.2, size=n), rng.uniform(2.0, 6.0, size=n))
+    st_logit = st_sign * (st_mag + 0.6 * z[:, 0])
+    p_lh = 1.0 / (1.0 + np.exp(-np.clip(st_logit, -20.0, 20.0)))
+    conf_base = np.where(
+        is_grace_mask,
+        rng.beta(2.2, 3.0, size=n),
+        np.where(jit_mask, rng.beta(3.0, 2.5, size=n), rng.beta(8.0, 1.6, size=n)),
+    )
+    top1 = np.clip(conf_base + 0.04 * z[:, 1], 0.08, 0.999)
+    ent_norm = np.clip((1.0 - top1) * rng.uniform(0.45, 0.85, size=n) + 0.03 * np.abs(z[:, 2]), 0.001, 0.99)
+    p_fb = np.clip(
+        np.where(jit_mask, rng.beta(1.5, 8.0, size=n), rng.beta(0.6, 25.0, size=n)) * (1.0 - top1 + 0.05),
+        0.0,
+        0.95,
+    )
+    p_gr = np.clip(
+        np.where(is_grace_mask, rng.beta(5.0, 2.0, size=n), rng.beta(0.4, 40.0, size=n)),
+        0.0,
+        0.99,
+    )
+    out[:, 0] = p_lh.astype(np.float32)
+    out[:, 1] = top1.astype(np.float32)
+    out[:, 2] = ent_norm.astype(np.float32)
+    out[:, 3] = p_fb.astype(np.float32)
+    out[:, 4] = p_gr.astype(np.float32)
+    out[out == 0.0] = 0.0
+    return out
+
+
+def _collect_v20_dev_exclusions(
+    *,
+    w10_excl_json: Optional[Path] = None,
+    mg_dev_manifest: Optional[Path] = None,
+    gqp_val_pkl: Optional[Path] = None,
+    carve80_table_pkl: Optional[Path] = None,
+) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Collect `(dev_excl_eq_keys, dev_excl_work_ids, dev_excl_score_ids)` from clean dev manifests."""
+    from .split_policy import canonical_work_equiv_keys
+
+    eq_keys: Set[str] = set()
+    wids: Set[str] = set()
+    score_ids: Set[str] = set()
+
+    def _add_wid(raw_wid: str) -> None:
+        s = str(raw_wid or "").strip()
+        if not s:
+            return
+        wids.add(s)
+        for ek in canonical_work_equiv_keys(s):
+            if ek and ek != "::":
+                eq_keys.add(ek)
+
+    if w10_excl_json is not None:
+        wp = Path(w10_excl_json)
+        if not wp.is_file():
+            raise FileNotFoundError(f"w10_excl_json not found: {wp}")
+        doc = json.loads(wp.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping) or "excl_score_ids" not in doc:
+            raise ValueError(f"w10_excl_json missing required 'excl_score_ids' key: {wp}")
+        for sid in doc["excl_score_ids"]:
+            s = str(sid).strip()
+            if s:
+                score_ids.add(s)
+    if mg_dev_manifest is not None:
+        mp = Path(mg_dev_manifest)
+        if not mp.is_file():
+            raise FileNotFoundError(f"mg_dev_manifest not found: {mp}")
+        doc = json.loads(mp.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping) or not isinstance(doc.get("eval_slices"), Mapping):
+            raise ValueError(f"mg_dev_manifest missing required 'eval_slices' mapping: {mp}")
+        slices = doc["eval_slices"]
+        for _sname, svals in slices.items():
+            if isinstance(svals, list):
+                for row in svals:
+                    if not isinstance(row, Mapping):
+                        continue
+                    for k in ("work_family", "work_id", "id", "score_id"):
+                        v = row.get(k)
+                        if v:
+                            if k in ("id", "score_id"):
+                                score_ids.add(str(v))
+                            else:
+                                _add_wid(str(v))
+            elif isinstance(svals, Mapping):
+                for cat_rows in svals.values():
+                    if isinstance(cat_rows, list):
+                        for row in cat_rows:
+                            if isinstance(row, Mapping):
+                                for k in ("score_id", "pdmx_score_id", "id"):
+                                    if row.get(k):
+                                        score_ids.add(str(row[k]))
+                                if row.get("work_id"):
+                                    _add_wid(str(row["work_id"]))
+    if gqp_val_pkl is not None:
+        gp = Path(gqp_val_pkl)
+        if not gp.is_file():
+            raise FileNotFoundError(f"gqp_val_pkl not found: {gp}")
+        with gp.open("rb") as fh:
+            gdoc = pickle.load(fh)
+        if not isinstance(gdoc, Mapping) or "items" not in gdoc:
+            raise ValueError(f"gqp_val_pkl missing required 'items' key: {gp}")
+        for it in gdoc["items"]:
+            if not isinstance(it, Mapping):
+                continue
+            sid = str(it.get("sample_id") or "").strip()
+            if sid:
+                score_ids.add(sid)
+            comp = str(it.get("composer") or "").strip()
+            title = str(it.get("title") or "").strip()
+            if comp and title:
+                _add_wid(f"{comp}::{title}")
+    if carve80_table_pkl is not None:
+        cp = Path(carve80_table_pkl)
+        if not cp.is_file():
+            raise FileNotFoundError(f"carve80_table_pkl not found: {cp}")
+        with cp.open("rb") as fh:
+            st = pickle.load(fh)
+        if not isinstance(st, Mapping) or not isinstance(st.get("dev"), Mapping) or "items" not in st["dev"]:
+            raise ValueError(f"carve80_table_pkl missing required 'dev.items' section: {cp}")
+        for it in st["dev"]["items"]:
+            if isinstance(it, Mapping) and str(it.get("dataset")) == "carve80":
+                if it.get("work_id"):
+                    _add_wid(str(it["work_id"]))
+    return eq_keys, wids, score_ids
+
+
+def _build_work_equiv_components(work_ids: Sequence[str]) -> Dict[str, str]:
+    """Group works sharing any `canonical_work_equiv_key` via union-find; return `work_id -> component_key`."""
+    from .split_policy import canonical_work_equiv_keys
+
+    parent: Dict[str, str] = {}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    uniq = sorted({str(w) for w in work_ids if str(w)})
+    for w in uniq:
+        parent[w] = w
+    by_eq: Dict[str, List[str]] = defaultdict(list)
+    for w in uniq:
+        for ek in canonical_work_equiv_keys(w):
+            if ek and ek != "::":
+                by_eq[ek].append(w)
+    for ws in by_eq.values():
+        w0 = ws[0]
+        for w in ws[1:]:
+            _union(w0, w)
+    return {w: _find(w) for w in uniq}
+
+
+def _assign_train_val_and_oof_folds(
+    work_ids: Sequence[str],
+    *,
+    num_folds: int = 3,
+    val_mod: int = 10,
+) -> Tuple[Set[str], Dict[str, int], Dict[str, str]]:
+    """Deterministically carve 10% work-disjoint `train_val` and assign remaining works to `0..num_folds-1`."""
+    comp_of = _build_work_equiv_components(work_ids)
+    train_val_wids: Set[str] = set()
+    fold_of_wid: Dict[str, int] = {}
+    for wid, comp in comp_of.items():
+        hv = int(hashlib.sha256(f"tv10::{comp}".encode("utf-8")).hexdigest()[:8], 16)
+        if hv % int(val_mod) == 0:
+            train_val_wids.add(wid)
+        else:
+            hf = int(hashlib.sha256(f"oof{int(num_folds)}::{comp}".encode("utf-8")).hexdigest()[:8], 16)
+            fold_of_wid[wid] = int(hf % int(num_folds))
+    return train_val_wids, fold_of_wid, comp_of
+
+
 def _build_noisy_pass2_inputs(
     sub_n: Sequence[NoteEvent],
     grid: BeatGridV2,
@@ -2502,8 +2724,9 @@ def _build_noisy_pass2_inputs(
     n_out: Optional[int] = None,
     refs_la: Optional[Sequence[Optional[ScoreNoteRef]]] = None,
     return_aux: bool = False,
+    unc_stats: Optional[Mapping[str, Any]] = None,
 ) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, np.ndarray]]]:
-    """Build Pass-2 extra features with teacher forcing + 15% staff flip / onset jitter dropout."""
+    """Build Pass-2 extra features with teacher forcing + 15% staff flip / onset jitter / correlated Pass-1 unc."""
     n = len(sub_n)
     cnt = min(n, int(n_out)) if n_out is not None else n
     pitches = np.array([nt.pitch for nt in sub_n], dtype=np.int32)
@@ -2516,16 +2739,20 @@ def _build_noisy_pass2_inputs(
             ],
             dtype=np.int32,
         )
+        is_grace_la = np.array(
+            [bool(nmask[i] and float(refs_la[i].duration_quarter) <= 1e-6) for i in range(n)],
+            dtype=bool,
+        )
     else:
         assert tw is not None
         nmask = np.asarray(tw["note_mask"][:n], dtype=np.float32) > 0.5
         tf_st = np.where(nmask, np.asarray(tw["staff_tgt"][:n], dtype=np.int32), (pitches < 60).astype(np.int32))
+        is_grace_la = np.asarray(tw["onset_cls"][:n] == ONSET_CLASS_GRACE, dtype=bool) if "onset_cls" in tw else np.zeros(n, dtype=bool)
 
-    # Teacher-forced quantized onset beats & staff IDs (falling back to raw bp / pitch<60 on unaligned notes)
     tf_ob = np.where(nmask, np.maximum(0.0, sub_rp[:n]), np.maximum(0.0, np.rint(bp[:n] * 4.0) / 4.0))
 
-    # 15% per-note staff flip + 10% chance of contiguous hand-crossing span flip (within window [:cnt])
     noisy_st = tf_st.copy()
+    flip_mask_la = np.zeros(n, dtype=bool)
     if cnt > 0:
         flip_mask = rng.random(cnt) < 0.15
         noisy_st[:cnt] = np.where(flip_mask, 1 - tf_st[:cnt], tf_st[:cnt])
@@ -2533,15 +2760,24 @@ def _build_noisy_pass2_inputs(
             span_len = int(rng.integers(4, min(13, cnt)))
             span_s = int(rng.integers(0, cnt - span_len + 1))
             noisy_st[span_s : span_s + span_len] = 1 - noisy_st[span_s : span_s + span_len]
+        flip_mask_la[:cnt] = noisy_st[:cnt] != tf_st[:cnt]
 
-    # 15% per-note onset jitter within window [:cnt] so Pass 2 tolerates imperfect Pass-1 quantization
     noisy_ob = tf_ob.copy()
+    jit_mask_la = np.zeros(n, dtype=bool)
     if cnt > 0:
         jit_mask = rng.random(cnt) < 0.15
         jit_vals = rng.choice(_NOISY_ONSET_JITTERS, size=cnt)
         noisy_ob[:cnt] = np.where(jit_mask, np.maximum(0.0, tf_ob[:cnt] + jit_vals), tf_ob[:cnt])
+        jit_mask_la[:cnt] = jit_mask
 
-    # Key context (10% dropout to neutral C major so Pass 2 stays robust to Temperley errors)
+    pass1_unc_la = (
+        _sample_correlated_pass1_uncertainty(
+            rng, noisy_st, flip_mask_la, jit_mask_la, is_grace_la, unc_stats=unc_stats
+        )
+        if int(extra_dim) >= M2_PASS2_EXTRA_DIM_V5
+        else None
+    )
+
     if rng.random() < 0.10:
         kf_use, km_use = 0, "major"
     else:
@@ -2562,6 +2798,7 @@ def _build_noisy_pass2_inputs(
                 pedals=pedals,
                 offset_semantics=float(offset_semantics),
                 return_aux=True,
+                pass1_unc=pass1_unc_la,
             )
             aux_out: Optional[Dict[str, np.ndarray]] = {k: v[:cnt] for k, v in aux_la.items()}
         else:
@@ -2577,6 +2814,7 @@ def _build_noisy_pass2_inputs(
                 pedals=pedals,
                 offset_semantics=float(offset_semantics),
                 return_aux=False,
+                pass1_unc=pass1_unc_la,
             )
             aux_out = None
         extra_out = np.zeros((M2_WINDOW_NOTES, int(extra_dim)), dtype=np.float32)
@@ -2597,6 +2835,7 @@ def _build_noisy_pass2_inputs(
         extra_dim=int(extra_dim),
         pedals=pedals,
         offset_semantics=float(offset_semantics),
+        pass1_unc=pass1_unc_la,
     )
 
 
@@ -2618,12 +2857,13 @@ def _m2_sample_one_fork(
     pass1_oof_mix = float(step_oof_mix if step_oof_mix is not None else _M2_FORK_CTX.get("pass1_oof_mix", 0.0))
     full_window_voice_pointer = bool(_M2_FORK_CTX.get("full_window_voice_pointer", True))
     extra_dim = int(_M2_FORK_CTX.get("extra_dim", M2_PASS2_EXTRA_DIM_V4))
+    unc_stats = _M2_FORK_CTX.get("unc_stats")
     prod_grid_mix = float(_M2_FORK_CTX.get("prod_grid_mix", 0.55))
     oracle_grid_mix = float(_M2_FORK_CTX.get("oracle_grid_mix", 0.25))
     perturb_grid_mix = float(_M2_FORK_CTX.get("perturb_grid_mix", 0.20))
     voice_split_weight = float(_M2_FORK_CTX.get("voice_split_weight", 1.0))
     voice_poly_weight = float(_M2_FORK_CTX.get("voice_poly_weight", 1.0))
-    oof_pair: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    oof_pair: Optional[Tuple[Any, ...]] = None
     cur_item: Optional[_M2CachedPiece] = None
     anc_perf_idx: Optional[int] = None
 
@@ -2787,6 +3027,13 @@ def _m2_sample_one_fork(
         assert oof_pair is not None
         oof_ob_la = oof_pair[0][s:e_la].astype(np.float64)
         oof_st_la = oof_pair[1][s:e_la].astype(np.int32)
+        oof_unc_la = (
+            np.asarray(oof_pair[2][s:e_la], dtype=np.float32)
+            if (extra_dim >= M2_PASS2_EXTRA_DIM_V5 and len(oof_pair) >= 3)
+            else None
+        )
+        if extra_dim >= M2_PASS2_EXTRA_DIM_V5 and oof_unc_la is None:
+            raise ValueError("extra_dim=43 with use_oof_p1=True requires 3-tuple (ob, st, pass1_unc_5) OOF entry")
         kf_use, km_use = (0, "major") if local_rng.random() < 0.10 else (kf, km)
         want_aux = int(extra_dim) >= M2_PASS2_EXTRA_DIM_V3
         if want_aux:
@@ -2802,6 +3049,7 @@ def _m2_sample_one_fork(
                 pedals=pds,
                 offset_semantics=sem,
                 return_aux=True,
+                pass1_unc=oof_unc_la,
             )
             aux_w: Optional[Dict[str, np.ndarray]] = {k: v[:cnt] for k, v in aux_la.items()}
         else:
@@ -2817,6 +3065,7 @@ def _m2_sample_one_fork(
                 pedals=pds,
                 offset_semantics=sem,
                 return_aux=False,
+                pass1_unc=oof_unc_la,
             )
             aux_w = None
         extra_w = np.zeros((M2_WINDOW_NOTES, extra_dim), dtype=np.float32)
@@ -2840,6 +3089,7 @@ def _m2_sample_one_fork(
             n_out=cnt,
             refs_la=refs_la,
             return_aux=True,
+            unc_stats=unc_stats,
         )
     tw = build_model2_window_targets(
         sub_n,
@@ -3000,10 +3250,9 @@ def _compute_m2_dev_selection_score(
     if freeze_pass1:
         ott_f1 = d.get("ott_pos_macro_f1")
         v_acc = float(d.get("voice_ptr_acc", 0.0))
-        sp_acc = float(d.get("spell", 0.0))
         if enable_ottava_head and ott_f1 is not None:
-            return 0.75 * dur_comb + 0.15 * v_acc + 0.07 * float(ott_f1) + 0.03 * sp_acc
-        return (0.75 * dur_comb + 0.15 * v_acc + 0.03 * sp_acc) / 0.93
+            return 0.77 * dur_comb + 0.16 * v_acc + 0.07 * float(ott_f1)
+        return (0.77 * dur_comb + 0.16 * v_acc) / 0.93
     base_s = 0.45 * dur_comb + 0.30 * float(d["subbeat"]) + 0.25 * float(d["staff"])
     if enable_ottava_head and d.get("ott_pos_macro_f1") is not None:
         return 0.90 * base_s + 0.05 * float(d.get("voice_ptr_acc", 0.0)) + 0.05 * float(d["ott_pos_macro_f1"])
@@ -3098,8 +3347,6 @@ def _check_step0_guardrails(
             reasons.append(f"aud_dur_strict({dp_aud['dur_strict']:.4f}<{s0_aud['dur_strict']:.4f}-0.0030)")
         if float(dp_aud["voice_ptr_acc"]) < float(s0_aud["voice_ptr_acc"]) - 0.0050:
             reasons.append(f"aud_voice({dp_aud['voice_ptr_acc']:.4f}<{s0_aud['voice_ptr_acc']:.4f}-0.0050)")
-        if float(dp_aud["spell"]) < float(s0_aud["spell"]) - 0.0050:
-            reasons.append(f"aud_spell({dp_aud['spell']:.4f}<{s0_aud['spell']:.4f}-0.0050)")
     if isinstance(dp_cln, Mapping) and isinstance(s0_cln, Mapping):
         if float(dp_cln["dur_strict"]) < float(s0_cln["dur_strict"]) - 0.0050:
             reasons.append(f"cln_dur_strict({dp_cln['dur_strict']:.4f}<{s0_cln['dur_strict']:.4f}-0.0050)")
@@ -3111,6 +3358,7 @@ def _build_dev_window_pass2_extra(
     ob_pred: np.ndarray,
     st01_w: np.ndarray,
     extra_dim: int,
+    pass1_unc: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Build deterministic Pass-2 extra features for one static dev window with optional 64-note right lookahead."""
     return _native.m2_build_dev_window_pass2_extra(
@@ -3118,6 +3366,7 @@ def _build_dev_window_pass2_extra(
         np.asarray(ob_pred, dtype=np.float64),
         np.asarray(st01_w, dtype=np.int32),
         int(extra_dim),
+        pass1_unc=(None if pass1_unc is None else np.asarray(pass1_unc, dtype=np.float32)),
     )
 
 
@@ -3155,11 +3404,14 @@ def _attach_frozen_pass1_dev_cache(
             meta = sdev["win_meta"][b0 + loc_i]
             sub_n, sub_peds, sub_sem, g_use, g_ora, bp_sub, _kf_i, _km_i = meta[:8]
             cnt = len(sub_n)
+            on_c = on_logits_b[loc_i, :cnt]
+            st_c = st_logits_b[loc_i, :cnt]
             ob_pred, is_grace_p1, _oc_w, _bm = decode_onsets_structured(
-                sub_n, bp_sub, on_logits_b[loc_i, :cnt], g_use
+                sub_n, bp_sub, on_c, g_use, allow_negative_lead=True
             )
-            st01_w = decode_staves_viterbi(sub_n, ob_pred, st_logits_b[loc_i, :cnt])
-            ex_w = _build_dev_window_pass2_extra(meta, ob_pred, st01_w, int(extra_dim))
+            st01_w = decode_staves_viterbi(sub_n, ob_pred, st_c)
+            p1_unc = compute_pass1_uncertainty_5(on_c, st_c) if int(extra_dim) >= M2_PASS2_EXTRA_DIM_V5 else None
+            ex_w = _build_dev_window_pass2_extra(meta, ob_pred, st01_w, int(extra_dim), pass1_unc=p1_unc)
             base_feat = h_logits_b[loc_i] if h_logits_b is not None else sdev["x1"][b0 + loc_i]
             x2_all.append(np.concatenate([base_feat, ex_w], axis=-1).astype(np.float32))
             p1_all.append((sub_n, sub_peds, sub_sem, g_use, g_ora, ob_pred, st01_w, is_grace_p1))
@@ -3187,7 +3439,6 @@ def _eval_static_dev_with_fns(
             "dur_pedal": 0.0,
             "staff": 0.0,
             "subbeat": 0.0,
-            "spell": 0.0,
             "voice_ptr_acc": 0.0,
             **empty_ott,
         }
@@ -3196,7 +3447,6 @@ def _eval_static_dev_with_fns(
     bs = int(batch_size)
     dur_hits, dur_tot, dry_hits, dry_tot, ped_hits, ped_tot = 0, 0, 0, 0, 0, 0
     staff_hits, on_hits, tot = 0, 0, 0
-    spell_hits, spell_tot = 0, 0
     voice_hits, voice_tot = 0, 0
     ott_cm = np.zeros((3, 3), dtype=np.int64)
     has_ott_logits = False
@@ -3228,11 +3478,14 @@ def _eval_static_dev_with_fns(
                 meta = sdev["win_meta"][b0 + loc_i]
                 sub_n, sub_peds, sub_sem, g_use, g_ora, bp_sub, _kf_i, _km_i = meta[:8]
                 cnt = len(sub_n)
+                on_c = on_logits_b[loc_i, :cnt]
+                st_c = st_logits_b[loc_i, :cnt]
                 ob_pred, is_grace_p1, _oc_w, _bm = decode_onsets_structured(
-                    sub_n, bp_sub, on_logits_b[loc_i, :cnt], g_use
+                    sub_n, bp_sub, on_c, g_use, allow_negative_lead=True
                 )
-                st01_w = decode_staves_viterbi(sub_n, ob_pred, st_logits_b[loc_i, :cnt])
-                ex_w = _build_dev_window_pass2_extra(meta, ob_pred, st01_w, int(extra_dim))
+                st01_w = decode_staves_viterbi(sub_n, ob_pred, st_c)
+                p1_unc = compute_pass1_uncertainty_5(on_c, st_c) if int(extra_dim) >= M2_PASS2_EXTRA_DIM_V5 else None
+                ex_w = _build_dev_window_pass2_extra(meta, ob_pred, st01_w, int(extra_dim), pass1_unc=p1_unc)
                 base_feat = h_logits_b[loc_i] if h_logits_b is not None else sdev["x1"][b0 + loc_i]
                 x2_list.append(np.concatenate([base_feat, ex_w], axis=-1))
                 p1_decoded.append((sub_n, sub_peds, sub_sem, g_use, g_ora, ob_pred, st01_w, is_grace_p1))
@@ -3242,9 +3495,7 @@ def _eval_static_dev_with_fns(
 
         out2 = pure_eval_pass2_fn(p_state, jnp.asarray(x2b), jnp.asarray(mb))
         du_logits_b = np.asarray(out2["duration_logits"][:real], dtype=np.float32)
-        dl_b = np.asarray(out2["duration_log_q"][:real], dtype=np.float32)
         vo_logits_b = np.asarray(out2["voice_logits"][:real], dtype=np.float32)
-        pred_sp = np.asarray(jnp.argmax(out2["spelling_logits"][:real], axis=-1))
         ott_logits_b = np.asarray(out2["ottava_logits"][:real], dtype=np.float32) if "ottava_logits" in out2 else None
         if ott_logits_b is not None:
             has_ott_logits = True
@@ -3291,7 +3542,6 @@ def _eval_static_dev_with_fns(
                 ob_pred,
                 st01_w,
                 du_logits_b[loc_i, :cnt],
-                dl_b[loc_i, :cnt],
                 is_grace_p1,
                 qnotes_w,
                 voice_logits=vo_logits_b[loc_i, :cnt],
@@ -3327,11 +3577,6 @@ def _eval_static_dev_with_fns(
             on_ok = np.minimum(d_sub, 1.0 - d_sub) <= 0.065
             on_hits += int(np.sum(on_ok & vm_c))
 
-            svm_c = sdev["spell_vm"][b0 + loc_i, :cnt] & vm_c
-            if np.any(svm_c):
-                spell_tot += int(np.sum(svm_c))
-                spell_hits += int(np.sum((pred_sp[loc_i, :cnt] == sdev["ref_spell"][b0 + loc_i, :cnt]) & svm_c))
-
             if "voice_pos" in sdev and "voice_vm" in sdev:
                 vh_w, vt_w = _voice_pointer_accuracy_window(
                     vo_logits_b[loc_i, :cnt],
@@ -3366,7 +3611,6 @@ def _eval_static_dev_with_fns(
         "dur_pedal": dur_pedal,
         "staff": staff_hits / denom,
         "subbeat": on_hits / denom,
-        "spell": spell_hits / max(1, spell_tot),
         "voice_ptr_acc": (voice_hits / voice_tot) if voice_tot > 0 else 0.0,
         **ott_metrics,
     }
@@ -3603,12 +3847,13 @@ def _infer_saved_m2_cfg_from_params(init_payload: Optional[Mapping[str, Any]]) -
         inferred["use_voice_rel_bias"] = "voice_rel_pair_w" in p2
         if p2_in_dim is not None and d_model_inf is not None:
             if d_model_inf != M2_PASS1_DIM:
-                if p2_in_dim in (M2_PASS2_DIM, M2_PASS2_DIM_V3, M2_PASS2_DIM_V4):
+                if p2_in_dim in (M2_PASS2_DIM, M2_PASS2_DIM_V3, M2_PASS2_DIM_V4, M2_PASS2_DIM_V5):
                     inferred["shared_encoder"] = False
                 elif p2_in_dim in (
                     d_model_inf + M2_PASS2_EXTRA_DIM,
                     d_model_inf + M2_PASS2_EXTRA_DIM_V3,
                     d_model_inf + M2_PASS2_EXTRA_DIM_V4,
+                    d_model_inf + M2_PASS2_EXTRA_DIM_V5,
                 ):
                     inferred["shared_encoder"] = True
     rc = None
@@ -3770,7 +4015,12 @@ def _resolve_and_validate_m2_arch_config(
 
     d_m = int(resolved["d_model"])
     is_sh = bool(resolved["shared_encoder"])
-    allowed_extra = (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4)
+    allowed_extra = (
+        M2_PASS2_EXTRA_DIM,
+        M2_PASS2_EXTRA_DIM_V3,
+        M2_PASS2_EXTRA_DIM_V4,
+        M2_PASS2_EXTRA_DIM_V5,
+    )
 
     def _norm_p2_in(val: Optional[int]) -> Optional[int]:
         if val is None or not is_sh:
@@ -3797,12 +4047,7 @@ def _resolve_and_validate_m2_arch_config(
             )
         resolved["pass2_input_dim"] = req_p2_i
     elif saved_p2_in is not None:
-        saved_extra = saved_p2_in - (d_m if is_sh else M2_PASS1_DIM)
-        if saved_extra >= M2_PASS2_EXTRA_DIM_V3 or resolved["enable_ottava_head"] or resolved["use_voice_rel_bias"] or not strict_arch:
-            # Wave 3 default: automatically upgrade v3 (97->102) or v2-with-v4-heads (84->102) to v4 schema.
-            resolved["pass2_input_dim"] = max(saved_p2_in, v4_in_dim)
-        else:
-            resolved["pass2_input_dim"] = saved_p2_in
+        resolved["pass2_input_dim"] = max(saved_p2_in, v4_in_dim) if not strict_arch else saved_p2_in
     else:
         resolved["pass2_input_dim"] = v4_in_dim
 
@@ -3819,7 +4064,7 @@ def _resolve_and_validate_m2_arch_config(
     if resolved["voice_dim"] <= 0:
         raise ValueError(f"voice_dim must be > 0, got {resolved['voice_dim']}.")
     resolved_extra = int(resolved["pass2_input_dim"]) - (d_m if is_sh else M2_PASS1_DIM)
-    if resolved_extra not in (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4):
+    if resolved_extra not in allowed_extra:
         raise ValueError(f"Unsupported resolved pass2_input_dim={resolved['pass2_input_dim']} (extra={resolved_extra}).")
     if resolved["use_voice_rel_bias"] and resolved_extra < M2_PASS2_EXTRA_DIM_V3:
         raise ValueError(
@@ -4055,6 +4300,15 @@ def train_model2(
     beat_metre_ckpt: Optional[Path] = None,
     init_ckpt: Optional[Path] = None,
     oof_pass1_ckpt: Optional[Path] = None,
+    oof_pass1_map: Optional[Path] = None,
+    oof_fold_index: Optional[int] = None,
+    oof_num_folds: int = 3,
+    train_only_no_internal_dev: bool = False,
+    train_val_mod: int = 10,
+    extra_exclude_w10_json: Optional[Path] = None,
+    extra_exclude_mg_manifest: Optional[Path] = None,
+    extra_exclude_gqp_val_pkl: Optional[Path] = None,
+    extra_exclude_carve80_table: Optional[Path] = None,
     allow_insample_pass1_fallback: bool = False,
     pass1_oof_mix: float = 0.0,
     pass1_oof_warmup_steps: int = 0,
@@ -4078,6 +4332,7 @@ def train_model2(
     allow_no_split_policy: bool = False,
     dotted_dur_weight: float = 1.20,
     dur_exp_log2_weight: float = 0.20,
+    use_long_dur_sample_weights: bool = True,
     ottava_loss_weight: float = 0.20,
     ottava_class_weights: Tuple[float, float, float] = (1.0, 1.5, 3.0),
     ottava_focal_gamma: float = 0.50,
@@ -4119,16 +4374,28 @@ def train_model2(
             f"Unsupported expected_grid_artifact_kind={expected_grid_artifact_kind!r}; "
             f"expected one of {VALID_GRID_ARTIFACT_KINDS}."
         )
+    if int(train_val_mod) < 2:
+        raise ValueError(f"train_val_mod must be >= 2, got {train_val_mod!r}")
     if float(new_head_lr_mult) <= 0.0 or not math.isfinite(float(new_head_lr_mult)):
         raise ValueError(f"new_head_lr_mult must be finite and > 0, got {new_head_lr_mult!r}")
 
     pass1_oof_mix = float(max(0.0, min(1.0, pass1_oof_mix)))
     oof_ckpt_extra: Dict[str, Any] = {}
+    if oof_pass1_map is not None and oof_pass1_ckpt is not None:
+        raise ValueError("Specify at most one of --oof-pass1-map or --oof-pass1-ckpt.")
+    if oof_fold_index is not None:
+        if not train_only_no_internal_dev:
+            raise ValueError("--oof-fold-index requires --train-only-no-internal-dev.")
+        if int(oof_num_folds) < 2 or not (0 <= int(oof_fold_index) < int(oof_num_folds)):
+            raise ValueError(f"Invalid --oof-fold-index={oof_fold_index} for --oof-num-folds={oof_num_folds}.")
     if pass1_oof_mix > 0.0:
-        if oof_pass1_ckpt is None:
+        if oof_pass1_map is not None:
+            if not Path(oof_pass1_map).is_file():
+                raise FileNotFoundError(f"OOF Pass-1 map not found: {oof_pass1_map}")
+        elif oof_pass1_ckpt is None:
             if not allow_insample_pass1_fallback:
                 raise ValueError(
-                    "pass1_oof_mix > 0 requires --oof-pass1-ckpt; refusing silent fallback to in-sample --init-ckpt. "
+                    "pass1_oof_mix > 0 requires --oof-pass1-map or --oof-pass1-ckpt; refusing silent fallback to in-sample --init-ckpt. "
                     "Pass allow_insample_pass1_fallback=True (--allow-insample-pass1-fallback) to explicitly override."
                 )
             if init_ckpt is None:
@@ -4242,12 +4509,34 @@ def train_model2(
         raise ValueError(f"batch_size ({batch_size}) must be divisible by grad_accum ({grad_accum})")
     micro_bs = batch_size // grad_accum
 
+    dev_excl_eq_keys: Set[str] = set()
+    dev_excl_wids: Set[str] = set()
+    dev_excl_sids: Set[str] = set()
+    if train_only_no_internal_dev:
+        dev_excl_eq_keys, dev_excl_wids, dev_excl_sids = _collect_v20_dev_exclusions(
+            w10_excl_json=extra_exclude_w10_json,
+            mg_dev_manifest=extra_exclude_mg_manifest,
+            gqp_val_pkl=extra_exclude_gqp_val_pkl,
+            carve80_table_pkl=extra_exclude_carve80_table,
+        )
+        reserved_eq_keys = set(reserved_eq_keys) | dev_excl_eq_keys
+        reserved_wids = set(reserved_wids) | dev_excl_wids
+        reserved_score_keys = set(reserved_score_keys) | dev_excl_sids
+        print(
+            f"[ZERO-LEAKAGE FIREWALL] train_only_no_internal_dev=True: "
+            f"dev_excl_eq={len(dev_excl_eq_keys)}, dev_excl_wids={len(dev_excl_wids)}, dev_excl_sids={len(dev_excl_sids)}",
+            flush=True,
+        )
+
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    allowed_splits = ("train",) if train_only_no_internal_dev else ("train", "internal_dev")
     rows_by_id = {
         r["piece_id"]: r
         for r in manifest["rows"]
-        if r["split"] in ("train", "internal_dev") and r["robust_note_alignment"]
+        if r["split"] in allowed_splits and r["robust_note_alignment"]
     }
+    if train_only_no_internal_dev:
+        assert all(r["split"] == "train" for r in rows_by_id.values())
     anns = load_annotations_json(asap_dir)
     entries = [
         e for e in list_asap_entries(asap_dir, maestro_dir, annotations=anns)
@@ -4270,7 +4559,7 @@ def train_model2(
         else None
     )
 
-    from .ottava_labels import work_equiv_key
+    from .split_policy import canonical_work_equiv_keys
 
     train_clean, train_v050, train_v040, dev_clean, dev_v050, dev_v040 = [], [], [], [], [], []
     for idx, e in enumerate(entries, start=1):
@@ -4278,12 +4567,12 @@ def train_model2(
         sp = row["split"]
         if sp == "train":
             cwid_a = str(row.get("canonical_work_id") or "")
-            eq_a = work_equiv_key(cwid_a) if cwid_a else ""
+            eq_a = canonical_work_equiv_keys(cwid_a) if cwid_a else frozenset()
             if (
                 (exclusion_filter is not None and exclusion_filter.is_excluded(cwid_a, asap_train_mode=True))
                 or (reserved_score_keys and (e.piece_id in reserved_score_keys or f"asap::{e.piece_id}" in reserved_score_keys))
                 or (reserved_wids and cwid_a and cwid_a in reserved_wids)
-                or (reserved_eq_keys and eq_a and eq_a in reserved_eq_keys)
+                or (reserved_eq_keys and bool(eq_a & reserved_eq_keys))
             ):
                 continue
         piece = load_asap_piece(e, asap_dir, maestro_dir, annotations=anns, load_score_alignment=True)
@@ -4351,7 +4640,7 @@ def train_model2(
     ext_work_id_by_piece: Dict[Tuple[str, str], str] = {}
     if external_dir is not None and Path(external_dir).is_dir() and float(external_mix) > 0.0:
         from .external_corpus import iter_external_asap_pieces
-        from .ottava_labels import work_equiv_key
+        from .split_policy import canonical_work_equiv_keys
         from .splits import canonical_work_id as _canon_wid
 
         reserved_ext_dirs = {
@@ -4370,7 +4659,7 @@ def train_model2(
             exclude_works_manifest=exclude_works_manifest,
         ):
             cwid_e = _canon_wid(ep.composer, ep.title)
-            eq_e = work_equiv_key(cwid_e)
+            eq_e = canonical_work_equiv_keys(cwid_e) if cwid_e else frozenset()
             src_raw = str(getattr(ep, "corpus_source", "") or "")
             src_norm = "vienna4x22" if src_raw in ("vienna", "vienna4x22_clean") else src_raw
             ep_folder = str(getattr(ep, "folder", "") or "")
@@ -4391,8 +4680,8 @@ def train_model2(
                     and any(ep_folder == d or ep_folder.startswith(d + "/") for d in reserved_ext_dirs)
                 )
                 or (reserved_wids and cwid_e in reserved_wids)
-                or (reserved_eq_keys and eq_e in reserved_eq_keys)
-                or (protected_eq_keys and eq_e in protected_eq_keys)
+                or (reserved_eq_keys and bool(eq_e & reserved_eq_keys))
+                or (protected_eq_keys and bool(eq_e & protected_eq_keys))
             ):
                 continue
             if not ep.score_notes or not ep.perf_to_score_id or len(ep.beats_sec) < 8:
@@ -4420,10 +4709,101 @@ def train_model2(
     train_ext_buckets = list(train_ext_by_work.values())
     train_ext_flat = [it for bkt in train_ext_buckets for it in bkt]
 
-    # Load manifest-validated dev & OOF production grids (disabling train prod_grid_mix unless oof_grid_cache is given)
+    # Under --train-only-no-internal-dev, carve deterministic 10% work-disjoint train_val and optional OOF fold
+    from .split_policy import canonical_work_equiv_keys as _canon_eq_keys
+
+    fold_train_wids: List[str] = []
+    fold_oof_wids: List[str] = []
+    fold_train_eq: Set[str] = set()
+    fold_oof_eq: Set[str] = set()
+    train_val_wids: Set[str] = set()
+    train_val_eq: Set[str] = set()
+    if train_only_no_internal_dev:
+        all_clean_wids: Set[str] = set()
+        for it in train_clean:
+            wid_it = str(rows_by_id.get(it.piece_id, {}).get("canonical_work_id") or "")
+            if wid_it:
+                all_clean_wids.add(wid_it)
+        for wid_e in train_ext_by_work.keys():
+            if wid_e:
+                all_clean_wids.add(wid_e)
+        train_val_wids, fold_of_wid, _comp_of = _assign_train_val_and_oof_folds(
+            sorted(all_clean_wids), num_folds=int(oof_num_folds), val_mod=int(train_val_mod)
+        )
+        for wid_v in train_val_wids:
+            train_val_eq.update(k for k in _canon_eq_keys(wid_v) if k and k != "::")
+
+        def _is_val_item(pid: str, wid_hint: str = "") -> bool:
+            wid = wid_hint or str(rows_by_id.get(pid, {}).get("canonical_work_id") or "")
+            if wid in train_val_wids:
+                return True
+            if wid:
+                return any(k in train_val_eq for k in _canon_eq_keys(wid) if k and k != "::")
+            return False
+
+        # Move train_val ASAP items out of train_* into dev_*
+        dev_clean = [it for it in train_clean if _is_val_item(it.piece_id)]
+        train_clean = [it for it in train_clean if not _is_val_item(it.piece_id)]
+        dev_v050 = [it for it in train_v050 if _is_val_item(it.piece_id)]
+        train_v050 = [it for it in train_v050 if not _is_val_item(it.piece_id)]
+        dev_v040 = [it for it in train_v040 if _is_val_item(it.piece_id)]
+        train_v040 = [it for it in train_v040 if not _is_val_item(it.piece_id)]
+        dev_audio = dev_v050 if dev_v050 else dev_v040
+        dev_audio_tag = "v050" if dev_v050 else "v040"
+        train_ext_by_work = defaultdict(
+            list,
+            {w: items_w for w, items_w in train_ext_by_work.items() if not _is_val_item("", w)},
+        )
+        if oof_fold_index is not None:
+            k_hold = int(oof_fold_index)
+            fold_oof_wids = sorted(w for w, f in fold_of_wid.items() if f == k_hold)
+            fold_train_wids = sorted(w for w, f in fold_of_wid.items() if f != k_hold)
+            for w in fold_oof_wids:
+                fold_oof_eq.update(k for k in _canon_eq_keys(w) if k and k != "::")
+            for w in fold_train_wids:
+                fold_train_eq.update(k for k in _canon_eq_keys(w) if k and k != "::")
+            overlap_eq = fold_train_eq & fold_oof_eq
+            if overlap_eq:
+                raise RuntimeError(f"OOF fold {k_hold} equiv-key overlap detected: {sorted(overlap_eq)[:5]}")
+
+            def _is_oof_item(pid: str, wid_hint: str = "") -> bool:
+                wid = wid_hint or str(rows_by_id.get(pid, {}).get("canonical_work_id") or "")
+                return wid in set(fold_oof_wids) or any(
+                    k in fold_oof_eq for k in _canon_eq_keys(wid) if k and k != "::"
+                )
+
+            train_clean = [it for it in train_clean if not _is_oof_item(it.piece_id)]
+            train_v050 = [it for it in train_v050 if not _is_oof_item(it.piece_id)]
+            train_v040 = [it for it in train_v040 if not _is_oof_item(it.piece_id)]
+            train_ext_by_work = defaultdict(
+                list,
+                {w: items_w for w, items_w in train_ext_by_work.items() if not _is_oof_item("", w)},
+            )
+            # Also exclude OOF works and train_val works from PDMX in fold teacher training
+            reserved_eq_keys = set(reserved_eq_keys) | train_val_eq | fold_oof_eq
+            print(
+                f"[OOF FOLD {k_hold}/{int(oof_num_folds)}] train_works={len(fold_train_wids)} "
+                f"oof_works={len(fold_oof_wids)} train_val_works={len(train_val_wids)} "
+                f"(train clean={len(train_clean)}, v050={len(train_v050)}, v040={len(train_v040)}, "
+                f"ext_works={len(train_ext_by_work)})",
+                flush=True,
+            )
+        else:
+            reserved_eq_keys = set(reserved_eq_keys) | train_val_eq
+            print(
+                f"[TRAIN-VAL val_mod={int(train_val_mod)} (~{100.0 / int(train_val_mod):.1f}%)] train_val_works={len(train_val_wids)} "
+                f"(dev clean={len(dev_clean)}, v050={len(dev_v050)}, v040={len(dev_v040)}; "
+                f"train clean={len(train_clean)}, v050={len(train_v050)}, v040={len(train_v040)}, "
+                f"ext_works={len(train_ext_by_work)})",
+                flush=True,
+            )
+    train_ext_buckets = list(train_ext_by_work.values())
+    train_ext_flat = [it for bkt in train_ext_buckets for it in bkt]
     active_ext_items = train_ext_flat if (float(external_mix) > 0.0 and bool(train_ext_buckets)) else []
     train_m1_items = train_clean + train_v050 + train_v040 + active_ext_items
     dev_m1_items = dev_audio + dev_clean
+
+    # Load manifest-validated dev & OOF production grids (disabling train prod_grid_mix unless oof_grid_cache is given)
     loaded_oof_grids: Dict[Tuple[str, str], BeatGridV2] = {}
     if dev_grid_cache is not None:
         dev_cache_path = Path(dev_grid_cache)
@@ -4553,9 +4933,62 @@ def train_model2(
             cov_s = sum(1 for it in seq_s if it.pred_grid is not None)
             print(f"Realized M2 train pred_grid coverage [{tag_s}]: {cov_s}/{len(seq_s)}", flush=True)
 
-    # Precompute stitched production Pass-1 `(onset_beats, staff_ids)` in isolated `spawn` child BEFORE `fork`
-    if oof_pass1_ckpt is not None:
-        eff_oof_ckpt: Optional[Path] = oof_pass1_ckpt
+    # Load precomputed 3-fold OOF Pass-1 map OR run single-ckpt OOF worker
+    unc_stats_loaded: Optional[Dict[str, Any]] = None
+    if oof_pass1_map is not None and pass1_oof_mix > 0.0:
+        t_o0 = time.perf_counter()
+        with Path(oof_pass1_map).open("rb") as f_om:
+            om_doc = pickle.load(f_om)
+        oof_map_loaded = om_doc["oof_map"]
+        unc_stats_loaded = om_doc.get("unc_sampler_stats")
+        f_prov = om_doc.get("fold_provenance")
+        if not f_prov:
+            raise ValueError(
+                f"OOF Pass-1 map {oof_pass1_map} is missing required non-empty 'fold_provenance'."
+            )
+        for fp in f_prov:
+            tr_eq = set(fp.get("train_equiv_keys", ()))
+            oo_eq = set(fp.get("oof_equiv_keys", ()))
+            if tr_eq & oo_eq:
+                raise RuntimeError(f"OOF Pass-1 map fold {fp.get('fold')} has train/oof equiv overlap: {sorted(tr_eq & oo_eq)[:5]}")
+            if train_val_eq and (tr_eq & train_val_eq):
+                raise RuntimeError(f"OOF Pass-1 map fold {fp.get('fold')} overlaps train_val: {sorted(tr_eq & train_val_eq)[:5]}")
+            if dev_excl_eq_keys and (tr_eq & dev_excl_eq_keys):
+                raise RuntimeError(f"OOF Pass-1 map fold {fp.get('fold')} overlaps dev exclusions: {sorted(tr_eq & dev_excl_eq_keys)[:5]}")
+        need_ora = float(oracle_grid_mix) > 0.0
+        need_pred = float(prod_grid_mix) > 0.0
+        n_oof_ora, n_oof_pred = 0, 0
+        miss_ora, miss_pred = [], []
+        for it in train_m1_items:
+            if not it.notes:
+                continue
+            if need_ora:
+                po = oof_map_loaded.get((it.piece_id, it.source_kind, "oracle"))
+                if po is not None and len(po) >= 3 and len(po[0]) == len(it.notes) and len(po[1]) == len(it.notes) and po[2].shape == (len(it.notes), M2_PASS1_UNC_DIM):
+                    it.oof_p1_oracle = po
+                    n_oof_ora += 1
+                else:
+                    miss_ora.append((it.piece_id, it.source_kind))
+            if need_pred and it.pred_grid is not None:
+                pp = oof_map_loaded.get((it.piece_id, it.source_kind, "pred"))
+                if pp is not None and len(pp) >= 3 and len(pp[0]) == len(it.notes) and len(pp[1]) == len(it.notes) and pp[2].shape == (len(it.notes), M2_PASS1_UNC_DIM):
+                    it.oof_p1_pred = pp
+                    n_oof_pred += 1
+                else:
+                    miss_pred.append((it.piece_id, it.source_kind))
+        if miss_ora or miss_pred:
+            raise RuntimeError(
+                f"OOF Pass-1 map {oof_pass1_map} missing entries: oracle={len(miss_ora)} {miss_ora[:3]}, pred={len(miss_pred)} {miss_pred[:3]}"
+            )
+        print(
+            f"Loaded verified 3-fold OOF Pass-1 map (oracle={n_oof_ora}, pred={n_oof_pred}, "
+            f"folds={len(f_prov)}, has_unc_bank={unc_stats_loaded is not None}) "
+            f"from {Path(oof_pass1_map).name} in {time.perf_counter()-t_o0:.1f}s.",
+            flush=True,
+        )
+        eff_oof_ckpt = None
+    elif oof_pass1_ckpt is not None:
+        eff_oof_ckpt = oof_pass1_ckpt
     elif pass1_oof_mix > 0.0:
         if not allow_insample_pass1_fallback:
             raise ValueError(
@@ -4830,6 +5263,7 @@ def train_model2(
     _M2_FORK_CTX["pass1_oof_mix"] = pass1_oof_mix
     _M2_FORK_CTX["full_window_voice_pointer"] = bool(full_window_voice_pointer)
     _M2_FORK_CTX["extra_dim"] = int(resolved_extra_dim)
+    _M2_FORK_CTX["unc_stats"] = unc_stats_loaded
     _M2_FORK_CTX["prod_grid_mix"] = float(prod_grid_mix)
     _M2_FORK_CTX["oracle_grid_mix"] = float(oracle_grid_mix)
     _M2_FORK_CTX["perturb_grid_mix"] = float(perturb_grid_mix)
@@ -4945,6 +5379,7 @@ def train_model2(
                     freeze_pass1=freeze_pass1,
                     dotted_dur_weight=dotted_dur_weight,
                     dur_exp_log2_weight=dur_exp_log2_weight,
+                    use_long_dur_sample_weights=bool(use_long_dur_sample_weights),
                     ottava_loss_weight=ottava_loss_weight,
                     ottava_class_weights=ottava_class_weights,
                     ottava_focal_gamma=ottava_focal_gamma,
@@ -5167,7 +5602,7 @@ def train_model2(
         o_str = f" ott={omac_s}(8va={o8a_s},8vb={o8b_s})" if enable_ottava_head else ""
         return (
             f"{label} dur={d['dur_strict']:.3f}(dry={d['dur_dry']:.3f},ped={d['dur_pedal']:.3f}) "
-            f"v={d['voice_ptr_acc']:.3f} sub={d['subbeat']:.3f} st={d['staff']:.3f} sp={d['spell']:.3f}{o_str}"
+            f"v={d['voice_ptr_acc']:.3f} sub={d['subbeat']:.3f} st={d['staff']:.3f}{o_str}"
         )
 
     def _evaluate_and_record(step_idx: int) -> None:
@@ -5215,12 +5650,25 @@ def train_model2(
             "dev_clean_pred_coverage": f"{len(clean_pred_cohort)}/{len(dev_clean_cohort)}",
             "freeze_pass1": bool(freeze_pass1),
             "pass1_oof_mix": float(pass1_oof_mix),
+            "use_long_dur_sample_weights": bool(use_long_dur_sample_weights),
+            "train_val_mod": int(train_val_mod),
         }
         with history_path.open("a", encoding="utf-8") as hf:
             hf.write(json.dumps(rec) + "\n")
             hf.flush()
 
         extra_ckpt = dict(rec)
+        if train_only_no_internal_dev:
+            extra_ckpt["train_only_no_internal_dev"] = True
+            extra_ckpt["train_val_work_ids"] = sorted(train_val_wids)
+            if oof_fold_index is not None:
+                extra_ckpt["oof_fold_index"] = int(oof_fold_index)
+                extra_ckpt["oof_num_folds"] = int(oof_num_folds)
+                extra_ckpt["train_work_ids"] = fold_train_wids
+                extra_ckpt["oof_work_ids"] = fold_oof_wids
+                extra_ckpt["train_equiv_keys"] = sorted(fold_train_eq)
+                extra_ckpt["oof_equiv_keys"] = sorted(fold_oof_eq)
+                extra_ckpt["oof_membership_verified"] = bool(not (fold_train_eq & fold_oof_eq))
         if ckpt_comp.step0_rec is not None:
             extra_ckpt["step0_baseline"] = {
                 "score": ckpt_comp.step0_rec["score"],
@@ -5265,7 +5713,7 @@ def train_model2(
                     f"M2 step {step:5d}/{num_steps} ({dt:6.1f}s, {(dt/step)*1000.0:5.1f}ms/st) | "
                     f"tot={mp_m['total']:.4f} on={mp_m['onset']:.4f} st={mp_m['staff']:.4f} "
                     f"sc={mp_m['scale']:.4f} dur={mp_m['dur']:.4f} dexp={mp_m['dur_exp']:.4f} cont={mp_m['cont']:.4f} "
-                    f"v={mp_m['voice']:.4f} sp={mp_m['spell']:.4f} ott={mp_m['ottava']:.4f} | "
+                    f"v={mp_m['voice']:.4f} ott={mp_m['ottava']:.4f} | "
                     f"lr={cur_lr:.2e} oof={cur_oof:.2f}",
                     flush=True,
                 )
@@ -5318,6 +5766,29 @@ def main() -> None:
         default=None,
         help="Optional Model 2 checkpoint for precomputing stitched production Pass-1 (onset, staff) inputs.",
     )
+    p.add_argument(
+        "--oof-pass1-map",
+        type=Path,
+        default=None,
+        help="Optional precomputed 3-fold OOF Pass-1 map pickle `(ob, st, pass1_unc_5)` + empirical unc banks.",
+    )
+    p.add_argument("--oof-fold-index", type=int, default=None, help="Hold out fold k (0..K-1) of clean train works.")
+    p.add_argument("--oof-num-folds", type=int, default=3, help="Number of work-disjoint OOF folds.")
+    p.add_argument(
+        "--train-only-no-internal-dev",
+        action="store_true",
+        help="Zero-leakage firewall: load ONLY split=='train', exclude all dev sets, carve work-disjoint train_val (1/train_val_mod).",
+    )
+    p.add_argument(
+        "--train-val-mod",
+        type=int,
+        default=10,
+        help="Modulo denominator for work-disjoint train_val carve under --train-only-no-internal-dev (default: 10).",
+    )
+    p.add_argument("--extra-exclude-w10-json", type=Path, default=None)
+    p.add_argument("--extra-exclude-mg-manifest", type=Path, default=None)
+    p.add_argument("--extra-exclude-gqp-val-pkl", type=Path, default=None)
+    p.add_argument("--extra-exclude-carve80-table", type=Path, default=None)
     p.add_argument(
         "--allow-insample-pass1-fallback",
         action="store_true",
@@ -5379,6 +5850,12 @@ def main() -> None:
     p.add_argument("--exclude-works-manifest", type=Path, default=None, help="Optional JSON manifest of extra canonical work_ids to exclude from training.")
     p.add_argument("--dotted-dur-weight", type=float, default=1.20)
     p.add_argument("--dur-exp-log2-weight", type=float, default=0.20)
+    p.add_argument(
+        "--use-long-dur-sample-weights",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply 1.2x/1.4x long/cross-bar duration sample weights in Pass-2 CE loss.",
+    )
     p.add_argument("--ottava-loss-weight", type=float, default=0.20)
     p.add_argument("--ottava-focal-gamma", type=float, default=0.50)
     p.add_argument("--voice-split-weight", type=float, default=1.0)
@@ -5423,6 +5900,12 @@ def main() -> None:
     p.add_argument("--num-workers", type=int, default=12)
     args = p.parse_args()
 
+    pdmx_flag_explicit = any(
+        tok == "--pdmx-dir" or tok.startswith("--pdmx-dir=") for tok in sys.argv[1:]
+    )
+    if pdmx_flag_explicit and not args.pdmx_dir.is_dir():
+        raise FileNotFoundError(f"--pdmx-dir does not exist: {args.pdmx_dir}")
+
     exp_kind = None if args.expected_grid_artifact_kind == "any" else str(args.expected_grid_artifact_kind)
     train_model2(
         manifest_path=args.manifest,
@@ -5441,6 +5924,15 @@ def main() -> None:
         beat_metre_ckpt=args.beat_metre_ckpt,
         init_ckpt=args.init_ckpt,
         oof_pass1_ckpt=args.oof_pass1_ckpt,
+        oof_pass1_map=args.oof_pass1_map,
+        oof_fold_index=args.oof_fold_index,
+        oof_num_folds=args.oof_num_folds,
+        train_only_no_internal_dev=bool(args.train_only_no_internal_dev),
+        train_val_mod=int(args.train_val_mod),
+        extra_exclude_w10_json=args.extra_exclude_w10_json,
+        extra_exclude_mg_manifest=args.extra_exclude_mg_manifest,
+        extra_exclude_gqp_val_pkl=args.extra_exclude_gqp_val_pkl,
+        extra_exclude_carve80_table=args.extra_exclude_carve80_table,
         allow_insample_pass1_fallback=bool(args.allow_insample_pass1_fallback),
         pass1_oof_mix=args.pass1_oof_mix,
         pass1_oof_warmup_steps=args.pass1_oof_warmup_steps,
@@ -5464,6 +5956,7 @@ def main() -> None:
         allow_no_split_policy=bool(args.allow_no_split_policy),
         dotted_dur_weight=args.dotted_dur_weight,
         dur_exp_log2_weight=args.dur_exp_log2_weight,
+        use_long_dur_sample_weights=bool(args.use_long_dur_sample_weights),
         ottava_loss_weight=args.ottava_loss_weight,
         ottava_focal_gamma=args.ottava_focal_gamma,
         voice_split_weight=args.voice_split_weight,

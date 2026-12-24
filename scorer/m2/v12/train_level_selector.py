@@ -588,12 +588,15 @@ def _eval_oof_tau(
     tau: float,
     *,
     metric_key: str = "CMLt_pct",
-    objective: str = "domain_macro",
+    objective: str = "group_macro",
 ) -> Dict[str, Any]:
+    work_keys, _ = _resolve_dataset_independent_work_groups(items) if items else ([], set())
     by_ds_sel: Dict[str, List[float]] = collections.defaultdict(list)
     by_ds_prim: Dict[str, List[float]] = collections.defaultdict(list)
+    by_ds_grp_sel: Dict[str, Dict[str, List[float]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+    by_ds_grp_prim: Dict[str, Dict[str, List[float]]] = collections.defaultdict(lambda: collections.defaultdict(list))
     n_flip = n_gain5 = n_loss5 = n_loss10 = 0
-    for it, sc in zip(items, oof_scores):
+    for it, sc, wk in zip(items, oof_scores, work_keys):
         p_idx = int(it["primary_idx"])
         chosen = select_with_abstention(sc, p_idx, tau)
         c_val = float(it["candidates"][chosen][metric_key])
@@ -601,6 +604,8 @@ def _eval_oof_tau(
         ds = str(it["dataset"])
         by_ds_sel[ds].append(c_val)
         by_ds_prim[ds].append(p_val)
+        by_ds_grp_sel[ds][wk].append(c_val)
+        by_ds_grp_prim[ds][wk].append(p_val)
         if chosen != p_idx:
             n_flip += 1
             d = c_val - p_val
@@ -611,13 +616,26 @@ def _eval_oof_tau(
                 n_loss5 += 1
             elif d <= -5.0:
                 n_loss5 += 1
-    per_ds_delta = {
-        ds: float(np.mean(by_ds_sel[ds]) - np.mean(by_ds_prim[ds]))
-        for ds in sorted(by_ds_sel.keys())
-    }
-    if objective == "domain_macro":
-        score = float(np.mean(list(per_ds_delta.values())))
+    if objective == "group_macro":
+        per_ds_delta = {
+            ds: float(
+                np.mean([float(np.mean(vs)) for vs in by_ds_grp_sel[ds].values()])
+                - np.mean([float(np.mean(vs)) for vs in by_ds_grp_prim[ds].values()])
+            )
+            for ds in sorted(by_ds_grp_sel.keys())
+        }
+        score = float(np.mean(list(per_ds_delta.values()))) if per_ds_delta else 0.0
+    elif objective == "domain_macro":
+        per_ds_delta = {
+            ds: float(np.mean(by_ds_sel[ds]) - np.mean(by_ds_prim[ds]))
+            for ds in sorted(by_ds_sel.keys())
+        }
+        score = float(np.mean(list(per_ds_delta.values()))) if per_ds_delta else 0.0
     else:
+        per_ds_delta = {
+            ds: float(np.mean(by_ds_sel[ds]) - np.mean(by_ds_prim[ds]))
+            for ds in sorted(by_ds_sel.keys())
+        }
         score = float(np.mean([
             float(it["candidates"][select_with_abstention(sc, int(it["primary_idx"]), tau)][metric_key])
             - float(it["candidates"][int(it["primary_idx"])][metric_key])

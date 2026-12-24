@@ -26,9 +26,9 @@ use score_domain::silence::{
 };
 use score_domain::vocabulary::{
     nearest_onset_class, BM_FEATURE_DIM_RICH_138, FRAME_HOP_SEC, M1_HOP_FRAMES, M1_INPUT_DIM_V13,
-    M1_INPUT_DIM_V7, M1_STRIDE, M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_STRIDE_NOTES, M2_WINDOW_NOTES,
-    NUM_DURATION_CLASSES, NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_IBI_BINS_55, NUM_ONSET_CLASSES,
-    NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS, NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
+    M1_INPUT_DIM_V7, M1_STRIDE, M1_WINDOW_FRAMES, M2_PASS1_DIM, M2_PASS2_EXTRA_DIM_V5,
+    M2_STRIDE_NOTES, M2_WINDOW_NOTES, NUM_DURATION_CLASSES, NUM_EVENT_CLASSES, NUM_IBI_BINS,
+    NUM_IBI_BINS_55, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES, NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS,
 };
 use score_domain::config::OttavaRuntimeConfig;
 use score_domain::{RuntimeConfig, ScoreError, ScoreResult};
@@ -44,13 +44,14 @@ use score_engraving::{
 };
 use score_features::{
     apply_m1_calibration_once, blend_m1_emissions_log_domain, build_model2_pass1_plan,
-    build_pass2_extra_features, encode_note_window_features, encode_piece_frames_with_dim,
+    build_pass2_extra_features, compute_pass1_uncertainty_5, encode_note_window_features,
+    encode_piece_frames_with_dim,
     extract_beat_sync_features, extract_bm_rich_138, extract_note_grid_inputs,
     plan_beat_metre_windows, plan_model1_long_windows, plan_model1_windows,
     plan_model1_windows_v13, plan_model2_pass2_batches, stitch_beat_metre_predictions,
-    stitch_model1_predictions, stitch_model1_v13_55, stitch_model1_v14_log_55,
-    stitch_model2_pass1_predictions, stitch_model2_pass2_predictions, BeatMetreWindowPlan,
-    M1SummaryInput, MatrixF32, Model1LongWindowPlan, Model1StitchedPredictions55, Model1WindowPlan,
+    stitch_beat_metre_predictions_with_phase, stitch_model1_predictions, stitch_model1_v13_55,
+    stitch_model1_v14_log_55, stitch_model2_pass1_predictions, stitch_model2_pass2_predictions,
+    BeatMetreWindowPlan, BM_NUM_PHASE_CLASSES, M1SummaryInput, MatrixF32, Model1LongWindowPlan, Model1StitchedPredictions55, Model1WindowPlan,
     Model1WindowPlanV13, Model2Pass1Plan, Model2Pass1Stitched, Model2Pass2Batch,
     Model2Pass2Stitched,
 };
@@ -62,7 +63,8 @@ use score_rhythm::{
     reconcile_beats_semi_markov_with_ref, reconcile_beats_topk_with_stats_with_ref,
     refine_grid_with_beat_metre, rerank_beatgrids_with_model2, resolve_downbeat_log_probs,
     respects_user_locks, score_beatgrid_under_emissions, score_candidate_grid_with_beat_metre,
-    select_disputed_note_windows, select_primary_or_dn, select_qpb_scale_candidate,
+    select_best_level_candidate, select_disputed_note_windows, select_qpb_scale_candidate,
+    LevelCandidateInput,
     select_representative_note_windows, BeatMetrePredsView, BeatMetreRefinerConfig,
     CandidateRerankDiagnostic, EmissionsView, M1PriorInputs, M1RefinerInputs, MeasureSpanRow,
     QpbScaleCandidate, QpbScaleDirection, QpbScaleRepairConfig, ReconcilerConfig, ReconcilerError,
@@ -103,6 +105,7 @@ struct BmCandidateRun {
     grp_windows: Vec<Vec<f64>>,
     wts_windows: Vec<Vec<f64>>,
     oct_windows: Vec<Vec<f64>>,
+    phase_windows: Option<Vec<Vec<f64>>>,
     target_key: [u8; 16],
     beats_sec: Vec<f64>,
     is_nom1_pass: bool,
@@ -145,8 +148,6 @@ struct Pass2State {
     batches: Vec<Model2Pass2Batch>,
     batch_idx: usize,
     dur_windows: Vec<f32>,
-    dur_log_windows: Vec<f32>,
-    spell_windows: Vec<f32>,
     voice_windows: Vec<f32>,
     ottava_windows: Option<Vec<f32>>,
 }
@@ -255,6 +256,7 @@ fn to_reconciler_config(c: &score_domain::ReconcilerRuntimeConfig) -> Reconciler
         anchor_barline_drift_bins: c.anchor_barline_drift_bins,
         enable_dn_level_selector: c.enable_dn_level_selector,
         dn_selector_ambig_thresh: c.dn_selector_ambig_thresh,
+        apply_grouping_piece_prior: true,
     }
 }
 
@@ -280,6 +282,10 @@ fn to_bm_refiner_config(
         bar_phase_resync_min_dwell_bars: c.bar_phase_resync_min_dwell_bars,
         downbeat_logit_bias: bm.downbeat_logit_bias,
         downbeat_logit_temp: bm.downbeat_logit_temp,
+        phase_prior_alpha: c.phase_prior_alpha,
+        phase_log_prior: c.phase_log_prior,
+        phase_bpb_log_bonus: c.phase_bpb_log_bonus,
+        renorm_active_groupings: c.renorm_active_groupings,
     }
 }
 
@@ -381,6 +387,8 @@ fn bm_outputs_from_stitched(s: &score_features::BeatMetrePredictions) -> BeatMet
         written_ts_probs: s.written_ts_probs.data.clone(),
         octave_logits: s.octave_logits.data.clone(),
         octave_probs: s.octave_probs.data.clone(),
+        phase_logits: s.phase_logits.as_ref().map(|m| m.data.clone()),
+        phase_probs: s.phase_probs.as_ref().map(|m| m.data.clone()),
     }
 }
 
@@ -389,7 +397,7 @@ fn blend_bm_weighted(
     full: &BeatMetreOutputsOwned,
     nom1: &BeatMetreOutputsOwned,
     w_nom1: f64,
-) -> BeatMetreOutputsOwned {
+) -> ScoreResult<BeatMetreOutputsOwned> {
     let w_n = w_nom1.clamp(0.0, 1.0);
     let w_f = 1.0 - w_n;
     let n_b = full.n_beats.min(nom1.n_beats);
@@ -461,7 +469,42 @@ fn blend_bm_weighted(
         NUM_WRITTEN_TS,
     );
 
-    BeatMetreOutputsOwned {
+    let (db_l, db_p, phase_logits, phase_probs) = match (&full.phase_probs, &nom1.phase_probs) {
+        (Some(pf), Some(pn)) => {
+            let mut ph_p = vec![0.0_f32; n_b * BM_NUM_PHASE_CLASSES];
+            let mut ph_l = vec![0.0_f32; n_b * BM_NUM_PHASE_CLASSES];
+            let mut db_p_out = vec![0.0_f32; n_b];
+            let mut db_l_out = vec![0.0_f32; n_b];
+            for i in 0..n_b {
+                let b = i * BM_NUM_PHASE_CLASSES;
+                let mut row = [0.0_f64; BM_NUM_PHASE_CLASSES];
+                let mut s = 0.0_f64;
+                for c in 0..BM_NUM_PHASE_CLASSES {
+                    let v = (w_f * (pf[b + c] as f64) + w_n * (pn[b + c] as f64)).clamp(1e-7, 1.0);
+                    row[c] = v;
+                    s += v;
+                }
+                let inv = 1.0 / s.max(1e-12);
+                for c in 0..BM_NUM_PHASE_CLASSES {
+                    let p = (row[c] * inv).clamp(1e-7, 1.0);
+                    ph_p[b + c] = p as f32;
+                    ph_l[b + c] = p.ln() as f32;
+                }
+                let p0 = (row[0] * inv).clamp(1e-6, 1.0 - 1e-6);
+                db_p_out[i] = p0 as f32;
+                db_l_out[i] = (p0 / (1.0 - p0)).ln() as f32;
+            }
+            (db_l_out, db_p_out, Some(ph_l), Some(ph_p))
+        }
+        (None, None) => (db_l, db_p, None, None),
+        _ => {
+            return Err(ScoreError::InvalidArgument(
+                "blend_bm_weighted requires both full and nom1 BeatMetre passes to match on phase_probs presence".to_string(),
+            ));
+        }
+    };
+
+    Ok(BeatMetreOutputsOwned {
         n_beats: n_b,
         downbeat_logits: db_l,
         downbeat_probs: db_p,
@@ -471,7 +514,9 @@ fn blend_bm_weighted(
         written_ts_probs: wts_p,
         octave_logits: oct_l,
         octave_probs: oct_p,
-    }
+        phase_logits,
+        phase_probs,
+    })
 }
 
 fn make_collision_free_note_ids(ordered: &[NoteEvent]) -> Vec<String> {
@@ -857,6 +902,22 @@ impl Session {
         } else {
             self.session_config.model2_voice_lookback + 2
         }
+    }
+
+    /// Whether the configured `beat_metre_transformer` contract requires `phase_logits`.
+    pub fn requires_bm_phase_logits(&self) -> bool {
+        self.runtime_config
+            .models
+            .get("beat_metre_transformer")
+            .is_some_and(|m| m.output_names.iter().any(|n| n == "phase_logits"))
+    }
+
+    /// Whether the configured `model2_pass2` contract requires `ottava_logits`.
+    pub fn requires_pass2_ottava_logits(&self) -> bool {
+        self.runtime_config
+            .models
+            .get("model2_pass2")
+            .is_some_and(|m| m.output_names.iter().any(|n| n == "ottava_logits"))
     }
 
     /// Return the next pending action (`RunModel`, `Done`, or `Cancelled`). Calling `next()`
@@ -1257,8 +1318,13 @@ impl Session {
                     grouping_logits,
                     written_ts_logits,
                     octave_logits,
+                    phase_logits,
                 },
             ) => {
+                let require_phase = self.runtime_config
+                    .models
+                    .get("beat_metre_transformer")
+                    .is_some_and(|m| m.output_names.iter().any(|n| n == "phase_logits"));
                 let run = active.as_mut().ok_or_else(|| {
                     ScoreError::InvalidArgument("BeatMetre run missing".to_string())
                 })?;
@@ -1269,6 +1335,8 @@ impl Session {
                     &grouping_logits,
                     &written_ts_logits,
                     &octave_logits,
+                    phase_logits.as_deref(),
+                    require_phase,
                 )?;
                 self.pending_request = None;
                 if run.batch_idx >= run.plan.batches.len() {
@@ -1295,7 +1363,7 @@ impl Session {
                                 next_run.saved_full.as_ref().unwrap(),
                                 &nom1_out,
                                 w_nom1,
-                            );
+                            )?;
                             self.bm_cache.insert(tkey, blended);
                             self.advance_bm_candidate_loop(next_idx_cur + 1, pre, sc)?;
                         } else {
@@ -1314,7 +1382,7 @@ impl Session {
                                 completed.saved_full.as_ref().unwrap(),
                                 &completed_pass,
                                 w_nom1,
-                            );
+                            )?;
                             self.bm_cache.insert(completed.target_key, blended);
                         } else if !defer_nom1 || w_nom1 == 0.0 {
                             self.bm_cache.insert(completed.target_key, completed_pass);
@@ -1337,8 +1405,13 @@ impl Session {
                     grouping_logits,
                     written_ts_logits,
                     octave_logits,
+                    phase_logits,
                 },
             ) => {
+                let require_phase = self.runtime_config
+                    .models
+                    .get("beat_metre_transformer")
+                    .is_some_and(|m| m.output_names.iter().any(|n| n == "phase_logits"));
                 Self::ingest_bm_batch(
                     active,
                     pad_b,
@@ -1346,6 +1419,8 @@ impl Session {
                     &grouping_logits,
                     &written_ts_logits,
                     &octave_logits,
+                    phase_logits.as_deref(),
+                    require_phase,
                 )?;
                 self.pending_request = None;
                 if active.batch_idx >= active.plan.batches.len() {
@@ -1355,7 +1430,7 @@ impl Session {
                         active.saved_full.as_ref().unwrap(),
                         &nom1_out,
                         w_nom1,
-                    );
+                    )?;
                     self.bm_cache.insert(active.target_key, blended);
                     let st = *dn_state;
                     self.finish_dn_selector(st)?;
@@ -1568,8 +1643,6 @@ impl Session {
                 ModelKind::Model2Pass2,
                 ModelOutputs::Model2Pass2 {
                     duration_logits,
-                    duration_log_q,
-                    spelling_logits,
                     voice_logits,
                     ottava_logits,
                 },
@@ -1587,20 +1660,19 @@ impl Session {
                     pad_b * M2_WINDOW_NOTES * NUM_DURATION_CLASSES,
                 )?;
                 check_exact_len(
-                    "pass2 duration_log_q",
-                    duration_log_q.len(),
-                    pad_b * M2_WINDOW_NOTES,
-                )?;
-                check_exact_len(
-                    "pass2 spelling_logits",
-                    spelling_logits.len(),
-                    pad_b * M2_WINDOW_NOTES * NUM_SPELLING_STEPS,
-                )?;
-                check_exact_len(
                     "pass2 voice_logits",
                     voice_logits.len(),
                     pad_b * M2_WINDOW_NOTES * expected_v_dim,
                 )?;
+                let require_ottava = self.runtime_config
+                    .models
+                    .get("model2_pass2")
+                    .is_some_and(|m| m.output_names.iter().any(|n| n == "ottava_logits"));
+                if require_ottava && ottava_logits.is_none() {
+                    return Err(ScoreError::InvalidArgument(
+                        "Model2Pass2 output missing required 'ottava_logits'".to_string(),
+                    ));
+                }
                 if let Some(ref ott) = ottava_logits {
                     check_exact_len(
                         "pass2 ottava_logits",
@@ -1612,12 +1684,6 @@ impl Session {
                 self.pending_request = None;
                 state.dur_windows.extend_from_slice(
                     &duration_logits[..real_n * M2_WINDOW_NOTES * NUM_DURATION_CLASSES],
-                );
-                state
-                    .dur_log_windows
-                    .extend_from_slice(&duration_log_q[..real_n * M2_WINDOW_NOTES]);
-                state.spell_windows.extend_from_slice(
-                    &spelling_logits[..real_n * M2_WINDOW_NOTES * NUM_SPELLING_STEPS],
                 );
                 state
                     .voice_windows
@@ -1644,8 +1710,13 @@ impl Session {
                     grouping_logits,
                     written_ts_logits,
                     octave_logits,
+                    phase_logits,
                 },
             ) => {
+                let require_phase = self.runtime_config
+                    .models
+                    .get("beat_metre_transformer")
+                    .is_some_and(|m| m.output_names.iter().any(|n| n == "phase_logits"));
                 Self::ingest_bm_batch(
                     active,
                     pad_b,
@@ -1653,6 +1724,8 @@ impl Session {
                     &grouping_logits,
                     &written_ts_logits,
                     &octave_logits,
+                    phase_logits.as_deref(),
+                    require_phase,
                 )?;
                 self.pending_request = None;
                 if active.batch_idx >= active.plan.batches.len() {
@@ -1672,7 +1745,7 @@ impl Session {
                                 next_run.saved_full.as_ref().unwrap(),
                                 &nom1_out,
                                 w_nom1,
-                            );
+                            )?;
                             self.bm_cache.insert(tkey, blended.clone());
                             self.finalize_grid_and_post(Some(blended), sw)?;
                         } else {
@@ -1688,7 +1761,7 @@ impl Session {
                                 active.saved_full.as_ref().unwrap(),
                                 &completed_pass,
                                 w_nom1,
-                            )
+                            )?
                         } else {
                             completed_pass
                         };
@@ -2698,6 +2771,7 @@ impl Session {
             grp_windows: Vec::new(),
             wts_windows: Vec::new(),
             oct_windows: Vec::new(),
+            phase_windows: None,
             target_key: beat_sequence_key(beats_sec),
             beats_sec: beats_sec.to_vec(),
             is_nom1_pass: !use_m1,
@@ -2712,6 +2786,8 @@ impl Session {
         grouping_logits: &[f32],
         written_ts_logits: &[f32],
         octave_logits: &[f32],
+        phase_logits: Option<&[f32]>,
+        require_phase: bool,
     ) -> ScoreResult<()> {
         let batch = &run.plan.batches[run.batch_idx];
         let real_n = batch.real_n;
@@ -2728,6 +2804,28 @@ impl Session {
             pad_b * mb * NUM_WRITTEN_TS,
         )?;
         check_exact_len("bm octave_logits", octave_logits.len(), pad_b * mb * 3)?;
+        if require_phase && phase_logits.is_none() {
+            return Err(ScoreError::InvalidArgument(
+                "BeatMetre output missing required 'phase_logits'".to_string(),
+            ));
+        }
+        if !require_phase && run.batch_idx > 0 && run.phase_windows.is_some() != phase_logits.is_some() {
+            return Err(ScoreError::InvalidArgument(
+                "BeatMetre batch mismatch: inconsistent 'phase_logits' presence across batches".to_string(),
+            ));
+        }
+        if let Some(pl) = phase_logits {
+            check_exact_len("bm phase_logits", pl.len(), pad_b * mb * BM_NUM_PHASE_CLASSES)?;
+            let pw = run.phase_windows.get_or_insert_with(Vec::new);
+            for i in 0..real_n {
+                pw.push(
+                    pl[i * mb * BM_NUM_PHASE_CLASSES..(i + 1) * mb * BM_NUM_PHASE_CLASSES]
+                        .iter()
+                        .map(|&v| v as f64)
+                        .collect(),
+                );
+            }
+        }
 
         for i in 0..real_n {
             run.db_windows.push(
@@ -2764,7 +2862,11 @@ impl Session {
         let grp_refs: Vec<&[f64]> = run.grp_windows.iter().map(Vec::as_slice).collect();
         let wts_refs: Vec<&[f64]> = run.wts_windows.iter().map(Vec::as_slice).collect();
         let oct_refs: Vec<&[f64]> = run.oct_windows.iter().map(Vec::as_slice).collect();
-        let stitched = stitch_beat_metre_predictions(
+        let ph_refs: Option<Vec<&[f64]>> = run
+            .phase_windows
+            .as_ref()
+            .map(|pw| pw.iter().map(Vec::as_slice).collect());
+        let stitched = stitch_beat_metre_predictions_with_phase(
             run.plan.n_beats,
             run.plan.max_beats,
             &run.plan.starts,
@@ -2772,6 +2874,7 @@ impl Session {
             &grp_refs,
             &wts_refs,
             &oct_refs,
+            ph_refs.as_deref(),
         )?;
         Ok(bm_outputs_from_stitched(&stitched))
     }
@@ -2871,6 +2974,8 @@ impl Session {
                     bm.written_ts_probs.iter().map(|&v| v as f64).collect::<Vec<_>>(),
                     bm.octave_logits.iter().map(|&v| v as f64).collect::<Vec<_>>(),
                     bm.octave_probs.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+                    bm.phase_logits.as_ref().map(|v| v.iter().map(|&x| x as f64).collect::<Vec<_>>()),
+                    bm.phase_probs.as_ref().map(|v| v.iter().map(|&x| x as f64).collect::<Vec<_>>()),
                 )
             };
             let b0_sel = to_f64_bufs(bm0_sel);
@@ -2885,6 +2990,8 @@ impl Session {
                 written_ts_probs: Some((&b0_sel.6, NUM_WRITTEN_TS)),
                 octave_logits: Some((&b0_sel.7, 3)),
                 octave_probs: Some((&b0_sel.8, 3)),
+                phase_logits: b0_sel.9.as_deref().map(|s| (s, BM_NUM_PHASE_CLASSES)),
+                phase_probs: b0_sel.10.as_deref().map(|s| (s, BM_NUM_PHASE_CLASSES)),
             };
             let view1_sel = BeatMetrePredsView {
                 n_beats: b1_sel.0,
@@ -2896,20 +3003,34 @@ impl Session {
                 written_ts_probs: Some((&b1_sel.6, NUM_WRITTEN_TS)),
                 octave_logits: Some((&b1_sel.7, 3)),
                 octave_probs: Some((&b1_sel.8, 3)),
+                phase_logits: b1_sel.9.as_deref().map(|s| (s, BM_NUM_PHASE_CLASSES)),
+                phase_probs: b1_sel.10.as_deref().map(|s| (s, BM_NUM_PHASE_CLASSES)),
             };
             let view_phys = emissions_view(em);
             let mut cfg_dn = to_reconciler_config(&self.runtime_config.reconciler);
             cfg_dn.duration_normalize = true;
-            let (win_idx, sel_ran, sel_mlp_ran, sel_dedup, sel_err, sel_diff, sel_sc_p, sel_sc_d) =
-                match select_primary_or_dn(
+            let (win_idx, sel_ran, sel_mlp_ran, sel_dedup, sel_err, sel_diff, sel_sc_p, sel_sc_d) = {
+                let cands = [
+                    LevelCandidateInput {
+                        grid: &self.cand_grids[0],
+                        bm_preds: Some(&view0_sel),
+                        is_primary: true,
+                        is_dn_true: false,
+                    },
+                    LevelCandidateInput {
+                        grid: &self.cand_grids[1],
+                        bm_preds: Some(&view1_sel),
+                        is_primary: false,
+                        is_dn_true: true,
+                    },
+                ];
+                match select_best_level_candidate(
                     &self.work_notes,
                     &self.work_pedals,
                     &view_phys,
                     em.ibi_probs_55.as_deref(),
-                    &self.cand_grids[0],
-                    &self.cand_grids[1],
-                    Some(&view0_sel),
-                    Some(&view1_sel),
+                    &cands,
+                    0,
                     &cfg_dn,
                 ) {
                     Ok(decision) => {
@@ -2928,11 +3049,12 @@ impl Session {
                             0.0,
                             decision.score_diff,
                             Some(decision.score_primary),
-                            Some(decision.score_dn_true),
+                            Some(decision.score_best_alt),
                         )
                     }
                     Err(_) => (0, 1.0, 0.0, 0.0, 1.0, 0.0, None, None),
-                };
+                }
+            };
 
             return self.finish_dn_selector(DnSelectorState {
                 win_idx,
@@ -2965,6 +3087,14 @@ impl Session {
             let wts_p: Vec<f64> = bm.written_ts_probs.iter().map(|&v| v as f64).collect();
             let oct_l: Vec<f64> = bm.octave_logits.iter().map(|&v| v as f64).collect();
             let oct_p: Vec<f64> = bm.octave_probs.iter().map(|&v| v as f64).collect();
+            let ph_l: Option<Vec<f64>> = bm
+                .phase_logits
+                .as_ref()
+                .map(|v| v.iter().map(|&x| x as f64).collect());
+            let ph_p: Option<Vec<f64>> = bm
+                .phase_probs
+                .as_ref()
+                .map(|v| v.iter().map(|&x| x as f64).collect());
             let view = BeatMetrePredsView {
                 n_beats: n_b,
                 downbeat_logits: Some(&db_l),
@@ -2975,7 +3105,13 @@ impl Session {
                 written_ts_probs: Some((&wts_p, NUM_WRITTEN_TS)),
                 octave_logits: Some((&oct_l, 3)),
                 octave_probs: Some((&oct_p, 3)),
+                phase_logits: ph_l.as_deref().map(|s| (s, BM_NUM_PHASE_CLASSES)),
+                phase_probs: ph_p.as_deref().map(|s| (s, BM_NUM_PHASE_CLASSES)),
             };
+            let mut eff_refiner_cfg = refiner_cfg;
+            if view.phase_logits.is_some() || view.phase_probs.is_some() {
+                eff_refiner_cfg.downbeat_logit_bias = 0.0;
+            }
 
             let mut g_ref =
                 if hyp.starts_with("written_ts_") || hyp.starts_with("grouping_") {
@@ -2986,7 +3122,7 @@ impl Session {
                         &view,
                         &m1_ref,
                         &self.work_locks,
-                        &refiner_cfg,
+                        &eff_refiner_cfg,
                         Some(&self.work_notes),
                         None,
                     )
@@ -3028,7 +3164,7 @@ impl Session {
             if next_run.plan.batches.is_empty() {
                 let nom1_out = Self::finalize_bm_run(&next_run)?;
                 let blended =
-                    blend_bm_weighted(next_run.saved_full.as_ref().unwrap(), &nom1_out, w_nom1);
+                    blend_bm_weighted(next_run.saved_full.as_ref().unwrap(), &nom1_out, w_nom1)?;
                 self.bm_cache.insert(win_key, blended);
             } else {
                 self.state = EngineState::RunDnSelectorNom1 {
@@ -3068,6 +3204,14 @@ impl Session {
         let wts_p: Vec<f64> = bm_win.written_ts_probs.iter().map(|&v| v as f64).collect();
         let oct_l: Vec<f64> = bm_win.octave_logits.iter().map(|&v| v as f64).collect();
         let oct_p: Vec<f64> = bm_win.octave_probs.iter().map(|&v| v as f64).collect();
+        let ph_l: Option<Vec<f64>> = bm_win
+            .phase_logits
+            .as_ref()
+            .map(|v| v.iter().map(|&x| x as f64).collect());
+        let ph_p: Option<Vec<f64>> = bm_win
+            .phase_probs
+            .as_ref()
+            .map(|v| v.iter().map(|&x| x as f64).collect());
         let view_ref = BeatMetrePredsView {
             n_beats: bm_win.n_beats,
             downbeat_logits: Some(&db_l),
@@ -3078,14 +3222,20 @@ impl Session {
             written_ts_probs: Some((&wts_p, NUM_WRITTEN_TS)),
             octave_logits: Some((&oct_l, 3)),
             octave_probs: Some((&oct_p, 3)),
+            phase_logits: ph_l.as_deref().map(|s| (s, BM_NUM_PHASE_CLASSES)),
+            phase_probs: ph_p.as_deref().map(|s| (s, BM_NUM_PHASE_CLASSES)),
         };
+        let mut eff_refiner_cfg = refiner_cfg;
+        if view_ref.phase_logits.is_some() || view_ref.phase_probs.is_some() {
+            eff_refiner_cfg.downbeat_logit_bias = 0.0;
+        }
 
         let cand_res = refine_grid_with_beat_metre(
             &self.cand_grids[dn_state.win_idx],
             &view_ref,
             &m1_ref,
             &self.work_locks,
-            &refiner_cfg,
+            &eff_refiner_cfg,
             Some(&self.work_notes),
             None,
         )
@@ -3762,6 +3912,15 @@ impl Session {
             decode_staves_viterbi(&self.work_notes, &nl.onset_beats, &stitched_p1.staff_logits)?;
         let (kf, km) = estimate_key_signature(&self.work_notes);
 
+        let pass1_unc = if self.session_config.model2_extra_dim >= M2_PASS2_EXTRA_DIM_V5 {
+            Some(compute_pass1_uncertainty_5(
+                &stitched_p1.onset_logits,
+                &stitched_p1.staff_logits,
+                n_total,
+            )?)
+        } else {
+            None
+        };
         let (extra_full, _) = build_pass2_extra_features(
             &self.work_notes,
             &nl.effective_grid,
@@ -3774,6 +3933,7 @@ impl Session {
             &self.work_pedals,
             self.runtime_config.offset_semantics,
             false,
+            pass1_unc.as_deref(),
         )?;
 
         let base_windows = if self.session_config.model2_shared_encoder {
@@ -3813,8 +3973,6 @@ impl Session {
                 batches: p2_batches,
                 batch_idx: 0,
                 dur_windows: Vec::new(),
-                dur_log_windows: Vec::new(),
-                spell_windows: Vec::new(),
                 voice_windows: Vec::new(),
                 ottava_windows: None,
             },
@@ -3845,8 +4003,6 @@ impl Session {
             p2.full_vptr,
             p2.v_lb_dim,
             &p2.dur_windows,
-            &p2.dur_log_windows,
-            &p2.spell_windows,
             &p2.voice_windows,
             p2.ottava_windows.as_deref(),
         )?;
@@ -3914,7 +4070,6 @@ impl Session {
             &p2.onset_beats,
             &staff_ids_i64,
             &stitched_p2.duration_logits,
-            &stitched_p2.duration_log_q,
             &p2.is_grace_p1,
             &mut qnotes,
             Some(&tables),

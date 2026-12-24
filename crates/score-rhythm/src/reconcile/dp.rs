@@ -12,10 +12,10 @@ use score_domain::vocabulary::{
 };
 
 use super::config::{
-    build_missed_beat_prefix, compute_tok_stride, frames_to_coarse_bin, huber, log_softmax_rows,
-    FloatElem, ReconcilerConfig, ReconcilerError, COARSE_BRIDGE_BLOCK, DP_GROUPINGS,
-    MAX_FERMATA_FRAMES, MAX_IBI_FRAMES, MIN_IBI_FRAMES, TAIL_SCAN_LOOKBACK_SEC,
-    TAIL_STOP_BONUS_PER_SEC, TAIL_STOP_MISS_WEIGHT, TAIL_STOP_SILENT_MASS,
+    build_missed_beat_prefix, compute_grouping_log_probs, compute_tok_stride,
+    frames_to_coarse_bin, huber, FloatElem, ReconcilerConfig, ReconcilerError,
+    COARSE_BRIDGE_BLOCK, DP_GROUPINGS, MAX_FERMATA_FRAMES, MAX_IBI_FRAMES, MIN_IBI_FRAMES,
+    TAIL_SCAN_LOOKBACK_SEC, TAIL_STOP_BONUS_PER_SEC, TAIL_STOP_MISS_WEIGHT, TAIL_STOP_SILENT_MASS,
 };
 
 // MAX_FERMATA_FRAMES = 250 < 256 and seed_end_frame = 250 < 256 -> zero ring collisions.
@@ -562,29 +562,12 @@ pub(crate) fn reconcile_dp_core_with_ref<T: FloatElem>(
     let has_grp_locks =
         !grouping_locks.is_empty() || grouping_spans_sec.is_some_and(|s| !s.is_empty());
 
-    // 1. Normalized grouping log-probs at dynamic token rate + soft piece prior when unlocked
-    let (mut grp_lp, mean_grp) = log_softmax_rows(grp_logits, n_tok, NUM_PULSE_GROUPINGS);
-    if !has_grp_locks {
-        for tok in 0..n_tok {
-            let base = tok * NUM_PULSE_GROUPINGS;
-            let mut max_v = f64::NEG_INFINITY;
-            for g in 0..NUM_PULSE_GROUPINGS {
-                let v = grp_lp[base + g] + mean_grp[g];
-                grp_lp[base + g] = v;
-                if v > max_v {
-                    max_v = v;
-                }
-            }
-            let mut sum_exp = 0.0_f64;
-            for g in 0..NUM_PULSE_GROUPINGS {
-                sum_exp += (grp_lp[base + g] - max_v).exp();
-            }
-            let log_sum = sum_exp.ln();
-            for g in 0..NUM_PULSE_GROUPINGS {
-                grp_lp[base + g] = (grp_lp[base + g] - max_v) - log_sum;
-            }
-        }
-    }
+    // 1. Normalized grouping log-probs at dynamic token rate + soft piece prior when enabled & unlocked
+    let (grp_lp, _mean_grp) = compute_grouping_log_probs(
+        grp_logits,
+        n_tok,
+        cfg.apply_grouping_piece_prior && !has_grp_locks,
+    );
 
     let mut active_groupings: Vec<usize> = DP_GROUPINGS.to_vec();
     for &(_, _, lg) in grouping_locks {

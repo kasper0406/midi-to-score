@@ -20,11 +20,11 @@ pub use config::{
 };
 pub use dp::{align_global_bar_phase, reconcile_dp_core, ReconcileDpOutput};
 pub use level_selector::{
-    build_delta_plus_ctx_42, compute_pre_ambiguity, dp_features_from_terms, extract_bm_features_8,
+    build_delta_plus_ctx_48, compute_pre_ambiguity, dp_features_from_terms, extract_bm_features_14,
     extract_dp_features_16, extract_symbolic_features_18, grids_near_identical,
-    prepare_symbolic_cache, score_selector_mlp, select_primary_or_dn, LevelSelectorDecision,
-    SymbolicCache, LEVEL_SELECTOR_HIDDEN_DIM, LEVEL_SELECTOR_IN_DIM, LEVEL_SELECTOR_TAU,
-    LEVEL_SELECTOR_Z_CLIP,
+    prepare_symbolic_cache, score_selector_mlp, select_best_level_candidate, LevelCandidateInput,
+    LevelSelectorDecision, SymbolicCache, LEVEL_SELECTOR_HIDDEN_DIM, LEVEL_SELECTOR_IN_DIM,
+    LEVEL_SELECTOR_TAU, LEVEL_SELECTOR_Z_CLIP,
 };
 pub use locks::{
     assign_beat_written_ts_locks, check_conflicting_overlapping_span_locks, parse_user_locks,

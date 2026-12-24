@@ -1,13 +1,9 @@
-"""Wave 1C counterfactual rubato synthesis, symbolic corruption & renderer provenance audit.
+"""Wave 1C counterfactual rubato synthesis & symbolic corruption.
 
 Provides deterministic, RNG-seeded primitives designed to plug cleanly into `synth.py`,
 `train_model1.py`, and `train_model2.py`:
 
-  1. Renderer Provenance Audit (`audit_renderer_checkpoint_provenance`):
-     Verifies train-work disjointness of an `ExpressiveRendererNNX` checkpoint against
-     `asap_splits_manifest.json` (`PROVENANCE_CLEAN`, `PROVENANCE_LEAKED`, or
-     `PROVENANCE_UNVERIFIED`), and gates optional offline neural counterfactual rendering.
-  2. Counterfactual Timing & Texture Primitives (`synthesize_counterfactual_pair`,
+  1. Counterfactual Timing & Texture Primitives (`synthesize_counterfactual_pair`,
      `synthesize_expressive_with_rubato_aug`):
      Generates paired steady vs expressive performances from the exact same
      `(bars, score_notes, pedals)` while preserving `(onset_q, dur_q, staff, voice)`
@@ -15,7 +11,7 @@ Provides deterministic, RNG-seeded primitives designed to plug cleanly into `syn
        - Sustained within-phrase accelerando / rubato trajectories (1.5-3.0x IBI excursions)
        - Fermata / expressive hold + smooth tempo recovery
        - Sparse-attack / silent-beat passages (beat grid continues cleanly over sparse/empty beats)
-  3. Transcription-Like Symbolic Corruption (`corrupt_performance`):
+  2. Transcription-Like Symbolic Corruption (`corrupt_performance`):
      Models `v0.4.0` / `v0.5.0` audio transcriber errors with correlated missed low-velocity /
      inner-voice notes, octave/harmonic false positives (`perf_to_score_idx=None`), micro-split
      repeated/arpeggiated notes (`perf_to_score_idx=None` on fragments), onset/offset jitter,
@@ -24,13 +20,9 @@ Provides deterministic, RNG-seeded primitives designed to plug cleanly into `syn
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
-import pickle
-from dataclasses import dataclass, field, replace
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -45,255 +37,6 @@ from .synth import (
     _warp_q_array_to_sec,
     sample_ts_conditioned_base_ibi,
 )
-
-# ---------------------------------------------------------------------------
-# Provenance Audit Constants & Helpers
-# ---------------------------------------------------------------------------
-PROVENANCE_CLEAN: str = "PROVENANCE_CLEAN"
-PROVENANCE_LEAKED: str = "PROVENANCE_LEAKED"
-PROVENANCE_UNVERIFIED: str = "PROVENANCE_UNVERIFIED"
-
-
-class RendererProvenanceError(RuntimeError):
-    """Raised when an ExpressiveRenderer checkpoint fails provenance verification."""
-
-
-@dataclass(frozen=True)
-class RendererProvenanceAudit:
-    """Structured provenance verification verdict for an ExpressiveRenderer checkpoint."""
-
-    verdict: str
-    checkpoint_path: str
-    manifest_path: str
-    manifest_sha256: str
-    checkpoint_extra_keys: Tuple[str, ...]
-    recorded_manifest_sha256: Optional[str]
-    num_train_works: int
-    overlap_heldout_count: int
-    overlap_internal_dev_count: int
-    overlap_excluded_count: int
-    reasons: Tuple[str, ...]
-
-
-def _extract_provenance_field(extra: Dict[str, Any], key: str) -> Any:
-    if key in extra:
-        return extra[key]
-    prov = extra.get("provenance")
-    if isinstance(prov, dict) and key in prov:
-        return prov[key]
-    return None
-
-
-def audit_renderer_checkpoint_provenance(
-    checkpoint_path: Path,
-    manifest_path: Path,
-    *,
-    history_path: Optional[Path] = None,
-) -> RendererProvenanceAudit:
-    """Audit `ExpressiveRendererNNX` checkpoint provenance against `asap_splits_manifest.json`.
-
-    Never loads or exposes `heldout_eval` pieces as benchmarks; inspects only normalized
-    `canonical_work_id` sets and manifest SHA-256 bindings.
-    """
-    ckpt_p = Path(checkpoint_path)
-    man_p = Path(manifest_path)
-    if not ckpt_p.is_file():
-        raise FileNotFoundError(f"Renderer checkpoint not found: {ckpt_p}")
-    if not man_p.is_file():
-        raise FileNotFoundError(f"Split manifest not found: {man_p}")
-
-    man_bytes = man_p.read_bytes()
-    manifest_sha256 = hashlib.sha256(man_bytes).hexdigest()
-    manifest = json.loads(man_bytes.decode("utf-8"))
-
-    split_works: Dict[str, Set[str]] = {
-        "train": set(),
-        "internal_dev": set(),
-        "heldout_eval": set(),
-        "excluded_overlap": set(),
-    }
-    for row in manifest.get("rows", []):
-        sp = str(row.get("split", ""))
-        wid = str(row.get("canonical_work_id", "")).strip().lower()
-        if wid and sp in split_works:
-            split_works[sp].add(wid)
-
-    with ckpt_p.open("rb") as f:
-        payload = pickle.load(f)
-    if not isinstance(payload, dict):
-        return RendererProvenanceAudit(
-            verdict=PROVENANCE_UNVERIFIED,
-            checkpoint_path=str(ckpt_p),
-            manifest_path=str(man_p),
-            manifest_sha256=manifest_sha256,
-            checkpoint_extra_keys=(),
-            recorded_manifest_sha256=None,
-            num_train_works=0,
-            overlap_heldout_count=0,
-            overlap_internal_dev_count=0,
-            overlap_excluded_count=0,
-            reasons=("Checkpoint payload is not a dictionary.",),
-        )
-
-    extra = payload.get("extra")
-    if not isinstance(extra, dict):
-        extra = {}
-    extra_keys = tuple(sorted(str(k) for k in extra.keys()))
-
-    # Only trust provenance embedded inside the checkpoint itself, UNLESS history_path
-    # explicitly binds to this exact checkpoint's SHA-256. Even when bound, check both
-    # sources for leakage and reject any conflicting provenance fields!
-    hist_extra: Dict[str, Any] = {}
-    if history_path is not None and Path(history_path).is_file():
-        try:
-            hist_data = json.loads(Path(history_path).read_text(encoding="utf-8"))
-            if isinstance(hist_data, dict):
-                ckpt_sha = hashlib.sha256(ckpt_p.read_bytes()).hexdigest()
-                hist_ckpt_sha = _extract_provenance_field(hist_data, "checkpoint_sha256")
-                if hist_ckpt_sha is not None and str(hist_ckpt_sha).strip() == ckpt_sha:
-                    hist_extra = hist_data
-        except Exception:
-            hist_extra = {}
-
-    conflict_reasons: List[str] = []
-
-    def _resolve_field(key: str) -> Any:
-        v_ckpt = _extract_provenance_field(extra, key)
-        v_hist = _extract_provenance_field(hist_extra, key) if hist_extra else None
-        if v_ckpt is not None and v_hist is not None and v_ckpt != v_hist:
-            conflict_reasons.append(f"Conflicting `{key}` between checkpoint and bound history.")
-        return v_ckpt if v_ckpt is not None else v_hist
-
-    def _parse_work_set(raw_val: Any) -> Tuple[Set[str], int]:
-        out_w: Set[str] = set()
-        empties = 0
-        if isinstance(raw_val, (list, tuple, set)):
-            for w in raw_val:
-                wn = str(w).strip().lower()
-                if wn:
-                    out_w.add(wn)
-                else:
-                    empties += 1
-        return out_w, empties
-
-    rec_sha_raw = _resolve_field("manifest_sha256")
-    recorded_manifest_sha256 = str(rec_sha_raw).strip() if rec_sha_raw is not None else None
-
-    ckpt_train_wids, empty_train_c = _parse_work_set(_extract_provenance_field(extra, "train_canonical_work_ids"))
-    hist_train_wids, empty_train_h = _parse_work_set(
-        _extract_provenance_field(hist_extra, "train_canonical_work_ids") if hist_extra else None
-    )
-    if ckpt_train_wids and hist_train_wids and ckpt_train_wids != hist_train_wids:
-        conflict_reasons.append("Conflicting `train_canonical_work_ids` between checkpoint and bound history.")
-    train_wids = ckpt_train_wids | hist_train_wids
-    empty_train_entries = empty_train_c + empty_train_h
-
-    ckpt_ext_wids, empty_ext_c = _parse_work_set(_extract_provenance_field(extra, "external_canonical_work_ids"))
-    hist_ext_wids, empty_ext_h = _parse_work_set(
-        _extract_provenance_field(hist_extra, "external_canonical_work_ids") if hist_extra else None
-    )
-    if ckpt_ext_wids and hist_ext_wids and ckpt_ext_wids != hist_ext_wids:
-        conflict_reasons.append("Conflicting `external_canonical_work_ids` between checkpoint and bound history.")
-    ext_wids = ckpt_ext_wids | hist_ext_wids
-    empty_ext_entries = empty_ext_c + empty_ext_h
-
-    all_train_wids = train_wids | ext_wids
-    ov_heldout = len(all_train_wids & split_works["heldout_eval"])
-    ov_dev = len(all_train_wids & split_works["internal_dev"])
-    ov_excl = len(all_train_wids & split_works["excluded_overlap"])
-
-    # Also check dev_canonical_work_ids across both checkpoint & bound history
-    ckpt_dev_wids, _ = _parse_work_set(_extract_provenance_field(extra, "dev_canonical_work_ids"))
-    hist_dev_wids, _ = _parse_work_set(
-        _extract_provenance_field(hist_extra, "dev_canonical_work_ids") if hist_extra else None
-    )
-    if ckpt_dev_wids and hist_dev_wids and ckpt_dev_wids != hist_dev_wids:
-        conflict_reasons.append("Conflicting `dev_canonical_work_ids` between checkpoint and bound history.")
-    dev_wids = ckpt_dev_wids | hist_dev_wids
-    if dev_wids:
-        ov_heldout += len(dev_wids & split_works["heldout_eval"])
-        ov_excl += len(dev_wids & split_works["excluded_overlap"])
-
-    reasons: List[str] = list(conflict_reasons)
-    if ov_heldout > 0 or ov_dev > 0 or ov_excl > 0:
-        leak_reasons: List[str] = []
-        if ov_heldout > 0:
-            leak_reasons.append(f"train/dev canonical_work_id overlap with heldout_eval: {ov_heldout}")
-        if ov_dev > 0:
-            leak_reasons.append(f"train canonical_work_id overlap with internal_dev: {ov_dev}")
-        if ov_excl > 0:
-            leak_reasons.append(f"train/dev canonical_work_id overlap with excluded_overlap: {ov_excl}")
-        return RendererProvenanceAudit(
-            verdict=PROVENANCE_LEAKED,
-            checkpoint_path=str(ckpt_p),
-            manifest_path=str(man_p),
-            manifest_sha256=manifest_sha256,
-            checkpoint_extra_keys=extra_keys,
-            recorded_manifest_sha256=recorded_manifest_sha256,
-            num_train_works=len(all_train_wids),
-            overlap_heldout_count=ov_heldout,
-            overlap_internal_dev_count=ov_dev,
-            overlap_excluded_count=ov_excl,
-            reasons=tuple(leak_reasons + conflict_reasons),
-        )
-
-    # Verify strict completeness, known-split membership, & cryptographic manifest binding for PROVENANCE_CLEAN
-    if not train_wids:
-        reasons.append("Missing or empty `train_canonical_work_ids` in checkpoint metadata.")
-    if empty_train_entries > 0 or empty_ext_entries > 0:
-        reasons.append(
-            f"Found {empty_train_entries + empty_ext_entries} blank work entries in recorded work IDs."
-        )
-    unknown_asap_wids = train_wids - split_works["train"]
-    if unknown_asap_wids:
-        reasons.append(
-            f"Found {len(unknown_asap_wids)} unrecognized `train_canonical_work_ids` absent from manifest `train` split."
-        )
-    if not recorded_manifest_sha256:
-        reasons.append("Missing `manifest_sha256` in checkpoint metadata.")
-    elif recorded_manifest_sha256 != manifest_sha256:
-        reasons.append(
-            f"Checkpoint `manifest_sha256` ({recorded_manifest_sha256[:12]}...) != active manifest ({manifest_sha256[:12]}...)."
-        )
-
-    ext_dir = _resolve_field("extra_aligned_dir")
-    if ext_dir or ext_wids:
-        if ext_dir and not ext_wids:
-            reasons.append("External shards used without non-empty `external_canonical_work_ids` inventory.")
-        rec_fp = _resolve_field("protected_works_fingerprint")
-        if not rec_fp:
-            reasons.append("External shards/works used without `protected_works_fingerprint` provenance binding.")
-        else:
-            from .pdmx_filter import compute_protected_works_fingerprint
-
-            fp_dev_eval = compute_protected_works_fingerprint(man_p, splits=("heldout_eval", "internal_dev"))
-            fp_all_prot = compute_protected_works_fingerprint(
-                man_p, splits=("heldout_eval", "excluded_overlap", "internal_dev")
-            )
-            if str(rec_fp).strip() not in (fp_dev_eval, fp_all_prot):
-                reasons.append("`protected_works_fingerprint` does not match active split manifest.")
-
-    verdict = PROVENANCE_CLEAN if not reasons else PROVENANCE_UNVERIFIED
-    if verdict == PROVENANCE_CLEAN:
-        reasons.append(
-            f"Verified {len(all_train_wids)} train canonical works disjoint from internal_dev/heldout_eval/excluded_overlap "
-            f"with matching manifest sha256 {manifest_sha256[:12]}."
-        )
-
-    return RendererProvenanceAudit(
-        verdict=verdict,
-        checkpoint_path=str(ckpt_p),
-        manifest_path=str(man_p),
-        manifest_sha256=manifest_sha256,
-        checkpoint_extra_keys=extra_keys,
-        recorded_manifest_sha256=recorded_manifest_sha256,
-        num_train_works=len(all_train_wids),
-        overlap_heldout_count=0,
-        overlap_internal_dev_count=0,
-        overlap_excluded_count=0,
-        reasons=tuple(reasons),
-    )
-
 
 # ---------------------------------------------------------------------------
 # Public Configs & Data Containers
@@ -1728,124 +1471,11 @@ def synthesize_expressive_with_rubato_aug(
     return pair.expressive
 
 
-# ---------------------------------------------------------------------------
-# Provenance-Gated Offline ExpressiveRenderer Counterfactual Producer
-# ---------------------------------------------------------------------------
-def synthesize_renderer_counterfactual_pair(
-    checkpoint_path: Path,
-    manifest_path: Path,
-    bars: Sequence[ScoreBar],
-    score_notes: Sequence[ScoreNote],
-    rng: np.random.Generator,
-    *,
-    steady_style: str = "metronomic",
-    expressive_style: str = "rubato",
-    temperature: float = 0.9,
-    simulate_v040_acoustics: bool = False,
-    corrupt_expressive: bool = False,
-    corruption_config: Optional[TranscriptionCorruptionConfig] = None,
-    allow_unverified_provenance: bool = False,
-    history_path: Optional[Path] = None,
-    batch_size: int = 8,
-) -> CounterfactualPair:
-    """Optional offline ExpressiveRenderer counterfactual producer strictly gated on train-work provenance.
-
-    Refuses any checkpoint whose verdict is `PROVENANCE_LEAKED` (always) or
-    `PROVENANCE_UNVERIFIED` (unless `allow_unverified_provenance=True` is explicitly set).
-    """
-    audit = audit_renderer_checkpoint_provenance(checkpoint_path, manifest_path, history_path=history_path)
-    if audit.verdict == PROVENANCE_LEAKED:
-        raise RendererProvenanceError(
-            f"Refusing leaked ExpressiveRenderer checkpoint ({audit.checkpoint_path}): {'; '.join(audit.reasons)}"
-        )
-    if audit.verdict != PROVENANCE_CLEAN and not allow_unverified_provenance:
-        raise RendererProvenanceError(
-            f"Refusing unverified ExpressiveRenderer checkpoint ({audit.verdict}): {'; '.join(audit.reasons)}"
-        )
-
-    from .renderer.expressive_renderer_nnx import (
-        PerformanceStyle,
-        load_renderer_checkpoint,
-        render_score_to_performance,
-    )
-
-    renderer, _ = load_renderer_checkpoint(Path(checkpoint_path))
-    beat_qs, is_db, ts_changes = _build_score_beat_grid(bars)
-    primary_ts = ts_changes[0][1] if ts_changes else TimeSignature(4, 4)
-    uniq_q = len({round(sn.onset_q * 24.0) for sn in score_notes}) if score_notes else 0
-    onsets_per_beat = (float(uniq_q) / float(len(beat_qs))) if (score_notes and len(beat_qs) > 0) else None
-    shared_base_ibi = sample_ts_conditioned_base_ibi(primary_ts, onsets_per_beat, rng)
-
-    # Render steady & expressive views from the exact same score & shared base tempo
-    st_obj = (
-        PerformanceStyle(steadiness_bucket=0, rubato_scale=-0.85, base_ibi_override_sec=shared_base_ibi)
-        if steady_style == "metronomic"
-        else replace(PerformanceStyle.from_preset(steady_style, rng=rng), base_ibi_override_sec=shared_base_ibi)
-    )
-    ex_obj = replace(PerformanceStyle.from_preset(expressive_style, rng=rng), base_ibi_override_sec=shared_base_ibi)
-
-    steady_perf = render_score_to_performance(
-        renderer,
-        bars,
-        score_notes,
-        rng,
-        style=st_obj,
-        temperature=0.0 if steady_style == "metronomic" else temperature,
-        simulate_v040_acoustics=simulate_v040_acoustics,
-        corrupt_transcription=False,
-        batch_size=batch_size,
-    )
-    expr_perf = render_score_to_performance(
-        renderer,
-        bars,
-        score_notes,
-        rng,
-        style=ex_obj,
-        temperature=temperature,
-        simulate_v040_acoustics=simulate_v040_acoustics,
-        corrupt_transcription=False,
-        batch_size=batch_size,
-    )
-    if corrupt_expressive:
-        expr_perf = corrupt_performance(
-            expr_perf,
-            rng,
-            config=corruption_config or TranscriptionCorruptionConfig(),
-            score_notes=score_notes,
-        )
-
-    st_steps = np.diff(np.asarray(steady_perf.beats_sec, dtype=np.float64)) if len(steady_perf.beats_sec) >= 2 else np.array([shared_base_ibi])
-    ex_steps = np.diff(np.asarray(expr_perf.beats_sec, dtype=np.float64)) if len(expr_perf.beats_sec) >= 2 else np.array([shared_base_ibi])
-    exc_ratio = float(np.max(ex_steps) / max(1e-6, float(np.min(ex_steps))))
-    valid_idxs = [i for i, sn in enumerate(score_notes) if 21 <= sn.pitch <= 108]
-    return CounterfactualPair(
-        steady=steady_perf,
-        expressive=expr_perf,
-        regime=f"renderer:{steady_style}_vs_{expressive_style}",
-        beat_qs=beat_qs,
-        score_indices_in_window=valid_idxs,
-        steady_ibis_sec=st_steps,
-        expressive_ibis_sec=ex_steps,
-        ibi_excursion_ratio=exc_ratio,
-        metadata={
-            "provenance_verdict": audit.verdict,
-            "checkpoint_path": str(checkpoint_path),
-            "base_ibi_sec": shared_base_ibi,
-        },
-    )
-
-
 __all__ = [
     "CounterfactualPair",
-    "PROVENANCE_CLEAN",
-    "PROVENANCE_LEAKED",
-    "PROVENANCE_UNVERIFIED",
-    "RendererProvenanceAudit",
-    "RendererProvenanceError",
     "RubatoTrajectoryConfig",
     "ScorePedal",
     "TranscriptionCorruptionConfig",
-    "audit_renderer_checkpoint_provenance",
     "corrupt_performance",
     "integrate_beats_sec",
     "sample_accelerando_rubato_ibis",
@@ -1853,5 +1483,4 @@ __all__ = [
     "select_sparse_attack_beat_span",
     "synthesize_counterfactual_pair",
     "synthesize_expressive_with_rubato_aug",
-    "synthesize_renderer_counterfactual_pair",
 ]

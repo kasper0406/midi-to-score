@@ -76,8 +76,8 @@ pub use beat_metre::{
     bidirectional_lag_cosine, extract_beat_sync_features, extract_bm_rich_138,
     fill_m1_summary_features, normalize_timeline_origin_sec, plan_beat_metre_windows,
     round_decimal_9, softmax_rows_f32, softmax_rows_f64_to_f32, stitch_beat_metre_predictions,
-    wts_denom_buckets, BeatMetrePredictions, BeatMetreWindowBatch, BeatMetreWindowPlan,
-    M1SummaryInput,
+    stitch_beat_metre_predictions_with_phase, wts_denom_buckets, BeatMetrePredictions,
+    BeatMetreWindowBatch, BeatMetreWindowPlan, BM_NUM_PHASE_CLASSES, M1SummaryInput,
 };
 pub use m1::{
     build_model1_targets, compute_cluster_index_periodicity, compute_slow_comb_6,
@@ -93,8 +93,8 @@ pub use m2::{
     NoteGridInputs, NoteWindowFeatures,
 };
 pub use m2_pass2_extra::{
-    build_dev_window_pass2_extra, build_pass2_extra_features, slice_pass2_window_extras,
-    Pass2ExtraAux,
+    build_dev_window_pass2_extra, build_pass2_extra_features, compute_pass1_uncertainty_5,
+    slice_pass2_window_extras, Pass2ExtraAux,
 };
 pub use stitching::{
     apply_m1_calibration_once, apply_m1_event_bias_once, batch_pad_bucket, blend_m1_emissions_log_domain,

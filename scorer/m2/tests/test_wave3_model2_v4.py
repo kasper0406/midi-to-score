@@ -214,9 +214,9 @@ def test_v3_to_v4_auto_upgrade_parity_and_fail_closed_guards(tmp_path: Path) -> 
         use_voice_rel_bias=None,
         strict_arch=True,
     )
-    assert int(resolved["pass2_input_dim"]) == M2_PASS2_DIM_V4
+    assert int(resolved["pass2_input_dim"]) == M2_PASS2_DIM_V3
 
-    v4_cfg = Model2Config(**{**resolved, "dropout_rate": 0.0, "compute_dtype": "float32"})
+    v4_cfg = Model2Config(**{**resolved, "pass2_input_dim": M2_PASS2_DIM_V4, "dropout_rate": 0.0, "compute_dtype": "float32"})
     m_v4 = TwoPassNoteRefinerNNX(v4_cfg, rngs=nnx.Rngs(99))
     gd, params_v4, rest = nnx.split(m_v4, nnx.Param, ...)
     merged_p, _ = merge_model2_init_params(
@@ -253,7 +253,7 @@ def test_v3_to_v4_auto_upgrade_parity_and_fail_closed_guards(tmp_path: Path) -> 
             full_window_voice_pointer=None, shared_encoder=None, enable_ottava_head=None,
             pass2_input_dim=None, use_voice_rel_bias=None, strict_arch=True,
         )
-        assert int(res_r["pass2_input_dim"]) == M2_PASS2_DIM_V4
+        assert int(res_r["pass2_input_dim"]) == M2_PASS2_DIM_V3
         x2_zero_extra = np.array(x2_102, copy=True)
         x2_zero_extra[:, :, M2_PASS2_DIM_V3:] = 0.0
         o3_r = real_v3_auto(jnp.asarray(x1), jnp.asarray(x2_zero_extra), jnp.asarray(vm), deterministic=True)
@@ -473,18 +473,18 @@ def test_assign_voices_structured_posterior_survival_and_musical_time_decay() ->
     # while checking all assigned voices remain valid and deterministic.
     assert q_dormant[0].voice == 1 and q_dormant[1].voice == 2
 
-    # 3. Coupled decode & compute_duration_candidates Wave 3 defaults (top_k=4, reg_weight=0.0, dur_probs_2 pass)
+    # 3. Coupled decode & compute_duration_candidates Wave 3 defaults (top_k=4, dur_probs_2 pass)
     grid = _make_grid(num_bars=2, bpm=120.0)
     cand = compute_duration_candidates(
         notes, grid, np.array([0.0, 1.0]), np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32),
-        np.zeros(2, dtype=np.float32), np.array([False, False]),
+        np.array([False, False]),
     )
     assert "dur_probs" in cand and "raw_dur_probs" in cand and "eff_sound_dur_q" in cand
     assert cand["top_k_classes"].shape == (2, 4) and cand["top_k_durs"].shape == (2, 4)
     q_cpl = [_make_qn("n0", 67, 0.0, 0.5), _make_qn("n1", 62, 1.0, 0.5)]
     d_idx, _, voices_c = decode_durations_and_voices_coupled(
         notes, grid, np.array([0.0, 1.0]), np.array([1, 1]),
-        np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32), np.zeros(2, dtype=np.float32),
+        np.zeros((2, NUM_DURATION_CLASSES), dtype=np.float32),
         np.array([False, False]), q_cpl,
         acc_v_spec=spec_lp, voice_lookback_logp=lag_lp,
     )
@@ -801,10 +801,8 @@ def test_run_phase20_smoke_check_writes_runtime_config_for_coreml(tmp_path) -> N
     plan = {entry["model_key"]: entry for entry in convert_coreml.resolve_conversion_plan(tmp_path)}
     assert "model2_pass2" in plan
     assert plan["model2_pass2"]["output_names"] == [
-        "duration_log_q",
         "duration_logits",
         "ottava_logits",
-        "spelling_logits",
         "voice_logits",
     ]
 

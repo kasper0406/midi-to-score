@@ -282,6 +282,8 @@ struct OwnedBmPreds {
     written_ts_probs: Option<(Vec<f64>, usize)>,
     octave_logits: Option<(Vec<f64>, usize)>,
     octave_probs: Option<(Vec<f64>, usize)>,
+    phase_logits: Option<(Vec<f64>, usize)>,
+    phase_probs: Option<(Vec<f64>, usize)>,
 }
 
 impl OwnedBmPreds {
@@ -330,10 +332,34 @@ impl OwnedBmPreds {
                 octave_probs = Some((buf, c));
             }
         }
+        let mut phase_logits = None;
+        if let Some(v) = mapping_get(obj, "phase_logits")? {
+            let (buf, _r, c) = extract_f64_2d_any(py, &v, "phase_logits")?;
+            if c != score_rhythm::beat_metre::NUM_PHASE_CLASSES {
+                return Err(PyValueError::new_err(format!(
+                    "phase_logits expected {} columns, got {c}",
+                    score_rhythm::beat_metre::NUM_PHASE_CLASSES
+                )));
+            }
+            phase_logits = Some((buf, c));
+        }
+        let mut phase_probs = None;
+        if let Some(v) = mapping_get(obj, "phase_probs")? {
+            let (buf, _r, c) = extract_f64_2d_any(py, &v, "phase_probs")?;
+            if c != score_rhythm::beat_metre::NUM_PHASE_CLASSES {
+                return Err(PyValueError::new_err(format!(
+                    "phase_probs expected {} columns, got {c}",
+                    score_rhythm::beat_metre::NUM_PHASE_CLASSES
+                )));
+            }
+            phase_probs = Some((buf, c));
+        }
         let n_beats = downbeat_logits
             .as_ref()
             .map(Vec::len)
             .or_else(|| downbeat_probs.as_ref().map(Vec::len))
+            .or_else(|| phase_logits.as_ref().and_then(|(b, c)| (*c > 0).then(|| b.len() / *c)))
+            .or_else(|| phase_probs.as_ref().and_then(|(b, c)| (*c > 0).then(|| b.len() / *c)))
             .unwrap_or(0);
         Ok(Self {
             n_beats,
@@ -345,6 +371,8 @@ impl OwnedBmPreds {
             written_ts_probs,
             octave_logits,
             octave_probs,
+            phase_logits,
+            phase_probs,
         })
     }
 
@@ -371,6 +399,8 @@ impl OwnedBmPreds {
                 .map(|(v, c)| (v.as_slice(), *c)),
             octave_logits: self.octave_logits.as_ref().map(|(v, c)| (v.as_slice(), *c)),
             octave_probs: self.octave_probs.as_ref().map(|(v, c)| (v.as_slice(), *c)),
+            phase_logits: self.phase_logits.as_ref().map(|(v, c)| (v.as_slice(), *c)),
+            phase_probs: self.phase_probs.as_ref().map(|(v, c)| (v.as_slice(), *c)),
         }
     }
 }
@@ -1195,6 +1225,10 @@ fn bm_refine_metre_boundaries_locally(
     bar_phase_resync_min_dwell_bars=6,
     downbeat_logit_bias=0.0,
     downbeat_logit_temp=1.0,
+    phase_prior_alpha=0.0,
+    phase_log_prior=None,
+    phase_bpb_log_bonus=0.0,
+    renorm_active_groupings=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn bm_refine_grid_with_beat_metre(
@@ -1222,6 +1256,10 @@ fn bm_refine_grid_with_beat_metre(
     bar_phase_resync_min_dwell_bars: usize,
     downbeat_logit_bias: f64,
     downbeat_logit_temp: f64,
+    phase_prior_alpha: f64,
+    phase_log_prior: Option<Vec<f64>>,
+    phase_bpb_log_bonus: f64,
+    renorm_active_groupings: bool,
 ) -> PyResult<PyObject> {
     let (inner_grid, _) = extract_py_grid(py, grid)?;
     let preds_owned = OwnedBmPreds::from_py(py, bm_preds)?;
@@ -1253,6 +1291,21 @@ fn bm_refine_grid_with_beat_metre(
         }
         _ => None,
     };
+    let parsed_phase_log_prior: Option<[f64; 8]> = match phase_log_prior {
+        Some(v) => {
+            if v.len() != 8 {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "phase_log_prior must have length 8, got {}",
+                    v.len()
+                )));
+            }
+            let mut arr = [0.0_f64; 8];
+            arr.copy_from_slice(&v);
+            Some(arr)
+        }
+        None => None,
+    };
+    let has_phase = preds_owned.phase_logits.is_some() || preds_owned.phase_probs.is_some();
     let cfg = BeatMetreRefinerConfig {
         metre_change_cost,
         boundary_bonus,
@@ -1269,8 +1322,12 @@ fn bm_refine_grid_with_beat_metre(
         local_boundary_max_shift_bars,
         bar_phase_resync_cost,
         bar_phase_resync_min_dwell_bars,
-        downbeat_logit_bias,
+        downbeat_logit_bias: if has_phase { 0.0 } else { downbeat_logit_bias },
         downbeat_logit_temp,
+        phase_prior_alpha,
+        phase_log_prior: parsed_phase_log_prior,
+        phase_bpb_log_bonus,
+        renorm_active_groupings,
     };
 
     let out_grid = py

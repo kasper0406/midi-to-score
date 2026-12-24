@@ -19,7 +19,7 @@ use score_domain::vocabulary::{
     ts_to_written_id, M1_HOP_FRAMES, M1_INPUT_DIM_V7, M1_STRIDE, M1_WINDOW_FRAMES,
     M2_PASS2_EXTRA_DIM_V4, M2_STRIDE_NOTES, M2_WINDOW_NOTES, NUM_DURATION_CLASSES,
     NUM_EVENT_CLASSES, NUM_IBI_BINS, NUM_IBI_BINS_55, NUM_ONSET_CLASSES, NUM_OTTAVA_CLASSES,
-    NUM_PULSE_GROUPINGS, NUM_SPELLING_STEPS, NUM_WRITTEN_TS,
+    NUM_PULSE_GROUPINGS, NUM_WRITTEN_TS,
 };
 use score_domain::RuntimeConfig;
 
@@ -28,6 +28,7 @@ use score_engine::{
     default_runtime_config_v1_1_json as rs_default_runtime_config_v1_1_json,
     default_runtime_config_v1_2_json as rs_default_runtime_config_v1_2_json,
     default_runtime_config_v1_json as rs_default_runtime_config_v1_json,
+    default_runtime_config_v2_json as rs_default_runtime_config_v2_json,
     ottava_config_from_runtime,
     parse_runtime_config_json as rs_parse_runtime_config_json, restore_score_timestamps_native,
     validate_runtime_config_json as rs_validate_runtime_config_json, Engine, M1EmissionsOwned,
@@ -47,6 +48,7 @@ use score_features::{
     build_dev_window_pass2_extra as rs_build_dev_window_pass2_extra,
     build_model2_pass1_plan as rs_build_model2_pass1_plan,
     build_pass2_extra_features as rs_build_pass2_extra_features,
+    compute_pass1_uncertainty_5 as rs_compute_pass1_uncertainty_5,
     finalize_stitched_voice_log_probs as rs_finalize_stitched_voice_log_probs,
     plan_model1_windows as rs_plan_model1_windows,
     plan_model2_pass2_batches as rs_plan_model2_pass2_batches,
@@ -1315,6 +1317,11 @@ fn default_runtime_config_v1_2_json() -> PyResult<String> {
     rs_default_runtime_config_v1_2_json().map_err(to_py_err)
 }
 
+#[pyfunction]
+fn default_runtime_config_v2_json() -> PyResult<String> {
+    rs_default_runtime_config_v2_json().map_err(to_py_err)
+}
+
 fn stitched55_to_py_dict(py: Python<'_>, st: Model1StitchedPredictions55) -> PyResult<Py<PyDict>> {
     let out = PyDict::new(py);
     let tf = st.total_frames;
@@ -1779,7 +1786,7 @@ fn m2_plan_pass2_batches<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (n_total, starts, staff_ids, full_vptr, v_lb_dim, duration_windows, duration_log_q_windows, spelling_windows, voice_windows, ottava_windows=None))]
+#[pyo3(signature = (n_total, starts, staff_ids, full_vptr, v_lb_dim, duration_windows, voice_windows, ottava_windows=None))]
 #[allow(clippy::too_many_arguments)]
 fn m2_stitch_pass2_predictions<'py>(
     py: Python<'py>,
@@ -1789,13 +1796,9 @@ fn m2_stitch_pass2_predictions<'py>(
     full_vptr: bool,
     v_lb_dim: usize,
     duration_windows: &Bound<'py, PyAny>,
-    duration_log_q_windows: &Bound<'py, PyAny>,
-    spelling_windows: &Bound<'py, PyAny>,
     voice_windows: &Bound<'py, PyAny>,
     ottava_windows: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
-    Bound<'py, PyArray2<f64>>,
-    Bound<'py, PyArray1<f64>>,
     Bound<'py, PyArray2<f64>>,
     Option<Bound<'py, PyArray2<f64>>>,
     Bound<'py, PyArray2<f32>>,
@@ -1803,8 +1806,6 @@ fn m2_stitch_pass2_predictions<'py>(
 )> {
     let st_i32 = extract_i32_flat(py, staff_ids)?;
     let du_flat = flatten_f32_windows(py, duration_windows)?;
-    let dl_flat = flatten_f32_windows(py, duration_log_q_windows)?;
-    let sp_flat = flatten_f32_windows(py, spelling_windows)?;
     let vo_flat = flatten_f32_windows(py, voice_windows)?;
     let ott_flat = match ottava_windows {
         Some(obj) if !obj.is_none() => Some(flatten_f32_windows(py, obj)?),
@@ -1818,8 +1819,6 @@ fn m2_stitch_pass2_predictions<'py>(
         full_vptr,
         v_lb_dim,
         &du_flat,
-        &dl_flat,
-        &sp_flat,
         &vo_flat,
         ott_flat.as_deref(),
     )
@@ -1831,8 +1830,6 @@ fn m2_stitch_pass2_predictions<'py>(
     };
     Ok((
         vec_to_py2_f64(py, stitched.duration_logits, n_total, NUM_DURATION_CLASSES)?,
-        PyArray1::from_vec(py, stitched.duration_log_q),
-        vec_to_py2_f64(py, stitched.spelling_logits, n_total, NUM_SPELLING_STEPS)?,
         ott_arr,
         vec_to_py2_f32(py, stitched.voice_lookback_logp, n_total, v_lb_dim)?,
         vec_to_py2_f32(py, stitched.voice_spec_logp, n_total, 2)?,
@@ -1874,7 +1871,30 @@ fn m2_finalize_stitched_voice_log_probs<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (notes, grid, onset_beats, staff_ids, *, key_fifths=None, key_mode=None, window_size=Some(M2_WINDOW_NOTES), extra_dim=M2_PASS2_EXTRA_DIM_V4, pedals=None, offset_semantics=0.0, return_aux=false))]
+fn m2_compute_pass1_uncertainty_5<'py>(
+    py: Python<'py>,
+    onset_logits: &Bound<'py, PyAny>,
+    staff_logits: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let (on_vec, on_sh) = extract_f64_flat_and_shape(py, onset_logits)?;
+    let (st_vec, st_sh) = extract_f64_flat_and_shape(py, staff_logits)?;
+    if on_sh.len() != 2 || on_sh[1] != NUM_ONSET_CLASSES {
+        return Err(PyValueError::new_err(format!(
+            "onset_logits expected shape (N, {NUM_ONSET_CLASSES}), got {on_sh:?}"
+        )));
+    }
+    let n = on_sh[0];
+    if st_sh.len() != 2 || st_sh[0] != n || st_sh[1] != 2 {
+        return Err(PyValueError::new_err(format!(
+            "staff_logits expected shape ({n}, 2), got {st_sh:?}"
+        )));
+    }
+    let out = rs_compute_pass1_uncertainty_5(&on_vec, &st_vec, n).map_err(to_py_err)?;
+    vec_to_py2_f32(py, out, n, 5)
+}
+
+#[pyfunction]
+#[pyo3(signature = (notes, grid, onset_beats, staff_ids, *, key_fifths=None, key_mode=None, window_size=Some(M2_WINDOW_NOTES), extra_dim=M2_PASS2_EXTRA_DIM_V4, pedals=None, offset_semantics=0.0, return_aux=false, pass1_unc=None))]
 #[allow(clippy::too_many_arguments)]
 fn m2_build_pass2_extra_features<'py>(
     py: Python<'py>,
@@ -1889,12 +1909,25 @@ fn m2_build_pass2_extra_features<'py>(
     pedals: Option<&Bound<'py, PyAny>>,
     offset_semantics: f64,
     return_aux: bool,
+    pass1_unc: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<PyObject> {
     let n_vec = extract_notes(py, notes)?;
     let p_vec = extract_pedals(py, pedals)?;
     let g_val = extract_beat_grid_v2(py, grid)?;
     let (ob_vec, _) = extract_f64_flat_and_shape(py, onset_beats)?;
     let st_vec = extract_i32_flat(py, staff_ids)?;
+    let unc_vec: Option<Vec<f32>> = match pass1_unc {
+        Some(obj) if !obj.is_none() => {
+            let (v, sh) = extract_f32_flat_and_shape(py, obj)?;
+            if sh.len() != 2 || sh[1] != 5 {
+                return Err(PyValueError::new_err(format!(
+                    "pass1_unc expected shape (N, 5), got {sh:?}"
+                )));
+            }
+            Some(v)
+        }
+        _ => None,
+    };
 
     let (mat, aux_opt) = rs_build_pass2_extra_features(
         &n_vec,
@@ -1908,6 +1941,7 @@ fn m2_build_pass2_extra_features<'py>(
         &p_vec,
         offset_semantics,
         return_aux,
+        unc_vec.as_deref(),
     )
     .map_err(to_py_err)?;
 
@@ -1925,12 +1959,14 @@ fn m2_build_pass2_extra_features<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (meta, ob_pred, st01_w, extra_dim, pass1_unc=None))]
 fn m2_build_dev_window_pass2_extra<'py>(
     py: Python<'py>,
     meta: &Bound<'py, PyAny>,
     ob_pred: &Bound<'py, PyAny>,
     st01_w: &Bound<'py, PyAny>,
     extra_dim: usize,
+    pass1_unc: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let sub_n = extract_notes(py, &meta.get_item(0)?)?;
     let sub_peds = extract_pedals(py, Some(&meta.get_item(1)?))?;
@@ -1940,6 +1976,18 @@ fn m2_build_dev_window_pass2_extra<'py>(
     let km_i: Option<String> = meta.get_item(7)?.extract()?;
     let (ob_vec, _) = extract_f64_flat_and_shape(py, ob_pred)?;
     let st_vec = extract_i32_flat(py, st01_w)?;
+    let unc_vec: Option<Vec<f32>> = match pass1_unc {
+        Some(obj) if !obj.is_none() => {
+            let (v, sh) = extract_f32_flat_and_shape(py, obj)?;
+            if sh.len() != 2 || sh[1] != 5 {
+                return Err(PyValueError::new_err(format!(
+                    "pass1_unc expected shape (N, 5), got {sh:?}"
+                )));
+            }
+            Some(v)
+        }
+        _ => None,
+    };
 
     let meta_len = meta.len().unwrap_or(0);
     let la_owned: Option<(Vec<NoteEvent>, Vec<f64>)> = if meta_len >= 9 {
@@ -1968,6 +2016,7 @@ fn m2_build_dev_window_pass2_extra<'py>(
         la_owned
             .as_ref()
             .map(|(n, bp)| (n.as_slice(), bp.as_slice())),
+        unc_vec.as_deref(),
     )
     .map_err(to_py_err)?;
     vec_to_py2_f32(py, mat.data, mat.rows, mat.cols)
@@ -2582,6 +2631,12 @@ fn pipeline_result_to_py_dict(py: Python<'_>, res: PipelineResult) -> PyResult<P
         bmd.set_item("written_ts_probs", vec_to_py2_f32(py, bm.written_ts_probs, nb, NUM_WRITTEN_TS)?)?;
         bmd.set_item("octave_logits", vec_to_py2_f32(py, bm.octave_logits, nb, 3)?)?;
         bmd.set_item("octave_probs", vec_to_py2_f32(py, bm.octave_probs, nb, 3)?)?;
+        if let Some(pl) = bm.phase_logits {
+            bmd.set_item("phase_logits", vec_to_py2_f32(py, pl, nb, 8)?)?;
+        }
+        if let Some(pp) = bm.phase_probs {
+            bmd.set_item("phase_probs", vec_to_py2_f32(py, pp, nb, 8)?)?;
+        }
         out.set_item("final_bm", bmd)?;
     } else {
         out.set_item("final_bm", py.None())?;
@@ -2761,8 +2816,7 @@ impl NativeSession {
                 }
                 let ph_obj = outputs
                     .get_item(intern!(py, "phase_sc"))?
-                    .or(outputs.get_item(intern!(py, "phase_logits"))?)
-                    .ok_or_else(|| PyValueError::new_err("Model1 output missing 'phase_sc'/'phase_logits'"))?;
+                    .ok_or_else(|| PyValueError::new_err("Model1 output missing 'phase_sc'"))?;
                 let (ph, ph_sh) = extract_f32_flat_and_shape(py, &ph_obj)?;
                 expect_shape_3d("phase_sc", &ph_sh, pad_b, seq_len, 2)?;
                 let (sf, sf_sh) = extract_f32_flat_and_shape(
@@ -2841,11 +2895,20 @@ impl NativeSession {
                         .ok_or_else(|| PyValueError::new_err("BeatMetre output missing 'octave_logits'"))?,
                 )?;
                 expect_shape_3d("octave_logits", &oct_sh, pad_b, seq_len, 3)?;
+                let phase_logits = match outputs.get_item(intern!(py, "phase_logits"))? {
+                    Some(v) if !v.is_none() => {
+                        let (ph, ph_sh) = extract_f32_flat_and_shape(py, &v)?;
+                        expect_shape_3d("phase_logits", &ph_sh, pad_b, seq_len, 8)?;
+                        Some(ph)
+                    }
+                    _ => None,
+                };
                 ModelOutputs::BeatMetre {
                     downbeat_logits: db,
                     grouping_logits: grp,
                     written_ts_logits: wts,
                     octave_logits: oct,
+                    phase_logits,
                 }
             }
             ModelKind::Model2Pass1 => {
@@ -2901,26 +2964,6 @@ impl NativeSession {
                     M2_WINDOW_NOTES,
                     NUM_DURATION_CLASSES,
                 )?;
-                let (dlq, dlq_sh) = extract_f32_flat_and_shape(
-                    py,
-                    &outputs
-                        .get_item(intern!(py, "duration_log_q"))?
-                        .ok_or_else(|| PyValueError::new_err("Pass2 output missing 'duration_log_q'"))?,
-                )?;
-                expect_shape_2d_or_3d1("duration_log_q", &dlq_sh, pad_b, M2_WINDOW_NOTES)?;
-                let (sp, sp_sh) = extract_f32_flat_and_shape(
-                    py,
-                    &outputs
-                        .get_item(intern!(py, "spelling_logits"))?
-                        .ok_or_else(|| PyValueError::new_err("Pass2 output missing 'spelling_logits'"))?,
-                )?;
-                expect_shape_3d(
-                    "spelling_logits",
-                    &sp_sh,
-                    pad_b,
-                    M2_WINDOW_NOTES,
-                    NUM_SPELLING_STEPS,
-                )?;
                 let (vo, vo_sh) = extract_f32_flat_and_shape(
                     py,
                     &outputs
@@ -2944,8 +2987,6 @@ impl NativeSession {
                 };
                 ModelOutputs::Model2Pass2 {
                     duration_logits: dur,
-                    duration_log_q: dlq,
-                    spelling_logits: sp,
                     voice_logits: vo,
                     ottava_logits: ott,
                 }
@@ -3375,6 +3416,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(default_runtime_config_v1_json, m)?)?;
     m.add_function(wrap_pyfunction!(default_runtime_config_v1_1_json, m)?)?;
     m.add_function(wrap_pyfunction!(default_runtime_config_v1_2_json, m)?)?;
+    m.add_function(wrap_pyfunction!(default_runtime_config_v2_json, m)?)?;
     m.add_function(wrap_pyfunction!(validate_runtime_config_json, m)?)?;
     m.add_function(wrap_pyfunction!(m1_plan_windows, m)?)?;
     m.add_function(wrap_pyfunction!(m1_stitch_predictions, m)?)?;
@@ -3386,6 +3428,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(m2_plan_pass2_batches, m)?)?;
     m.add_function(wrap_pyfunction!(m2_stitch_pass2_predictions, m)?)?;
     m.add_function(wrap_pyfunction!(m2_finalize_stitched_voice_log_probs, m)?)?;
+    m.add_function(wrap_pyfunction!(m2_compute_pass1_uncertainty_5, m)?)?;
     m.add_function(wrap_pyfunction!(m2_build_pass2_extra_features, m)?)?;
     m.add_function(wrap_pyfunction!(m2_build_dev_window_pass2_extra, m)?)?;
     m.add_function(wrap_pyfunction!(engrave_score_to_musicxml_bytes, m)?)?;

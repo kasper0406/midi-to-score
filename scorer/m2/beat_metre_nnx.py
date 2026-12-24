@@ -99,6 +99,7 @@ class BeatMetreConfig:
     compute_dtype: str = "float32"
     global_feature_dim: int = 0         # 0 -> feature_dim; for v7: 96 (trunk consumes x[..., :96])
     local_residual_dim: int = 0         # 0 = legacy BM v5; 64 = v7 Core ML-safe directional L/R branch
+    num_phase_classes: int = 0          # 0 = legacy binary downbeat_head; 8 = v2.0 unified phase_head
 
 
 BM_MAX_SEGS: int = 24
@@ -153,7 +154,11 @@ class BeatMetreTransformerNNX(nnx.Module):
         )
         self.out_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
 
-        self.downbeat_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.num_phase_classes = max(0, int(config.num_phase_classes))
+        if self.num_phase_classes > 0:
+            self.phase_head = nnx.Linear(d, self.num_phase_classes, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        else:
+            self.downbeat_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.grouping_head = nnx.Linear(d, NUM_PULSE_GROUPINGS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.written_ts_head = nnx.Linear(d, NUM_WRITTEN_TS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.octave_head = nnx.Linear(d, 3, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
@@ -249,7 +254,17 @@ class BeatMetreTransformerNNX(nnx.Module):
             h = block(h, mask_safe, cos, sin, deterministic=g_det, rngs=g_rngs)
 
         h = self.out_norm(h).astype(dt) * mask_f[:, :, None]
-        db_lg = self.downbeat_head(h)[..., 0]
+        ph_lg = None
+        if self.num_phase_classes > 0:
+            ph_lg = self.phase_head(h)
+            z_rest = ph_lg[..., 1:]
+            m_rest = jnp.max(z_rest, axis=-1, keepdims=True)
+            lse_rest = jnp.squeeze(m_rest, axis=-1) + jnp.log(
+                jnp.maximum(jnp.asarray(1e-30, dtype=z_rest.dtype), jnp.sum(jnp.exp(z_rest - m_rest), axis=-1))
+            )
+            db_lg = ph_lg[..., 0] - lse_rest
+        else:
+            db_lg = self.downbeat_head(h)[..., 0]
         grp_lg = self.grouping_head(h)
         wts_lg = self.written_ts_head(h)
         oct_lg = self.octave_head(h)
@@ -289,12 +304,15 @@ class BeatMetreTransformerNNX(nnx.Module):
             grp_lg = grp_lg + self.local_grp_head(r) * mask_f[:, :, None]
             wts_lg = wts_lg + self.local_wts_head(r) * mask_f[:, :, None]
 
-        return {
+        res = {
             "downbeat_logits": db_lg,     # [B, T]
             "grouping_logits": grp_lg,    # [B, T, 10]
             "written_ts_logits": wts_lg,  # [B, T, 18]
             "octave_logits": oct_lg,      # [B, T, 3]
         }
+        if ph_lg is not None:
+            res["phase_logits"] = ph_lg   # [B, T, num_phase_classes]
+        return res
 
 
 # ---------------------------------------------------------------------------
@@ -460,9 +478,11 @@ def _predict_beat_metre_from_feats(
     use_pure_bm = isinstance(model, nnx.Module) and (_predict_batch_beat_metre is _ORIG_PREDICT_BATCH_BEAT_METRE)
     bm_gdef, bm_state = nnx.split(model) if use_pure_bm else (None, None)
     db_windows: List[np.ndarray] = []
+    ph_windows: List[np.ndarray] = []
     grp_windows: List[np.ndarray] = []
     wts_windows: List[np.ndarray] = []
     oct_windows: List[np.ndarray] = []
+    has_phase = False
 
     for x_np, m_np, real_n, _chunk in batches:
         xb_j = jnp.asarray(x_np)
@@ -476,13 +496,18 @@ def _predict_beat_metre_from_feats(
         grp_np = np.asarray(out["grouping_logits"][:real_n], dtype=np.float64)
         wts_np = np.asarray(out["written_ts_logits"][:real_n], dtype=np.float64)
         oct_np = np.asarray(out["octave_logits"][:real_n], dtype=np.float64)
+        ph_np = np.asarray(out["phase_logits"][:real_n], dtype=np.float64) if "phase_logits" in out else None
+        if ph_np is not None:
+            has_phase = True
         for i in range(real_n):
             db_windows.append(db_np[i])
+            if ph_np is not None:
+                ph_windows.append(ph_np[i])
             grp_windows.append(grp_np[i])
             wts_windows.append(wts_np[i])
             oct_windows.append(oct_np[i])
 
-    return _native.features_stitch_beat_metre_predictions(
+    stitched = _native.features_stitch_beat_metre_predictions(
         n_b,
         max_b,
         starts,
@@ -491,6 +516,29 @@ def _predict_beat_metre_from_feats(
         wts_windows,
         oct_windows,
     )
+    if has_phase and len(ph_windows) == len(starts):
+        n_ph = int(ph_windows[0].shape[-1])
+        hann = np.maximum(0.05, np.hanning(max_b))
+        acc_ph = np.zeros((n_b, n_ph), dtype=np.float64)
+        acc_w = np.zeros((n_b,), dtype=np.float64)
+        single = len(starts) == 1
+        for wi, s in enumerate(starts):
+            ln = min(max_b, n_b - int(s))
+            w = np.ones((ln,), dtype=np.float64) if single else hann[:ln].copy()
+            if s == 0 or (s + ln >= n_b):
+                w = np.maximum(w, 0.5)
+            acc_ph[s : s + ln] += ph_windows[wi][:ln] * w[:, None]
+            acc_w[s : s + ln] += w
+        ph_lg = (acc_ph / np.maximum(1e-6, acc_w[:, None])).astype(np.float32)
+        mx = np.max(ph_lg, axis=-1, keepdims=True)
+        ex = np.exp(ph_lg - mx)
+        ph_p = (ex / np.maximum(1e-12, np.sum(ex, axis=-1, keepdims=True))).astype(np.float32)
+        stitched["phase_logits"] = ph_lg
+        stitched["phase_probs"] = ph_p
+        p0 = np.clip(ph_p[:, 0].astype(np.float64), 1e-6, 1.0 - 1e-6)
+        stitched["downbeat_probs"] = p0.astype(np.float32)
+        stitched["downbeat_logits"] = np.log(p0 / (1.0 - p0)).astype(np.float32)
+    return stitched
 
 
 def predict_beat_metre(
@@ -651,6 +699,10 @@ def refine_grid_with_beat_metre(
     local_onset_stats: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
     bar_phase_resync_cost: float = 28.0,
     bar_phase_resync_min_dwell_bars: int = 6,
+    phase_prior_alpha: float = 0.0,
+    phase_log_prior: Optional[Sequence[float]] = None,
+    phase_bpb_log_bonus: float = 0.0,
+    renorm_active_groupings: bool = False,
 ) -> BeatGridV2:
     """Refine a candidate `BeatGridV2`'s bar phase, pulse grouping & written TS via conservative conditional Viterbi."""
     from .reconciler import _grid_from_native
@@ -677,6 +729,10 @@ def refine_grid_with_beat_metre(
         local_onset_stats=local_onset_stats,
         bar_phase_resync_cost=float(bar_phase_resync_cost),
         bar_phase_resync_min_dwell_bars=int(bar_phase_resync_min_dwell_bars),
+        phase_prior_alpha=float(phase_prior_alpha),
+        phase_log_prior=([float(x) for x in phase_log_prior] if phase_log_prior is not None else None),
+        phase_bpb_log_bonus=float(phase_bpb_log_bonus),
+        renorm_active_groupings=bool(renorm_active_groupings),
     )
     out_grid = _grid_from_native(raw)
     merged_debug = dict(grid.debug)
@@ -747,6 +803,7 @@ class BeatMetreV8Config:
     conv_layers: int = 2
     base_rope_theta: float = 10000.0
     compute_dtype: str = "float32"
+    num_phase_classes: int = 0
 
 
 class MultiScaleBeatConvBlock(nnx.Module):
@@ -831,7 +888,11 @@ class BeatMetreTransformerV8NNX(nnx.Module):
             ]
         )
         self.out_norm = nnx.LayerNorm(d, dtype=norm_dtype, param_dtype=jnp.float32, rngs=rngs)
-        self.downbeat_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        self.num_phase_classes = max(0, int(config.num_phase_classes))
+        if self.num_phase_classes > 0:
+            self.phase_head = nnx.Linear(d, self.num_phase_classes, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
+        else:
+            self.downbeat_head = nnx.Linear(d, 1, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.grouping_head = nnx.Linear(d, NUM_PULSE_GROUPINGS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.written_ts_head = nnx.Linear(d, NUM_WRITTEN_TS, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
         self.octave_head = nnx.Linear(d, 3, dtype=cdtype, param_dtype=jnp.float32, rngs=rngs)
@@ -871,6 +932,20 @@ class BeatMetreTransformerV8NNX(nnx.Module):
             h = block(h, mask_safe, cos, sin, deterministic=deterministic, rngs=rngs)
 
         h = self.out_norm(h).astype(dt) * mask_f[:, :, None]
+        if self.num_phase_classes > 0:
+            ph_lg = self.phase_head(h)
+            z_rest = ph_lg[..., 1:]
+            m_rest = jnp.max(z_rest, axis=-1, keepdims=True)
+            lse_rest = jnp.squeeze(m_rest, axis=-1) + jnp.log(
+                jnp.maximum(jnp.asarray(1e-30, dtype=z_rest.dtype), jnp.sum(jnp.exp(z_rest - m_rest), axis=-1))
+            )
+            return {
+                "downbeat_logits": ph_lg[..., 0] - lse_rest,
+                "phase_logits": ph_lg,
+                "grouping_logits": self.grouping_head(h),
+                "written_ts_logits": self.written_ts_head(h),
+                "octave_logits": self.octave_head(h),
+            }
         return {
             "downbeat_logits": self.downbeat_head(h)[..., 0],
             "grouping_logits": self.grouping_head(h),
@@ -888,6 +963,7 @@ class BeatMetreEnsembleConfig:
     feature_dim: int = 138
     compute_dtype: str = "float32"
     member_names: Tuple[str, ...] = ("bm_v9b_conv", "bm_v7c_conv", "bm_v7_rich")
+    num_phase_classes: int = 0
 
 
 class BeatMetreEnsembleNNX(nnx.Module):
@@ -921,6 +997,33 @@ class BeatMetreEnsembleNNX(nnx.Module):
         #   - downbeat: average sigmoid(clip(logit, -30, 30)), clip [1e-6, 1-1e-6], log(p/(1-p))
         #   - octave: average softmax(logit), clip [1e-7, 1.0], renorm by max(1e-12, sum), log(clip(p, 1e-7, 1.0))
         #   - grouping_logits / written_ts_logits: equal-weight logit average
+        has_phase = all("phase_logits" in o for o in outs)
+        if has_phase:
+            ph_p = jnp.zeros_like(outs[0]["phase_logits"], dtype=jnp.float32)
+            oct_p = jnp.zeros_like(outs[0]["octave_logits"], dtype=jnp.float32)
+            grp_l = jnp.zeros_like(outs[0]["grouping_logits"], dtype=jnp.float32)
+            wts_l = jnp.zeros_like(outs[0]["written_ts_logits"], dtype=jnp.float32)
+            for o in outs:
+                ph_p = ph_p + inv_n * jax.nn.softmax(o["phase_logits"].astype(jnp.float32), axis=-1)
+                oct_p = oct_p + inv_n * jax.nn.softmax(o["octave_logits"].astype(jnp.float32), axis=-1)
+                grp_l = grp_l + inv_n * o["grouping_logits"].astype(jnp.float32)
+                wts_l = wts_l + inv_n * o["written_ts_logits"].astype(jnp.float32)
+            ph_p = jnp.clip(ph_p, 1e-7, 1.0)
+            ph_p = ph_p / jnp.maximum(jnp.float32(1e-12), jnp.sum(ph_p, axis=-1, keepdims=True))
+            ph_l = jnp.log(jnp.clip(ph_p, 1e-7, 1.0))
+            db_p = jnp.clip(ph_p[..., 0], 1e-6, 1.0 - 1e-6)
+            db_l = jnp.log(db_p / (jnp.float32(1.0) - db_p))
+            oct_p = jnp.clip(oct_p, 1e-7, 1.0)
+            oct_p = oct_p / jnp.maximum(jnp.float32(1e-12), jnp.sum(oct_p, axis=-1, keepdims=True))
+            oct_l = jnp.log(jnp.clip(oct_p, 1e-7, 1.0))
+            return {
+                "downbeat_logits": db_l,
+                "phase_logits": ph_l,
+                "grouping_logits": grp_l,
+                "written_ts_logits": wts_l,
+                "octave_logits": oct_l,
+            }
+
         db_p = jnp.zeros_like(outs[0]["downbeat_logits"], dtype=jnp.float32)
         oct_p = jnp.zeros_like(outs[0]["octave_logits"], dtype=jnp.float32)
         grp_l = jnp.zeros_like(outs[0]["grouping_logits"], dtype=jnp.float32)
@@ -959,12 +1062,14 @@ def save_beat_metre_ensemble_checkpoint(
     names = []
     max_b = BM_MAX_BEATS
     feat_d = 138
+    n_ph = 0
     for name, mp in member_paths:
         pl = pickle.loads(Path(mp).read_bytes())
         raw_cfg = dict(pl["config"])
         raw_cfg["compute_dtype"] = "float32"
         max_b = int(raw_cfg.get("max_beats", max_b))
         feat_d = int(raw_cfg.get("feature_dim", feat_d))
+        n_ph = int(raw_cfg.get("num_phase_classes", n_ph) or 0)
         is_v8 = ("conv_layers" in raw_cfg) or ("conv_blocks" in pl.get("params", {}))
         members_payload.append(
             {
@@ -984,6 +1089,7 @@ def save_beat_metre_ensemble_checkpoint(
         feature_dim=feat_d,
         compute_dtype="float32",
         member_names=tuple(names),
+        num_phase_classes=n_ph,
     )
     ens = BeatMetreEnsembleNNX(members_mod, ens_cfg)
     ens_extra = dict(extra or {})
@@ -1013,6 +1119,7 @@ def _instantiate_bm_member(
     raw_params_in: Mapping[str, Any],
     *,
     force_v8: Optional[bool] = None,
+    allow_legacy_downbeat_init: bool = False,
 ) -> nnx.Module:
     is_v8 = (
         bool(force_v8)
@@ -1029,6 +1136,20 @@ def _instantiate_bm_member(
         rc["compute_dtype"] = "float32"
         model = BeatMetreTransformerNNX(BeatMetreConfig(**rc), rngs=nnx.Rngs(0))
         rp = {k: v for k, v in raw_params_in.items() if k not in _RETIRED_BM_PARAM_KEYS}
+    n_ph = int(rc.get("num_phase_classes", 0) or 0)
+    if n_ph > 0 and "phase_head" not in rp:
+        if not allow_legacy_downbeat_init or "downbeat_head" not in rp:
+            raise ValueError(
+                f"BeatMetre checkpoint declares num_phase_classes={n_ph} but is missing 'phase_head'"
+            )
+        db_h = rp.pop("downbeat_head")
+        db_k = np.asarray(db_h["kernel"], dtype=np.float32)
+        db_b = np.asarray(db_h["bias"], dtype=np.float32)
+        ph_k = np.zeros((db_k.shape[0], n_ph), dtype=np.float32)
+        ph_k[:, 0] = db_k[:, 0]
+        ph_b = np.full((n_ph,), -math.log(max(1, n_ph - 1)), dtype=np.float32)
+        ph_b[0] = float(db_b[0])
+        rp["phase_head"] = {"kernel": ph_k, "bias": ph_b}
     graphdef, params, rest = nnx.split(model, nnx.Param, ...)
     loaded = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), rp)
     nnx.replace_by_pure_dict(params, loaded)

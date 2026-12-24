@@ -734,8 +734,6 @@ def test_voice_pointer_masking_rel_bias_migration_and_cpu_train_smoke() -> None:
         o3 = m3_mig(jnp.asarray(x1), jnp.asarray(x2_v3_part), jnp.asarray(vm), deterministic=True)
         np.testing.assert_allclose(o3["onset_logits"], o2["onset_logits"], atol=1e-6)
         np.testing.assert_allclose(o3["duration_logits"], o2["duration_logits"], atol=1e-5)
-        np.testing.assert_allclose(o3["duration_log_q"], o2["duration_log_q"], atol=1e-5)
-        np.testing.assert_allclose(o3["spelling_logits"], o2["spelling_logits"], atol=1e-5)
         assert float(jnp.max(jnp.abs(o3["ottava_logits"]))) == 0.0
 
     # 5-step CPU training smoke test with frozen Pass 1 & new_head_lr_mult=4.0
@@ -1150,10 +1148,10 @@ def test_fail_closed_missing_reserved_manifest_and_runtime_config_output_names(t
     rc2 = build_ios_runtime_config(m1, None, m2_v2)
     rc3 = build_ios_runtime_config(m1, None, m2_v3)
     assert rc2["models"]["model2_pass2"]["output_names"] == [
-        "duration_log_q", "duration_logits", "spelling_logits", "voice_logits"
+        "duration_logits", "voice_logits"
     ]
     assert rc3["models"]["model2_pass2"]["output_names"] == [
-        "duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"
+        "duration_logits", "ottava_logits", "voice_logits"
     ]
 
     # train_model2 MUST fail closed on missing manifest or sidecar or mismatched fingerprint
@@ -1280,13 +1278,13 @@ def test_convert_coreml_resolves_v3_and_legacy_output_names(tmp_path: Path) -> N
             "v2_no_ottava",
             False,
             M2_PASS2_DIM,
-            ["duration_log_q", "duration_logits", "spelling_logits", "voice_logits"],
+            ["duration_logits", "voice_logits"],
         ),
         (
             "v3_with_ottava",
             True,
             M2_PASS2_DIM_V3,
-            ["duration_log_q", "duration_logits", "ottava_logits", "spelling_logits", "voice_logits"],
+            ["duration_logits", "ottava_logits", "voice_logits"],
         ),
     ):
         d = tmp_path / tag
@@ -1522,7 +1520,7 @@ def test_static_dev_eval_ottava_voice_cache_equiv_and_guardrails() -> None:
         extra_dim=M2_PASS2_EXTRA_DIM_V3,
         eval_cfg=cfg,
     )
-    for key_m in ("dur_strict", "dur_dry", "dur_pedal", "staff", "subbeat", "spell", "voice_ptr_acc", "ott_pos_macro_f1"):
+    for key_m in ("dur_strict", "dur_dry", "dur_pedal", "staff", "subbeat", "voice_ptr_acc", "ott_pos_macro_f1"):
         assert m_cached[key_m] == pytest.approx(m_uncached[key_m], abs=1e-6)
 
     # Test _voice_pointer_accuracy_window in both full_window and lookback modes, excluding cross-staff flipped rows
@@ -1562,7 +1560,7 @@ def test_static_dev_eval_ottava_voice_cache_equiv_and_guardrails() -> None:
         freeze_pass1=True,
         enable_ottava_head=True,
     )
-    assert s_with_ott == pytest.approx(0.75 * 0.8 + 0.15 * 0.9 + 0.07 * 0.5 + 0.03 * 0.95)
+    assert s_with_ott == pytest.approx(0.77 * 0.8 + 0.16 * 0.9 + 0.07 * 0.5)
     comb = _combine_m2_dev_scores(m_cached, m_cached, m_cached, freeze_pass1=True, enable_ottava_head=True)
     assert comb > 0.0
 

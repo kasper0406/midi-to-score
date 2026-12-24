@@ -16,6 +16,7 @@ pub use candidate_score::score_candidate_grid_with_beat_metre;
 pub use predictions::{
     extract_beat_ts_change_peaks, log_softmax_rows_f64, resolve_downbeat_log_probs,
     resolve_downbeat_probs, resolve_downbeat_probs_calibrated, resolve_probs_2d, softmax_rows_f64,
-    BeatMetrePredsView, M1RefinerInputs, BM_DP_GROUPINGS, OCTAVE_DOUBLE, OCTAVE_HALF, OCTAVE_ONE,
+    BeatMetrePredsView, M1RefinerInputs, BM_DP_GROUPINGS, NUM_PHASE_CLASSES, OCTAVE_DOUBLE,
+    OCTAVE_HALF, OCTAVE_ONE,
 };
 pub use refine::{refine_grid_with_beat_metre, BeatMetreRefinerConfig};

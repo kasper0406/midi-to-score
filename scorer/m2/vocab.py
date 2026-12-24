@@ -220,6 +220,9 @@ M2_PASS2_EXTRA_DIM_V3: int = 33  # base 20 + 13 v3 rhythmic/pedal/kinematic feat
 M2_PASS2_DIM_V3: int = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM_V3  # 97
 M2_PASS2_EXTRA_DIM_V4: int = 38  # v3 33 + 5 effective pedal-sounding & continuation ratio features
 M2_PASS2_DIM_V4: int = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM_V4  # 102
+M2_PASS2_EXTRA_DIM_V5: int = 43  # v4 38 + 5 Pass-1 uncertainty channels
+M2_PASS2_DIM_V5: int = M2_PASS1_DIM + M2_PASS2_EXTRA_DIM_V5  # 107
+M2_PASS1_UNC_DIM: int = 5
 M2_PASS2_EXTRA_DIM_PROD: int = M2_PASS2_EXTRA_DIM_V4
 M2_PASS2_DIM_PROD: int = M2_PASS2_DIM_V4
 

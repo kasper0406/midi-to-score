@@ -66,6 +66,7 @@ from .vocab import (
     M2_PASS2_EXTRA_DIM,
     M2_PASS2_EXTRA_DIM_V3,
     M2_PASS2_EXTRA_DIM_V4,
+    M2_PASS2_EXTRA_DIM_V5,
     M2_WINDOW_NOTES,
     NUM_DURATION_CLASSES,
     NUM_EVENT_CLASSES,
@@ -74,7 +75,6 @@ from .vocab import (
     NUM_ONSET_CLASSES,
     NUM_OTTAVA_CLASSES,
     NUM_PULSE_GROUPINGS,
-    NUM_SPELLING_STEPS,
     NUM_WRITTEN_TS,
 )
 
@@ -97,6 +97,11 @@ def _rust_default_runtime_config_v1_1() -> Dict[str, Any]:
 def _rust_default_runtime_config_v1_2() -> Dict[str, Any]:
     """Load the authoritative `v1.2.0` (standalone `Model1Long` + `bs2_cap8000` + `dn_true` selector) RuntimeConfig defaults from Rust."""
     return json.loads(_native.default_runtime_config_v1_2_json())
+
+
+def _rust_default_runtime_config_v2() -> Dict[str, Any]:
+    """Load the authoritative `v2.0.0` (standalone `Model1Long` YaRN, 8-class bar-phase `BeatMetre`, `A_prim_dn|ph48`, 38-dim 3-output `Model2`) RuntimeConfig defaults from Rust."""
+    return json.loads(_native.default_runtime_config_v2_json())
 
 
 _M1_LONG_BUCKET_MAP: Dict[str, Tuple[int, int]] = {
@@ -168,12 +173,25 @@ MODEL_IO_CONTRACTS: Dict[str, Dict[str, Any]] = {
         "required": False,
         "supported_feature_dims": (BM_FEATURE_DIM, BM_FEATURE_DIM_V4, BM_FEATURE_DIM_V7, BM_FEATURE_DIM_RICH_138),
         "input_names": ("x_beats", "valid_mask"),
-        "output_names": (
-            "downbeat_logits",
-            "grouping_logits",
-            "octave_logits",
-            "written_ts_logits",
-        ),
+        "variants": {
+            "base": {
+                "output_names": (
+                    "downbeat_logits",
+                    "grouping_logits",
+                    "octave_logits",
+                    "written_ts_logits",
+                ),
+            },
+            "phase": {
+                "output_names": (
+                    "downbeat_logits",
+                    "grouping_logits",
+                    "octave_logits",
+                    "phase_logits",
+                    "written_ts_logits",
+                ),
+            },
+        },
     },
     "model2_pass1": {
         "file": "model2_pass1.mlir",
@@ -196,18 +214,16 @@ MODEL_IO_CONTRACTS: Dict[str, Dict[str, Any]] = {
         "coreml_package": "MidiToScore_NoteRefinerPass2.mlpackage",
         "compute_precision": "fp16",
         "required": True,
-        "supported_extra_dims": (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4),
+        "supported_extra_dims": (M2_PASS2_EXTRA_DIM, M2_PASS2_EXTRA_DIM_V3, M2_PASS2_EXTRA_DIM_V4, M2_PASS2_EXTRA_DIM_V5),
         "input_names": ("x", "valid_mask"),
         "variants": {
             "base": {
-                "output_names": ("duration_log_q", "duration_logits", "spelling_logits", "voice_logits"),
+                "output_names": ("duration_logits", "voice_logits"),
             },
             "ottava": {
                 "output_names": (
-                    "duration_log_q",
                     "duration_logits",
                     "ottava_logits",
-                    "spelling_logits",
                     "voice_logits",
                 ),
             },
@@ -238,6 +254,14 @@ class BeatMetreRefinerConfig:
     local_boundary_max_shift_bars: int = int(_BM_REFINER_RUST_DEFAULTS["local_boundary_max_shift_bars"])
     bar_phase_resync_cost: float = float(_BM_REFINER_RUST_DEFAULTS["bar_phase_resync_cost"])
     bar_phase_resync_min_dwell_bars: int = int(_BM_REFINER_RUST_DEFAULTS["bar_phase_resync_min_dwell_bars"])
+    phase_prior_alpha: float = float(_BM_REFINER_RUST_DEFAULTS["phase_prior_alpha"])
+    phase_log_prior: Optional[Tuple[float, ...]] = (
+        tuple(float(v) for v in _BM_REFINER_RUST_DEFAULTS["phase_log_prior"])
+        if _BM_REFINER_RUST_DEFAULTS["phase_log_prior"] is not None
+        else None
+    )
+    phase_bpb_log_bonus: float = float(_BM_REFINER_RUST_DEFAULTS["phase_bpb_log_bonus"])
+    renorm_active_groupings: bool = bool(_BM_REFINER_RUST_DEFAULTS["renorm_active_groupings"])
 
 
 @dataclass(frozen=True)
@@ -479,13 +503,17 @@ def resolve_model_io_contract(
             "x_beats": (b, max_b, feat_dim),
             "valid_mask": (b, max_b),
         }
-        out_names = tuple(spec["output_names"])
+        n_ph = int(getattr(cfg, "num_phase_classes", 0) or 0)
+        variant = "phase" if n_ph > 0 else "base"
+        out_names = tuple(spec["variants"][variant]["output_names"])
         out_shapes = {
             "downbeat_logits": (b, max_b),
             "grouping_logits": (b, max_b, NUM_PULSE_GROUPINGS),
             "octave_logits": (b, max_b, 3),
             "written_ts_logits": (b, max_b, NUM_WRITTEN_TS),
         }
+        if n_ph > 0:
+            out_shapes["phase_logits"] = (b, max_b, n_ph)
         model_key = "beat_metre_transformer"
 
     elif isinstance(model, NoteRefinerPass1NNX):
@@ -542,9 +570,7 @@ def resolve_model_io_contract(
         }
         out_names = tuple(spec["variants"][variant]["output_names"])
         out_shapes = {
-            "duration_log_q": (b, win),
             "duration_logits": (b, win, NUM_DURATION_CLASSES),
-            "spelling_logits": (b, win, NUM_SPELLING_STEPS),
             "voice_logits": (b, win, voice_out_dim),
         }
         if bool(cfg.enable_ottava_head):
@@ -1515,8 +1541,38 @@ def build_v1_runtime_config(
     if m1_long is None and m1_v13 is None:
         raise ValueError("build_v1_runtime_config requires at least one of m1_long or m1_v13.")
     standalone_long = m1_long is not None and m1_v13 is None
-    eff_bundle_id = ("v1.1.0" if standalone_long else "v1.0.0") if bundle_id is None else str(bundle_id)
-    if eff_bundle_id == "v1.2.0":
+    bm_n_ph_auto = int(getattr(getattr(bm, "config", None), "num_phase_classes", 0) or 0) if bm is not None else 0
+    if bundle_id is None:
+        if standalone_long and bm_n_ph_auto == 8:
+            eff_bundle_id = "v2.0.0"
+        elif standalone_long:
+            eff_bundle_id = "v1.1.0"
+        else:
+            eff_bundle_id = "v1.0.0"
+    else:
+        eff_bundle_id = str(bundle_id)
+    if eff_bundle_id == "v2.0.0":
+        if not standalone_long or bm is None:
+            raise ValueError(
+                "bundle_id='v2.0.0' requires standalone Model1Long (m1_long != None, m1_v13 == None) "
+                "and BeatMetre (bm != None)."
+            )
+        bm_n_ph = int(getattr(getattr(bm, "config", None), "num_phase_classes", 0) or 0)
+        if bm_n_ph != 8:
+            raise ValueError(
+                f"bundle_id='v2.0.0' requires BeatMetre num_phase_classes == 8, got {bm_n_ph}"
+            )
+        p2_ext = int(m2.pass2.config.pass2_extra_dim)
+        if p2_ext != M2_PASS2_EXTRA_DIM_V4:
+            raise ValueError(
+                f"bundle_id='v2.0.0' requires Model2 pass2_extra_dim == {M2_PASS2_EXTRA_DIM_V4}, got {p2_ext}"
+            )
+        if not bool(m2.pass2.config.enable_ottava_head):
+            raise ValueError(
+                "bundle_id='v2.0.0' requires Model2 enable_ottava_head=True (3-output Pass 2)."
+            )
+        cfg = _rust_default_runtime_config_v2()
+    elif eff_bundle_id == "v1.2.0":
         if not standalone_long or bm is None:
             raise ValueError(
                 "bundle_id='v1.2.0' requires standalone Model1Long (m1_long != None, m1_v13 == None) "
@@ -1652,11 +1708,12 @@ def build_v1_runtime_config(
     raw_rerank = m2_ext.get("rerank_config") if isinstance(m2_ext.get("rerank_config"), Mapping) else m2_ext.get("rerank")
     if isinstance(raw_rerank, Mapping):
         cfg["rerank"] = _coerce_typed_section_overlay(cfg["rerank"], raw_rerank, section_name="rerank")
-    raw_bm_ref = bm_ext.get("refiner_config") if isinstance(bm_ext.get("refiner_config"), Mapping) else bm_ext.get("beat_metre_refiner")
-    if isinstance(raw_bm_ref, Mapping):
-        cfg["beat_metre_refiner"] = _coerce_typed_section_overlay(
-            cfg["beat_metre_refiner"], raw_bm_ref, section_name="beat_metre_refiner"
-        )
+    if eff_bundle_id != "v2.0.0":
+        raw_bm_ref = bm_ext.get("refiner_config") if isinstance(bm_ext.get("refiner_config"), Mapping) else bm_ext.get("beat_metre_refiner")
+        if isinstance(raw_bm_ref, Mapping):
+            cfg["beat_metre_refiner"] = _coerce_typed_section_overlay(
+                cfg["beat_metre_refiner"], raw_bm_ref, section_name="beat_metre_refiner"
+            )
 
     rust_ottava = cfg["ottava"]
     ottava_cfg: Dict[str, float] = {
@@ -1702,9 +1759,9 @@ def export_v1_bundle_checkpoints(
         raise ValueError("export_v1_bundle_checkpoints requires at least one of model1_long_ckpt or model1_ckpt.")
     standalone_long = model1_long_ckpt is not None and model1_ckpt is None
     eff_bundle_id = ("v1.1.0" if standalone_long else "v1.0.0") if bundle_id is None else str(bundle_id)
-    if eff_bundle_id == "v1.2.0" and (not standalone_long or beat_metre_ckpt is None):
+    if eff_bundle_id in ("v1.2.0", "v2.0.0") and (not standalone_long or beat_metre_ckpt is None):
         raise ValueError(
-            "bundle_id='v1.2.0' requires standalone --model1-long-ckpt (no --model1-ckpt) and --beat-metre-ckpt."
+            f"bundle_id={eff_bundle_id!r} requires standalone --model1-long-ckpt (no --model1-ckpt) and --beat-metre-ckpt."
         )
 
     from .beat_metre_nnx import load_beat_metre_checkpoint
@@ -1727,6 +1784,8 @@ def export_v1_bundle_checkpoints(
     )
     m2, m2_extra = load_model2_checkpoint(model2_ckpt)
     bm, bm_extra = load_beat_metre_checkpoint(beat_metre_ckpt) if beat_metre_ckpt is not None else (None, None)
+    if bundle_id is None and standalone_long and bm is not None and int(getattr(getattr(bm, "config", None), "num_phase_classes", 0) or 0) == 8:
+        eff_bundle_id = "v2.0.0"
 
     audits: Dict[str, Dict[str, int]] = {}
     mlirs: Dict[str, str] = {}
@@ -2052,17 +2111,28 @@ if __name__ == "__main__":
     p.add_argument("--model1-ckpt", type=Path, default=None)
     p.add_argument("--model2-ckpt", type=Path, default=None)
     p.add_argument("--beat-metre-ckpt", type=Path, default=None)
+    p.add_argument("--bundle-id", type=str, default=None, help="Optional bundle id (e.g. v1.2.0, v2.0.0) using export_v1_bundle_checkpoints.")
     p.add_argument("--output-dir", type=Path, default=Path("scorer/results/m2/mlir_export"))
     args = p.parse_args()
 
     if (args.model1_ckpt or args.model1_long_ckpt) and args.model2_ckpt:
-        res = export_trained_checkpoints(
-            args.model1_ckpt,
-            args.model2_ckpt,
-            args.output_dir,
-            beat_metre_ckpt=args.beat_metre_ckpt,
-            model1_long_ckpt=args.model1_long_ckpt,
-        )
+        if args.bundle_id is not None:
+            res = export_v1_bundle_checkpoints(
+                args.model1_long_ckpt,
+                args.model1_ckpt,
+                args.model2_ckpt,
+                args.output_dir,
+                beat_metre_ckpt=args.beat_metre_ckpt,
+                bundle_id=args.bundle_id,
+            )
+        else:
+            res = export_trained_checkpoints(
+                args.model1_ckpt,
+                args.model2_ckpt,
+                args.output_dir,
+                beat_metre_ckpt=args.beat_metre_ckpt,
+                model1_long_ckpt=args.model1_long_ckpt,
+            )
     elif args.model1_ckpt or args.model1_long_ckpt or args.model2_ckpt:
         raise ValueError(
             "Pass --model2-ckpt together with --model1-long-ckpt and/or --model1-ckpt, or neither for the smoke check."

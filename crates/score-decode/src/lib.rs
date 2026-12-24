@@ -5,7 +5,6 @@ pub mod math;
 pub mod onset;
 pub mod parsimony;
 pub mod pitch;
-pub mod spelling;
 pub mod staff;
 pub mod voice;
 
@@ -23,7 +22,6 @@ pub use parsimony::{
     extract_note_grid_inputs_for_decode, plan_parsimony_windows, score_grid_parsimony_with_pass1,
     score_pass1_parsimony_from_windows, triangular_window_weights, ParsimonyScores,
 };
-pub use spelling::{decode_pitch_spelling_neural, valid_spelling_mask};
 pub use staff::{decode_staves_viterbi, hand_span_penalty};
 pub use voice::{
     assign_voices_structured, build_partition_meta, decode_durations_and_voices_coupled,
@@ -44,7 +42,7 @@ mod tests {
     use score_domain::metre::MetreSegment;
     use score_domain::vocabulary::{
         DURATION_QUARTERS_VOCAB, M2_WINDOW_NOTES, NUM_DURATION_CLASSES, NUM_ONSET_CLASSES,
-        NUM_SPELLING_STEPS, ONSET_CLASS_FALLBACK, ONSET_CLASS_GRACE, ONSET_OFFSET_BEATS,
+        ONSET_CLASS_FALLBACK, ONSET_CLASS_GRACE, ONSET_OFFSET_BEATS,
     };
 
     use super::*;
@@ -288,15 +286,12 @@ mod tests {
         let st_ids = vec![1_i64; n];
         let is_gr = vec![false; n];
         let mut dur_logits = vec![-5.0_f64; n * NUM_DURATION_CLASSES];
-        let mut dur_log_q = vec![0.0_f64; n];
         for (i, &(_, _, _, gt_v)) in spec.iter().enumerate() {
             if gt_v == 2 {
                 dur_logits[i * NUM_DURATION_CLASSES + idx_eighth] = 1.6;
                 dur_logits[i * NUM_DURATION_CLASSES + idx_half] = 1.35;
-                dur_log_q[i] = 0.0;
             } else {
                 dur_logits[i * NUM_DURATION_CLASSES + idx_eighth] = 3.0;
-                dur_log_q[i] = 0.5_f64.log2();
             }
         }
         let mut v_logits = vec![-5.0_f64; n * 34];
@@ -358,7 +353,6 @@ mod tests {
             &on_b,
             &st_ids,
             &dur_logits,
-            &dur_log_q,
             &is_gr,
             &mut qnotes,
             Some(&tables),
@@ -373,25 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn neural_spelling_and_parsimony_smoke() {
-        let mask = valid_spelling_mask();
-        assert!(mask[0][0]); // C natural on pc 0
-        assert!(!mask[0][2]); // E is 4 semitones from C -> |alter| > 2
-
-        let mut logits = vec![-5.0_f64; 2 * NUM_SPELLING_STEPS];
-        logits[2] = 10.0; // invalid E for MIDI 60 -> masked out
-        logits[0] = 2.0; // C natural
-        logits[NUM_SPELLING_STEPS + 3] = 5.0; // F# for MIDI 66
-        let sp = decode_pitch_spelling_neural(&[60, 66], Some((&logits, NUM_SPELLING_STEPS)), 0, None)
-            .unwrap();
-        assert_eq!(sp, vec![("C", 0, 4), ("F", 1, 4)]);
-
-        let sp_fb = decode_pitch_spelling_neural(&[61, 63, 65, 66], None, -5, None).unwrap();
-        assert_eq!(
-            sp_fb,
-            vec![("D", -1, 4), ("E", -1, 4), ("F", 0, 4), ("G", -1, 4)]
-        );
-
+    fn parsimony_smoke() {
         let grid = make_4_4_grid(2, 0.5, 0);
         let notes: Vec<NoteEvent> = (0..4)
             .map(|i| NoteEvent {

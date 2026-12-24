@@ -239,6 +239,73 @@ pub fn subtract_intervals(lo: f64, hi: f64, blocked: &[(f64, f64)]) -> Vec<(f64,
     spans
 }
 
+/// Return true iff `locks` produces active explicit or implied grouping locks in `parse_user_locks`.
+pub(crate) fn has_active_grouping_locks(
+    locks: &[UserOverrideLock],
+    n_frames: usize,
+    n_wts_classes: Option<usize>,
+) -> bool {
+    if locks.is_empty() {
+        return false;
+    }
+    let wts_vocab_limit = match n_wts_classes {
+        Some(n) => NUM_WRITTEN_TS.min(n),
+        None => NUM_WRITTEN_TS,
+    };
+    let horizon_sec = (n_frames as f64) * FRAME_HOP_SEC;
+    for lk in locks {
+        let t0 = lk.time_sec;
+        if !t0.is_finite() {
+            continue;
+        }
+        let (t1, t1_sec) = if let Some(t1_raw) = lk.end_time_sec {
+            if !t1_raw.is_finite() || t1_raw <= t0 + 1e-9 {
+                continue;
+            }
+            (t1_raw, t1_raw)
+        } else {
+            (horizon_sec.max(t0 + 1.0), 1e9)
+        };
+        match lk.kind {
+            LockKind::Grouping => {
+                if let Some(g_raw) = lock_value_as_int(lk.value) {
+                    if g_raw >= 0 && (g_raw as usize) < NUM_PULSE_GROUPINGS {
+                        return true;
+                    }
+                }
+            }
+            LockKind::WrittenTs => {
+                if let Some(w_raw) = lock_value_as_int(lk.value) {
+                    if w_raw >= 0 && (w_raw as usize) < wts_vocab_limit {
+                        let w_id = w_raw as usize;
+                        let target_g = WRITTEN_TS_DEFAULT_GROUPING_ID[w_id];
+                        if w_id == 17 || target_g == 9 {
+                            continue;
+                        }
+                        let hi_bound = if t1 > t0 { t1.min(horizon_sec) } else { t0 };
+                        if hi_bound > t0 + 1e-9 {
+                            let uf_idx = (round_ties_even(t0 * FRAME_RATE_HZ) as isize)
+                                .clamp(0, (n_frames.saturating_sub(1)) as isize)
+                                as usize;
+                            let uf_end = (round_ties_even(hi_bound * FRAME_RATE_HZ) as isize)
+                                .clamp(uf_idx as isize, n_frames as isize)
+                                as usize;
+                            if uf_end > uf_idx {
+                                return true;
+                            }
+                        }
+                        if t1_sec > t0 + 1e-6 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Validate user override locks, detect conflicts, and project to 50 Hz DP frame spans.
 pub fn parse_user_locks(
     locks: &[UserOverrideLock],

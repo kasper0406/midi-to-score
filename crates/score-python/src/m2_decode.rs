@@ -15,12 +15,12 @@ use score_decode::{
     assign_voices_structured, build_partition_meta, compute_duration_candidates,
     compute_next_group_gaps, decode_durations_and_voices_coupled,
     decode_durations_and_voices_coupled_with, decode_durations_structured,
-    decode_onsets_structured, decode_pitch_spelling_neural, decode_staves_viterbi,
+    decode_onsets_structured, decode_staves_viterbi,
     extract_note_grid_inputs_for_decode, generate_static_chord_partitions, onset_mode_tables,
     plan_parsimony_windows, prepare_voice_edge_tables, refine_durations_by_voice_lane,
     resolve_negative_lead_effective_grid, score_grid_parsimony_with_pass1,
     score_pass1_parsimony_from_windows, seq_mean_f64, softmax_masked_rows,
-    unpack_voice_logits_to_lag_probs, valid_spelling_mask, BeatMode, ChordPartition,
+    unpack_voice_logits_to_lag_probs, BeatMode, ChordPartition,
     CoupledDecodeConfig, DurationCandidates, DurationCandidatesConfig, LaneRefinementConfig,
     OnsetDecodeConfig, VoiceAssignConfig, VoiceEdgeTables, VoiceNoteInput, NUM_VALID_DURATIONS,
 };
@@ -29,7 +29,7 @@ use score_domain::grid::BeatGridV2;
 use score_domain::metre::MetreSegment;
 use score_domain::vocabulary::{
     DURATION_QUARTERS_VOCAB, M2_PASS1_DIM, M2_WINDOW_NOTES, NUM_DURATION_CLASSES,
-    NUM_ONSET_CLASSES, NUM_SPELLING_STEPS,
+    NUM_ONSET_CLASSES,
 };
 
 use crate::{extract_f64_1d, extract_pedals, to_py_err, NativeBeatGrid};
@@ -724,15 +724,6 @@ fn m2_onset_mode_tables<'py>(py: Python<'py>) -> OnsetTablesPyTuple<'py> {
 }
 
 #[pyfunction]
-fn m2_valid_spelling_mask<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyArray2<bool>>> {
-    let m = valid_spelling_mask();
-    let flat: Vec<bool> = m.iter().flat_map(|row| row.iter().copied()).collect();
-    PyArray1::from_vec(py, flat)
-        .reshape((12, NUM_SPELLING_STEPS))
-        .map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-#[pyfunction]
 fn m2_seq_mean_f64(py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<f64> {
     let vals = extract_f64_1d(values, "values")?;
     if vals.is_empty() {
@@ -926,7 +917,7 @@ fn m2_decode_staves_viterbi<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (notes, grid, onset_beats, duration_logits, duration_log_q, is_grace, pedals=None, offset_semantics=0.0, reg_weight=0.0, reg_sigma=0.35, top_k=4))]
+#[pyo3(signature = (notes, grid, onset_beats, duration_logits, is_grace, pedals=None, offset_semantics=0.0, top_k=4))]
 #[allow(clippy::too_many_arguments)]
 fn m2_compute_duration_candidates<'py>(
     py: Python<'py>,
@@ -934,24 +925,19 @@ fn m2_compute_duration_candidates<'py>(
     grid: &Bound<'py, PyAny>,
     onset_beats: &Bound<'py, PyAny>,
     duration_logits: &Bound<'py, PyAny>,
-    duration_log_q: &Bound<'py, PyAny>,
     is_grace: &Bound<'py, PyAny>,
     pedals: Option<&Bound<'py, PyAny>>,
     offset_semantics: f64,
-    reg_weight: f64,
-    reg_sigma: f64,
     top_k: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let n_vec = extract_notes_tolerant(py, notes)?;
     let g_val = extract_grid(py, grid)?;
     let cfg = DurationCandidatesConfig {
         offset_semantics,
-        reg_weight,
-        reg_sigma,
         top_k,
     };
     if n_vec.is_empty() {
-        let cands = compute_duration_candidates(&[], &g_val, &[], &[], &[], &[], &[], &cfg)
+        let cands = compute_duration_candidates(&[], &g_val, &[], &[], &[], &[], &cfg)
             .map_err(to_py_err)?;
         return duration_candidates_to_pydict(py, cands);
     }
@@ -963,15 +949,12 @@ fn m2_compute_duration_candidates<'py>(
             n_vec.len()
         )));
     }
-    let dlq_vec = extract_f64_1d(duration_log_q, "duration_log_q")?;
     let gr_vec = extract_bool_1d(is_grace, "is_grace")?;
     let p_vec = extract_pedals(py, pedals)?;
 
     let cands = py
         .allow_threads(|| {
-            compute_duration_candidates(
-                &n_vec, &g_val, &ob_vec, &dl_vec, &dlq_vec, &gr_vec, &p_vec, &cfg,
-            )
+            compute_duration_candidates(&n_vec, &g_val, &ob_vec, &dl_vec, &gr_vec, &p_vec, &cfg)
         })
         .map_err(to_py_err)?;
     duration_candidates_to_pydict(py, cands)
@@ -1067,7 +1050,7 @@ type DurationTriplePyTuple<'py> = (
 );
 
 #[pyfunction]
-#[pyo3(signature = (notes, grid, onset_beats, staff_ids, duration_logits, duration_log_q, is_grace, pedals=None, offset_semantics=0.0, reg_weight=0.0, reg_sigma=0.35, next_onset_bonus=0.32, bar_fill_bonus=0.22, voice_ids=None, lane_overlap_pen=0.0, chord_dur_pool_w=0.0, restrict_to_top_k=false))]
+#[pyo3(signature = (notes, grid, onset_beats, staff_ids, duration_logits, is_grace, pedals=None, offset_semantics=0.0, next_onset_bonus=0.32, bar_fill_bonus=0.22, voice_ids=None, lane_overlap_pen=0.0, chord_dur_pool_w=0.0, restrict_to_top_k=false))]
 #[allow(clippy::too_many_arguments)]
 fn m2_decode_durations_structured<'py>(
     py: Python<'py>,
@@ -1076,12 +1059,9 @@ fn m2_decode_durations_structured<'py>(
     onset_beats: &Bound<'py, PyAny>,
     staff_ids: &Bound<'py, PyAny>,
     duration_logits: &Bound<'py, PyAny>,
-    duration_log_q: &Bound<'py, PyAny>,
     is_grace: &Bound<'py, PyAny>,
     pedals: Option<&Bound<'py, PyAny>>,
     offset_semantics: f64,
-    reg_weight: f64,
-    reg_sigma: f64,
     next_onset_bonus: f64,
     bar_fill_bonus: f64,
     voice_ids: Option<&Bound<'py, PyAny>>,
@@ -1107,7 +1087,6 @@ fn m2_decode_durations_structured<'py>(
             n_vec.len()
         )));
     }
-    let dlq_vec = extract_f64_1d(duration_log_q, "duration_log_q")?;
     let gr_vec = extract_bool_1d(is_grace, "is_grace")?;
     let p_vec = extract_pedals(py, pedals)?;
     let v_opt = match voice_ids {
@@ -1116,8 +1095,6 @@ fn m2_decode_durations_structured<'py>(
     };
     let cand_cfg = DurationCandidatesConfig {
         offset_semantics,
-        reg_weight,
-        reg_sigma,
         top_k: 4,
     };
     let res = py
@@ -1128,7 +1105,6 @@ fn m2_decode_durations_structured<'py>(
                 &ob_vec,
                 &st_vec,
                 &dl_vec,
-                &dlq_vec,
                 &gr_vec,
                 &p_vec,
                 &cand_cfg,
@@ -1398,7 +1374,7 @@ fn m2_assign_voices_structured(
 }
 
 #[pyfunction]
-#[pyo3(signature = (notes, grid, onset_beats, staff_ids, duration_logits, duration_log_q, is_grace, qnotes, acc_v_spec=None, voice_lookback_logp=None, voice_logits=None, full_window_pointer=None, pedals=None, offset_semantics=0.0, top_k=4, reg_weight=0.0, reg_sigma=0.35, lane_next_onset_bonus=2.20, pedal_lane_next_onset_bonus=Some(2.90), bar_fill_bonus=0.50, lane_overlap_pen=1.40, chord_dur_pool_w=0.0, max_lane_match_q=8.05, restrict_to_top_k=true, pedal_only_lane=false, max_voices_per_staff=3, open_voice3_penalty=1.35, l3_homophony_pen=0.40, beam_width=8, second_voice_pass=true, voice_hook=None))]
+#[pyo3(signature = (notes, grid, onset_beats, staff_ids, duration_logits, is_grace, qnotes, acc_v_spec=None, voice_lookback_logp=None, voice_logits=None, full_window_pointer=None, pedals=None, offset_semantics=0.0, top_k=4, lane_next_onset_bonus=2.20, pedal_lane_next_onset_bonus=Some(2.90), bar_fill_bonus=0.50, lane_overlap_pen=1.40, chord_dur_pool_w=0.0, max_lane_match_q=8.05, restrict_to_top_k=true, pedal_only_lane=false, max_voices_per_staff=3, open_voice3_penalty=1.35, l3_homophony_pen=0.40, beam_width=8, second_voice_pass=true, voice_hook=None))]
 #[allow(clippy::too_many_arguments)]
 fn m2_decode_durations_and_voices_coupled<'py>(
     py: Python<'py>,
@@ -1407,7 +1383,6 @@ fn m2_decode_durations_and_voices_coupled<'py>(
     onset_beats: &Bound<'py, PyAny>,
     staff_ids: &Bound<'py, PyAny>,
     duration_logits: &Bound<'py, PyAny>,
-    duration_log_q: &Bound<'py, PyAny>,
     is_grace: &Bound<'py, PyAny>,
     qnotes: &Bound<'py, PyAny>,
     acc_v_spec: Option<&Bound<'py, PyAny>>,
@@ -1417,8 +1392,6 @@ fn m2_decode_durations_and_voices_coupled<'py>(
     pedals: Option<&Bound<'py, PyAny>>,
     offset_semantics: f64,
     top_k: usize,
-    reg_weight: f64,
-    reg_sigma: f64,
     lane_next_onset_bonus: f64,
     pedal_lane_next_onset_bonus: Option<f64>,
     bar_fill_bonus: f64,
@@ -1452,7 +1425,6 @@ fn m2_decode_durations_and_voices_coupled<'py>(
             "duration_logits expected shape ({n}, {NUM_DURATION_CLASSES}), got ({dl_r}, {dl_c})"
         )));
     }
-    let dlq_vec = extract_f64_1d(duration_log_q, "duration_log_q")?;
     let gr_vec = extract_bool_1d(is_grace, "is_grace")?;
     let p_vec = extract_pedals(py, pedals)?;
     let mut rs_qnotes = extract_quantized_notes_for_coupled(py, qnotes)?;
@@ -1466,8 +1438,6 @@ fn m2_decode_durations_and_voices_coupled<'py>(
     let cfg = CoupledDecodeConfig {
         candidates: DurationCandidatesConfig {
             offset_semantics,
-            reg_weight,
-            reg_sigma,
             top_k,
         },
         refinement: LaneRefinementConfig {
@@ -1522,7 +1492,6 @@ fn m2_decode_durations_and_voices_coupled<'py>(
             &ob_vec,
             &st_vec,
             &dl_vec,
-            &dlq_vec,
             &gr_vec,
             &mut rs_qnotes,
             &p_vec,
@@ -1621,7 +1590,6 @@ fn m2_decode_durations_and_voices_coupled<'py>(
                 &ob_vec,
                 &st_vec,
                 &dl_vec,
-                &dlq_vec,
                 &gr_vec,
                 &mut rs_qnotes,
                 tables.as_ref(),
@@ -1649,32 +1617,6 @@ fn m2_decode_durations_and_voices_coupled<'py>(
         PyArray1::from_vec(py, res.is_grace_out),
         PyArray1::from_vec(py, res.dur_classes),
     ))
-}
-
-#[pyfunction]
-#[pyo3(signature = (pitches, spelling_logits=None, key_fifths=0, note_key_fifths=None))]
-fn m2_decode_pitch_spelling_neural(
-    py: Python<'_>,
-    pitches: &Bound<'_, PyAny>,
-    spelling_logits: Option<&Bound<'_, PyAny>>,
-    key_fifths: i32,
-    note_key_fifths: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Vec<(&'static str, i32, i32)>> {
-    let p_vec = extract_i32_1d(pitches, "pitches")?;
-    let sp_opt = extract_f64_2d_opt(spelling_logits, "spelling_logits")?;
-    let nkf_opt = match note_key_fifths {
-        Some(obj) if !obj.is_none() => Some(extract_i32_1d(obj, "note_key_fifths")?),
-        _ => None,
-    };
-    py.allow_threads(|| {
-        decode_pitch_spelling_neural(
-            &p_vec,
-            sp_opt.as_ref().map(|(v, _, c)| (v.as_slice(), *c)),
-            key_fifths,
-            nkf_opt.as_deref(),
-        )
-    })
-    .map_err(to_py_err)
 }
 
 #[pyfunction]
@@ -1819,7 +1761,6 @@ fn m2_duration_vocab_24<'py>(py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(m2_onset_mode_tables, m)?)?;
-    m.add_function(wrap_pyfunction!(m2_valid_spelling_mask, m)?)?;
     m.add_function(wrap_pyfunction!(m2_seq_mean_f64, m)?)?;
     m.add_function(wrap_pyfunction!(m2_softmax_masked_rows, m)?)?;
     m.add_function(wrap_pyfunction!(m2_extract_note_grid_inputs, m)?)?;
@@ -1836,7 +1777,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(m2_prepare_voice_edge_tables, m)?)?;
     m.add_function(wrap_pyfunction!(m2_assign_voices_structured, m)?)?;
     m.add_function(wrap_pyfunction!(m2_decode_durations_and_voices_coupled, m)?)?;
-    m.add_function(wrap_pyfunction!(m2_decode_pitch_spelling_neural, m)?)?;
     m.add_function(wrap_pyfunction!(m2_plan_parsimony_windows, m)?)?;
     m.add_function(wrap_pyfunction!(m2_score_pass1_parsimony_from_windows, m)?)?;
     m.add_function(wrap_pyfunction!(m2_score_grid_parsimony_with_pass1, m)?)?;

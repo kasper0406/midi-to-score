@@ -411,7 +411,7 @@ internal final class CoreMLRunner: @unchecked Sendable {
                     "\(loaded.contractKey) batch slice \(b) prediction failed: \(error)"
                 )
             }
-            let names = filteredOutputNames(loaded: loaded, provider: outProvider)
+            let names = try filteredOutputNames(loaded: loaded, provider: outProvider)
             if b == 0 {
                 orderedNames = names
             }
@@ -522,13 +522,16 @@ internal final class CoreMLRunner: @unchecked Sendable {
     private static func filteredOutputNames(
         loaded: LoadedCoreMLModel,
         provider: MLFeatureProvider
-    ) -> [String] {
+    ) throws -> [String] {
         let available = provider.featureNames
         if !loaded.expectedOutputNames.isEmpty {
-            let filtered = available.filter { loaded.expectedOutputNames.contains($0) }.sorted()
-            if !filtered.isEmpty {
-                return filtered
+            let missing = loaded.expectedOutputNames.subtracting(available).sorted()
+            if !missing.isEmpty {
+                throw MidiToScoreError.coreMLPredictionFailed(
+                    "\(loaded.contractKey) missing required Core ML outputs: \(missing.joined(separator: ", "))"
+                )
             }
+            return loaded.expectedOutputNames.sorted()
         }
         return available.sorted()
     }
@@ -537,7 +540,7 @@ internal final class CoreMLRunner: @unchecked Sendable {
         loaded: LoadedCoreMLModel,
         outProvider: MLFeatureProvider
     ) throws -> PreparedOutputs {
-        let names = filteredOutputNames(loaded: loaded, provider: outProvider)
+        let names = try filteredOutputNames(loaded: loaded, provider: outProvider)
         var arrays: [(name: String, array: MLMultiArray)] = []
         arrays.reserveCapacity(names.count)
         var allFloat32 = true

@@ -123,6 +123,7 @@ from .vocab import (
     M2_PASS2_EXTRA_DIM,
     M2_PASS2_EXTRA_DIM_V3,
     M2_PASS2_EXTRA_DIM_V4,
+    M2_PASS2_EXTRA_DIM_V5,
     M2_VOICE_LOOKBACK,
     M2_WINDOW_NOTES,
 )
@@ -309,6 +310,7 @@ def _is_standard_model_dims(
             M2_PASS2_EXTRA_DIM,
             M2_PASS2_EXTRA_DIM_V3,
             M2_PASS2_EXTRA_DIM_V4,
+            M2_PASS2_EXTRA_DIM_V5,
         ):
             return False
     return True
@@ -347,13 +349,30 @@ def _build_runtime_config_v2(
     dn_selector_ambig_thresh: Optional[float] = None,
 ) -> str:
     """Build and validate a `RuntimeConfig` v2 JSON payload matching checkpoints and CLI flags."""
-    if runtime_version is not None and runtime_version not in ("v1.0.0", "v1.1.0", "v1.2.0"):
+    if runtime_version is not None and runtime_version not in ("v1.0.0", "v1.1.0", "v1.2.0", "v2.0.0"):
         raise ValueError(
-            f"Unsupported runtime_version={runtime_version!r}; expected None or one of ('v1.0.0', 'v1.1.0', 'v1.2.0')."
+            f"Unsupported runtime_version={runtime_version!r}; expected None or one of ('v1.0.0', 'v1.1.0', 'v1.2.0', 'v2.0.0')."
         )
     standalone_v11 = model1 is None and model1_long is not None
+    bm_num_phase = int(getattr(getattr(beat_metre_model, "config", None), "num_phase_classes", 0) or 0)
+    use_v20 = runtime_version == "v2.0.0" or (
+        runtime_version is None and standalone_v11 and beat_metre_model is not None and bm_num_phase > 0
+    )
     use_v12 = runtime_version == "v1.2.0"
-    if use_v12:
+    if use_v20:
+        if model1 is not None:
+            raise ValueError("runtime_version='v2.0.0' requires standalone Model1Long (model1 must be None).")
+        if beat_metre_model is None:
+            raise ValueError("runtime_version='v2.0.0' requires beat_metre_model to be provided.")
+        if bm_num_phase != 8:
+            raise ValueError(
+                f"runtime_version='v2.0.0' requires BeatMetre num_phase_classes == 8, got {bm_num_phase}."
+            )
+        if model1_long is None and precomputed_emissions is None:
+            raise ValueError("runtime_version='v2.0.0' requires model1_long or 55-bin precomputed_emissions.")
+        if precomputed_emissions is not None and precomputed_emissions.get("ibi_probs_55") is None:
+            raise ValueError("runtime_version='v2.0.0' precomputed_emissions replay requires 'ibi_probs_55'.")
+    elif use_v12:
         if model1 is not None:
             raise ValueError("runtime_version='v1.2.0' requires standalone Model1Long (model1 must be None).")
         if beat_metre_model is None:
@@ -367,7 +386,9 @@ def _build_runtime_config_v2(
         model1_long=model1_long,
         precomputed_emissions=precomputed_emissions,
     )
-    if use_v12:
+    if use_v20:
+        cfg = json.loads(_native.default_runtime_config_v2_json())
+    elif use_v12:
         cfg = json.loads(_native.default_runtime_config_v1_2_json())
     elif runtime_version == "v1.1.0" or (runtime_version is None and standalone_v11):
         cfg = json.loads(_native.default_runtime_config_v1_1_json())
@@ -376,7 +397,7 @@ def _build_runtime_config_v2(
     else:
         cfg = json.loads(_native.default_runtime_config_json())
     cfg["offset_semantics"] = float(offset_semantics)
-    if use_v1 and model1_long is None and runtime_version not in ("v1.1.0", "v1.2.0"):
+    if use_v1 and model1_long is None and runtime_version not in ("v1.1.0", "v1.2.0", "v2.0.0"):
         cfg["model1"]["model1_long_enabled"] = False
         cfg["models"] = {
             k: v for k, v in cfg.get("models", {}).items() if not k.startswith("model1_long_beat_tracker:")
@@ -422,6 +443,13 @@ def _build_runtime_config_v2(
                 for sh in bm_m.get("output_shapes", {}).values():
                     if isinstance(sh, list) and len(sh) >= 2:
                         sh[1] = bm_max_beats
+            if bm_num_phase > 0:
+                out_names = list(bm_m.get("output_names", []))
+                if "phase_logits" not in out_names:
+                    out_names = sorted((*out_names, "phase_logits"))
+                    bm_m["output_names"] = out_names
+                bm_m.setdefault("output_shapes", {})["phase_logits"] = [1, bm_max_beats, bm_num_phase]
+                bm_m.setdefault("dtypes", {})["phase_logits"] = "float32"
     if model2 is not None:
         m2_cfg = getattr(model2, "config", None)
         p1_cfg = getattr(getattr(model2, "pass1", None), "config", None)
@@ -494,7 +522,7 @@ def _build_runtime_config_v2(
         cfg["reconciler"]["dn_selector_ambig_thresh"] = float(dn_selector_ambig_thresh)
     _overlay_mapping_fields(cfg["rerank"], asdict(rerank_cfg))
 
-    if isinstance(beat_metre_extra, Mapping):
+    if (not use_v20) and isinstance(beat_metre_extra, Mapping):
         _overlay_mapping_fields(cfg["beat_metre_refiner"], beat_metre_extra.get("refiner_config"))
         _overlay_mapping_fields(cfg["beat_metre_refiner"], beat_metre_extra.get("beat_metre_refiner"))
 
@@ -947,9 +975,14 @@ def _run_production_pipeline(
         )
         and (precomputed_emissions is not None or _upstream_hooks_unpatched())
     )
-    if require_native_session and not can_native:
+    bm_num_phase_req = int(getattr(getattr(beat_metre_model, "config", None), "num_phase_classes", 0) or 0)
+    use_v20_req = runtime_version == "v2.0.0" or (
+        runtime_version is None and standalone_v11 and beat_metre_model is not None and bm_num_phase_req > 0
+    )
+    eff_require_native = bool(require_native_session) or use_v20_req
+    if eff_require_native and not can_native:
         raise RuntimeError(
-            "require_native_session=True, but NativeSession fast path was disabled "
+            "require_native_session=True (always required for v2.0.0), but NativeSession fast path was disabled "
             "(check model dims, use_rust=True, and unpatched hooks)."
         )
     if not can_native and _is_v1_model1_stack(
